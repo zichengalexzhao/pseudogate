@@ -31,7 +31,10 @@ presidio = ["presidio-analyzer>=2.2"]
 
 [project.urls]
 Homepage = "https://github.com/zichengalexzhao/pseudogate"
+Repository = "https://github.com/zichengalexzhao/pseudogate"
 Issues = "https://github.com/zichengalexzhao/pseudogate/issues"
+Changelog = "https://github.com/zichengalexzhao/pseudogate/blob/main/CHANGELOG.md"
+Security = "https://github.com/zichengalexzhao/pseudogate/security"
 
 [project.scripts]
 pseudogate = "pseudogate.cli:main"

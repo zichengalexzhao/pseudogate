@@ -1,0 +1,43 @@
+# Contributing
+
+Thanks for looking. pseudogate is small, so a short issue or a small pull request is the
+easiest help to act on.
+
+## Before you start
+
+- **Bugs and feature ideas:** open an issue with the template. Use made-up data in any
+  example.
+- **A database we do not serve yet:** use the database request template.
+- **Security problems:** do not open an issue. Follow [SECURITY.md](SECURITY.md).
+
+## Set up
+
+```sh
+uv sync
+uv run pytest
+```
+
+The default run needs no database. Optional suites are described in the README under
+Development: Postgres (`PSEUDOGATE_TEST_POSTGRES_DSN`) and BigQuery
+(`PSEUDOGATE_TEST_BIGQUERY_PROJECT`). Point them only at throwaway databases and sandbox
+projects.
+
+## Pull requests
+
+- Keep one change per pull request, and keep it small enough to review in one sitting.
+- Add or update a test for each behavior you change. Tests use the made-up demo shop in
+  `src/pseudogate/demo/shop.sql`.
+- Add a line under **Unreleased** in [CHANGELOG.md](CHANGELOG.md) for anything a user
+  would notice.
+- Update the README when a command, option or setting changes.
+- Use a title like `feat: ...`, `fix: ...`, `docs: ...` or `chore: ...`.
+- Run `uv run pytest` before you push. A pull request runs the same tests on Python 3.10,
+  3.12 and 3.13.
+
+## Design rules
+
+Changes must keep these, or say why they change them in the pull request:
+
+- The gateway stays read-only and serves one `SELECT` at a time.
+- A personal value comes back only as a token, computed in the database.
+- The token key never appears in a query, a reply or a log line.
