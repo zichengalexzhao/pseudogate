@@ -34,6 +34,32 @@ class Suggestion:
     by_name: bool = False
 
 
+def classify_values(detector: Detector, values: list[str]) -> tuple[str | None, int] | None:
+    """What a column's sampled values say about it: ``(kind, count)``, or None when nothing personal shows.
+
+    ``kind`` is the one Presidio kind that fills at least half the values; None for the
+    kind means personal data sits inside longer text, and the count is how many values hold some.
+    """
+    whole: dict[str, int] = {}
+    inside = 0
+    for value in values:
+        spans = detector.find(value)
+        if not spans:
+            continue
+        inside += 1
+        covered: dict[str, int] = {}
+        for span in spans:
+            covered[span.kind] = covered.get(span.kind, 0) + span.end - span.start
+        kind, length = max(covered.items(), key=lambda item: item[1])
+        if length >= WHOLE_VALUE_SHARE * len(value.strip()):
+            whole[kind] = whole.get(kind, 0) + 1
+    if whole:
+        kind, count = max(whole.items(), key=lambda item: item[1])
+        if count >= COLUMN_SHARE * len(values):
+            return kind, count
+    return (None, inside) if inside else None
+
+
 def suggest(
     backend, catalog: Catalog, detector: Detector | None, rows: int = DEFAULT_SAMPLE_ROWS
 ) -> tuple[list[Suggestion], list[Table]]:
@@ -64,26 +90,10 @@ def suggest(
             values = [r[index] for r in sample if isinstance(r[index], str) and r[index].strip()]
             if not values:
                 continue
-            whole: dict[str, int] = {}
-            inside = 0
-            for value in values:
-                spans = detector.find(value)
-                if not spans:
-                    continue
-                inside += 1
-                covered = {}
-                for span in spans:
-                    covered[span.kind] = covered.get(span.kind, 0) + span.end - span.start
-                kind, length = max(covered.items(), key=lambda item: item[1])
-                if length >= WHOLE_VALUE_SHARE * len(value.strip()):
-                    whole[kind] = whole.get(kind, 0) + 1
-            if whole:
-                kind, count = max(whole.items(), key=lambda item: item[1])
-                if count >= COLUMN_SHARE * len(values):
-                    found.append(Suggestion(table, column, kind, count, len(values)))
-                    continue
-            if inside:
-                found.append(Suggestion(table, column, None, inside, len(values)))
+            found_kind = classify_values(detector, values)
+            if found_kind:
+                kind, matched = found_kind
+                found.append(Suggestion(table, column, kind, matched, len(values)))
         order = {c.name: i for i, c in enumerate(table.columns)}
         suggestions += sorted(proposals + found, key=lambda s: order[s.column])
         logger.info("suggest table=%s sampled=%d", table.display_name, len(sample))

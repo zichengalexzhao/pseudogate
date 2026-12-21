@@ -79,9 +79,16 @@ def postgres_demo():
     return POSTGRES_DSN
 
 
+DETECTED_FILE: list[Path] = []  # this test's saved-detections file, set by an autouse fixture
+
+
 def open_gateway(backend: str, source: str, *extra: str, monkeypatch, key: str = TEST_KEY):
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", key)
-    return build_gateway(parse_args([f"--{backend}", source, "--config", str(DEMO_CONFIG), *extra]))
+    args = [f"--{backend}", source, "--config", str(DEMO_CONFIG), "--detected-file", str(DETECTED_FILE[0]), *extra]
+    gateway = build_gateway(parse_args(args))
+    if gateway.scan:
+        gateway.scan.join()  # the value scan runs in the background; most tests want it finished
+    return gateway
 
 
 @pytest.fixture(params=["duckdb", "postgres"])
@@ -110,3 +117,22 @@ def detector():
     from pseudogate.freetext import Detector
 
     return Detector()
+
+
+@pytest.fixture(autouse=True)
+def plain_install(monkeypatch):
+    """Tests start as on a plain install; a test that wants Presidio patches its own detector in.
+
+    Loading the spaCy model takes seconds and would turn on value checks, which run in the background.
+    """
+
+    def missing():
+        raise RuntimeError("presidio is not installed")
+
+    monkeypatch.setattr("pseudogate.cli.Detector", missing)
+
+
+@pytest.fixture(autouse=True)
+def detected_file(tmp_path):
+    DETECTED_FILE[:] = [tmp_path / "pseudogate.detected.yaml"]
+    return DETECTED_FILE[0]

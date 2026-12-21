@@ -151,6 +151,7 @@ def test_token_computed_in_python_matches_the_database_token(gateway):
 
 
 def test_missing_presidio_stops_startup_with_the_fix(demo_duckdb, monkeypatch):
+    monkeypatch.undo()  # the shared plain-install stand-in would hide the real error
     monkeypatch.setitem(sys.modules, "presidio_analyzer", None)
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
     args = parse_args(["--duckdb", str(demo_duckdb), "--config", str(DEMO_CONFIG), "--clean-free-text"])

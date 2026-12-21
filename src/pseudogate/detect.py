@@ -13,6 +13,10 @@ from .labels import Label
 
 DETECT_MODES = ("off", "names", "values")
 STRICT_KIND = "TEXT"
+NO_PERSONAL_WARNING = (
+    "no column is marked personal, so every value reaches the agent as it is. "
+    "Label columns in pseudogate.yaml, or run `pseudogate suggest`"
+)
 
 # Snake_case words, matched at the end of a column name, so `voicemail` is not matched.
 NAME_RULES: dict[str, tuple[str, ...]] = {

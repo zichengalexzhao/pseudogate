@@ -8,7 +8,7 @@ import logging
 import time
 
 from .backends import DatabaseError, Result, human_bytes
-from .catalog import Catalog
+from .catalog import Catalog, ascii_lower
 from .rewrite import DIALECT_NAMES, Refused, rewrite
 from .tokens import TokenKey
 
@@ -32,13 +32,17 @@ class Gateway:
         max_rows: int = 100,
         allow_functions: frozenset[str] = frozenset(),
         cleaner=None,
+        column_cleaner=None,
+        scan=None,
     ):
         self.backend = backend
         self.catalog = catalog
         self.key = key
         self.max_rows = max_rows
         self.allow_functions = frozenset(name.lower() for name in allow_functions)
-        self.cleaner = cleaner
+        self.cleaner = cleaner  # cleans every result
+        self.column_cleaner = column_cleaner  # cleans results that read a column found to hold personal text
+        self.scan = scan
 
     def list_tables(self) -> str:
         lines = [
@@ -46,10 +50,18 @@ class Gateway:
             "Columns marked as tokens come back as stable tokens such as EMAIL_0123456789abcdef: "
             "the same value always gives the same token, so you can join, group and count on them."
         ]
+        waiting = self.scan.waiting() if self.scan else frozenset()
         for table in self.catalog.tables:
             line = f"- {table.display_name} ({len(table.columns)} columns)"
             if table.personal:
                 line += "; tokens: " + ", ".join(_listed(column) for column in table.columns if column.kind)
+            cleaned = [c.name for c in table.columns if c.clean_text]
+            if cleaned:
+                line += "; personal data inside text is replaced by tokens in: " + ", ".join(
+                    f"{name} (detected by values)" for name in cleaned
+                )
+            if waiting and table.display_name in waiting:
+                line += "; still checking this table for personal data, queries on it wait"
             if table.description:
                 line += f". {table.description}"
             lines.append(line)
@@ -65,7 +77,7 @@ class Gateway:
         lines.append("| column | type | comes back as | description |")
         lines.append("| --- | --- | --- | --- |")
         for column in found.columns:
-            shown = f"token {column.kind}_..." if column.kind else "value"
+            shown = f"token {column.kind}_..." if column.kind else "text, personal data replaced" if column.clean_text else "value"
             lines.append(f"| {column.name} | {column.type} | {shown} | {_cell(column.description)} |")
         ref = self.catalog.table_ref(found).sql(dialect=self.catalog.dialect)
         result = self._run(f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}", "describe_table")
@@ -88,17 +100,26 @@ class Gateway:
 
     def _run(self, sql: str, tool: str) -> Result:
         started = time.monotonic()
+        cleaner = self.cleaner
         try:
+            # Read before rewriting: a table that finishes its check during the rewrite
+            # was rewritten without its detected columns and must still wait.
+            waiting = self.scan.waiting() if self.scan else frozenset()
             query = rewrite(sql, self.catalog, max_rows=self.max_rows, allow_functions=self.allow_functions)
+            for table in query.tables:
+                if table.display_name in waiting:
+                    raise Refused("still-checking", self.scan.refusal(table))
+            if cleaner is None and self.column_cleaner and _reads_personal_text(query):
+                cleaner = self.column_cleaner
             result = self.backend.execute(query, self.key, self.max_rows)
-            if self.cleaner:
-                result = self._clean(result)
+            if cleaner:
+                result = self._clean(result, cleaner)
         except Refused as refusal:
             logger.info("%s refused reason=%s", tool, refusal.reason)
             raise GatewayError(self._checked(refusal.message)) from None
         except DatabaseError as error:
             logger.info("%s database-error", tool)
-            raise GatewayError(self._checked(f"The database rejected the query: {self._clean_error(str(error))}")) from None
+            raise GatewayError(self._checked(f"The database rejected the query: {self._clean_error(str(error), cleaner)}")) from None
         logger.info(
             "%s ok rows=%d cut=%s tables=%s ms=%d",
             tool,
@@ -109,19 +130,21 @@ class Gateway:
         )
         return result
 
-    def _clean_error(self, message: str) -> str:
+    def _clean_error(self, message: str, cleaner) -> str:
         # A conversion error quotes the cell it failed on, so it is cleaned like a cell.
-        if not self.cleaner:
+        # With the scoped cleaner it is always cleaned: the failing query may not have named the column.
+        cleaner = cleaner or self.column_cleaner
+        if not cleaner:
             return message
         try:
-            return self.cleaner.clean_text(message)
+            return cleaner.clean_text(message)
         except Exception as error:
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
             return "(details withheld because pseudogate could not clean the free text in them)"
 
-    def _clean(self, result: Result) -> Result:
+    def _clean(self, result: Result, cleaner) -> Result:
         try:
-            return self.cleaner.clean(result)
+            return cleaner.clean(result)
         except Exception as error:
             # Fail closed, and say only the error's class: its message may quote the text.
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
@@ -139,8 +162,21 @@ class Gateway:
         return text
 
 
+def _reads_personal_text(query) -> bool:
+    """Whether the query mentions a column found to hold personal data inside text (any column, with a star)."""
+    return any(
+        c.clean_text and (query.has_star or ascii_lower(c.name) in query.columns)
+        for table in query.tables
+        for c in table.columns
+    )
+
+
 def _listed(column) -> str:
-    how = {"name": ", detected by name", "strict": ", strict: not marked public"}.get(column.detected, "")
+    how = {
+        "name": ", detected by name",
+        "values": ", detected by values",
+        "strict": ", strict: not marked public",
+    }.get(column.detected, "")
     return f"{column.name} ({column.kind}{how})"
 
 

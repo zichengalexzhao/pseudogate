@@ -14,13 +14,14 @@ from pathlib import Path
 from . import __version__
 from .backends import DatabaseError
 from .config import Settings, load_settings, positive_int
-from .detect import detect_columns
+from .detect import NO_PERSONAL_WARNING, detect_columns
 from .freetext import Cleaner, Detector
 from .gateway import Gateway
 from .catalog import Catalog
 from .labels import apply_labels, labels_from_config, read_dbt_manifest
 from .suggest import DEFAULT_SAMPLE_ROWS, render, suggest
 from .tokens import KEY_ENV, TokenKey
+from .valuescan import SAVED_FILE, ValueScan
 
 logger = logging.getLogger("pseudogate")
 
@@ -51,6 +52,16 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--clean-free-text",
         action="store_true",
         help="replace names, emails and phone numbers inside text cells with tokens (needs the presidio extra)",
+    )
+    parser.add_argument(
+        "--rescan",
+        action="store_true",
+        help="check column values again instead of reading pseudogate.detected.yaml",
+    )
+    parser.add_argument(
+        "--detected-file",
+        metavar="FILE",
+        help=f"where to keep the columns found by value (default {SAVED_FILE} beside the config file, or in the current folder)",
     )
     parser.add_argument("--version", action="version", version=f"pseudogate {__version__}")
     return parser.parse_args(argv)
@@ -166,10 +177,28 @@ def _prepare(args: argparse.Namespace, *, demo_labels: bool = True, detect: bool
         labels += docs.labels
     apply_labels(catalog.tables, labels, docs)
     if detect:
-        detect_columns(
-            catalog.tables, labels_from_config({k: "PII" for k in settings.public}, "public"), settings.detect, settings.strict
-        )
+        detect_columns(catalog.tables, _public_labels(settings), settings.detect or "names", settings.strict)
     return settings, backend, catalog
+
+
+def _public_labels(settings: Settings) -> list:
+    return labels_from_config({k: "PII" for k in settings.public}, "public")
+
+
+def _value_detector(settings: Settings, wanted: bool):
+    """A Presidio detector when it is needed or installed, else None.
+
+    ``detect: values`` needs it and fails without it; with no ``detect`` setting, values are
+    checked when Presidio and its model are installed and names alone otherwise.
+    """
+    if settings.detect in ("off", "names") and not wanted:
+        return None
+    try:
+        return Detector()
+    except RuntimeError:
+        if wanted or settings.detect == "values":
+            raise
+        return None
 
 
 def build_gateway(args: argparse.Namespace) -> Gateway:
@@ -177,20 +206,35 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
     key, generated = TokenKey.from_env()
     if generated:
         logger.warning("%s is not set; tokens stay the same only until this server restarts", KEY_ENV)
-    cleaner = None
-    if args.clean_free_text or settings.clean_free_text:
+    cleaner = column_cleaner = scan = None
+    wanted = args.clean_free_text or settings.clean_free_text
+    try:
+        detector = _value_detector(settings, wanted)
+    except RuntimeError:
+        backend.close()
+        raise
+    if detector is not None:
+        column_cleaner = Cleaner(key, detector)
+        if wanted:
+            cleaner = column_cleaner
+    if detector is not None and settings.detect != "off" and settings.detect != "names":
+        if args.detected_file:
+            saved = Path(args.detected_file)
+        elif args.demo:
+            saved = Path(args.duckdb).parent / SAVED_FILE  # the demo's scratch folder, removed at exit
+        else:
+            saved = (Path(args.config).parent if args.config else Path.cwd()) / SAVED_FILE
         try:
-            cleaner = Cleaner(key, Detector())
-        except RuntimeError:
+            scan = ValueScan(backend, catalog, detector, _public_labels(settings), saved, rescan=args.rescan)
+            scan.start()
+        except (ValueError, OSError):
             backend.close()
             raise
     personal = sum(len(t.personal) for t in catalog.tables)
+    scan_pending = bool(scan and scan.waiting())
     _log_detected(catalog)
-    if not personal:
-        logger.warning(
-            "no column is marked personal, so every value reaches the agent as it is. "
-            "Label columns in pseudogate.yaml, or run `pseudogate suggest`"
-        )
+    if not personal and not scan_pending:
+        logger.warning(NO_PERSONAL_WARNING)
     logger.info(
         "serving %d tables with %d personal columns from %s%s",
         len(catalog.tables),
@@ -198,16 +242,28 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         backend.dialect,
         ", cleaning free text" if cleaner else "",
     )
-    return Gateway(
-        backend, catalog, key, max_rows=settings.max_rows, allow_functions=settings.allow_functions, cleaner=cleaner
+    gateway = Gateway(
+        backend,
+        catalog,
+        key,
+        max_rows=settings.max_rows,
+        allow_functions=settings.allow_functions,
+        cleaner=cleaner,
+        column_cleaner=column_cleaner,
+        scan=scan,
     )
+    return gateway
 
 
 def _log_detected(catalog: Catalog) -> None:
     """Column names and kinds only, never a value."""
-    for how, text in (("name", "detected by name"), ("strict", "tokenized by strict mode")):
+    for how, text in (
+        ("name", "detected by name"),
+        ("values", "detected by values"),
+        ("strict", "tokenized by strict mode"),
+    ):
         found = [
-            f"{t.display_name}.{c.name} ({c.kind})" for t in catalog.tables for c in t.columns if c.detected == how
+            f"{t.display_name}.{c.name} ({c.kind or 'free text'})" for t in catalog.tables for c in t.columns if c.detected == how
         ]
         if found:
             logger.info("%s: %s", text, ", ".join(found))

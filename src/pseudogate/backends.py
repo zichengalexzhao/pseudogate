@@ -40,10 +40,27 @@ def _group_tables(rows, database: str = "") -> list[Table]:
     return list(tables.values())
 
 
-def _sample_sql(table: Table, columns: list[str], rows: int, dialect: str) -> str:
-    query = exp.select(*[exp.column(c, quoted=True) for c in columns]).limit(rows)
+def _sample_sql(
+    table: Table, columns: list[str], rows: int, dialect: str, *, spread: bool = False, cell_chars: int | None = None
+) -> str:
+    """The first ``rows`` rows, or with ``spread`` rows picked across the whole table.
+
+    ``cell_chars`` cuts each cell in the database, so a huge text cell never reaches memory.
+    """
+    cells = [exp.column(c, quoted=True) for c in columns]
+    if cell_chars:
+        cells = [exp.Substring(this=c, start=exp.Literal.number(1), length=exp.Literal.number(cell_chars)) for c in cells]
+    query = exp.select(*cells)
     ref = exp.Table(this=exp.to_identifier(table.name, quoted=True), db=exp.to_identifier(table.schema, quoted=True))
-    return query.from_(ref).sql(dialect=dialect)
+    query = query.from_(ref)
+    if spread and dialect == "postgres":
+        # A view cannot take TABLESAMPLE, so Postgres sorts by a random number instead.
+        query = query.order_by(exp.Rand()).limit(rows)
+        return query.sql(dialect=dialect)
+    sql = query.sql(dialect=dialect)
+    if spread:
+        return f"{sql} USING SAMPLE reservoir({int(rows)} ROWS)"
+    return query.limit(rows).sql(dialect=dialect)
 
 
 class DuckDBBackend:
@@ -89,9 +106,11 @@ class DuckDBBackend:
                 raise DatabaseError(str(error)) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows)
 
-    def sample(self, table: Table, columns: list[str], rows: int) -> list[tuple]:
-        """The first rows of the given columns, raw, for ``pseudogate suggest``."""
-        sql = _sample_sql(table, columns, rows, self.dialect)
+    def sample(
+        self, table: Table, columns: list[str], rows: int, *, spread: bool = False, cell_chars: int | None = None
+    ) -> list[tuple]:
+        """Rows of the given columns, raw: the first ones, or with ``spread`` ones from across the table."""
+        sql = _sample_sql(table, columns, rows, self.dialect, spread=spread, cell_chars=cell_chars)
         with self._lock:
             try:
                 return self._con.execute(sql).fetchall()
@@ -160,8 +179,10 @@ class PostgresBackend:
                 self._end_transaction()
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows)
 
-    def sample(self, table: Table, columns: list[str], rows: int) -> list[tuple]:
-        sql = _sample_sql(table, columns, rows, self.dialect)
+    def sample(
+        self, table: Table, columns: list[str], rows: int, *, spread: bool = False, cell_chars: int | None = None
+    ) -> list[tuple]:
+        sql = _sample_sql(table, columns, rows, self.dialect, spread=spread, cell_chars=cell_chars)
         with self._lock:
             try:
                 with self._conn.cursor() as cursor:
@@ -281,8 +302,11 @@ class BigQueryBackend:
             raise DatabaseError(getattr(error, "message", None) or str(error)) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, bytes_scanned=scanned)
 
-    def sample(self, table: Table, columns: list[str], rows: int) -> list[tuple]:
+    def sample(
+        self, table: Table, columns: list[str], rows: int, *, spread: bool = False, cell_chars: int | None = None
+    ) -> list[tuple]:
         # Reading rows through the table data API bills no bytes, unlike SELECT ... LIMIT.
+        # It can only read from the top, so ``spread`` is ignored, and the caller cuts long cells.
         from google.api_core.exceptions import GoogleAPICallError
 
         bigquery = self._bigquery

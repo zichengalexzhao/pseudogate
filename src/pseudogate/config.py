@@ -24,7 +24,7 @@ class Settings:
     allow_functions: frozenset[str] = frozenset()
     clean_free_text: bool = False
     public: list[str] = field(default_factory=list)
-    detect: str = "names"
+    detect: str | None = None  # None: values when Presidio is installed, else names
     strict: bool = False
     bigquery_datasets: list[str] = field(default_factory=list)
     bigquery_location: str | None = None
@@ -57,7 +57,7 @@ def load_settings(path: str | Path | None) -> Settings:
             allow_functions=frozenset(f.lower() for f in _strings(data.get("allow_functions"), "allow_functions")),
             clean_free_text=_flag(data.get("clean_free_text", False), "clean_free_text"),
             public=_strings(data.get("public"), "public"),
-            detect=_detect(data.get("detect", "names")),
+            detect=_detect(data.get("detect")),
             strict=_flag(data.get("strict", False), "strict"),
             bigquery_datasets=_strings(bigquery.get("datasets"), "bigquery.datasets"),
             bigquery_location=bigquery.get("location"),
@@ -97,6 +97,8 @@ def _flag(value, name: str) -> bool:
 
 def _detect(value) -> str:
     # YAML reads a bare `off` as false.
+    if value is None:
+        return None
     if value is False:
         return "off"
     if value not in DETECT_MODES:

@@ -80,6 +80,8 @@ class Rewritten:
     sql: str
     tables: list[Table]
     uses_key: bool
+    columns: frozenset[str] = frozenset()  # lowercased names of the columns the query mentions
+    has_star: bool = False
 
 
 def rewrite(
@@ -107,6 +109,8 @@ def rewrite(
         sources.append((node, table))
 
     _refuse_typed_filters(tree, sources, dialect)
+    mentioned = frozenset(ascii_lower(c.name) for c in tree.find_all(exp.Column))
+    has_star = any(True for _ in tree.find_all(exp.Star))
 
     uses_key = False
     for node, table in sources:
@@ -122,7 +126,7 @@ def rewrite(
 
     _cap_rows(tree, max_rows + 1)
     unique = list({id(t): t for _, t in sources}.values())
-    return Rewritten(sql=tree.sql(dialect=dialect), tables=unique, uses_key=uses_key)
+    return Rewritten(sql=tree.sql(dialect=dialect), tables=unique, uses_key=uses_key, columns=mentioned, has_star=has_star)
 
 
 def _parse_one(sql: str, dialect: str) -> exp.Expression:

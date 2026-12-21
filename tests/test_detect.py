@@ -216,7 +216,7 @@ def test_bad_detect_values_are_refused_and_a_bare_off_is_read_as_off(tmp_path):
     path.write_text("detect: off\nstrict: true\npublic: [a.b]\n", encoding="utf-8")
     settings = load_settings(path)
     assert (settings.detect, settings.strict, settings.public) == ("off", True, ["a.b"])
-    assert load_settings(None).detect == "names" and load_settings(None).strict is False
+    assert load_settings(None).detect is None and load_settings(None).strict is False
 
 
 def test_suggest_on_a_plain_install_proposes_by_name_and_says_how_to_check_values(
