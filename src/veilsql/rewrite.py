@@ -198,10 +198,12 @@ def _is_cte_reference(table: exp.Table, dialect: str) -> bool:
             ctes = node.expressions
             index = next((i for i, cte in enumerate(ctes) if cte is child), None)
             if index is not None:
-                # A non-recursive CTE sees only the CTEs before it; a recursive one also
-                # sees itself when it has the UNION form the databases accept.
+                # A CTE sees the CTEs before it. A recursive one also sees itself, but
+                # only in its recursive term: the right arm of a two-branch UNION. In the
+                # anchor arm, and in any other set operation, DuckDB reads the real
+                # table of that name, so there the name must be treated as that table.
                 visible = list(ctes[:index])
-                if node.args.get("recursive") and isinstance(ctes[index].this, exp.SetOperation):
+                if node.args.get("recursive") and _in_recursive_term(table, ctes[index].this):
                     visible.append(ctes[index])
                 if any(_cte_name(cte, dialect) == name for cte in visible):
                     return True
@@ -211,6 +213,19 @@ def _is_cte_reference(table: exp.Table, dialect: str) -> bool:
                 if any(_cte_name(cte, dialect) == name for cte in with_.expressions):
                     return True
         child, node = node, node.parent
+    return False
+
+
+def _in_recursive_term(table: exp.Table, body: exp.Expression) -> bool:
+    if not isinstance(body, exp.Union) or isinstance(body.this, exp.SetOperation):
+        return False
+    if any(body.args.get(key) for key in ("by_name", "side", "kind", "on")):
+        return False
+    node = table
+    while node is not None and node is not body:
+        if node is body.expression:
+            return True
+        node = node.parent
     return False
 
 

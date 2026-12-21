@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import duckdb
 import pytest
+import sqlglot
 from conftest import CUSTOMER_COUNT, SIGNUPS_FROM_CUSTOMERS, TEST_KEY, TOP_CUSTOMER, expected_token, table_rows
 
 from veilsql.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend
@@ -24,7 +25,7 @@ from veilsql.config import load_settings
 from veilsql.demo import DEMO_CONFIG
 from veilsql.gateway import Gateway, GatewayError
 from veilsql.labels import apply_labels, labels_from_config
-from veilsql.tokens import TokenKey
+from veilsql.tokens import BIGQUERY_PARAM_NAMES, TokenKey, token_sql
 
 BIGQUERY_PROJECT = os.environ.get("VEILSQL_TEST_BIGQUERY_PROJECT")
 BIGQUERY_DATASET = os.environ.get("VEILSQL_TEST_BIGQUERY_DATASET", "veilsql_demo")
@@ -78,9 +79,6 @@ def test_dry_run_that_is_not_a_select_is_refused(stand_in_gateway):
     with pytest.raises(GatewayError, match="read-only"):
         stand_in_gateway(client).run_query("SELECT id FROM orders")
     assert [job.dry_run for job in client.jobs] == [True]
-
-
-# Live tests on a real BigQuery project.
 
 
 @pytest.fixture(scope="module")
@@ -154,7 +152,7 @@ def test_live_tokens_match_duckdb_and_postgres(bigquery_demo):
     )
     star = gateway.run_query(f"SELECT * FROM customers WHERE id = {TOP_CUSTOMER['id']}")
     joined = gateway.run_query("SELECT count(*) FROM customers c JOIN newsletter_signups n ON n.email = c.email")
-    distinct = gateway.run_query("SELECT count(DISTINCT email) FROM customers")
+    distinct = gateway.run_query("SELECT count(DISTINCT email), count(phone) FROM customers")
 
     assert table_rows(top) == [[expected_token("EMAIL", TOP_CUSTOMER["email"]), str(TOP_CUSTOMER["orders"])]]
     assert "Scanned " in top
@@ -165,8 +163,27 @@ def test_live_tokens_match_duckdb_and_postgres(bigquery_demo):
         expected_token("DATE", TOP_CUSTOMER["birth_date"]),
     ]
     assert table_rows(joined) == [[str(SIGNUPS_FROM_CUSTOMERS)]]
-    assert table_rows(distinct) == [[str(CUSTOMER_COUNT)]]
+    # Customer 40 has no phone, and its NULL stays NULL.
+    assert table_rows(distinct) == [[str(CUSTOMER_COUNT), str(CUSTOMER_COUNT - 1)]]
     jobs = query_jobs_holding(bigquery_demo, marker)
     assert len(jobs) == 1 and "@veilsql_ipad" in jobs[0].query
     assert not gateway.key.appears_in(jobs[0].query)
 
+
+def test_live_null_records_and_json_stay_null(bigquery_client):
+    from google.cloud import bigquery
+
+    key = TokenKey(TEST_KEY.encode())
+    values = [
+        ("CAST(NULL AS STRUCT<street STRING>)", "RECORD"),
+        ("CAST(NULL AS JSON)", "JSON"),
+        ("STRUCT('1 Main St' AS street)", "RECORD"),
+    ]
+    select = ", ".join(
+        token_sql(sqlglot.parse_one(value, read="bigquery"), "PII", "bigquery", kind).sql(dialect="bigquery")
+        for value, kind in values
+    )
+    params = [bigquery.ScalarQueryParameter(n, "BYTES", v) for n, v in zip(BIGQUERY_PARAM_NAMES, key.params())]
+    job = bigquery_client.query(f"SELECT {select}", job_config=bigquery.QueryJobConfig(query_parameters=params))
+    row = next(iter(job.result()))
+    assert tuple(row.values()) == (None, None, expected_token("PII", '{"street":"1 Main St"}'))

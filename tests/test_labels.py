@@ -1,7 +1,7 @@
 """Where personal-column labels come from: veilsql.yaml, a dbt manifest, BigQuery policy tags.
 
 Intent: the gateway-core plan names these three label sources; list_tables shows dbt
-descriptions and token columns; a config error says how to fix it.
+descriptions and token columns; a config or command line error says how to fix it.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from google.cloud.bigquery.table import Table as BigQueryTable
 from google.cloud.bigquery.table import TableListItem
 
 from veilsql.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend
+from veilsql.cli import build_gateway, parse_args
 from veilsql.config import load_settings
 from veilsql.demo import DEMO_CONFIG
 from veilsql.labels import apply_labels, labels_from_config, read_dbt_manifest
@@ -71,6 +72,30 @@ def test_unknown_config_key_names_the_known_keys(tmp_path):
     config.write_text("personal:\n  customers.email: EMAIL\nmax_row: 10\n", encoding="utf-8")
     with pytest.raises(ValueError, match=r"unknown keys \['max_row'\]; known keys are .*'max_rows'"):
         load_settings(config)
+
+
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        ("schemas: main\n", r"schemas must be a list, such as \[main\]"),
+        ("personal: customers.email\n", "personal must be a mapping"),
+        ("bigquery:\n  datasets: shop\n", r"bigquery.datasets must be a list, such as \[shop\]"),
+        ("bigquery:\n  policy_tags:\n    projects/p/locations/us/taxonomies/1/policyTags/2: e-mail\n",
+         "must be letters, digits and underscores"),
+        ("max_rows: 0\n", "max_rows must be a positive whole number"),
+    ],
+)
+def test_config_value_of_the_wrong_shape_says_how_to_fix_it(tmp_path, config, message):
+    path = tmp_path / "veilsql.yaml"
+    path.write_text(config, encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        load_settings(path)
+
+
+@pytest.mark.parametrize("option", ["--max-rows", "--max-bytes"])
+def test_command_line_limit_must_be_positive(demo_duckdb, option):
+    with pytest.raises(ValueError, match=f"{option} must be a positive whole number"):
+        build_gateway(parse_args(["--duckdb", str(demo_duckdb), option, "0"]))
 
 
 def test_dbt_manifest_alone_labels_and_describes_the_demo(demo_tables):

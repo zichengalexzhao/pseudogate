@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 from . import __version__
-from .config import Settings, load_settings
+from .config import Settings, load_settings, positive_int
 from .gateway import Gateway
 from .labels import apply_labels, labels_from_config, read_dbt_manifest
 from .tokens import KEY_ENV, TokenKey
@@ -50,9 +50,9 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
 
     settings: Settings = load_settings(args.config)
     if args.max_rows is not None:
-        settings.max_rows = args.max_rows
+        settings.max_rows = positive_int(args.max_rows, "--max-rows")
     if args.max_bytes is not None:
-        settings.max_bytes = args.max_bytes
+        settings.max_bytes = positive_int(args.max_bytes, "--max-bytes")
     schemas = args.schema or settings.schemas
 
     if args.duckdb:
@@ -110,4 +110,7 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(2) from None
     from .server import build_server
 
-    build_server(gateway).run("stdio")
+    try:
+        build_server(gateway).run("stdio")
+    finally:
+        gateway.backend.close()

@@ -1,5 +1,6 @@
 -- Demo shop for veilsql. Every person here is made up: emails use the reserved example.com,
 -- example.org and example.net domains, and phone numbers use the fictional 555-01xx range.
+-- Customer 40 gave no phone number, so the demo has a personal column holding NULL.
 -- The file runs unchanged on DuckDB and Postgres.
 
 CREATE TABLE customers (
@@ -66,7 +67,7 @@ INSERT INTO customers VALUES
     (37, 'Mira Reyes', 'mira.reyes@example.com', '+1-202-555-0136', '1985-10-23', 'Oakdale', '2023-10-15'),
     (38, 'Theo Ortiz', 'theo.ortiz@example.org', '+1-202-555-0137', '1986-06-12', 'Riverton', '2024-11-27'),
     (39, 'Lina Berg', 'lina.berg@example.net', '+1-202-555-0138', '1993-09-28', 'Hillcrest', '2024-07-14'),
-    (40, 'Jonas Novak', 'jonas.novak@example.com', '+1-202-555-0139', '1961-12-06', 'Fairview', '2024-09-04');
+    (40, 'Jonas Novak', 'jonas.novak@example.com', NULL, '1961-12-06', 'Fairview', '2024-09-04');
 
 INSERT INTO orders VALUES
     (1000, 1, '2025-04-28', 158.21, 'returned'),

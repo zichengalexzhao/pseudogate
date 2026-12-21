@@ -138,6 +138,24 @@ def test_cte_built_on_a_personal_table_keeps_tokens(gateway):
     assert rows == [[TOP_EMAIL_TOKEN]]
 
 
+def test_recursive_cte_reads_itself_in_its_recursive_term(gateway):
+    rows = table_rows(
+        gateway.run_query(
+            "WITH RECURSIVE weeks AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM weeks WHERE n < 4) "
+            "SELECT count(*) FROM weeks"
+        )
+    )
+    assert rows == [["4"]]
+
+
+def test_null_personal_value_stays_null(gateway):
+    # Customer 40 gave no phone number (src/veilsql/demo/shop.sql).
+    missing = table_rows(gateway.run_query("SELECT phone FROM customers WHERE id = 40"))
+    counted = table_rows(gateway.run_query("SELECT count(phone), count(DISTINCT phone) FROM customers"))
+    assert missing == [["NULL"]]
+    assert counted == [[str(CUSTOMER_COUNT - 1), str(CUSTOMER_COUNT - 1)]]
+
+
 BYPASS_ATTEMPTS = {
     "common": [
         "SELECT * FROM information_schema.columns",
@@ -150,6 +168,10 @@ BYPASS_ATTEMPTS = {
         "SELECT (SELECT max(email) FROM customers) AS e",
         "WITH RECURSIVE customers AS (SELECT * FROM customers) SELECT email FROM customers",
         "SELECT email FROM (WITH customers AS (SELECT 1 AS a) SELECT * FROM customers) a, customers",
+        "WITH RECURSIVE customers AS (SELECT * FROM customers UNION ALL SELECT * FROM customers WHERE 1 = 0) "
+        "SELECT email FROM customers",
+        "WITH RECURSIVE customers AS (SELECT * FROM customers EXCEPT SELECT * FROM customers WHERE 1 = 0) "
+        "SELECT email FROM customers",
     ],
     "duckdb": [
         "SELECT * FROM read_csv('shop.csv')",
@@ -160,6 +182,10 @@ BYPASS_ATTEMPTS = {
         "SELECT * FROM main.customers",
         "SELECT * FROM shop.main.customers",
         "SELECT email FROM shop.customers",
+        "WITH RECURSIVE customers AS (SELECT * FROM customers UNION BY NAME SELECT * FROM customers WHERE 1 = 0) "
+        "SELECT email FROM customers",
+        "WITH RECURSIVE customers AS (SELECT * FROM customers UNION SELECT * FROM customers "
+        "UNION SELECT * FROM customers WHERE 1 = 0) SELECT email FROM customers",
         'SELECT * FROM "CUSTOMERS"',
         "SELECT to_json(c) FROM customers c",
         "SELECT * FROM 'customers'",
@@ -277,6 +303,23 @@ def test_postgres_receives_and_records_no_key(backend_source, monkeypatch):
     assert "SHA256(CAST($1 AS BYTEA)" in waiting
     assert any("SHA256(CAST($1 AS BYTEA)" in text for text in statements), "the gateway's query was not recorded"
     assert not any(gateway.key.appears_in(text) for text in [waiting, *statements])
+
+
+def test_lost_postgres_connection_reaches_the_agent_as_an_error(backend_source, monkeypatch):
+    if backend_source[0] != "postgres":
+        pytest.skip("a Postgres server can drop its connections")
+    import psycopg
+
+    gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
+    with psycopg.connect(backend_source[1], autocommit=True) as admin:
+        admin.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'"
+        )
+    for _ in range(2):
+        with pytest.raises(GatewayError, match="The database rejected the query"):
+            gateway.run_query("SELECT count(*) FROM orders")
+    gateway.backend.close()
 
 
 def _query_waiting_on_a_lock(conn, timeout: float = 10.0) -> str:

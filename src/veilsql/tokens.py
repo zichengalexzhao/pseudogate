@@ -118,7 +118,12 @@ def token_sql(value: exp.Expression, kind: str, dialect: str, bigquery_type: str
         if upper_type == "BYTES":
             message = value
         elif upper_type in ("RECORD", "STRUCT", "JSON") or upper_type.startswith(("ARRAY", "STRUCT")):
-            message = _cast(_fn("TO_JSON_STRING", value), "BYTES", dialect)
+            # TO_JSON_STRING(NULL) is the text 'null', which would hash a NULL into a token.
+            message = exp.If(
+                this=exp.Is(this=value.copy(), expression=exp.Null()),
+                true=exp.Null(),
+                false=_cast(_fn("TO_JSON_STRING", value), "BYTES", dialect),
+            )
         else:
             message = _cast(_cast(value, "STRING", dialect), "BYTES", dialect)
         inner = _fn("SHA256", _fn("CONCAT", ipad, message))

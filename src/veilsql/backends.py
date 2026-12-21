@@ -126,7 +126,7 @@ class PostgresBackend:
                     )
                     rows = cursor.fetchall()
             finally:
-                self._conn.rollback()
+                self._end_transaction()
         return Catalog("postgres", _group_tables(rows), search_schemas=wanted, database=database)
 
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
@@ -142,8 +142,14 @@ class PostgresBackend:
             except self._psycopg.Error as error:
                 raise DatabaseError(str(error).strip()) from None
             finally:
-                self._conn.rollback()
+                self._end_transaction()
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows)
+
+    def _end_transaction(self) -> None:
+        # A lost connection is already closed; rolling it back would raise over the
+        # error that reported the loss.
+        if not self._conn.closed:
+            self._conn.rollback()
 
     def close(self) -> None:
         self._conn.close()
