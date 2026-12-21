@@ -24,7 +24,7 @@ It works with DuckDB, Postgres and BigQuery, and it is read-only. Names, emails,
 numbers, addresses, card numbers, IP addresses and secrets inside free-text cells, such as
 conversation logs, can be tokenized too (see Free text).
 
-![An agent asks the made-up demo shop which customers ordered most. It lists the tables, then gets name and email as PERSON and EMAIL tokens, with no config.](docs/demo-no-config.gif)
+![An agent asks the made-up demo shop which customers ordered most. It lists the tables, then gets name and email as PERSON and EMAIL tokens, with no config.](https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/docs/demo-no-config.gif)
 
 *The made-up demo shop, served with no config: the agent sees tokens, not names or emails.*
 
@@ -66,7 +66,7 @@ claude mcp add pseudogate -- uvx pseudogate --demo
 }
 ```
 
-**Cursor.** [Add pseudogate to Cursor](cursor://anysphere.cursor-deeplink/mcp/install?name=pseudogate&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJwc2V1ZG9nYXRlIiwiLS1kZW1vIl19),
+**Cursor.** [Add pseudogate to Cursor](https://cursor.com/en/install-mcp?name=pseudogate&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJwc2V1ZG9nYXRlIiwiLS1kZW1vIl19),
 or add the same `mcpServers` entry as Claude Desktop to `~/.cursor/mcp.json`.
 
 **VS Code.** Run this in a terminal, or put the same server in `.vscode/mcp.json` under `servers`:
@@ -78,21 +78,20 @@ code --add-mcp '{"name":"pseudogate","command":"uvx","args":["pseudogate","--dem
 ## Try it
 
 These steps work on a scratch database. Run them from a clone of this repository, so the
-demo files are at hand:
+demo files are at hand and the relative paths resolve:
 
 ```sh
 git clone https://github.com/zichengalexzhao/pseudogate && cd pseudogate
 ```
 
+Each database below gets its own server name, so it does not clash with the demo server
+from Install, which is named `pseudogate`.
+
 ### The demo shop, with its packaged labels
 
-```sh
-claude mcp add pseudogate -- uvx pseudogate --demo
-```
-
-`--demo` serves the made-up shop on DuckDB with the labels in
-[`shop.yaml`](src/pseudogate/demo/shop.yaml). Ask your agent "Which customers ordered
-most?" and it answers with tokens.
+The demo server from Install serves the made-up shop on DuckDB with the labels in
+[`shop.yaml`](https://github.com/zichengalexzhao/pseudogate/blob/main/src/pseudogate/demo/shop.yaml).
+Ask your agent "Which customers ordered most?" and it answers with tokens.
 
 ### Your own database: what is tokenized with no config
 
@@ -102,7 +101,7 @@ With no config at all, pseudogate tokenizes every column its name rules match, s
 they are. To label more, ask for suggestions and keep the lines you agree with:
 
 ```sh
-pseudogate suggest --postgres DSN
+uvx --from 'pseudogate[postgres]' pseudogate suggest --postgres DSN
 ```
 
 Each suggestion goes in a `personal:` block of a `pseudogate.yaml` file (see
@@ -126,7 +125,7 @@ psql shop -c "\password pseudogate_reader"   # set a password if your server ask
 Serve it with a key that stays the same across starts (see [Tokens](#tokens)):
 
 ```sh
-claude mcp add pseudogate -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
+claude mcp add pseudogate-postgres -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
   uvx --from 'pseudogate[postgres]' pseudogate \
   --postgres postgresql://pseudogate_reader@localhost:5432/shop \
   --config src/pseudogate/demo/shop.yaml
@@ -138,7 +137,7 @@ client's MCP configuration, so keep that file private.
 ### BigQuery
 
 BigQuery reads Application Default Credentials. Sign in once, then create a dataset and
-load the demo tables from the CSV files in [`examples/bigquery_demo`](examples/bigquery_demo):
+load the demo tables from the CSV files in [`examples/bigquery_demo`](https://github.com/zichengalexzhao/pseudogate/tree/main/examples/bigquery_demo):
 
 ```sh
 gcloud auth application-default login
@@ -154,7 +153,7 @@ Pick the dataset with `--schema shop`, or with `datasets: [shop]` under `bigquer
 config. The project in `--bigquery` names where the query runs, not which dataset is served:
 
 ```sh
-claude mcp add pseudogate -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
+claude mcp add pseudogate-bigquery -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
   uvx --from 'pseudogate[bigquery]' pseudogate \
   --bigquery YOUR_PROJECT --schema shop --config src/pseudogate/demo/shop.yaml
 ```
@@ -162,7 +161,7 @@ claude mcp add pseudogate -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
 ### DuckDB
 
 ```sh
-claude mcp add pseudogate -- uvx pseudogate --duckdb PATH
+claude mcp add pseudogate-duckdb -- uvx pseudogate --duckdb PATH
 ```
 
 The file opens read-only, and the same token rules apply.
@@ -719,13 +718,13 @@ dbt-duckdb, then copy `target/manifest.json` and trim it to the three sources.
 ## Contributing and security
 
 Bug reports, feature ideas and database requests are welcome as issues. See
-[CONTRIBUTING.md](CONTRIBUTING.md) to set up and send a change. Report a vulnerability
+[CONTRIBUTING.md](https://github.com/zichengalexzhao/pseudogate/blob/main/CONTRIBUTING.md) to set up and send a change. Report a vulnerability
 privately from the [Security tab](https://github.com/zichengalexzhao/pseudogate/security),
-as [SECURITY.md](SECURITY.md) explains.
+as [SECURITY.md](https://github.com/zichengalexzhao/pseudogate/blob/main/SECURITY.md) explains.
 
 ## Changes
 
-Each release is listed in [CHANGELOG.md](CHANGELOG.md).
+Each release is listed in [CHANGELOG.md](https://github.com/zichengalexzhao/pseudogate/blob/main/CHANGELOG.md).
 
 ## License
 
