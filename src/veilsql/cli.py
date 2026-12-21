@@ -8,6 +8,7 @@ import logging
 import shutil
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from . import __version__
@@ -41,7 +42,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         prog="veilsql",
         description="MCP server that gives AI agents read-only SQL access with personal data "
         "returned as stable tokens computed in the database. "
-        "Run `veilsql suggest --help` for the label suggestion command.",
+        "Run `veilsql suggest --help` for the label suggestion command "
+        "and `veilsql flow --help` for the dbt check.",
     )
     _add_source_options(parser)
     parser.add_argument(
@@ -65,6 +67,53 @@ def parse_suggest_args(argv: list[str]) -> argparse.Namespace:
         help=f"rows to sample from each table (default {DEFAULT_SAMPLE_ROWS})",
     )
     return parser.parse_args(argv)
+
+
+def parse_flow_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="veilsql flow",
+        description="Follow personal columns through a dbt project and fail when one reaches an AI-facing "
+        "table unmasked. Needs a manifest.json from `dbt compile`. Exit code 1 means a column was found.",
+    )
+    parser.add_argument("--manifest", default="target/manifest.json", metavar="FILE", help="dbt manifest.json (default target/manifest.json)")
+    parser.add_argument("--base-manifest", metavar="FILE", help="manifest of the base branch: report only columns that are new compared with it")
+    parser.add_argument("--config", metavar="FILE", help="veilsql.yaml whose personal entries label columns as well as dbt meta")
+    parser.add_argument("--ai-tag", action="append", default=[], metavar="TAG", help="tag marking an AI-facing model or exposure; repeat for more (default ai)")
+    parser.add_argument("--mask-function", action="append", default=[], metavar="NAME", help="extra function that masks its input, such as a project macro's SQL function")
+    parser.add_argument("--path-prefix", default="", metavar="DIR", help="folder of the dbt project inside the repository, put before file paths in reports")
+    parser.add_argument("--strict", action="store_true", help="also fail when a model could not be followed")
+    parser.add_argument("--sarif", metavar="FILE", help="write the findings as SARIF 2.1.0")
+    parser.add_argument("--comment", metavar="FILE", help="write the findings as a pull request comment in markdown")
+    return parser.parse_args(argv)
+
+
+def run_flow(args: argparse.Namespace) -> tuple[str, int]:
+    """The text report and the exit code (1 when a personal column reaches an AI-facing table)."""
+    from . import flow, flow_report
+
+    labels = labels_from_config(load_settings(args.config).personal)
+
+    def check(path: str) -> flow.Result:
+        manifest = flow.read_manifest(path)
+        return flow.check(
+            manifest,
+            labels + read_dbt_manifest(path).labels,
+            ai_tags=tuple(args.ai_tag) or flow.DEFAULT_AI_TAGS,
+            masking_functions=frozenset(args.mask_function),
+        )
+
+    result = check(args.manifest)
+    diff = bool(args.base_manifest)
+    shown = flow.new_findings(result, check(args.base_manifest)) if diff else result.findings
+    if args.path_prefix:
+        prefix = args.path_prefix.strip("/")
+        shown = [replace(f, file=f"{prefix}/{f.file}") for f in shown]
+    if args.sarif:
+        Path(args.sarif).write_text(flow_report.sarif(shown), encoding="utf-8")
+    if args.comment:
+        Path(args.comment).write_text(flow_report.comment(result, shown, diff=diff), encoding="utf-8")
+    failed = bool(shown) or (args.strict and bool(result.not_followed))
+    return flow_report.text(result, shown, diff=diff), int(failed)
 
 
 def _prepare(args: argparse.Namespace, *, demo_labels: bool = True) -> tuple[Settings, object, Catalog]:
@@ -169,6 +218,16 @@ def main(argv: list[str] | None = None) -> None:
             logger.error("%s", error)
             raise SystemExit(2) from None
         return
+    if argv and argv[0] == "flow":
+        from .flow import FlowError
+
+        try:
+            report, code = run_flow(parse_flow_args(argv[1:]))
+        except (ValueError, OSError, FlowError) as error:
+            logger.error("%s", error)
+            raise SystemExit(2) from None
+        print(report)
+        raise SystemExit(code)
     args = parse_args(argv)
     try:
         gateway = build_gateway(args)

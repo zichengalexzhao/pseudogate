@@ -1,0 +1,1047 @@
+{
+ "exposures": {
+  "exposure.shop_demo.support_agent": {
+   "config": {
+    "enabled": true,
+    "meta": {},
+    "tags": [
+     "ai"
+    ]
+   },
+   "created_at": 1797876374.10542,
+   "depends_on": {
+    "macros": [],
+    "nodes": [
+     "model.shop_demo.customer_directory"
+    ]
+   },
+   "description": "",
+   "fqn": [
+    "shop_demo",
+    "support_agent"
+   ],
+   "label": null,
+   "maturity": null,
+   "meta": {},
+   "metrics": [],
+   "name": "support_agent",
+   "original_file_path": "models/schema.yml",
+   "owner": {
+    "email": null,
+    "name": "Shop data team"
+   },
+   "package_name": "shop_demo",
+   "path": "schema.yml",
+   "refs": [
+    {
+     "name": "customer_directory",
+     "package": null,
+     "version": null
+    }
+   ],
+   "resource_type": "exposure",
+   "sources": [],
+   "tags": [
+    "ai"
+   ],
+   "type": "application",
+   "unique_id": "exposure.shop_demo.support_agent",
+   "unrendered_config": {},
+   "url": null
+  }
+ },
+ "metadata": {
+  "adapter_type": "duckdb",
+  "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json",
+  "dbt_version": "1.12.8",
+  "env": {},
+  "generated_at": "2026-12-21T18:06:13.572041Z",
+  "invocation_id": "6df1d7f0-3fb6-430a-bec7-c4ebe57b4b7f",
+  "invocation_started_at": "2026-12-21T18:06:13.285915Z",
+  "project_id": "79d3c003f08641d358787adceb6ff2d3",
+  "project_name": "shop_demo",
+  "quoting": {
+   "column": null,
+   "database": true,
+   "identifier": true,
+   "schema": true
+  },
+  "run_started_at": "2026-12-21T18:06:13.286229+00:00",
+  "send_anonymous_usage_stats": true,
+  "user_id": "03f61ef8-7f08-45cd-ad5b-76ad3131b1b3"
+ },
+ "nodes": {
+  "model.shop_demo.ai_customer_spend": {
+   "access": "protected",
+   "alias": "ai_customer_spend",
+   "build_path": null,
+   "checksum": {
+    "checksum": "0278cce3024fb005d7694cb1048a8736accc92c89fa00607bc3fdd8d42b01895",
+    "name": "sha256"
+   },
+   "columns": {},
+   "compiled": true,
+   "compiled_code": "-- Safe for an AI agent: the email leaves only as a hash and a count.\nselect\n    sha256(c.email) as customer_key,\n    c.city,\n    count(o.id) as orders,\n    sum(o.total) as total_spent\nfrom \"shop\".\"main\".\"stg_customers\" as c\nleft join \"shop\".\"main\".\"stg_orders\" as o on o.customer_id = c.id\ngroup by 1, 2",
+   "compiled_path": "target/compiled/shop_demo/models/ai/ai_customer_spend.sql",
+   "config": {
+    "access": "protected",
+    "alias": null,
+    "batch_size": null,
+    "begin": null,
+    "column_types": {},
+    "concurrent_batches": null,
+    "contract": {
+     "alias_types": true,
+     "enforced": false
+    },
+    "database": null,
+    "docs": {
+     "node_color": null,
+     "show": true
+    },
+    "enabled": true,
+    "event_time": null,
+    "freshness": null,
+    "full_refresh": null,
+    "grants": {},
+    "group": null,
+    "incremental_strategy": null,
+    "latest_version_pointer": {
+     "alias": null,
+     "enabled": null
+    },
+    "lookback": 1,
+    "materialized": "view",
+    "meta": {},
+    "on_configuration_change": "apply",
+    "on_error": null,
+    "on_schema_change": "ignore",
+    "packages": [],
+    "persist_docs": {},
+    "post-hook": [],
+    "pre-hook": [],
+    "quoting": {},
+    "schema": null,
+    "static_analysis": null,
+    "tags": [
+     "ai"
+    ],
+    "unique_key": null
+   },
+   "constraints": [],
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1797876374.092053,
+   "database": "shop",
+   "depends_on": {
+    "macros": [],
+    "nodes": [
+     "model.shop_demo.stg_customers",
+     "model.shop_demo.stg_orders"
+    ]
+   },
+   "deprecation_date": null,
+   "description": "One row per customer key, for AI agents.",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "extra_ctes": [],
+   "extra_ctes_injected": true,
+   "fqn": [
+    "shop_demo",
+    "ai",
+    "ai_customer_spend"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "latest_version": null,
+   "meta": {},
+   "metrics": [],
+   "name": "ai_customer_spend",
+   "original_file_path": "models/ai/ai_customer_spend.sql",
+   "package_name": "shop_demo",
+   "patch_path": "shop_demo://models/schema.yml",
+   "path": "ai/ai_customer_spend.sql",
+   "primary_key": [],
+   "raw_code": "-- Safe for an AI agent: the email leaves only as a hash and a count.\nselect\n    sha256(c.email) as customer_key,\n    c.city,\n    count(o.id) as orders,\n    sum(o.total) as total_spent\nfrom {{ ref('stg_customers') }} as c\nleft join {{ ref('stg_orders') }} as o on o.customer_id = c.id\ngroup by 1, 2",
+   "refs": [
+    {
+     "name": "stg_customers",
+     "package": null,
+     "version": null
+    },
+    {
+     "name": "stg_orders",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": "\"shop\".\"main\".\"ai_customer_spend\"",
+   "resource_type": "model",
+   "schema": "main",
+   "sources": [],
+   "tags": [
+    "ai"
+   ],
+   "time_spine": null,
+   "unique_id": "model.shop_demo.ai_customer_spend",
+   "unrendered_config": {
+    "tags": [
+     "ai",
+     "ai"
+    ]
+   },
+   "version": null
+  },
+  "model.shop_demo.customer_directory": {
+   "access": "protected",
+   "alias": "customer_directory",
+   "build_path": null,
+   "checksum": {
+    "checksum": "f77689e8d7ba985336b5b40eb0397c0b98f8dada4abfea209bd9d76a44b146fe",
+    "name": "sha256"
+   },
+   "columns": {},
+   "compiled": true,
+   "compiled_code": "-- Not tagged itself, but the support_agent exposure reads it.\nselect id, upper(full_name) as display_name, city\nfrom \"shop\".\"main\".\"stg_customers\"",
+   "compiled_path": "target/compiled/shop_demo/models/customer_directory.sql",
+   "config": {
+    "access": "protected",
+    "alias": null,
+    "batch_size": null,
+    "begin": null,
+    "column_types": {},
+    "concurrent_batches": null,
+    "contract": {
+     "alias_types": true,
+     "enforced": false
+    },
+    "database": null,
+    "docs": {
+     "node_color": null,
+     "show": true
+    },
+    "enabled": true,
+    "event_time": null,
+    "freshness": null,
+    "full_refresh": null,
+    "grants": {},
+    "group": null,
+    "incremental_strategy": null,
+    "latest_version_pointer": {
+     "alias": null,
+     "enabled": null
+    },
+    "lookback": 1,
+    "materialized": "view",
+    "meta": {},
+    "on_configuration_change": "apply",
+    "on_error": null,
+    "on_schema_change": "ignore",
+    "packages": [],
+    "persist_docs": {},
+    "post-hook": [],
+    "pre-hook": [],
+    "quoting": {},
+    "schema": null,
+    "static_analysis": null,
+    "tags": [],
+    "unique_key": null
+   },
+   "constraints": [],
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1797876374.093127,
+   "database": "shop",
+   "depends_on": {
+    "macros": [],
+    "nodes": [
+     "model.shop_demo.stg_customers"
+    ]
+   },
+   "deprecation_date": null,
+   "description": "Customer names by city, read by the support agent.",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "extra_ctes": [],
+   "extra_ctes_injected": true,
+   "fqn": [
+    "shop_demo",
+    "customer_directory"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "latest_version": null,
+   "meta": {},
+   "metrics": [],
+   "name": "customer_directory",
+   "original_file_path": "models/customer_directory.sql",
+   "package_name": "shop_demo",
+   "patch_path": "shop_demo://models/schema.yml",
+   "path": "customer_directory.sql",
+   "primary_key": [],
+   "raw_code": "-- Not tagged itself, but the support_agent exposure reads it.\nselect id, upper(full_name) as display_name, city\nfrom {{ ref('stg_customers') }}",
+   "refs": [
+    {
+     "name": "stg_customers",
+     "package": null,
+     "version": null
+    }
+   ],
+   "relation_name": "\"shop\".\"main\".\"customer_directory\"",
+   "resource_type": "model",
+   "schema": "main",
+   "sources": [],
+   "tags": [],
+   "time_spine": null,
+   "unique_id": "model.shop_demo.customer_directory",
+   "unrendered_config": {},
+   "version": null
+  },
+  "model.shop_demo.stg_customers": {
+   "access": "protected",
+   "alias": "stg_customers",
+   "build_path": null,
+   "checksum": {
+    "checksum": "698b2b8bd2c1f01c9b85edb7ba2723b1641e4a32333223153ee255b2f9c836bd",
+    "name": "sha256"
+   },
+   "columns": {},
+   "compiled": true,
+   "compiled_code": "select id, full_name, email, phone, birth_date, city\nfrom \"shop\".\"main\".\"customers\"",
+   "compiled_path": "target/compiled/shop_demo/models/staging/stg_customers.sql",
+   "config": {
+    "access": "protected",
+    "alias": null,
+    "batch_size": null,
+    "begin": null,
+    "column_types": {},
+    "concurrent_batches": null,
+    "contract": {
+     "alias_types": true,
+     "enforced": false
+    },
+    "database": null,
+    "docs": {
+     "node_color": null,
+     "show": true
+    },
+    "enabled": true,
+    "event_time": null,
+    "freshness": null,
+    "full_refresh": null,
+    "grants": {},
+    "group": null,
+    "incremental_strategy": null,
+    "latest_version_pointer": {
+     "alias": null,
+     "enabled": null
+    },
+    "lookback": 1,
+    "materialized": "view",
+    "meta": {},
+    "on_configuration_change": "apply",
+    "on_error": null,
+    "on_schema_change": "ignore",
+    "packages": [],
+    "persist_docs": {},
+    "post-hook": [],
+    "pre-hook": [],
+    "quoting": {},
+    "schema": null,
+    "static_analysis": null,
+    "tags": [],
+    "unique_key": null
+   },
+   "constraints": [],
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1797876374.0178711,
+   "database": "shop",
+   "depends_on": {
+    "macros": [],
+    "nodes": [
+     "source.shop_demo.shop.customers"
+    ]
+   },
+   "deprecation_date": null,
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "extra_ctes": [],
+   "extra_ctes_injected": true,
+   "fqn": [
+    "shop_demo",
+    "staging",
+    "stg_customers"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "latest_version": null,
+   "meta": {},
+   "metrics": [],
+   "name": "stg_customers",
+   "original_file_path": "models/staging/stg_customers.sql",
+   "package_name": "shop_demo",
+   "patch_path": null,
+   "path": "staging/stg_customers.sql",
+   "primary_key": [],
+   "raw_code": "select id, full_name, email, phone, birth_date, city\nfrom {{ source('shop', 'customers') }}",
+   "refs": [],
+   "relation_name": "\"shop\".\"main\".\"stg_customers\"",
+   "resource_type": "model",
+   "schema": "main",
+   "sources": [
+    [
+     "shop",
+     "customers"
+    ]
+   ],
+   "tags": [],
+   "time_spine": null,
+   "unique_id": "model.shop_demo.stg_customers",
+   "unrendered_config": {},
+   "version": null
+  },
+  "model.shop_demo.stg_orders": {
+   "access": "protected",
+   "alias": "stg_orders",
+   "build_path": null,
+   "checksum": {
+    "checksum": "c6524f65cb3487852784af0d2347f875421997b711a33728850b5b8196bedbd6",
+    "name": "sha256"
+   },
+   "columns": {},
+   "compiled": true,
+   "compiled_code": "select id, customer_id, ordered_on, total, status\nfrom \"shop\".\"main\".\"orders\"",
+   "compiled_path": "target/compiled/shop_demo/models/staging/stg_orders.sql",
+   "config": {
+    "access": "protected",
+    "alias": null,
+    "batch_size": null,
+    "begin": null,
+    "column_types": {},
+    "concurrent_batches": null,
+    "contract": {
+     "alias_types": true,
+     "enforced": false
+    },
+    "database": null,
+    "docs": {
+     "node_color": null,
+     "show": true
+    },
+    "enabled": true,
+    "event_time": null,
+    "freshness": null,
+    "full_refresh": null,
+    "grants": {},
+    "group": null,
+    "incremental_strategy": null,
+    "latest_version_pointer": {
+     "alias": null,
+     "enabled": null
+    },
+    "lookback": 1,
+    "materialized": "view",
+    "meta": {},
+    "on_configuration_change": "apply",
+    "on_error": null,
+    "on_schema_change": "ignore",
+    "packages": [],
+    "persist_docs": {},
+    "post-hook": [],
+    "pre-hook": [],
+    "quoting": {},
+    "schema": null,
+    "static_analysis": null,
+    "tags": [],
+    "unique_key": null
+   },
+   "constraints": [],
+   "contract": {
+    "alias_types": true,
+    "checksum": null,
+    "enforced": false
+   },
+   "created_at": 1797876374.019018,
+   "database": "shop",
+   "depends_on": {
+    "macros": [],
+    "nodes": [
+     "source.shop_demo.shop.orders"
+    ]
+   },
+   "deprecation_date": null,
+   "description": "",
+   "doc_blocks": [],
+   "docs": {
+    "node_color": null,
+    "show": true
+   },
+   "extra_ctes": [],
+   "extra_ctes_injected": true,
+   "fqn": [
+    "shop_demo",
+    "staging",
+    "stg_orders"
+   ],
+   "functions": [],
+   "group": null,
+   "language": "sql",
+   "latest_version": null,
+   "meta": {},
+   "metrics": [],
+   "name": "stg_orders",
+   "original_file_path": "models/staging/stg_orders.sql",
+   "package_name": "shop_demo",
+   "patch_path": null,
+   "path": "staging/stg_orders.sql",
+   "primary_key": [],
+   "raw_code": "select id, customer_id, ordered_on, total, status\nfrom {{ source('shop', 'orders') }}",
+   "refs": [],
+   "relation_name": "\"shop\".\"main\".\"stg_orders\"",
+   "resource_type": "model",
+   "schema": "main",
+   "sources": [
+    [
+     "shop",
+     "orders"
+    ]
+   ],
+   "tags": [],
+   "time_spine": null,
+   "unique_id": "model.shop_demo.stg_orders",
+   "unrendered_config": {},
+   "version": null
+  }
+ },
+ "sources": {
+  "source.shop_demo.shop.customers": {
+   "columns": {
+    "birth_date": {
+     "config": {
+      "meta": {
+       "pii": "DATE"
+      },
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "Date of birth.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {
+      "pii": "DATE"
+     },
+     "name": "birth_date",
+     "quote": null,
+     "tags": []
+    },
+    "city": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "City of the shipping address.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "city",
+     "quote": null,
+     "tags": []
+    },
+    "email": {
+     "config": {
+      "meta": {
+       "pii": "EMAIL"
+      },
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "Email address the customer signed up with.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {
+      "pii": "EMAIL"
+     },
+     "name": "email",
+     "quote": null,
+     "tags": []
+    },
+    "full_name": {
+     "config": {
+      "meta": {
+       "pii": "PERSON"
+      },
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "First and last name.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {
+      "pii": "PERSON"
+     },
+     "name": "full_name",
+     "quote": null,
+     "tags": []
+    },
+    "id": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "Customer number, used by orders.customer_id.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "id",
+     "quote": null,
+     "tags": []
+    },
+    "phone": {
+     "config": {
+      "meta": {
+       "pii": "PHONE"
+      },
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "Phone number.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {
+      "pii": "PHONE"
+     },
+     "name": "phone",
+     "quote": null,
+     "tags": []
+    },
+    "signed_up_on": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "Day the account was created.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "signed_up_on",
+     "quote": null,
+     "tags": []
+    }
+   },
+   "config": {
+    "enabled": true,
+    "event_time": null,
+    "freshness": {
+     "error_after": {
+      "count": null,
+      "period": null
+     },
+     "filter": null,
+     "warn_after": {
+      "count": null,
+      "period": null
+     }
+    },
+    "loaded_at_field": null,
+    "loaded_at_query": null,
+    "meta": {},
+    "static_analysis": null,
+    "tags": []
+   },
+   "created_at": 1797876374.153078,
+   "database": "shop",
+   "description": "People who bought from the shop, one row each.",
+   "doc_blocks": [],
+   "external": null,
+   "fqn": [
+    "shop_demo",
+    "shop",
+    "customers"
+   ],
+   "freshness": {
+    "error_after": {
+     "count": null,
+     "period": null
+    },
+    "filter": null,
+    "warn_after": {
+     "count": null,
+     "period": null
+    }
+   },
+   "identifier": "customers",
+   "loaded_at_field": null,
+   "loaded_at_query": null,
+   "loader": "",
+   "meta": {},
+   "name": "customers",
+   "original_file_path": "models/sources.yml",
+   "package_name": "shop_demo",
+   "patch_path": null,
+   "path": "models/sources.yml",
+   "quoting": {
+    "column": null,
+    "database": null,
+    "identifier": null,
+    "schema": null
+   },
+   "relation_name": "\"shop\".\"main\".\"customers\"",
+   "resource_type": "source",
+   "schema": "main",
+   "source_description": "The veilsql demo shop. Every person in it is made up.",
+   "source_meta": {},
+   "source_name": "shop",
+   "tags": [],
+   "unique_id": "source.shop_demo.shop.customers",
+   "unrendered_config": {
+    "loaded_at_field": null,
+    "loaded_at_query": null,
+    "meta": {},
+    "tags": []
+   },
+   "unrendered_database": null,
+   "unrendered_schema": "main"
+  },
+  "source.shop_demo.shop.newsletter_signups": {
+   "columns": {
+    "email": {
+     "config": {
+      "meta": {
+       "pii": "EMAIL"
+      },
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "Email address that signed up.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {
+      "pii": "EMAIL"
+     },
+     "name": "email",
+     "quote": null,
+     "tags": []
+    },
+    "signed_up_on": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "Day of the signup.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "signed_up_on",
+     "quote": null,
+     "tags": []
+    },
+    "source": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "Where the signup came from - checkout, footer or event.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "source",
+     "quote": null,
+     "tags": []
+    }
+   },
+   "config": {
+    "enabled": true,
+    "event_time": null,
+    "freshness": {
+     "error_after": {
+      "count": null,
+      "period": null
+     },
+     "filter": null,
+     "warn_after": {
+      "count": null,
+      "period": null
+     }
+    },
+    "loaded_at_field": null,
+    "loaded_at_query": null,
+    "meta": {},
+    "static_analysis": null,
+    "tags": []
+   },
+   "created_at": 1797876374.155482,
+   "database": "shop",
+   "description": "Email newsletter signups, from customers and from visitors who never ordered.",
+   "doc_blocks": [],
+   "external": null,
+   "fqn": [
+    "shop_demo",
+    "shop",
+    "newsletter_signups"
+   ],
+   "freshness": {
+    "error_after": {
+     "count": null,
+     "period": null
+    },
+    "filter": null,
+    "warn_after": {
+     "count": null,
+     "period": null
+    }
+   },
+   "identifier": "newsletter_signups",
+   "loaded_at_field": null,
+   "loaded_at_query": null,
+   "loader": "",
+   "meta": {},
+   "name": "newsletter_signups",
+   "original_file_path": "models/sources.yml",
+   "package_name": "shop_demo",
+   "patch_path": null,
+   "path": "models/sources.yml",
+   "quoting": {
+    "column": null,
+    "database": null,
+    "identifier": null,
+    "schema": null
+   },
+   "relation_name": "\"shop\".\"main\".\"newsletter_signups\"",
+   "resource_type": "source",
+   "schema": "main",
+   "source_description": "The veilsql demo shop. Every person in it is made up.",
+   "source_meta": {},
+   "source_name": "shop",
+   "tags": [],
+   "unique_id": "source.shop_demo.shop.newsletter_signups",
+   "unrendered_config": {
+    "loaded_at_field": null,
+    "loaded_at_query": null,
+    "meta": {},
+    "tags": []
+   },
+   "unrendered_database": null,
+   "unrendered_schema": "main"
+  },
+  "source.shop_demo.shop.orders": {
+   "columns": {
+    "customer_id": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "The customer who placed the order.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "customer_id",
+     "quote": null,
+     "tags": []
+    },
+    "id": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "Order number.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "id",
+     "quote": null,
+     "tags": []
+    },
+    "ordered_on": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "Day the order was placed.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "ordered_on",
+     "quote": null,
+     "tags": []
+    },
+    "status": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "shipped, delivered or returned.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "status",
+     "quote": null,
+     "tags": []
+    },
+    "total": {
+     "config": {
+      "meta": {},
+      "tags": []
+     },
+     "constraints": [],
+     "data_type": null,
+     "description": "Order total in US dollars.",
+     "dimension": null,
+     "doc_blocks": [],
+     "entity": null,
+     "granularity": null,
+     "meta": {},
+     "name": "total",
+     "quote": null,
+     "tags": []
+    }
+   },
+   "config": {
+    "enabled": true,
+    "event_time": null,
+    "freshness": {
+     "error_after": {
+      "count": null,
+      "period": null
+     },
+     "filter": null,
+     "warn_after": {
+      "count": null,
+      "period": null
+     }
+    },
+    "loaded_at_field": null,
+    "loaded_at_query": null,
+    "meta": {},
+    "static_analysis": null,
+    "tags": []
+   },
+   "created_at": 1797876374.155255,
+   "database": "shop",
+   "description": "One row per order.",
+   "doc_blocks": [],
+   "external": null,
+   "fqn": [
+    "shop_demo",
+    "shop",
+    "orders"
+   ],
+   "freshness": {
+    "error_after": {
+     "count": null,
+     "period": null
+    },
+    "filter": null,
+    "warn_after": {
+     "count": null,
+     "period": null
+    }
+   },
+   "identifier": "orders",
+   "loaded_at_field": null,
+   "loaded_at_query": null,
+   "loader": "",
+   "meta": {},
+   "name": "orders",
+   "original_file_path": "models/sources.yml",
+   "package_name": "shop_demo",
+   "patch_path": null,
+   "path": "models/sources.yml",
+   "quoting": {
+    "column": null,
+    "database": null,
+    "identifier": null,
+    "schema": null
+   },
+   "relation_name": "\"shop\".\"main\".\"orders\"",
+   "resource_type": "source",
+   "schema": "main",
+   "source_description": "The veilsql demo shop. Every person in it is made up.",
+   "source_meta": {},
+   "source_name": "shop",
+   "tags": [],
+   "unique_id": "source.shop_demo.shop.orders",
+   "unrendered_config": {
+    "loaded_at_field": null,
+    "loaded_at_query": null,
+    "meta": {},
+    "tags": []
+   },
+   "unrendered_database": null,
+   "unrendered_schema": "main"
+  }
+ }
+}

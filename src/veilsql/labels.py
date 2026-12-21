@@ -54,6 +54,11 @@ def labels_from_config(personal: dict[str, str]) -> list[Label]:
     return labels
 
 
+def table_name(node: dict) -> str | None:
+    """The name a dbt node has in the database: identifier (sources), alias or name."""
+    return node.get("identifier") or node.get("alias") or node.get("name")
+
+
 def _dbt_kind(meta: dict) -> str | None:
     value = meta.get("pii")
     if value is True:
@@ -86,7 +91,7 @@ def read_dbt_manifest(path: str | Path) -> DbtDocs:
     for node in nodes:
         if node.get("resource_type") not in ("model", "seed", "snapshot", "source"):
             continue
-        name = node.get("identifier") or node.get("alias") or node.get("name")
+        name = table_name(node)
         if not name:
             continue
         if node.get("description"):

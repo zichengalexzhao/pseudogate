@@ -137,6 +137,74 @@ only table and column names, kinds and counts appear. It takes the same source a
 config options as the server, so labeled columns are left out. It samples the first
 rows, so a column that is empty at the top can be missed.
 
+## Checking dbt models
+
+`veilsql flow` follows personal columns through a dbt project and fails when one
+reaches a table an AI agent reads without being masked. It uses the same labels as the
+gateway: `pii` in dbt column meta, and the `personal` entries of `veilsql.yaml`.
+
+```sh
+dbt compile
+veilsql flow --manifest target/manifest.json
+```
+
+```
+FAIL ai_customer_contacts.sample_email: EMAIL column customers.email reaches ai_customer_contacts.sample_email unmasked
+     path: customers -> stg_customers -> ai_customer_contacts  (models/ai/ai_customer_contacts.sql:5, tagged for AI)
+1 personal column reaches an AI-facing table unmasked (3 AI-facing tables checked in 8 dbt nodes).
+```
+
+Try it on `examples/shop_dbt`, a dbt project over the demo shop with one safe and two
+leaking AI-facing models (`dbt compile` there needs a `shop.duckdb` made with
+`veilsql.demo.build_demo_duckdb`).
+
+- **AI-facing** means a model tagged `ai` (change it with `--ai-tag`) or with
+  `meta: {ai_facing: true}`, or a model an exposure with such a tag or flag depends on.
+- **Cleared** by a hash or masking function (`sha256`, `md5`, `hash`, `mask`, ...; add
+  your own with `--mask-function`), by `COUNT`, and by tests such as `IS NULL` or
+  `=` that return no value. **Not cleared**: `MIN`, `MAX`, `ANY_VALUE`, `SUM`,
+  `COALESCE`, string functions and anything else that can return the value.
+- Lineage is followed per column through CTEs, subqueries, joins, unions, window
+  functions and `SELECT *`, by reading each model's compiled SQL. Run `dbt compile`,
+  not `dbt parse`, so the manifest has it. A Python model, a model without compiled SQL
+  and SQL sqlglot cannot read are listed as `WARN`; `--strict` makes them fail.
+- Exit code 0 means clean, 1 means a column was found, 2 means a usage or file error.
+
+**Diff mode.** `--base-manifest BASE.json` (the base branch's manifest) reports only
+columns that are new compared with it, so an old leak does not block an unrelated change.
+
+**Reports.** `--sarif FILE` writes SARIF 2.1.0 for code scanning and `--comment FILE`
+a markdown pull request comment. `--path-prefix DIR` puts the dbt project's folder
+before file paths when it is not the repository root.
+
+**GitHub Action.** This repository is also an action:
+
+```yaml
+on: pull_request
+permissions: {contents: read, pull-requests: write, security-events: write}
+jobs:
+  flow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # build target/manifest.json and base/manifest.json with `dbt compile` here
+      - id: flow
+        uses: OWNER/veilsql@main     # replace with this repository
+        with:
+          manifest: target/manifest.json
+          base-manifest: base/manifest.json   # optional: diff mode
+      - if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with: {sarif_file: "${{ steps.flow.outputs.sarif-file }}"}
+```
+
+It posts one comment on the pull request and updates it on later runs. Inputs:
+`manifest`, `base-manifest`, `config`, `ai-tag`, `mask-function`, `project-dir`, `strict`,
+`comment`, `sarif-file`.
+
+The check is static: it does not read data, and it cannot see a column that was
+copied without a label on the way in. Label the columns at the source.
+
 ## Configuration
 
 ```yaml
@@ -176,6 +244,9 @@ veilsql (--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo)
         [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
         [--max-rows N] [--max-bytes N] [--clean-free-text]
 veilsql suggest <same source options> [--rows N]
+veilsql flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-tag TAG]...
+             [--mask-function NAME]... [--path-prefix DIR] [--strict]
+             [--sarif FILE] [--comment FILE]
 ```
 
 Keep a Postgres password in `PGPASSWORD` or `~/.pgpass`, not in the DSN. BigQuery

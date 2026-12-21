@@ -1,0 +1,95 @@
+name: veilsql flow
+description: Fail a pull request when a personal column in a dbt project reaches an AI-facing table unmasked.
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  manifest:
+    description: Manifest from `dbt compile` for the pull request's code.
+    default: target/manifest.json
+  base-manifest:
+    description: Manifest of the base branch. When set, only columns that are new compared with it fail the check.
+    default: ""
+  config:
+    description: veilsql.yaml whose personal entries label columns in addition to dbt column meta.
+    default: ""
+  ai-tag:
+    description: Tags that mark an AI-facing model or exposure, separated by spaces.
+    default: ai
+  mask-function:
+    description: Extra functions that mask their input, separated by spaces.
+    default: ""
+  project-dir:
+    description: Folder of the dbt project inside the repository, so reports point at the right files.
+    default: ""
+  strict:
+    description: Also fail when a model could not be followed.
+    default: "false"
+  comment:
+    description: Post the result as a pull request comment, updated on each run. Needs `pull-requests - write`.
+    default: "true"
+  sarif-file:
+    description: Where to write the SARIF report, for github/codeql-action/upload-sarif.
+    default: veilsql-flow.sarif
+  github-token:
+    description: Token used to post the comment.
+    default: ${{ github.token }}
+
+outputs:
+  sarif-file:
+    description: Path of the SARIF report.
+    value: ${{ inputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Install veilsql
+      shell: bash
+      run: python -m pip install "${{ github.action_path }}"
+    - name: Check
+      id: check
+      shell: bash
+      env:
+        MANIFEST: ${{ inputs.manifest }}
+        BASE_MANIFEST: ${{ inputs.base-manifest }}
+        CONFIG: ${{ inputs.config }}
+        AI_TAG: ${{ inputs.ai-tag }}
+        MASK_FUNCTION: ${{ inputs.mask-function }}
+        PROJECT_DIR: ${{ inputs.project-dir }}
+        STRICT: ${{ inputs.strict }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        args=(--manifest "$MANIFEST" --sarif "$SARIF_FILE" --comment "$RUNNER_TEMP/veilsql-flow.md")
+        [ -n "$BASE_MANIFEST" ] && args+=(--base-manifest "$BASE_MANIFEST")
+        [ -n "$CONFIG" ] && args+=(--config "$CONFIG")
+        [ -n "$PROJECT_DIR" ] && args+=(--path-prefix "$PROJECT_DIR")
+        [ "$STRICT" = "true" ] && args+=(--strict)
+        for tag in $AI_TAG; do args+=(--ai-tag "$tag"); done
+        for name in $MASK_FUNCTION; do args+=(--mask-function "$name"); done
+        set +e
+        veilsql flow "${args[@]}"
+        echo "exit-code=$?" >> "$GITHUB_OUTPUT"
+    - name: Comment on the pull request
+      if: inputs.comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: |
+        [ -f "$RUNNER_TEMP/veilsql-flow.md" ] || exit 0
+        marker='<!-- veilsql-flow -->'
+        existing=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+          --jq "[.[] | select(.body | startswith(\"$marker\"))][0].id // empty")
+        if [ -n "$existing" ]; then
+          gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F body=@"$RUNNER_TEMP/veilsql-flow.md" > /dev/null
+        else
+          gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -F body=@"$RUNNER_TEMP/veilsql-flow.md" > /dev/null
+        fi
+    - name: Fail on findings
+      shell: bash
+      run: exit ${{ steps.check.outputs.exit-code }}

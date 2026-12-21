@@ -1,0 +1,22 @@
+version: 2
+
+models:
+  - name: ai_customer_spend
+    description: One row per customer key, for AI agents.
+    config:
+      tags: [ai]
+  - name: ai_customer_contacts
+    description: One row per city, for AI agents.
+    config:
+      tags: [ai]
+  - name: customer_directory
+    description: Customer names by city, read by the support agent.
+
+exposures:
+  - name: support_agent
+    type: application
+    owner:
+      name: Shop data team
+    tags: [ai]
+    depends_on:
+      - ref('customer_directory')

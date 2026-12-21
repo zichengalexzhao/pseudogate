@@ -1,0 +1,417 @@
+"""Follow personal columns through a dbt project and find the ones that reach an AI-facing table.
+
+A column is personal when a label says so: ``pii`` in dbt column meta or an entry in
+veilsql.yaml (the same labels the gateway tokenizes). This module traces each one
+through the compiled SQL of every model, column by column, and reports where it
+arrives unmasked in a table an AI agent reads. A table is AI-facing when the model
+carries an AI tag (``ai`` by default) or ``meta.ai_facing: true``, or when an exposure
+with such a tag or flag depends on it.
+
+What clears a label: a hash or masking function (``sha256``, ``md5``, ``hash``, ...),
+``COUNT``, and a comparison or ``IS NULL`` test, because none of them returns the
+value. Everything else carries it, including ``MIN``, ``MAX``, ``SUM``, ``COALESCE``
+and string functions: ``min(email)`` returns an email.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect
+from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.qualify import qualify
+from sqlglot.optimizer.scope import Scope, build_scope
+
+from .catalog import Table, ascii_lower
+from .labels import Label, table_name
+from .rewrite import COMPARISONS, _is_cte_reference
+
+DEFAULT_AI_TAGS = ("ai",)
+
+# Recognised functions that return a digest, a count or a truth value, never the input.
+CLEARING_NODES = (
+    exp.Count, exp.ApproxDistinct, exp.MD5, exp.MD5Digest, exp.SHA, exp.SHA1Digest,
+    exp.SHA2, exp.SHA2Digest, exp.FarmFingerprint, exp.Is, exp.Exists, *COMPARISONS,
+)
+# Functions sqlglot reads as Anonymous, and the names of common masking macros' output.
+DEFAULT_MASKING_FUNCTIONS = frozenset({
+    "hash", "sha", "sha1", "sha2", "sha224", "sha256", "sha384", "sha512", "md5",
+    "xxhash32", "xxhash64", "murmur_hash3", "crc32", "mask", "masked", "redact",
+    "anonymize", "pseudonymize", "tokenize", "count_if", "countif",
+})
+
+
+class FlowError(Exception):
+    """The manifest or an option cannot be used; the message says how to fix it."""
+
+
+@dataclass(frozen=True)
+class Origin:
+    node: str  # name of the table that carries the label
+    column: str
+    kind: str
+    path: tuple[str, ...]  # table names from the labeled column to where it is now
+
+
+Taint = dict[tuple[str, str], Origin]
+
+
+@dataclass(frozen=True)
+class Finding:
+    table: str  # the AI-facing table
+    column: str
+    origin: Origin
+    why_ai_facing: str
+    file: str
+    line: int
+
+    @property
+    def key(self) -> tuple[str, str, str, str]:
+        return (self.table, ascii_lower(self.column), self.origin.node, ascii_lower(self.origin.column))
+
+
+@dataclass
+class Node:
+    unique_id: str
+    name: str
+    schema: str
+    resource_type: str
+    columns: list[str]
+    tags: list[str]
+    meta: dict
+    file: str
+    sql: str | None
+    raw_sql: str
+    language: str
+    depends_on: list[str]
+
+
+@dataclass
+class Result:
+    findings: list[Finding]
+    ai_tables: list[str]
+    node_count: int
+    not_followed: list[str] = field(default_factory=list)  # "model: reason"
+
+
+def read_manifest(path: str | Path) -> dict:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise FlowError(f"{path} not found. Run `dbt compile` first, or point --manifest at manifest.json.") from None
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise FlowError(f"{path} is not a dbt manifest: {error}") from None
+
+
+def _meta(item: dict) -> dict:
+    return {**(item.get("meta") or {}), **((item.get("config") or {}).get("meta") or {})}
+
+
+def _tags(item: dict) -> list[str]:
+    return list(item.get("tags") or []) + list((item.get("config") or {}).get("tags") or [])
+
+
+def _is_flagged(item: dict, ai_tags: set[str]) -> bool:
+    return _meta(item).get("ai_facing") is True or bool(ai_tags & set(_tags(item)))
+
+
+def _nodes(manifest: dict) -> dict[str, Node]:
+    nodes: dict[str, Node] = {}
+    items = list(manifest.get("sources", {}).items()) + list(manifest.get("nodes", {}).items())
+    for unique_id, item in items:
+        if item.get("resource_type") not in ("model", "seed", "snapshot", "source"):
+            continue
+        name = table_name(item)
+        if not name:
+            continue
+        columns = [c.get("name") or key for key, c in (item.get("columns") or {}).items()]
+        sql = item.get("compiled_code") or item.get("compiled_sql")
+        raw = item.get("raw_code") or item.get("raw_sql") or ""
+        if sql is None and item.get("resource_type") == "model" and not re.search(r"{{|{%", raw):
+            sql = raw  # plain SQL needs no compiling
+        nodes[unique_id] = Node(
+            unique_id, name, item.get("schema") or "", item["resource_type"], columns,
+            _tags(item), _meta(item), item.get("original_file_path") or "", sql, raw,
+            item.get("language") or "sql", list((item.get("depends_on") or {}).get("nodes") or []),
+        )
+    return nodes
+
+
+def _dialect(manifest: dict) -> str | None:
+    adapter = (manifest.get("metadata") or {}).get("adapter_type")
+    try:
+        Dialect.get_or_raise(adapter)
+    except (ValueError, TypeError):
+        return None
+    return adapter
+
+
+def _order(nodes: dict[str, Node]) -> list[Node]:
+    """Upstream tables before the models that read them."""
+    done: dict[str, None] = {}
+
+    def visit(unique_id: str, stack: tuple[str, ...]) -> None:
+        if unique_id in done or unique_id in stack or unique_id not in nodes:
+            return
+        for parent in nodes[unique_id].depends_on:
+            visit(parent, stack + (unique_id,))
+        done[unique_id] = None
+
+    for unique_id in nodes:
+        visit(unique_id, ())
+    return [nodes[u] for u in done]
+
+
+def _ai_facing(manifest: dict, nodes: dict[str, Node], ai_tags: set[str]) -> dict[str, str]:
+    """Unique id -> why it is AI-facing."""
+    ai: dict[str, str] = {}
+    for unique_id, node in nodes.items():
+        if node.resource_type != "source" and (node.meta.get("ai_facing") is True or ai_tags & set(node.tags)):
+            ai[unique_id] = "tagged for AI" if ai_tags & set(node.tags) else "marked ai_facing"
+    for exposure in (manifest.get("exposures") or {}).values():
+        if _is_flagged(exposure, ai_tags):
+            for unique_id in (exposure.get("depends_on") or {}).get("nodes") or []:
+                if unique_id in nodes:
+                    ai.setdefault(unique_id, f"read by the {exposure.get('name')} exposure")
+    return ai
+
+
+class _Analysis:
+    def __init__(self, nodes: dict[str, Node], labels: list[Label], masking: frozenset[str], dialect: str | None):
+        self.nodes = nodes
+        self.labels = labels
+        self.masking = masking
+        self.dialect = dialect
+        # Per table: column name (lower case) -> (name, taint), in column order.
+        self.outputs: dict[str, dict[str, tuple[str, Taint]]] = {}
+        self.not_followed: list[str] = []
+
+    def own_label(self, node: Node, column: str) -> Origin | None:
+        table = Table(node.schema, node.name, [])
+        matching = [label for label in self.labels if label.matches(table, column)]
+        if not matching:
+            return None
+        label = max(matching, key=lambda m: m.specificity)
+        return Origin(node.name, column, label.kind, (node.name,))
+
+    def run(self) -> None:
+        for node in _order(self.nodes):
+            computed: dict[str, tuple[str, Taint]] = {}
+            if node.resource_type == "model":
+                computed = self._model_outputs(node)
+            for column in node.columns:
+                computed.setdefault(ascii_lower(column), (column, {}))
+            outputs: dict[str, tuple[str, Taint]] = {}
+            for key, (name, taint) in computed.items():
+                taint = {k: _through(o, node.name) for k, o in taint.items()}
+                label = self.own_label(node, name)
+                if label:
+                    taint.setdefault((label.node, ascii_lower(label.column)), label)
+                outputs[key] = (name, taint)
+            self.outputs[node.unique_id] = outputs
+
+    def _model_outputs(self, node: Node) -> dict[str, tuple[str, Taint]]:
+        if node.language != "sql":
+            self.not_followed.append(f"{node.name}: {node.language} models cannot be followed")
+            return {}
+        if node.sql is None:
+            self.not_followed.append(f"{node.name}: no compiled SQL; run `dbt compile` and use its manifest.json")
+            return {}
+        try:
+            return _ModelAnalysis(self, node).outputs()
+        except SqlglotError as error:
+            self.not_followed.append(f"{node.name}: could not read its SQL ({str(error).splitlines()[0]})")
+            return {}
+
+
+def _through(origin: Origin, name: str) -> Origin:
+    if origin.path[-1] == name:
+        return origin
+    return Origin(origin.node, origin.column, origin.kind, origin.path + (name,))
+
+
+def _merge(*taints: Taint) -> Taint:
+    merged: Taint = {}
+    for taint in taints:
+        for key, origin in taint.items():
+            merged.setdefault(key, origin)
+    return merged
+
+
+class _ModelAnalysis:
+    def __init__(self, analysis: _Analysis, node: Node):
+        self.analysis = analysis
+        self.node = node
+        self.sources: dict[str, Node] = {}  # placeholder table name -> the dbt node it stands for
+        self.memo: dict[int, list[tuple[str, Taint]]] = {}
+        self.dialect = analysis.dialect
+
+    def outputs(self) -> dict[str, tuple[str, Taint]]:
+        tree = sqlglot.parse_one(self.node.sql, read=self.dialect)
+        self._replace_tables(tree)
+        schema = {
+            placeholder: {name: "UNKNOWN" for name, _ in self.analysis.outputs[n.unique_id].values()}
+            for placeholder, n in self.sources.items()
+            if self.analysis.outputs.get(n.unique_id)
+        }
+        tree = qualify(tree, schema=schema, dialect=self.dialect, validate_qualify_columns=False)
+        scope = build_scope(tree)
+        if scope is None:
+            raise SqlglotError("the model is not a SELECT")
+        return {ascii_lower(name): (name, taint) for name, taint in self._scope_outputs(scope)}
+
+    def _replace_tables(self, tree: exp.Expression) -> None:
+        """Swap each table a model reads for a placeholder that names its dbt node.
+
+        dbt writes tables as ``database.schema.name``, which sqlglot cannot match to
+        the manifest's column lists. A placeholder with the original name as alias keeps
+        every column reference below valid.
+        """
+        upstream = [self.analysis.nodes[u] for u in self.node.depends_on if u in self.analysis.nodes]
+        for table in list(tree.find_all(exp.Table)):
+            if not isinstance(table.this, exp.Identifier) or _is_cte_reference(table, self.dialect or ""):
+                continue
+            name = ascii_lower(table.name)
+            schema = table.args.get("db")
+            matches = [n for n in upstream if ascii_lower(n.name) == name]
+            if schema is not None and len(matches) > 1:
+                matches = [n for n in matches if ascii_lower(n.schema) == ascii_lower(schema.name)] or matches
+            if not matches:
+                self.analysis.not_followed.append(
+                    f"{self.node.name}: reads {table.sql(dialect=self.dialect)}, which dbt does not list as a dependency"
+                )
+                continue
+            placeholder = f"__t{len(self.sources)}"
+            self.sources[placeholder] = matches[0]
+            alias = table.args.get("alias") or exp.TableAlias(this=exp.to_identifier(table.name, quoted=True))
+            replacement = exp.Table(this=exp.to_identifier(placeholder, quoted=True), alias=alias)
+            for key in ("pivots", "joins", "laterals"):
+                if table.args.get(key):
+                    replacement.set(key, table.args[key])
+            table.replace(replacement)
+
+    def _scope_outputs(self, scope: Scope) -> list[tuple[str, Taint]]:
+        cached = self.memo.get(id(scope))
+        if cached is not None:
+            return cached
+        self.memo[id(scope)] = []  # a recursive CTE reads its own, still empty, output
+        if isinstance(scope.expression, exp.SetOperation):
+            arms = [self._scope_outputs(arm) for arm in scope.set_operation_scopes]
+            first = arms[0]
+            result = [
+                (name, _merge(taint, *(arm[i][1] for arm in arms[1:] if i < len(arm))))
+                for i, (name, taint) in enumerate(first)
+            ]
+        else:
+            result = []
+            for projection in scope.expression.expressions:
+                if isinstance(projection, exp.Star) or (
+                    isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star)
+                ):
+                    qualifier = projection.table if isinstance(projection, exp.Column) else ""
+                    result += self._star(scope, qualifier)
+                else:
+                    result.append((projection.alias_or_name, self._taint(projection, scope)))
+        self.memo[id(scope)] = result
+        return result
+
+    def _source_columns(self, source: Scope | exp.Table) -> list[tuple[str, Taint]]:
+        if isinstance(source, Scope):
+            return self._scope_outputs(source)
+        upstream = self.sources.get(source.name)
+        if upstream is None:
+            return []
+        return list(self.analysis.outputs.get(upstream.unique_id, {}).values())
+
+    def _star(self, scope: Scope, qualifier: str) -> list[tuple[str, Taint]]:
+        """A star qualify could not expand: take every column the sources are known to have."""
+        result: list[tuple[str, Taint]] = []
+        for alias, source in scope.sources.items():
+            if not qualifier or alias == qualifier:
+                result += self._source_columns(source)
+        return result
+
+    def _column_taint(self, column: exp.Column, scope: Scope) -> Taint:
+        name = ascii_lower(column.name)
+        current: Scope | None = scope
+        while current is not None:
+            if column.table:
+                sources = [current.sources[column.table]] if column.table in current.sources else []
+            else:
+                sources = list(current.sources.values())
+            found = [
+                taint for source in sources for key, taint in self._source_columns(source) if ascii_lower(key) == name
+            ]
+            if found:
+                return _merge(*found)
+            if sources:
+                return {}
+            current = current.parent
+        return {}
+
+    def _is_masking(self, node: exp.Expression) -> bool:
+        if isinstance(node, CLEARING_NODES):
+            return True
+        if isinstance(node, (exp.Anonymous, exp.AnonymousAggFunc)):
+            return ascii_lower(node.name) in self.analysis.masking
+        return False
+
+    def _taint(self, node: exp.Expression, scope: Scope) -> Taint:
+        if isinstance(node, exp.Column):
+            return {} if isinstance(node.this, exp.Star) else self._column_taint(node, scope)
+        if self._is_masking(node):
+            return {}
+        if isinstance(node, exp.Select) or isinstance(node, exp.SetOperation):
+            inner = next((s for s in scope.subquery_scopes if s.expression is node), None)
+            return _merge(*(t for _, t in self._scope_outputs(inner))) if inner else {}
+        if isinstance(node, exp.Window):
+            return self._taint(node.this, scope)
+        if isinstance(node, exp.Case):
+            branches = [self._taint(i.args["true"], scope) for i in node.args.get("ifs") or []]
+            return _merge(*branches, self._taint(node.args["default"], scope) if node.args.get("default") else {})
+        if isinstance(node, exp.If):
+            return _merge(*(self._taint(node.args[k], scope) for k in ("true", "false") if node.args.get(k)))
+        return _merge(*(self._taint(child, scope) for child in node.iter_expressions()))
+
+
+def check(
+    manifest: dict,
+    labels: list[Label],
+    *,
+    ai_tags: tuple[str, ...] = DEFAULT_AI_TAGS,
+    masking_functions: frozenset[str] = frozenset(),
+) -> Result:
+    """Every personal column that reaches an AI-facing table without being masked."""
+    nodes = _nodes(manifest)
+    analysis = _Analysis(
+        nodes, labels, DEFAULT_MASKING_FUNCTIONS | {f.lower() for f in masking_functions}, _dialect(manifest)
+    )
+    analysis.run()
+    ai = _ai_facing(manifest, nodes, set(ai_tags))
+    findings = []
+    for unique_id, why in ai.items():
+        node = nodes[unique_id]
+        for name, taint in analysis.outputs.get(unique_id, {}).values():
+            for origin in taint.values():
+                findings.append(Finding(node.name, name, origin, why, node.file, _line(node, name)))
+    findings.sort(key=lambda f: (f.table, f.column, f.origin.node, f.origin.column))
+    return Result(findings, sorted(nodes[u].name for u in ai), len(nodes), analysis.not_followed)
+
+
+def _line(node: Node, column: str) -> int:
+    pattern = re.compile(rf"\b{re.escape(column)}\b", re.IGNORECASE)
+    for number, text in enumerate(node.raw_sql.splitlines(), 1):
+        if pattern.search(text) and not text.lstrip().startswith("--"):
+            return number
+    return 1
+
+
+def new_findings(head: Result, base: Result) -> list[Finding]:
+    """Findings in ``head`` that ``base`` did not already have."""
+    known = {f.key for f in base.findings}
+    return [f for f in head.findings if f.key not in known]
