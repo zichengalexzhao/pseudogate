@@ -3587,9 +3587,11 @@ wheels = [
 
 [[package]]
 name = "veilsql"
-version = "0.1.0.dev0"
+version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "duckdb", version = "1.5.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "duckdb", version = "2.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "mcp", version = "2.3.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "mcp", version = "2.4.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "pyyaml" },
@@ -3600,10 +3602,6 @@ dependencies = [
 bigquery = [
     { name = "google-cloud-bigquery", version = "3.47.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "google-cloud-bigquery", version = "3.47.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-]
-duckdb = [
-    { name = "duckdb", version = "1.5.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "duckdb", version = "2.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
 postgres = [
     { name = "psycopg", extra = ["binary"] },
@@ -3628,7 +3626,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=1.1" },
+    { name = "duckdb", specifier = ">=1.1" },
     { name = "google-cloud-bigquery", marker = "extra == 'bigquery'", specifier = ">=3.20" },
     { name = "mcp", specifier = ">=2.3,<3" },
     { name = "presidio-analyzer", marker = "extra == 'presidio'", specifier = ">=2.2" },
@@ -3636,7 +3634,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6" },
     { name = "sqlglot", specifier = ">=30.41,<31" },
 ]
-provides-extras = ["duckdb", "postgres", "bigquery", "presidio"]
+provides-extras = ["postgres", "bigquery", "presidio"]
 
 [package.metadata.requires-dev]
 dev = [

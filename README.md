@@ -1,5 +1,7 @@
 # veilsql
 
+<!-- mcp-name: io.github.zichengalexzhao/veilsql -->
+
 veilsql is an [MCP](https://modelcontextprotocol.io) server that lets an AI agent
 query your database while personal columns come back as stable tokens. The
 database computes each token with a keyed hash, so raw names, emails and phone
@@ -18,16 +20,17 @@ phone numbers inside free-text cells can be tokenized too (see Free text).
 
 ## Try it
 
-veilsql is not on PyPI yet. From a checkout of this repository, with
-[uv](https://docs.astral.sh/uv/) installed:
+With [uv](https://docs.astral.sh/uv/) installed:
 
 ```sh
-uv sync
-claude mcp add veilsql -- uv run --directory "$PWD" veilsql --demo
+claude mcp add veilsql -- uvx veilsql --demo
 ```
 
 `--demo` serves a small shop of made-up people on DuckDB. Ask your agent
-"Which customers ordered most?" and it answers with tokens.
+"Which customers ordered most?" and it answers with tokens. For your own data,
+replace `--demo` with `--duckdb PATH`, `--postgres DSN` or `--bigquery PROJECT`
+(Postgres and BigQuery need `uvx --from 'veilsql[postgres]' veilsql ...` or the
+`bigquery` extra).
 
 Any MCP client works the same way: run `veilsql` over stdio with the options below.
 
@@ -77,7 +80,7 @@ Set the key in `VEILSQL_TOKEN_KEY` (at least 16 bytes):
 
 ```sh
 claude mcp add veilsql -e VEILSQL_TOKEN_KEY="$(openssl rand -hex 32)" -- \
-  uv run --directory "$PWD" veilsql --duckdb shop.duckdb --config veilsql.yaml
+  uvx veilsql --duckdb shop.duckdb --config veilsql.yaml
 ```
 
 Without it veilsql makes a random key and warns that tokens change when the
@@ -189,7 +192,7 @@ jobs:
       - uses: actions/checkout@v4
       # build target/manifest.json and base/manifest.json with `dbt compile` here
       - id: flow
-        uses: OWNER/veilsql@main     # replace with this repository
+        uses: zichengalexzhao/veilsql@v0.1.0
         with:
           manifest: target/manifest.json
           base-manifest: base/manifest.json   # optional: diff mode

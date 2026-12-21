@@ -1,0 +1,41 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.zichengalexzhao/veilsql",
+  "title": "veilsql",
+  "description": "Read-only SQL for AI agents; personal columns come back as stable tokens, not raw values.",
+  "websiteUrl": "https://github.com/zichengalexzhao/veilsql",
+  "repository": {
+    "url": "https://github.com/zichengalexzhao/veilsql",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "veilsql",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--duckdb",
+          "description": "Path of a DuckDB database file, opened read-only. Use --demo instead to try a built-in shop of made-up people.",
+          "format": "filepath",
+          "isRequired": false
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "VEILSQL_TOKEN_KEY",
+          "description": "Secret of at least 16 bytes that keys the tokens. Without it veilsql makes a random key and tokens change on every restart.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}
