@@ -152,10 +152,10 @@ def test_a_boolean_column_named_like_a_rule_stays_readable(tmp_path, monkeypatch
     ]
 
 
-def test_strict_tokenizes_arrays_and_structs_of_text(tmp_path, monkeypatch):
+def test_strict_tokenizes_arrays_and_structs_even_when_their_type_names_no_text(tmp_path, monkeypatch):
     path = tmp_path / "nested.duckdb"
     with duckdb.connect(str(path)) as con:
-        con.execute("CREATE TABLE nested AS SELECT ['Brookfield'] AS places, {'town': 'Ashford'} AS home, 7 AS n")
+        con.execute("CREATE TABLE nested AS SELECT [1, 2] AS places, {'a': 1} AS home, 7 AS n")
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
     (tmp_path / "c.yaml").write_text("strict: true\n", encoding="utf-8")
     gateway = build_gateway(parse_args(["--duckdb", str(path), "--config", str(tmp_path / "c.yaml")]))
