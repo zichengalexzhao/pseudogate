@@ -168,7 +168,9 @@ each cell.
 - The decisions are saved to `pseudogate.detected.yaml` beside the config file (or in
   the current folder, or where `--detected-file` says): table, column, kind and
   `how: values`, never a value. Later starts read it and do not scan. A table or column
-  that is new since is checked alone. `--rescan` ignores the file and checks everything again.
+  that is new since is checked alone. A table whose rows could not be read is saved as
+  `unreadable` and skipped on later starts, so the same columns stay raw or tokens
+  every start, until `--rescan`. `--rescan` ignores the file and checks everything again.
 - The sampled rows stay in memory and are dropped. They are never printed, logged,
   saved or sent anywhere; the log has table names, column names and kinds.
 - `list_tables` marks these columns "detected by values".
@@ -388,7 +390,9 @@ uses Application Default Credentials.
   unlabeled view over a personal table returns raw values. A `*.column` entry
   covers a column name everywhere.
 - Columns you do not label come back as they are, apart from columns whose names match
-  a rule (a guess that misses `contact` or `c1`), every unlabelled column that can hold text when
+  a rule (a guess that misses `contact` or `c1`), plain text columns whose sampled values look
+  like names, emails or phones when Presidio is installed (a guess from 20 rows that can miss
+  or hit wrongly, see Detection by values), every unlabelled column that can hold text when
   `strict: true`, and names, emails and phone numbers that free-text cleaning finds in
   text cells. A city, a postcode and a date
   together can still point to one person.

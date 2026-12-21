@@ -61,7 +61,7 @@ class Gateway:
                     f"{name} (detected by values)" for name in cleaned
                 )
             if waiting and table.display_name in waiting:
-                line += "; still checking this table for personal data, queries on it wait"
+                line += "; " + self.scan.refusal(table).rstrip(".").replace("Still checking", "still checking")
             if table.description:
                 line += f". {table.description}"
             lines.append(line)

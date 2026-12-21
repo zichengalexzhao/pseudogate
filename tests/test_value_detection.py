@@ -236,18 +236,45 @@ def test_cleaning_covers_only_queries_that_read_the_flagged_column(tmp_path, mon
     assert first_row(gateway, "SELECT remark FROM tickets WHERE id = 1")[0] == "Kenji Bauer packed it"
 
 
-def test_a_scan_that_fails_keeps_its_table_closed_and_says_only_the_error_class(shop, monkeypatch, caplog):
+def test_a_scan_that_fails_closes_only_its_table_and_says_only_the_error_class(shop, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="pseudogate")
+    sample = DuckDBBackend.sample
 
-    def broken(self, table, columns, rows, **options):
-        raise KeyError("Kenji Bauer")
+    def broken_for_notes(self, table, columns, rows, **options):
+        if table.name == "support_notes":
+            raise KeyError("Kenji Bauer")
+        return sample(self, table, columns, rows, **options)
 
-    monkeypatch.setattr(DuckDBBackend, "sample", broken)
+    monkeypatch.setattr(DuckDBBackend, "sample", broken_for_notes)
     gateway = start(shop, monkeypatch)
     gateway.scan.join()
     with pytest.raises(GatewayError, match="could not be checked for personal data"):
         gateway.run_query("SELECT note FROM support_notes")
+    assert "main.support_notes could not be checked" in gateway.list_tables()
+    assert first_row(gateway, "SELECT who FROM contacts LIMIT 1")[0].startswith("PERSON_")
+    assert ("main.contacts", "who") in read_saved(DETECTED_FILE[0]).detected
     assert "error=KeyError" in caplog.text and "Kenji" not in caplog.text
+
+
+def test_a_table_with_a_nested_text_column_is_still_checked_for_its_plain_columns(tmp_path, monkeypatch):
+    path = tmp_path / "nested.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE people AS SELECT ['a', 'b'] AS tags, 'user' || i || '@example.com' AS handle FROM range(1, 9) t(i)")
+    gateway = start(path, monkeypatch)
+    gateway.scan.join()
+    assert first_row(gateway, "SELECT handle FROM people LIMIT 1")[0].startswith("EMAIL_")
+
+
+def test_a_table_empty_at_the_first_start_is_checked_again_at_the_next(tmp_path, monkeypatch):
+    path = tmp_path / "empty.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE people (handle VARCHAR)")
+    start(path, monkeypatch).scan.join()
+    with duckdb.connect(str(path)) as con:
+        con.execute("INSERT INTO people SELECT 'user' || i || '@example.com' FROM range(1, 9) t(i)")
+    gateway = start(path, monkeypatch)
+    gateway.scan.join()
+    assert first_row(gateway, "SELECT handle FROM people LIMIT 1")[0].startswith("EMAIL_")
 
 
 def test_values_are_the_default_with_presidio_and_names_alone_without_it(shop, monkeypatch):
@@ -296,3 +323,42 @@ def test_bigquery_reads_the_first_rows_through_list_rows_which_bills_no_bytes():
     table = Table("shop", "customers", [], database="p")
     assert backend.sample(table, ["who"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS) == [("Ana Farah",)]
     assert calls == [("p.shop.customers", ["who"], 20)]
+
+
+def test_a_table_whose_rows_cannot_be_read_is_saved_as_unreadable_and_skipped_next_start(shop, monkeypatch):
+    from pseudogate.backends import DatabaseError
+
+    sample = DuckDBBackend.sample
+
+    def unreadable_notes(self, table, columns, rows, **options):
+        if table.name == "support_notes":
+            raise DatabaseError("a view that cannot be read row by row")
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", unreadable_notes)
+    start(shop, monkeypatch).scan.join()
+    assert read_saved(DETECTED_FILE[0]).unreadable == {"main.support_notes"}
+    seen = []
+
+    def watch(self, table, columns, rows, **options):
+        seen.append(table.name)
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", watch)
+    start(shop, monkeypatch).scan  # nothing left to scan, so no sample is read
+    assert seen == []
+
+
+def test_postgres_value_scan_samples_spread_rows_and_finds_columns(postgres_demo, monkeypatch):
+    gateway = build_postgres(postgres_demo, monkeypatch)
+    gateway.scan.join()
+    assert first_row(gateway, "SELECT note FROM support_notes WHERE id = 1")[0].startswith(
+        expected_token("PERSON", "Kenji Bauer")
+    )
+    assert "note (detected by values)" in gateway.list_tables()
+    gateway.backend.close()
+
+
+def build_postgres(dsn, monkeypatch):
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    return build_gateway(parse_args(["--postgres", dsn, "--detected-file", str(DETECTED_FILE[0])]))

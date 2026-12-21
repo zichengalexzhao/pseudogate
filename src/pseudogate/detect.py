@@ -42,6 +42,11 @@ def is_text_type(type_name: str) -> bool:
     return any(word in type_name.upper() for word in _TEXT_TYPES)
 
 
+def is_nested_type(type_name: str) -> bool:
+    upper = type_name.upper()
+    return upper.endswith("]") or any(word in upper for word in _NESTED_TYPES)
+
+
 def holds_text(type_name: str) -> bool:
     """Whether strict mode tokenizes a column of this type: text, JSON, arrays, structs and user-defined types."""
     upper = type_name.upper()
