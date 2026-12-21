@@ -3,8 +3,8 @@
 Intent: a BigQuery query over the byte cap is
 refused before it runs. The stand-in tests show the order of jobs the gateway sends;
 the live tests run against a real BigQuery project and are skipped unless
-VEILSQL_TEST_BIGQUERY_PROJECT names one (a free sandbox project is enough). Set
-VEILSQL_TEST_BIGQUERY_ACCESS_TOKEN to use an access token instead of Application
+PSEUDOGATE_TEST_BIGQUERY_PROJECT names one (a free sandbox project is enough). Set
+PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an access token instead of Application
 Default Credentials.
 """
 
@@ -19,16 +19,16 @@ import pytest
 import sqlglot
 from conftest import CUSTOMER_COUNT, SIGNUPS_FROM_CUSTOMERS, TEST_KEY, TOP_CUSTOMER, expected_token, table_rows
 
-from veilsql.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend
-from veilsql.catalog import Catalog, Table
-from veilsql.config import load_settings
-from veilsql.demo import DEMO_CONFIG
-from veilsql.gateway import Gateway, GatewayError
-from veilsql.labels import apply_labels, labels_from_config
-from veilsql.tokens import BIGQUERY_PARAM_NAMES, TokenKey, token_sql
+from pseudogate.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend
+from pseudogate.catalog import Catalog, Table
+from pseudogate.config import load_settings
+from pseudogate.demo import DEMO_CONFIG
+from pseudogate.gateway import Gateway, GatewayError
+from pseudogate.labels import apply_labels, labels_from_config
+from pseudogate.tokens import BIGQUERY_PARAM_NAMES, TokenKey, token_sql
 
-BIGQUERY_PROJECT = os.environ.get("VEILSQL_TEST_BIGQUERY_PROJECT")
-BIGQUERY_DATASET = os.environ.get("VEILSQL_TEST_BIGQUERY_DATASET", "veilsql_demo")
+BIGQUERY_PROJECT = os.environ.get("PSEUDOGATE_TEST_BIGQUERY_PROJECT")
+BIGQUERY_DATASET = os.environ.get("PSEUDOGATE_TEST_BIGQUERY_DATASET", "pseudogate_demo")
 GIGABYTE = 1_000_000_000
 
 
@@ -84,14 +84,14 @@ def test_dry_run_that_is_not_a_select_is_refused(stand_in_gateway):
 @pytest.fixture(scope="module")
 def bigquery_client():
     if not BIGQUERY_PROJECT:
-        pytest.skip("set VEILSQL_TEST_BIGQUERY_PROJECT to run the live BigQuery tests")
+        pytest.skip("set PSEUDOGATE_TEST_BIGQUERY_PROJECT to run the live BigQuery tests")
     from google.cloud import bigquery
 
     credentials = None
-    if os.environ.get("VEILSQL_TEST_BIGQUERY_ACCESS_TOKEN"):
+    if os.environ.get("PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN"):
         from google.oauth2.credentials import Credentials
 
-        credentials = Credentials(os.environ["VEILSQL_TEST_BIGQUERY_ACCESS_TOKEN"])
+        credentials = Credentials(os.environ["PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN"])
     client = bigquery.Client(project=BIGQUERY_PROJECT, credentials=credentials, location="US")
     yield client
     client.close()
@@ -105,7 +105,7 @@ def bigquery_demo(bigquery_client, tmp_path_factory):
     """Copy the demo shop's three tables into the dataset with free load jobs (a sandbox allows no DML)."""
     from google.cloud import bigquery
 
-    from veilsql.demo import build_demo_duckdb
+    from pseudogate.demo import build_demo_duckdb
 
     source = build_demo_duckdb(tmp_path_factory.mktemp("bq") / "shop.duckdb")
     bigquery_client.create_dataset(f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}", exists_ok=True)
@@ -166,7 +166,7 @@ def test_live_tokens_match_duckdb_and_postgres(bigquery_demo):
     # Customer 40 has no phone, and its NULL stays NULL.
     assert table_rows(distinct) == [[str(CUSTOMER_COUNT), str(CUSTOMER_COUNT - 1)]]
     jobs = query_jobs_holding(bigquery_demo, marker)
-    assert len(jobs) == 1 and "@veilsql_ipad" in jobs[0].query
+    assert len(jobs) == 1 and "@pseudogate_ipad" in jobs[0].query
     assert not gateway.key.appears_in(jobs[0].query)
 
 

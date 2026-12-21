@@ -1,4 +1,4 @@
-"""The reports `veilsql flow` writes: terminal text, a pull request comment and SARIF."""
+"""The reports `pseudogate flow` writes: terminal text, a pull request comment and SARIF."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import json
 from . import __version__
 from .flow import Finding, Result
 
-COMMENT_MARKER = "<!-- veilsql-flow -->"
-RULE_ID = "veilsql-flow/unmasked-personal-column"
+COMMENT_MARKER = "<!-- pseudogate-flow -->"
+RULE_ID = "pseudogate-flow/unmasked-personal-column"
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 
 
@@ -50,7 +50,7 @@ def text(result: Result, shown: list[Finding], *, diff: bool) -> str:
 
 
 def comment(result: Result, shown: list[Finding], *, diff: bool) -> str:
-    lines = [COMMENT_MARKER, "### veilsql flow: personal columns reaching AI-facing tables", "", summary(result, shown, diff=diff)]
+    lines = [COMMENT_MARKER, "### pseudogate flow: personal columns reaching AI-facing tables", "", summary(result, shown, diff=diff)]
     if shown:
         lines += [
             "",
@@ -82,7 +82,7 @@ def sarif(shown: list[Finding]) -> str:
                     "region": {"startLine": f.line},
                 }
             }],
-            "partialFingerprints": {"veilsqlFlow/v1": fingerprint},
+            "partialFingerprints": {"pseudogateFlow/v1": fingerprint},
             "properties": {"kind": f.origin.kind, "path": list(f.origin.path)},
         })
     document = {
@@ -90,7 +90,7 @@ def sarif(shown: list[Finding]) -> str:
         "version": "2.1.0",
         "runs": [{
             "tool": {"driver": {
-                "name": "veilsql flow",
+                "name": "pseudogate flow",
                 "version": __version__,
                 "rules": [{
                     "id": RULE_ID,

@@ -1,4 +1,4 @@
-"""Where personal-column labels come from: veilsql.yaml, a dbt manifest, BigQuery policy tags.
+"""Where personal-column labels come from: pseudogate.yaml, a dbt manifest, BigQuery policy tags.
 
 Intent: personal columns are labeled from these three sources; list_tables shows dbt
 descriptions and token columns; a config or command line error says how to fix it.
@@ -13,14 +13,14 @@ import pytest
 from google.cloud.bigquery.table import Table as BigQueryTable
 from google.cloud.bigquery.table import TableListItem
 
-from veilsql.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend
-from veilsql.cli import build_gateway, parse_args
-from veilsql.config import load_settings
-from veilsql.demo import DEMO_CONFIG
-from veilsql.labels import apply_labels, labels_from_config, read_dbt_manifest
+from pseudogate.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend
+from pseudogate.cli import build_gateway, parse_args
+from pseudogate.config import load_settings
+from pseudogate.demo import DEMO_CONFIG
+from pseudogate.labels import apply_labels, labels_from_config, read_dbt_manifest
 
 DEMO_MANIFEST = DEMO_CONFIG.parent / "manifest.json"
-# The demo shop's personal columns, typed from src/veilsql/demo/shop.yaml.
+# The demo shop's personal columns, typed from src/pseudogate/demo/shop.yaml.
 DEMO_KINDS = {
     ("customers", "full_name"): "PERSON",
     ("customers", "email"): "EMAIL",
@@ -68,7 +68,7 @@ def test_bad_config_label_says_how_to_fix_it(personal, message):
 
 
 def test_unknown_config_key_names_the_known_keys(tmp_path):
-    config = tmp_path / "veilsql.yaml"
+    config = tmp_path / "pseudogate.yaml"
     config.write_text("personal:\n  customers.email: EMAIL\nmax_row: 10\n", encoding="utf-8")
     with pytest.raises(ValueError, match=r"unknown keys \['max_row'\]; known keys are .*'max_rows'"):
         load_settings(config)
@@ -86,7 +86,7 @@ def test_unknown_config_key_names_the_known_keys(tmp_path):
     ],
 )
 def test_config_value_of_the_wrong_shape_says_how_to_fix_it(tmp_path, config, message):
-    path = tmp_path / "veilsql.yaml"
+    path = tmp_path / "pseudogate.yaml"
     path.write_text(config, encoding="utf-8")
     with pytest.raises(ValueError, match=message):
         load_settings(path)

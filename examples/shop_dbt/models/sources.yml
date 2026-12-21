@@ -3,7 +3,7 @@ version: 2
 sources:
   - name: shop
     schema: main
-    description: The veilsql demo shop. Every person in it is made up.
+    description: The pseudogate demo shop. Every person in it is made up.
     tables:
       - name: customers
         description: People who bought from the shop, one row each.

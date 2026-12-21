@@ -15,7 +15,7 @@ import anyio
 from conftest import TEST_KEY, TOP_CUSTOMER, expected_token, table_rows
 from mcp import Client, StdioServerParameters, stdio_client
 
-from veilsql.tokens import TokenKey
+from pseudogate.tokens import TokenKey
 
 TOP_EMAIL_SQL = f"SELECT email FROM customers WHERE id = {TOP_CUSTOMER['id']}"
 TOP_CUSTOMERS_SQL = (
@@ -25,11 +25,11 @@ TOP_CUSTOMERS_SQL = (
 
 
 def serve(errlog: Path, calls: list[tuple[str, dict]]):
-    """Start `python -m veilsql --demo`, list its tools and make the calls in one session."""
+    """Start `python -m pseudogate --demo`, list its tools and make the calls in one session."""
 
     async def session():
         params = StdioServerParameters(
-            command=sys.executable, args=["-m", "veilsql", "--demo"], env={"VEILSQL_TOKEN_KEY": TEST_KEY}
+            command=sys.executable, args=["-m", "pseudogate", "--demo"], env={"PSEUDOGATE_TOKEN_KEY": TEST_KEY}
         )
         with errlog.open("a", encoding="utf-8") as log:
             async with Client(stdio_client(params, errlog=log)) as client:

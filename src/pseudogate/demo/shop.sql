@@ -1,4 +1,4 @@
--- Demo shop for veilsql. Every person here is made up: emails use the reserved example.com,
+-- Demo shop for pseudogate. Every person here is made up: emails use the reserved example.com,
 -- example.org and example.net domains, and phone numbers use the fictional 555-01xx range.
 -- Customer 40 gave no phone number, so the demo has a personal column holding NULL.
 -- The file runs unchanged on DuckDB and Postgres.

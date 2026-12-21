@@ -1,6 +1,6 @@
 """Shared fixtures: the demo shop on DuckDB and, when configured, on Postgres.
 
-Postgres tests run when VEILSQL_TEST_POSTGRES_DSN names a throwaway database; the
+Postgres tests run when PSEUDOGATE_TEST_POSTGRES_DSN names a throwaway database; the
 fixture drops and recreates the demo tables in its default schema and sets the
 database's DateStyle to a non-ISO one. With the pg_stat_statements extension
 installed there, a test also reads query history.
@@ -16,13 +16,13 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from veilsql.cli import build_gateway, parse_args
-from veilsql.demo import DEMO_CONFIG, SHOP_SQL, build_demo_duckdb
+from pseudogate.cli import build_gateway, parse_args
+from pseudogate.demo import DEMO_CONFIG, SHOP_SQL, build_demo_duckdb
 
-TEST_KEY = "veilsql-test-key-0123456789"
-POSTGRES_DSN = os.environ.get("VEILSQL_TEST_POSTGRES_DSN")
+TEST_KEY = "pseudogate-test-key-0123456789"
+POSTGRES_DSN = os.environ.get("PSEUDOGATE_TEST_POSTGRES_DSN")
 
-# Customer 7 of the demo shop, typed from src/veilsql/demo/shop.sql. With 12 orders,
+# Customer 7 of the demo shop, typed from src/pseudogate/demo/shop.sql. With 12 orders,
 # the most of any customer, it answers "Which customers ordered most?".
 TOP_CUSTOMER = {
     "id": 7,
@@ -63,7 +63,7 @@ def raw_personal_values(demo_duckdb) -> list[str]:
 @pytest.fixture(scope="session")
 def postgres_demo():
     if not POSTGRES_DSN:
-        pytest.skip("set VEILSQL_TEST_POSTGRES_DSN to run the Postgres tests")
+        pytest.skip("set PSEUDOGATE_TEST_POSTGRES_DSN to run the Postgres tests")
     import psycopg
 
     from psycopg import sql
@@ -80,7 +80,7 @@ def postgres_demo():
 
 
 def open_gateway(backend: str, source: str, *extra: str, monkeypatch, key: str = TEST_KEY):
-    monkeypatch.setenv("VEILSQL_TOKEN_KEY", key)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", key)
     return build_gateway(parse_args([f"--{backend}", source, "--config", str(DEMO_CONFIG), *extra]))
 
 
@@ -107,6 +107,6 @@ def table_rows(text: str) -> list[list[str]]:
 @pytest.fixture(scope="session")
 def detector():
     """One real Presidio detector for the session: loading the spaCy model takes seconds."""
-    from veilsql.freetext import Detector
+    from pseudogate.freetext import Detector
 
     return Detector()

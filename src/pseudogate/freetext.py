@@ -1,7 +1,7 @@
 """Find names, emails and phone numbers in free text with Presidio.
 
 The gateway uses it to give each one the token the same value gets in a labeled
-column; ``veilsql suggest`` uses it to propose labels. Presidio runs in this
+column; ``pseudogate suggest`` uses it to propose labels. Presidio runs in this
 process on rows already read, so no text goes to a service.
 """
 
@@ -67,7 +67,7 @@ def _load_analyzer():
         from presidio_analyzer.nlp_engine import NlpEngineProvider
     except ImportError:
         raise RuntimeError(
-            "free-text cleaning needs the presidio extra: pip install 'veilsql[presidio]' "
+            "free-text cleaning needs the presidio extra: pip install 'pseudogate[presidio]' "
             f"and python -m spacy download {NLP_MODEL}"
         ) from None
     import spacy.util

@@ -24,8 +24,8 @@ from conftest import (
     table_rows,
 )
 
-from veilsql.gateway import GatewayError
-from veilsql.rewrite import rewrite
+from pseudogate.gateway import GatewayError
+from pseudogate.rewrite import rewrite
 
 TOP = TOP_CUSTOMER
 TOP_EMAIL_TOKEN = expected_token("EMAIL", TOP["email"])
@@ -149,7 +149,7 @@ def test_recursive_cte_reads_itself_in_its_recursive_term(gateway):
 
 
 def test_null_personal_value_stays_null(gateway):
-    # Customer 40 gave no phone number (src/veilsql/demo/shop.sql).
+    # Customer 40 gave no phone number (src/pseudogate/demo/shop.sql).
     missing = table_rows(gateway.run_query("SELECT phone FROM customers WHERE id = 40"))
     counted = table_rows(gateway.run_query("SELECT count(phone), count(DISTINCT phone) FROM customers"))
     assert missing == [["NULL"]]
@@ -178,7 +178,7 @@ BYPASS_ATTEMPTS = {
         "SELECT * FROM duckdb_columns()",
         "SELECT query('SELECT email FROM customers')",
         "SELECT * FROM query_table('customers')",
-        "SELECT getenv('VEILSQL_TOKEN_KEY')",
+        "SELECT getenv('PSEUDOGATE_TOKEN_KEY')",
         "SELECT * FROM main.customers",
         "SELECT * FROM shop.main.customers",
         "SELECT email FROM shop.customers",
@@ -268,7 +268,7 @@ def test_describe_and_list_show_token_columns_and_masked_samples(gateway, raw_pe
 
 def test_key_is_never_in_the_sql_sent_to_the_database(gateway):
     query = rewrite(TOP_CUSTOMERS_SQL, gateway.catalog, max_rows=gateway.max_rows)
-    placeholder = "@veilsql_ipad" if gateway.catalog.dialect == "bigquery" else "$1"
+    placeholder = "@pseudogate_ipad" if gateway.catalog.dialect == "bigquery" else "$1"
     assert query.uses_key and placeholder in query.sql
     assert not gateway.key.appears_in(query.sql)
     assert TEST_KEY not in query.sql
@@ -335,7 +335,7 @@ def _query_waiting_on_a_lock(conn, timeout: float = 10.0) -> str:
 
 
 def test_logs_hold_no_raw_values_sql_or_key(gateway, caplog, raw_personal_values):
-    caplog.set_level(logging.INFO, logger="veilsql")
+    caplog.set_level(logging.INFO, logger="pseudogate")
     gateway.run_query(TOP_CUSTOMERS_SQL)
     gateway.describe_table("customers")
     for sql in ("SELECT * FROM customers WHERE email = 'kenji.bauer@example.com'", "SELECT cast(email AS int) FROM customers"):

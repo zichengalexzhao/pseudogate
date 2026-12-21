@@ -1,8 +1,10 @@
-# veilsql
+# pseudogate
 
-<!-- mcp-name: io.github.zichengalexzhao/veilsql -->
+**Agent data gateway.**
 
-veilsql is an [MCP](https://modelcontextprotocol.io) server that lets an AI agent
+<!-- mcp-name: io.github.zichengalexzhao/pseudogate -->
+
+pseudogate is an [MCP](https://modelcontextprotocol.io) server that lets an AI agent
 query your database while personal columns come back as stable tokens. The
 database computes each token with a keyed hash, so raw names, emails and phone
 numbers never leave it, and the agent can still join, group and count on them.
@@ -23,16 +25,16 @@ phone numbers inside free-text cells can be tokenized too (see Free text).
 With [uv](https://docs.astral.sh/uv/) installed:
 
 ```sh
-claude mcp add veilsql -- uvx veilsql --demo
+claude mcp add pseudogate -- uvx pseudogate --demo
 ```
 
 `--demo` serves a small shop of made-up people on DuckDB. Ask your agent
 "Which customers ordered most?" and it answers with tokens. For your own data,
 replace `--demo` with `--duckdb PATH`, `--postgres DSN` or `--bigquery PROJECT`
-(Postgres and BigQuery need `uvx --from 'veilsql[postgres]' veilsql ...` or the
+(Postgres and BigQuery need `uvx --from 'pseudogate[postgres]' pseudogate ...` or the
 `bigquery` extra).
 
-Any MCP client works the same way: run `veilsql` over stdio with the options below.
+Any MCP client works the same way: run `pseudogate` over stdio with the options below.
 
 ## Tools
 
@@ -57,7 +59,7 @@ The agent can:
 - count people: `COUNT(DISTINCT email)` is the real number
 - follow one person across queries: `WHERE email = 'EMAIL_ede6d8b11ab23e6d'`
 
-veilsql refuses, with a message saying what to do instead:
+pseudogate refuses, with a message saying what to do instead:
 
 - comparing a personal column with a typed value, such as `WHERE email = 'a@b.com'`
   or `LIKE '%@example.com'`
@@ -76,34 +78,34 @@ HMAC-SHA256(key, value), where value is the column's text form in UTF-8. NULL st
 NULL. The same value gives the same token on DuckDB, Postgres and BigQuery
 (dates in ISO form).
 
-Set the key in `VEILSQL_TOKEN_KEY` (at least 16 bytes):
+Set the key in `PSEUDOGATE_TOKEN_KEY` (at least 16 bytes):
 
 ```sh
-claude mcp add veilsql -e VEILSQL_TOKEN_KEY="$(openssl rand -hex 32)" -- \
-  uvx veilsql --duckdb shop.duckdb --config veilsql.yaml
+claude mcp add pseudogate -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
+  uvx pseudogate --duckdb shop.duckdb --config pseudogate.yaml
 ```
 
-Without it veilsql makes a random key and warns that tokens change when the
+Without it pseudogate makes a random key and warns that tokens change when the
 server restarts. The key reaches the database only as two bind parameters (the
-HMAC inner and outer pads), never in query text, and veilsql withholds any reply
+HMAC inner and outer pads), never in query text, and pseudogate withholds any reply
 that would contain it.
 
 ## Free text
 
 A note such as "Kenji Bauer called from +1-202-555-0106" holds personal data in a
 column no label covers. With `--clean-free-text` (or `clean_free_text: true` in
-the config), veilsql finds names, email addresses and phone numbers in every text cell of
+the config), pseudogate finds names, email addresses and phone numbers in every text cell of
 a result with [Presidio](https://microsoft.github.io/presidio/) and replaces each with
 the token that value gets in a labeled column, so `PERSON_a01d006d94631ace` in a note
 is the same person as in `customers.full_name`.
 
 ```sh
-pip install 'veilsql[presidio]'
+pip install 'pseudogate[presidio]'
 python -m spacy download en_core_web_lg
-claude mcp add veilsql -- veilsql --demo --clean-free-text
+claude mcp add pseudogate -- pseudogate --demo --clean-free-text
 ```
 
-- Presidio runs inside the veilsql process. The key stays on the server and the text
+- Presidio runs inside the pseudogate process. The key stays on the server and the text
   goes to no service.
 - If cleaning fails, the whole result is withheld. A cell over 20,000 characters is
   replaced by a note saying it was too long to clean.
@@ -123,11 +125,11 @@ claude mcp add veilsql -- veilsql --demo --clean-free-text
 ## Suggesting labels
 
 ```sh
-veilsql suggest --duckdb shop.duckdb
+pseudogate suggest --duckdb shop.duckdb
 ```
 
 reads the first 20 rows of each table (`--rows N` changes that), checks every text
-column that has no label, and prints a `personal:` block for veilsql.yaml:
+column that has no label, and prints a `personal:` block for pseudogate.yaml:
 
 ```
 personal:
@@ -142,13 +144,13 @@ rows, so a column that is empty at the top can be missed.
 
 ## Checking dbt models
 
-`veilsql flow` follows personal columns through a dbt project and fails when one
+`pseudogate flow` follows personal columns through a dbt project and fails when one
 reaches a table an AI agent reads without being masked. It uses the same labels as the
-gateway: `pii` in dbt column meta, and the `personal` entries of `veilsql.yaml`.
+gateway: `pii` in dbt column meta, and the `personal` entries of `pseudogate.yaml`.
 
 ```sh
 dbt compile
-veilsql flow --manifest target/manifest.json
+pseudogate flow --manifest target/manifest.json
 ```
 
 ```
@@ -159,7 +161,7 @@ FAIL ai_customer_contacts.sample_email: EMAIL column customers.email reaches ai_
 
 Try it on `examples/shop_dbt`, a dbt project over the demo shop with one safe and two
 leaking AI-facing models (`dbt compile` there needs a `shop.duckdb` made with
-`veilsql.demo.build_demo_duckdb`).
+`pseudogate.demo.build_demo_duckdb`).
 
 - **AI-facing** means a model tagged `ai` (change it with `--ai-tag`) or with
   `meta: {ai_facing: true}`, or a model an exposure with such a tag or flag depends on.
@@ -192,7 +194,7 @@ jobs:
       - uses: actions/checkout@v4
       # build target/manifest.json and base/manifest.json with `dbt compile` here
       - id: flow
-        uses: zichengalexzhao/veilsql@v0.1.0
+        uses: zichengalexzhao/pseudogate@v0.1.0
         with:
           manifest: target/manifest.json
           base-manifest: base/manifest.json   # optional: diff mode
@@ -211,7 +213,7 @@ copied without a label on the way in. Label the columns at the source.
 ## Configuration
 
 ```yaml
-# veilsql.yaml
+# pseudogate.yaml
 schemas: [main]              # schemas (BigQuery: datasets) to serve
 personal:                    # column: token kind
   customers.email: EMAIL
@@ -243,11 +245,11 @@ says so:
 Command line options override the file:
 
 ```
-veilsql (--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo)
+pseudogate (--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo)
         [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
         [--max-rows N] [--max-bytes N] [--clean-free-text]
-veilsql suggest <same source options> [--rows N]
-veilsql flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-tag TAG]...
+pseudogate suggest <same source options> [--rows N]
+pseudogate flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-tag TAG]...
              [--mask-function NAME]... [--path-prefix DIR] [--strict]
              [--sarif FILE] [--comment FILE]
 ```
@@ -276,7 +278,7 @@ uses Application Default Credentials.
   they already know. Keep the key secret, and change it to unlink old tokens.
 - If Postgres logs statements with their parameters (`log_statement` or
   `log_min_duration_statement`), the pads are logged. Set
-  `log_parameter_max_length = 0` for the veilsql role.
+  `log_parameter_max_length = 0` for the pseudogate role.
 - BigQuery keeps query parameters in the job's metadata, so principals who can
   read the project's jobs can read the pads.
 - Expressions over a personal column work on the token: `upper(email)` returns
@@ -289,18 +291,18 @@ uv sync
 uv run pytest
 ```
 
-The tests use the demo shop (free-text tests need the spaCy model `en_core_web_lg`, which `uv sync` installs) in `src/veilsql/demo/shop.sql`, where every person is
+The tests use the demo shop (free-text tests need the spaCy model `en_core_web_lg`, which `uv sync` installs) in `src/pseudogate/demo/shop.sql`, where every person is
 made up. Optional suites:
 
-- Postgres: set `VEILSQL_TEST_POSTGRES_DSN` to a throwaway database. The tests
+- Postgres: set `PSEUDOGATE_TEST_POSTGRES_DSN` to a throwaway database. The tests
   drop and recreate the demo tables there and change its `DateStyle`; with the
   `pg_stat_statements` extension installed they also read query history.
-- BigQuery: set `VEILSQL_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
-  works). The tests load the demo tables into `VEILSQL_TEST_BIGQUERY_DATASET`
-  (default `veilsql_demo`). They use Application Default Credentials, or an access
-  token in `VEILSQL_TEST_BIGQUERY_ACCESS_TOKEN`.
+- BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
+  works). The tests load the demo tables into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
+  (default `pseudogate_demo`). They use Application Default Credentials, or an access
+  token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
 
-`src/veilsql/demo/manifest.json` comes from the dbt project in
+`src/pseudogate/demo/manifest.json` comes from the dbt project in
 `examples/shop_dbt`: run `dbt parse` there with a `shop_demo` profile for
 dbt-duckdb, then copy `target/manifest.json` and trim it to the three sources.
 

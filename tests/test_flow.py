@@ -1,4 +1,4 @@
-"""veilsql flow: follow personal columns through dbt models to AI-facing tables.
+"""pseudogate flow: follow personal columns through dbt models to AI-facing tables.
 
 Intent: a check over dbt models that follows sensitive columns
 and fails when one reaches an AI-facing table unmasked, reusing the gateway's labels;
@@ -14,9 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from veilsql import flow
-from veilsql.cli import main
-from veilsql.labels import labels_from_config, read_dbt_manifest
+from pseudogate import flow
+from pseudogate.cli import main
+from pseudogate.labels import labels_from_config, read_dbt_manifest
 
 FIXTURES = Path(__file__).parent / "fixtures" / "flow"
 HEAD = FIXTURES / "manifest.json"
@@ -200,7 +200,7 @@ def test_sarif_has_one_error_result_per_finding_with_a_repository_path(tmp_path)
     out = tmp_path / "flow.sarif"
     assert cli("--manifest", str(HEAD), "--sarif", str(out), "--path-prefix", "examples/shop_dbt/") == 1
     run_ = json.loads(out.read_text())["runs"][0]
-    assert run_["tool"]["driver"]["rules"][0]["id"] == "veilsql-flow/unmasked-personal-column"
+    assert run_["tool"]["driver"]["rules"][0]["id"] == "pseudogate-flow/unmasked-personal-column"
     assert [
         (r["level"], r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
          r["locations"][0]["physicalLocation"]["region"]["startLine"])
@@ -209,7 +209,7 @@ def test_sarif_has_one_error_result_per_finding_with_a_repository_path(tmp_path)
         ("error", "examples/shop_dbt/models/ai/ai_customer_contacts.sql", 5),
         ("error", "examples/shop_dbt/models/customer_directory.sql", 2),
     ]
-    assert len({r["partialFingerprints"]["veilsqlFlow/v1"] for r in run_["results"]}) == 2
+    assert len({r["partialFingerprints"]["pseudogateFlow/v1"] for r in run_["results"]}) == 2
 
 
 def test_a_clean_run_writes_an_empty_sarif_and_a_comment_that_says_so(tmp_path):
@@ -220,15 +220,15 @@ def test_a_clean_run_writes_an_empty_sarif_and_a_comment_that_says_so(tmp_path):
     assert cli("--manifest", str(path), "--sarif", str(tmp_path / "a.sarif"), "--comment", str(tmp_path / "c.md")) == 0
     assert json.loads((tmp_path / "a.sarif").read_text())["runs"][0]["results"] == []
     comment = (tmp_path / "c.md").read_text()
-    assert comment.startswith("<!-- veilsql-flow -->\n") and "No personal column reaches" in comment
+    assert comment.startswith("<!-- pseudogate-flow -->\n") and "No personal column reaches" in comment
 
 
 def test_the_comment_lists_each_finding_with_its_path(tmp_path):
     out = tmp_path / "c.md"
     cli("--manifest", str(HEAD), "--base-manifest", str(BASE), "--comment", str(out))
     assert out.read_text().splitlines() == [
-        "<!-- veilsql-flow -->",
-        "### veilsql flow: personal columns reaching AI-facing tables",
+        "<!-- pseudogate-flow -->",
+        "### pseudogate flow: personal columns reaching AI-facing tables",
         "",
         "1 new personal column reaches an AI-facing table unmasked (3 AI-facing tables checked in 8 dbt nodes).",
         "",

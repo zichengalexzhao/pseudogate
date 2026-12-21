@@ -21,7 +21,7 @@ from .labels import apply_labels, labels_from_config, read_dbt_manifest
 from .suggest import DEFAULT_SAMPLE_ROWS, render, suggest
 from .tokens import KEY_ENV, TokenKey
 
-logger = logging.getLogger("veilsql")
+logger = logging.getLogger("pseudogate")
 
 
 def _add_source_options(parser: argparse.ArgumentParser) -> None:
@@ -30,7 +30,7 @@ def _add_source_options(parser: argparse.ArgumentParser) -> None:
     source.add_argument("--postgres", metavar="DSN", help="Postgres connection string; keep passwords in PGPASSWORD or ~/.pgpass")
     source.add_argument("--bigquery", metavar="PROJECT", help="BigQuery project; uses Application Default Credentials")
     source.add_argument("--demo", action="store_true", help="serve the built-in demo shop of made-up people on DuckDB")
-    parser.add_argument("--config", metavar="FILE", help="veilsql.yaml with personal columns, schemas and limits")
+    parser.add_argument("--config", metavar="FILE", help="pseudogate.yaml with personal columns, schemas and limits")
     parser.add_argument("--dbt-manifest", metavar="FILE", help="dbt manifest.json for column labels and descriptions")
     parser.add_argument("--schema", action="append", default=[], metavar="NAME", help="schema or dataset to serve; repeat for more")
     parser.add_argument("--max-rows", type=int, metavar="N", help="row cap per result (default 100)")
@@ -39,11 +39,11 @@ def _add_source_options(parser: argparse.ArgumentParser) -> None:
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="veilsql",
+        prog="pseudogate",
         description="MCP server that gives AI agents read-only SQL access with personal data "
         "returned as stable tokens computed in the database. "
-        "Run `veilsql suggest --help` for the label suggestion command "
-        "and `veilsql flow --help` for the dbt check.",
+        "Run `pseudogate suggest --help` for the label suggestion command "
+        "and `pseudogate flow --help` for the dbt check.",
     )
     _add_source_options(parser)
     parser.add_argument(
@@ -51,14 +51,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="replace names, emails and phone numbers inside text cells with tokens (needs the presidio extra)",
     )
-    parser.add_argument("--version", action="version", version=f"veilsql {__version__}")
+    parser.add_argument("--version", action="version", version=f"pseudogate {__version__}")
     return parser.parse_args(argv)
 
 
 def parse_suggest_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="veilsql suggest",
-        description="Propose personal-column labels from a few sample rows and print them as veilsql.yaml. "
+        prog="pseudogate suggest",
+        description="Propose personal-column labels from a few sample rows and print them as pseudogate.yaml. "
         "Rows are read into memory only; no value is printed, logged or saved.",
     )
     _add_source_options(parser)
@@ -71,13 +71,13 @@ def parse_suggest_args(argv: list[str]) -> argparse.Namespace:
 
 def parse_flow_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="veilsql flow",
+        prog="pseudogate flow",
         description="Follow personal columns through a dbt project and fail when one reaches an AI-facing "
         "table unmasked. Needs a manifest.json from `dbt compile`. Exit code 1 means a column was found.",
     )
     parser.add_argument("--manifest", default="target/manifest.json", metavar="FILE", help="dbt manifest.json (default target/manifest.json)")
     parser.add_argument("--base-manifest", metavar="FILE", help="manifest of the base branch: report only columns that are new compared with it")
-    parser.add_argument("--config", metavar="FILE", help="veilsql.yaml whose personal entries label columns as well as dbt meta")
+    parser.add_argument("--config", metavar="FILE", help="pseudogate.yaml whose personal entries label columns as well as dbt meta")
     parser.add_argument("--ai-tag", action="append", default=[], metavar="TAG", help="tag marking an AI-facing model or exposure; repeat for more (default ai)")
     parser.add_argument("--mask-function", action="append", default=[], metavar="NAME", help="extra function that masks its input, such as a project macro's SQL function")
     parser.add_argument("--path-prefix", default="", metavar="DIR", help="folder of the dbt project inside the repository, put before file paths in reports")
@@ -121,7 +121,7 @@ def _prepare(args: argparse.Namespace, *, demo_labels: bool = True) -> tuple[Set
     if args.demo:
         from .demo import DEMO_CONFIG, build_demo_duckdb
 
-        workdir = Path(tempfile.mkdtemp(prefix="veilsql-demo-"))
+        workdir = Path(tempfile.mkdtemp(prefix="pseudogate-demo-"))
         atexit.register(shutil.rmtree, workdir, ignore_errors=True)
         args.duckdb = str(build_demo_duckdb(workdir / "shop.duckdb"))
         if demo_labels:
@@ -204,8 +204,8 @@ def run_suggest(args: argparse.Namespace) -> str:
 
 
 def main(argv: list[str] | None = None) -> None:
-    logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="veilsql: %(message)s")
-    # Library loggers can echo SQL or tool messages; veilsql logs only what it chooses.
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="pseudogate: %(message)s")
+    # Library loggers can echo SQL or tool messages; pseudogate logs only what it chooses.
     for name in ("sqlglot", "mcp", "httpx", "google"):
         logging.getLogger(name).setLevel(logging.WARNING)
     # Presidio warns about every language-specific recognizer it skips.

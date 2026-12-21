@@ -12,7 +12,7 @@ from .catalog import Catalog
 from .rewrite import DIALECT_NAMES, Refused, rewrite
 from .tokens import TokenKey
 
-logger = logging.getLogger("veilsql")
+logger = logging.getLogger("pseudogate")
 
 MAX_CELL_CHARS = 200
 SAMPLE_ROWS = 3
@@ -117,7 +117,7 @@ class Gateway:
             return self.cleaner.clean_text(message)
         except Exception as error:
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
-            return "(details withheld because veilsql could not clean the free text in them)"
+            return "(details withheld because pseudogate could not clean the free text in them)"
 
     def _clean(self, result: Result) -> Result:
         try:
@@ -126,8 +126,8 @@ class Gateway:
             # Fail closed, and say only the error's class: its message may quote the text.
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
             raise GatewayError(
-                "The result was withheld because veilsql could not clean the free text in it. "
-                "Select fewer text columns, or ask the person running veilsql to check it."
+                "The result was withheld because pseudogate could not clean the free text in it. "
+                "Select fewer text columns, or ask the person running pseudogate to check it."
             ) from None
 
     def _checked(self, text: str) -> str:

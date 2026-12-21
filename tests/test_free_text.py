@@ -2,7 +2,7 @@
 
 Intent: clean names, emails and phone numbers found inside
 free-text cells of a result with the same tokens a labeled column gives. Nothing raw may leak, so a failure withholds the
-result. The demo notes in src/veilsql/demo/shop.sql quote customers 7 and 1 exactly as
+result. The demo notes in src/pseudogate/demo/shop.sql quote customers 7 and 1 exactly as
 the customers table spells them.
 """
 
@@ -14,13 +14,13 @@ from types import SimpleNamespace
 import pytest
 from conftest import TEST_KEY, TOP_CUSTOMER, expected_token, open_gateway, table_rows
 
-from veilsql.backends import Result
-from veilsql.cli import build_gateway, parse_args
-from veilsql.config import load_settings
-from veilsql.demo import DEMO_CONFIG
-from veilsql.freetext import WITHHELD, Cleaner, DetectionError, Detector
-from veilsql.gateway import GatewayError
-from veilsql.tokens import TokenKey
+from pseudogate.backends import Result
+from pseudogate.cli import build_gateway, parse_args
+from pseudogate.config import load_settings
+from pseudogate.demo import DEMO_CONFIG
+from pseudogate.freetext import WITHHELD, Cleaner, DetectionError, Detector
+from pseudogate.gateway import GatewayError
+from pseudogate.tokens import TokenKey
 
 KENJI = expected_token("PERSON", "Kenji Bauer")
 KENJI_EMAIL = expected_token("EMAIL", "kenji.bauer@example.com")
@@ -33,7 +33,7 @@ NOTE_RAW = ["Kenji Bauer", "kenji.bauer@example.com", "+1-202-555-0106", "Ana Fa
 @pytest.fixture
 def cleaning_gateway(backend_source, monkeypatch, detector):
     # Loading the spaCy model takes seconds, so the session detector stands in for each new one.
-    monkeypatch.setattr("veilsql.cli.Detector", lambda: detector)
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
     gateway = open_gateway(*backend_source, "--clean-free-text", monkeypatch=monkeypatch)
     yield gateway
     gateway.backend.close()
@@ -76,7 +76,7 @@ def test_no_raw_value_reaches_the_agent(cleaning_gateway):
 
 
 def test_text_inside_a_list_cell_is_cleaned(demo_duckdb, monkeypatch, detector):
-    monkeypatch.setattr("veilsql.cli.Detector", lambda: detector)
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
     gateway = open_gateway("duckdb", str(demo_duckdb), "--clean-free-text", monkeypatch=monkeypatch)
     try:
         reply = gateway.run_query("SELECT [note] FROM support_notes WHERE id = 2")
@@ -152,14 +152,14 @@ def test_token_computed_in_python_matches_the_database_token(gateway):
 
 def test_missing_presidio_stops_startup_with_the_fix(demo_duckdb, monkeypatch):
     monkeypatch.setitem(sys.modules, "presidio_analyzer", None)
-    monkeypatch.setenv("VEILSQL_TOKEN_KEY", TEST_KEY)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
     args = parse_args(["--duckdb", str(demo_duckdb), "--config", str(DEMO_CONFIG), "--clean-free-text"])
-    with pytest.raises(RuntimeError, match=r"pip install 'veilsql\[presidio\]'"):
+    with pytest.raises(RuntimeError, match=r"pip install 'pseudogate\[presidio\]'"):
         build_gateway(args)
 
 
 def test_config_turns_cleaning_on_and_checks_its_shape(tmp_path):
-    path = tmp_path / "veilsql.yaml"
+    path = tmp_path / "pseudogate.yaml"
     path.write_text("clean_free_text: true\n")
     assert load_settings(path).clean_free_text is True
     path.write_text("clean_free_text: yes please\n")

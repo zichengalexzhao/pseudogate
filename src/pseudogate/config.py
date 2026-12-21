@@ -1,4 +1,4 @@
-"""veilsql.yaml: which columns are personal, which schemas to serve, and limits."""
+"""pseudogate.yaml: which columns are personal, which schemas to serve, and limits."""
 
 from __future__ import annotations
 

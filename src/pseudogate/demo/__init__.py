@@ -1,4 +1,4 @@
-"""A small shop of made-up people for trying veilsql."""
+"""A small shop of made-up people for trying pseudogate."""
 
 from __future__ import annotations
 

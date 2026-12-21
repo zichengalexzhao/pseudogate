@@ -16,7 +16,7 @@ from collections.abc import Mapping
 
 from sqlglot import exp
 
-KEY_ENV = "VEILSQL_TOKEN_KEY"
+KEY_ENV = "PSEUDOGATE_TOKEN_KEY"
 TOKEN_HEX_DIGITS = 16
 KIND_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
 TOKEN_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,31}_[0-9a-f]{%d}$" % TOKEN_HEX_DIGITS)
@@ -29,9 +29,9 @@ _BLOCK = 64  # SHA-256 block size in bytes, fixed by RFC 2104
 _PARAMS = {
     "duckdb": ("$1", "$2"),
     "postgres": ("$1", "$2"),
-    "bigquery": ("@veilsql_ipad", "@veilsql_opad"),
+    "bigquery": ("@pseudogate_ipad", "@pseudogate_opad"),
 }
-BIGQUERY_PARAM_NAMES = ("veilsql_ipad", "veilsql_opad")
+BIGQUERY_PARAM_NAMES = ("pseudogate_ipad", "pseudogate_opad")
 
 
 class TokenKey:
@@ -48,7 +48,7 @@ class TokenKey:
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> tuple[TokenKey, bool]:
-        """Return the key from VEILSQL_TOKEN_KEY, or a random one; the flag says which."""
+        """Return the key from PSEUDOGATE_TOKEN_KEY, or a random one; the flag says which."""
         value = (os.environ if environ is None else environ).get(KEY_ENV)
         if value:
             return cls(value.encode("utf-8")), False

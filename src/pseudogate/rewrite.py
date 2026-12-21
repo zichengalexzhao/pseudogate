@@ -67,7 +67,7 @@ OUTER_TABLE_ARGS = ("alias", "pivots", "joins", "laterals")
 
 
 class Refused(Exception):
-    """A query veilsql will not run. ``message`` is written for the agent."""
+    """A query pseudogate will not run. ``message`` is written for the agent."""
 
     def __init__(self, reason: str, message: str):
         super().__init__(message)
@@ -139,7 +139,7 @@ def _parse_one(sql: str, dialect: str) -> exp.Expression:
         raise Refused("statements", "Send exactly one SELECT statement at a time.")
     tree = statements[0]
     if not isinstance(tree, (exp.Select, exp.SetOperation)):
-        raise Refused("read-only", "veilsql is read-only: only SELECT queries run.")
+        raise Refused("read-only", "pseudogate is read-only: only SELECT queries run.")
     return tree
 
 
@@ -148,7 +148,7 @@ def _check_nodes(tree: exp.Expression, dialect: str, allowed: frozenset[str]) ->
         if isinstance(node, WRITE_NODES):
             raise Refused(
                 "read-only",
-                "veilsql is read-only: only SELECT queries run. "
+                "pseudogate is read-only: only SELECT queries run. "
                 "Writes, SELECT INTO, row locks and commands are refused.",
             )
         if isinstance(node, PARAMETER_NODES):
@@ -160,7 +160,7 @@ def _check_nodes(tree: exp.Expression, dialect: str, allowed: frozenset[str]) ->
             if isinstance(node.parent, exp.Dot) or ascii_lower(name) not in allowed:
                 raise Refused(
                     "function",
-                    f"Function {name}() is not available through veilsql. Use standard SQL "
+                    f"Function {name}() is not available through pseudogate. Use standard SQL "
                     "functions, or ask the server owner to add it to allow_functions.",
                 )
         elif isinstance(node, DENIED_FUNCTIONS):
@@ -170,7 +170,7 @@ def _check_nodes(tree: exp.Expression, dialect: str, allowed: frozenset[str]) ->
         if isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier):
             raise Refused(
                 "table-function",
-                "Table functions are not available through veilsql; "
+                "Table functions are not available through pseudogate; "
                 "query the tables that list_tables shows.",
             )
 

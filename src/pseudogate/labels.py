@@ -1,6 +1,6 @@
 """Which columns are personal, and what kind of token each gets.
 
-Labels come from three places: the ``personal`` map in veilsql.yaml, dbt column
+Labels come from three places: the ``personal`` map in pseudogate.yaml, dbt column
 meta in a manifest.json, and BigQuery policy tags (read by the BigQuery backend).
 """
 

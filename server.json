@@ -1,11 +1,11 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.zichengalexzhao/veilsql",
-  "title": "veilsql",
-  "description": "Read-only SQL for AI agents; personal columns come back as stable tokens, not raw values.",
-  "websiteUrl": "https://github.com/zichengalexzhao/veilsql",
+  "name": "io.github.zichengalexzhao/pseudogate",
+  "title": "pseudogate",
+  "description": "Agent data gateway: read-only access for AI agents; personal columns come back as stable tokens, not raw values.",
+  "websiteUrl": "https://github.com/zichengalexzhao/pseudogate",
   "repository": {
-    "url": "https://github.com/zichengalexzhao/veilsql",
+    "url": "https://github.com/zichengalexzhao/pseudogate",
     "source": "github"
   },
   "version": "0.1.0",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
-      "identifier": "veilsql",
+      "identifier": "pseudogate",
       "version": "0.1.0",
       "runtimeHint": "uvx",
       "transport": {
@@ -30,8 +30,8 @@
       ],
       "environmentVariables": [
         {
-          "name": "VEILSQL_TOKEN_KEY",
-          "description": "Secret of at least 16 bytes that keys the tokens. Without it veilsql makes a random key and tokens change on every restart.",
+          "name": "PSEUDOGATE_TOKEN_KEY",
+          "description": "Secret of at least 16 bytes that keys the tokens. Without it pseudogate makes a random key and tokens change on every restart.",
           "isRequired": false,
           "isSecret": true
         }

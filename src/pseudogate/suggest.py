@@ -1,4 +1,4 @@
-"""``veilsql suggest``: propose personal-column labels from a few sample rows.
+"""``pseudogate suggest``: propose personal-column labels from a few sample rows.
 
 Rows are read into memory, checked with Presidio and dropped. Only table and column
 names, token kinds and match counts are printed or logged, never a sampled value.
@@ -13,7 +13,7 @@ from .backends import DatabaseError
 from .catalog import Catalog, Table
 from .freetext import Detector
 
-logger = logging.getLogger("veilsql")
+logger = logging.getLogger("pseudogate")
 
 DEFAULT_SAMPLE_ROWS = 20
 # A span covering this share of a value means the whole cell is that kind of data.
@@ -83,7 +83,7 @@ def suggest(
 def render(suggestions: list[Suggestion], skipped: list[Table], rows: int) -> str:
     labels = [s for s in suggestions if s.kind]
     free_text = [s for s in suggestions if not s.kind]
-    lines = [f"# veilsql suggest: checked up to {rows} rows per table; no values are shown."]
+    lines = [f"# pseudogate suggest: checked up to {rows} rows per table; no values are shown."]
     if labels:
         lines += ["personal:"]
         for s in labels:

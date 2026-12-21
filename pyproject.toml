@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "veilsql"
+name = "pseudogate"
 version = "0.1.0"
-description = "An MCP server that lets AI agents query DuckDB, Postgres and BigQuery while personal data comes back as stable tokens computed in the database."
+description = "Agent data gateway: an MCP server that lets AI agents query DuckDB, Postgres and BigQuery while personal data comes back as stable tokens computed in the database."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -30,11 +30,11 @@ bigquery = ["google-cloud-bigquery>=3.20"]
 presidio = ["presidio-analyzer>=2.2"]
 
 [project.urls]
-Homepage = "https://github.com/zichengalexzhao/veilsql"
-Issues = "https://github.com/zichengalexzhao/veilsql/issues"
+Homepage = "https://github.com/zichengalexzhao/pseudogate"
+Issues = "https://github.com/zichengalexzhao/pseudogate/issues"
 
 [project.scripts]
-veilsql = "veilsql.cli:main"
+pseudogate = "pseudogate.cli:main"
 
 [dependency-groups]
 dev = [
@@ -50,7 +50,7 @@ dev = [
 en-core-web-lg = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl" }
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/veilsql"]
+packages = ["src/pseudogate"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

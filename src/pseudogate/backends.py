@@ -29,7 +29,7 @@ class Result:
 
 
 def _missing_driver(extra: str) -> RuntimeError:
-    return RuntimeError(f"this backend needs the {extra} extra: pip install 'veilsql[{extra}]'")
+    return RuntimeError(f"this backend needs the {extra} extra: pip install 'pseudogate[{extra}]'")
 
 
 def _group_tables(rows, database: str = "") -> list[Table]:
@@ -90,7 +90,7 @@ class DuckDBBackend:
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows)
 
     def sample(self, table: Table, columns: list[str], rows: int) -> list[tuple]:
-        """The first rows of the given columns, raw, for ``veilsql suggest``."""
+        """The first rows of the given columns, raw, for ``pseudogate suggest``."""
         sql = _sample_sql(table, columns, rows, self.dialect)
         with self._lock:
             try:
@@ -262,7 +262,7 @@ class BigQueryBackend:
                 query.sql, job_config=self._job_config(key, query.uses_key, dry_run=True, use_query_cache=False)
             )
             if dry.statement_type != "SELECT":
-                raise Refused("read-only", "veilsql is read-only: only SELECT queries run.")
+                raise Refused("read-only", "pseudogate is read-only: only SELECT queries run.")
             scanned = dry.total_bytes_processed or 0
             if scanned > cap:
                 raise Refused(

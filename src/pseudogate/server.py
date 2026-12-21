@@ -9,7 +9,7 @@ from mcp.types import ToolAnnotations
 from .gateway import Gateway, GatewayError
 
 INSTRUCTIONS = """\
-veilsql gives read-only SQL access to a database. Personal columns (names, emails,
+pseudogate gives read-only SQL access to a database. Personal columns (names, emails,
 phones, dates of birth, IDs) come back as tokens such as EMAIL_0123456789abcdef.
 A token is the same every time for the same value, so you can join, group by,
 count (COUNT(DISTINCT email) is the real number) and follow one person across
@@ -23,7 +23,7 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotent
 def build_server(gateway: Gateway) -> MCPServer:
     # MCP SDK 2.3 (the last release for Python 3.10) rejects log_level=None. Its own
     # logging.basicConfig call does nothing once cli.main has configured logging.
-    server = MCPServer(name="veilsql", instructions=INSTRUCTIONS, log_level="WARNING")
+    server = MCPServer(name="pseudogate", instructions=INSTRUCTIONS, log_level="WARNING")
 
     @server.tool(annotations=READ_ONLY)
     def list_tables() -> str:

@@ -1,7 +1,7 @@
 """Follow personal columns through a dbt project and find the ones that reach an AI-facing table.
 
 A column is personal when a label says so: ``pii`` in dbt column meta or an entry in
-veilsql.yaml (the same labels the gateway tokenizes). This module traces each one
+pseudogate.yaml (the same labels the gateway tokenizes). This module traces each one
 through the compiled SQL of every model, column by column, and reports where it
 arrives unmasked in a table an AI agent reads. A table is AI-facing when the model
 carries an AI tag (``ai`` by default) or ``meta.ai_facing: true``, or when an exposure

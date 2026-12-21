@@ -1,4 +1,4 @@
-"""veilsql suggest: label proposals from a few sample rows, with no value shown or kept.
+"""pseudogate suggest: label proposals from a few sample rows, with no value shown or kept.
 
 Intent: the suggest command that proposes labels from a few
 sample rows and must never write them to disk or logs, save them or print them. The demo shop's made-up people are the sample.
@@ -13,16 +13,16 @@ import tempfile
 import pytest
 from conftest import TEST_KEY
 
-from veilsql.cli import main, parse_suggest_args, run_suggest
-from veilsql.demo import DEMO_CONFIG
-from veilsql.freetext import Detector
+from pseudogate.cli import main, parse_suggest_args, run_suggest
+from pseudogate.demo import DEMO_CONFIG
+from pseudogate.freetext import Detector
 
-HEADER = "# veilsql suggest: checked up to {rows} rows per table; no values are shown."
+HEADER = "# pseudogate suggest: checked up to {rows} rows per table; no values are shown."
 
 
 @pytest.fixture(autouse=True)
 def session_detector(monkeypatch, detector):
-    monkeypatch.setattr("veilsql.cli.Detector", lambda: detector)
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
 
 
 def suggestion(backend_source, *extra: str) -> str:
@@ -73,7 +73,7 @@ def test_no_sampled_value_is_printed_logged_or_saved(demo_duckdb, raw_personal_v
     monkeypatch.chdir(tmp_path)
     # tempfile caches its folder at first use, so the cache is pointed at tmp_path directly.
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setenv("VEILSQL_TOKEN_KEY", TEST_KEY)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
     caplog.set_level(logging.DEBUG)
     main(["suggest", "--duckdb", str(demo_duckdb)])
     seen = capsys.readouterr()
@@ -89,7 +89,7 @@ def test_a_detector_failure_prints_no_text(demo_duckdb, monkeypatch, capsys, cap
         def analyze(self, text, **_):
             raise ValueError(f"cannot read {text}")
 
-    monkeypatch.setattr("veilsql.cli.Detector", lambda: Detector(Broken()))
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: Detector(Broken()))
     with pytest.raises(SystemExit) as stop:
         main(["suggest", "--duckdb", str(demo_duckdb)])
     seen = capsys.readouterr()
@@ -99,7 +99,7 @@ def test_a_detector_failure_prints_no_text(demo_duckdb, monkeypatch, capsys, cap
 
 
 def test_a_table_whose_rows_cannot_be_read_is_skipped_and_named(demo_duckdb, monkeypatch):
-    from veilsql.backends import DatabaseError, DuckDBBackend
+    from pseudogate.backends import DatabaseError, DuckDBBackend
 
     class NoNotes(DuckDBBackend):
         def sample(self, table, columns, rows):
@@ -107,7 +107,7 @@ def test_a_table_whose_rows_cannot_be_read_is_skipped_and_named(demo_duckdb, mon
                 raise DatabaseError("Cannot list a table of type VIEW: Kenji Bauer")
             return super().sample(table, columns, rows)
 
-    monkeypatch.setattr("veilsql.backends.DuckDBBackend", NoNotes)
+    monkeypatch.setattr("pseudogate.backends.DuckDBBackend", NoNotes)
     text = run_suggest(parse_suggest_args(["--duckdb", str(demo_duckdb)]))
     assert "main.customers.email: EMAIL" in text
     assert text.endswith(
