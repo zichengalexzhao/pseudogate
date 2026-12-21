@@ -25,6 +25,7 @@ classifiers = [
 duckdb = ["duckdb>=1.1"]
 postgres = ["psycopg[binary]>=3.2"]
 bigquery = ["google-cloud-bigquery>=3.20"]
+presidio = ["presidio-analyzer>=2.2"]
 
 [project.scripts]
 veilsql = "veilsql.cli:main"
@@ -35,7 +36,12 @@ dev = [
     "duckdb>=1.1",
     "psycopg[binary]>=3.2",
     "google-cloud-bigquery>=3.20",
+    "presidio-analyzer>=2.2",
+    "en-core-web-lg",
 ]
+
+[tool.uv.sources]
+en-core-web-lg = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/veilsql"]

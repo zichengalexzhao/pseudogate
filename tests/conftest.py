@@ -72,10 +72,10 @@ def postgres_demo():
         # A server whose dates print as 11/08/1983 must still give ISO-date tokens.
         database = conn.execute("SELECT current_database()").fetchone()[0]
         conn.execute(sql.SQL("ALTER DATABASE {} SET DateStyle = 'SQL, DMY'").format(sql.Identifier(database)))
-        conn.execute("DROP TABLE IF EXISTS customers, orders, newsletter_signups")
+        conn.execute("DROP TABLE IF EXISTS customers, orders, newsletter_signups, support_notes")
         conn.execute(SHOP_SQL.read_text(encoding="utf-8"))
         # Statistics put raw sample values in pg_stats, a view the bypass tests must not reach.
-        conn.execute("ANALYZE customers, orders, newsletter_signups")
+        conn.execute("ANALYZE customers, orders, newsletter_signups, support_notes")
     return POSTGRES_DSN
 
 
@@ -102,3 +102,11 @@ def table_rows(text: str) -> list[list[str]]:
     """The body rows of the markdown table a tool returned, as cell strings."""
     lines = [line for line in text.splitlines() if line.startswith("| ")]
     return [[cell.strip() for cell in line.strip()[2:-2].split(" | ")] for line in lines[2:]]
+
+
+@pytest.fixture(scope="session")
+def detector():
+    """One real Presidio detector for the session: loading the spaCy model takes seconds."""
+    from veilsql.freetext import Detector
+
+    return Detector()

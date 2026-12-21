@@ -8,6 +8,8 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 
+from sqlglot import exp
+
 from .catalog import Catalog, Column, Table
 from .labels import GENERIC_KIND
 from .rewrite import Refused, Rewritten
@@ -36,6 +38,12 @@ def _group_tables(rows, database: str = "") -> list[Table]:
         table = tables.setdefault((schema, name), Table(schema=schema, name=name, columns=[], database=database))
         table.columns.append(Column(name=column, type=str(data_type)))
     return list(tables.values())
+
+
+def _sample_sql(table: Table, columns: list[str], rows: int, dialect: str) -> str:
+    query = exp.select(*[exp.column(c, quoted=True) for c in columns]).limit(rows)
+    ref = exp.Table(this=exp.to_identifier(table.name, quoted=True), db=exp.to_identifier(table.schema, quoted=True))
+    return query.from_(ref).sql(dialect=dialect)
 
 
 class DuckDBBackend:
@@ -82,6 +90,15 @@ class DuckDBBackend:
             except self._duckdb.Error as error:
                 raise DatabaseError(str(error)) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows)
+
+    def sample(self, table: Table, columns: list[str], rows: int) -> list[tuple]:
+        """The first rows of the given columns, raw, for ``veilsql suggest``."""
+        sql = _sample_sql(table, columns, rows, self.dialect)
+        with self._lock:
+            try:
+                return self._con.execute(sql).fetchall()
+            except self._duckdb.Error as error:
+                raise DatabaseError(str(error)) from None
 
     def close(self) -> None:
         self._con.close()
@@ -144,6 +161,18 @@ class PostgresBackend:
             finally:
                 self._end_transaction()
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows)
+
+    def sample(self, table: Table, columns: list[str], rows: int) -> list[tuple]:
+        sql = _sample_sql(table, columns, rows, self.dialect)
+        with self._lock:
+            try:
+                with self._conn.cursor() as cursor:
+                    cursor.execute(sql)
+                    return cursor.fetchall()
+            except self._psycopg.Error as error:
+                raise DatabaseError(str(error).strip()) from None
+            finally:
+                self._end_transaction()
 
     def _end_transaction(self) -> None:
         # A lost connection is already closed; rolling it back would raise over the
@@ -253,6 +282,19 @@ class BigQueryBackend:
         except GoogleAPICallError as error:
             raise DatabaseError(getattr(error, "message", None) or str(error)) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, bytes_scanned=scanned)
+
+    def sample(self, table: Table, columns: list[str], rows: int) -> list[tuple]:
+        # Reading rows through the table data API bills no bytes, unlike SELECT ... LIMIT.
+        from google.api_core.exceptions import GoogleAPICallError
+
+        bigquery = self._bigquery
+        reference = bigquery.TableReference.from_string(f"{table.database}.{table.schema}.{table.name}")
+        fields = [bigquery.SchemaField(name, "STRING") for name in columns]
+        try:
+            listed = self._client.list_rows(reference, selected_fields=fields, max_results=rows)
+            return [tuple(row.values()) for row in listed]
+        except GoogleAPICallError as error:
+            raise DatabaseError(getattr(error, "message", None) or str(error)) from None
 
     def close(self) -> None:
         self._client.close()

@@ -11,20 +11,19 @@ import tempfile
 from pathlib import Path
 
 from . import __version__
+from .backends import DatabaseError
 from .config import Settings, load_settings, positive_int
+from .freetext import Cleaner, Detector
 from .gateway import Gateway
+from .catalog import Catalog
 from .labels import apply_labels, labels_from_config, read_dbt_manifest
+from .suggest import DEFAULT_SAMPLE_ROWS, render, suggest
 from .tokens import KEY_ENV, TokenKey
 
 logger = logging.getLogger("veilsql")
 
 
-def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog="veilsql",
-        description="MCP server that gives AI agents read-only SQL access with personal data "
-        "returned as stable tokens computed in the database.",
-    )
+def _add_source_options(parser: argparse.ArgumentParser) -> None:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--duckdb", metavar="PATH", help="DuckDB database file (opened read-only)")
     source.add_argument("--postgres", metavar="DSN", help="Postgres connection string; keep passwords in PGPASSWORD or ~/.pgpass")
@@ -35,18 +34,49 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--schema", action="append", default=[], metavar="NAME", help="schema or dataset to serve; repeat for more")
     parser.add_argument("--max-rows", type=int, metavar="N", help="row cap per result (default 100)")
     parser.add_argument("--max-bytes", type=int, metavar="N", help="BigQuery bytes a query may scan (default 1000000000)")
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="veilsql",
+        description="MCP server that gives AI agents read-only SQL access with personal data "
+        "returned as stable tokens computed in the database. "
+        "Run `veilsql suggest --help` for the label suggestion command.",
+    )
+    _add_source_options(parser)
+    parser.add_argument(
+        "--clean-free-text",
+        action="store_true",
+        help="replace names, emails and phone numbers inside text cells with tokens (needs the presidio extra)",
+    )
     parser.add_argument("--version", action="version", version=f"veilsql {__version__}")
     return parser.parse_args(argv)
 
 
-def build_gateway(args: argparse.Namespace) -> Gateway:
+def parse_suggest_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="veilsql suggest",
+        description="Propose personal-column labels from a few sample rows and print them as veilsql.yaml. "
+        "Rows are read into memory only; no value is printed, logged or saved.",
+    )
+    _add_source_options(parser)
+    parser.add_argument(
+        "--rows", type=int, default=DEFAULT_SAMPLE_ROWS, metavar="N",
+        help=f"rows to sample from each table (default {DEFAULT_SAMPLE_ROWS})",
+    )
+    return parser.parse_args(argv)
+
+
+def _prepare(args: argparse.Namespace, *, demo_labels: bool = True) -> tuple[Settings, object, Catalog]:
+    """Settings, an open backend and its catalog with every label applied."""
     if args.demo:
         from .demo import DEMO_CONFIG, build_demo_duckdb
 
         workdir = Path(tempfile.mkdtemp(prefix="veilsql-demo-"))
         atexit.register(shutil.rmtree, workdir, ignore_errors=True)
         args.duckdb = str(build_demo_duckdb(workdir / "shop.duckdb"))
-        args.config = args.config or str(DEMO_CONFIG)
+        if demo_labels:
+            args.config = args.config or str(DEMO_CONFIG)
 
     settings: Settings = load_settings(args.config)
     if args.max_rows is not None:
@@ -84,17 +114,43 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         docs = read_dbt_manifest(manifest)
         labels += docs.labels
     apply_labels(catalog.tables, labels, docs)
+    return settings, backend, catalog
 
+
+def build_gateway(args: argparse.Namespace) -> Gateway:
+    settings, backend, catalog = _prepare(args)
     key, generated = TokenKey.from_env()
     if generated:
         logger.warning("%s is not set; tokens stay the same only until this server restarts", KEY_ENV)
+    cleaner = None
+    if args.clean_free_text or settings.clean_free_text:
+        try:
+            cleaner = Cleaner(key, Detector())
+        except RuntimeError:
+            backend.close()
+            raise
     personal = sum(len(t.personal) for t in catalog.tables)
     logger.info(
-        "serving %d tables with %d personal columns from %s", len(catalog.tables), personal, backend.dialect
+        "serving %d tables with %d personal columns from %s%s",
+        len(catalog.tables),
+        personal,
+        backend.dialect,
+        ", cleaning free text" if cleaner else "",
     )
     return Gateway(
-        backend, catalog, key, max_rows=settings.max_rows, allow_functions=settings.allow_functions
+        backend, catalog, key, max_rows=settings.max_rows, allow_functions=settings.allow_functions, cleaner=cleaner
     )
+
+
+def run_suggest(args: argparse.Namespace) -> str:
+    """The suggestion text for the database the arguments name."""
+    rows = positive_int(args.rows, "--rows")
+    _, backend, catalog = _prepare(args, demo_labels=False)
+    try:
+        detector = Detector()
+        return render(suggest(backend, catalog, detector, rows), rows)
+    finally:
+        backend.close()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -102,6 +158,16 @@ def main(argv: list[str] | None = None) -> None:
     # Library loggers can echo SQL or tool messages; veilsql logs only what it chooses.
     for name in ("sqlglot", "mcp", "httpx", "google"):
         logging.getLogger(name).setLevel(logging.WARNING)
+    # Presidio warns about every language-specific recognizer it skips.
+    logging.getLogger("presidio-analyzer").setLevel(logging.ERROR)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "suggest":
+        try:
+            print(run_suggest(parse_suggest_args(argv[1:])))
+        except (ValueError, RuntimeError, OSError, DatabaseError) as error:
+            logger.error("%s", error)
+            raise SystemExit(2) from None
+        return
     args = parse_args(argv)
     try:
         gateway = build_gateway(args)

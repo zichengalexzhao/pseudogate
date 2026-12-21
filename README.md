@@ -84,6 +84,50 @@ server restarts. The key reaches the database only as two bind parameters (the
 HMAC inner and outer pads), never in query text, and veilsql withholds any reply
 that would contain it.
 
+## Free text
+
+A note such as "Kenji Bauer called from +1-202-555-0106" holds personal data in a
+column no label covers. With `--clean-free-text` (or `clean_free_text: true` in
+the config), veilsql finds names, email addresses and phone numbers in every text cell of
+a result with [Presidio](https://microsoft.github.io/presidio/) and replaces each with
+the token that value gets in a labeled column, so `PERSON_a01d006d94631ace` in a note
+is the same person as in `customers.full_name`.
+
+```sh
+pip install 'veilsql[presidio]'
+python -m spacy download en_core_web_lg
+claude mcp add veilsql -- veilsql --demo --clean-free-text
+```
+
+- Presidio runs inside the veilsql process. The key stays on the server and the text
+  goes to no service.
+- If cleaning fails, the whole result is withheld. A cell over 20,000 characters is
+  replaced by a note saying it was too long to clean.
+- A match must be spelled the same as the stored value to give the same token:
+  `Kenji.Bauer@example.com` and `kenji.bauer@example.com` get different tokens.
+- Detection is a model's guess. Presidio can miss a name or tokenize a word that is
+  not one, so do not treat cleaned text as anonymous.
+
+## Suggesting labels
+
+```sh
+veilsql suggest --duckdb shop.duckdb
+```
+
+reads the first 20 rows of each table (`--rows N` changes that), checks every text
+column that has no label, and prints a `personal:` block for veilsql.yaml:
+
+```
+personal:
+  main.customers.email: EMAIL  # 20 of 20 sampled values
+```
+
+It also lists columns where personal data sits inside longer text, the ones that need
+`clean_free_text`. The rows stay in memory: no value is printed, logged or saved, and
+only table and column names, kinds and counts appear. It takes the same source and
+config options as the server, so labeled columns are left out. It samples the first
+rows, so a column that is empty at the top can be missed.
+
 ## Configuration
 
 ```yaml
@@ -96,6 +140,7 @@ personal:                    # column: token kind
   "*.email": EMAIL               # this column in any table
 dbt_manifest: target/manifest.json   # relative to this file
 max_rows: 100                # row cap per result
+clean_free_text: true        # tokenize names, emails and phones inside text cells
 max_bytes: 1000000000        # BigQuery: bytes one query may scan
 allow_functions: [jaro_similarity]   # extra functions sqlglot does not know
 bigquery:
@@ -120,7 +165,8 @@ Command line options override the file:
 ```
 veilsql (--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo)
         [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
-        [--max-rows N] [--max-bytes N]
+        [--max-rows N] [--max-bytes N] [--clean-free-text]
+veilsql suggest <same source options> [--rows N]
 ```
 
 Keep a Postgres password in `PGPASSWORD` or `~/.pgpass`, not in the DSN. BigQuery
@@ -159,7 +205,7 @@ uv sync
 uv run pytest
 ```
 
-The tests use the demo shop in `src/veilsql/demo/shop.sql`, where every person is
+The tests use the demo shop (free-text tests need the spaCy model `en_core_web_lg`, which `uv sync` installs) in `src/veilsql/demo/shop.sql`, where every person is
 made up. Optional suites:
 
 - Postgres: set `VEILSQL_TEST_POSTGRES_DSN` to a throwaway database. The tests

@@ -21,6 +21,12 @@ CREATE TABLE orders (
     status VARCHAR NOT NULL
 );
 
+CREATE TABLE support_notes (
+    id INTEGER PRIMARY KEY,
+    customer_id INTEGER NOT NULL,
+    note VARCHAR NOT NULL
+);
+
 CREATE TABLE newsletter_signups (
     email VARCHAR NOT NULL,
     signed_up_on DATE NOT NULL,
@@ -242,3 +248,12 @@ INSERT INTO newsletter_signups VALUES
     ('rina.hall@example.net', '2024-10-14', 'footer'),
     ('eli.stone@example.net', '2024-01-22', 'event'),
     ('elena.holm@example.net', '2024-09-05', 'footer');
+
+-- Free text written by support staff. Notes 1 to 3 mention made-up customers by name,
+-- email address and phone number as they appear in customers.
+INSERT INTO support_notes VALUES
+    (1, 7, 'Kenji Bauer called from +1-202-555-0106 about a late parcel. Send the update to kenji.bauer@example.com.'),
+    (2, 1, 'Ana Farah asked us to write to ana.farah@example.com instead of her old address.'),
+    (3, 7, 'Kenji Bauer wants the same gift wrap as last order. Call +1-202-555-0106 after 5pm.'),
+    (4, 3, 'Parcel left with the neighbour. Customer was happy with the quick delivery.'),
+    (5, 5, 'Refund of order 1004 approved by the shop team.');

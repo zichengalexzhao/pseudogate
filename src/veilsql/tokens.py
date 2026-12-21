@@ -20,6 +20,7 @@ KEY_ENV = "VEILSQL_TOKEN_KEY"
 TOKEN_HEX_DIGITS = 16
 KIND_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
 TOKEN_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,31}_[0-9a-f]{%d}$" % TOKEN_HEX_DIGITS)
+TOKEN_IN_TEXT = re.compile(r"\b[A-Z][A-Z0-9_]{0,31}_[0-9a-f]{%d}\b" % TOKEN_HEX_DIGITS)
 
 _BLOCK = 64  # SHA-256 block size in bytes, fixed by RFC 2104
 
@@ -55,6 +56,13 @@ class TokenKey:
 
     def params(self) -> list[bytes]:
         return [self.ipad, self.opad]
+
+    def token(self, kind: str, value: str) -> str:
+        """The token the database computes for ``value``, computed here for text found in free text."""
+        message = value.encode("utf-8")
+        inner = hashlib.sha256(self.ipad + message).digest()
+        digest = hashlib.sha256(self.opad + inner).hexdigest()
+        return f"{check_kind(kind)}_{digest[:TOKEN_HEX_DIGITS]}"
 
     def appears_in(self, text: str) -> bool:
         """True when the key or a pad shows up in text as text, hex or Python bytes."""

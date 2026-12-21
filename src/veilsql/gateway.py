@@ -31,12 +31,14 @@ class Gateway:
         *,
         max_rows: int = 100,
         allow_functions: frozenset[str] = frozenset(),
+        cleaner=None,
     ):
         self.backend = backend
         self.catalog = catalog
         self.key = key
         self.max_rows = max_rows
         self.allow_functions = frozenset(name.lower() for name in allow_functions)
+        self.cleaner = cleaner
 
     def list_tables(self) -> str:
         lines = [
@@ -89,6 +91,8 @@ class Gateway:
         try:
             query = rewrite(sql, self.catalog, max_rows=self.max_rows, allow_functions=self.allow_functions)
             result = self.backend.execute(query, self.key, self.max_rows)
+            if self.cleaner:
+                result = self._clean(result)
         except Refused as refusal:
             logger.info("%s refused reason=%s", tool, refusal.reason)
             raise GatewayError(self._checked(refusal.message)) from None
@@ -104,6 +108,17 @@ class Gateway:
             (time.monotonic() - started) * 1000,
         )
         return result
+
+    def _clean(self, result: Result) -> Result:
+        try:
+            return self.cleaner.clean(result)
+        except Exception as error:
+            # Fail closed, and say only the error's class: its message may quote the text.
+            logger.error("free-text cleaning failed error=%s", type(error).__name__)
+            raise GatewayError(
+                "The result was withheld because veilsql could not clean the free text in it. "
+                "Select fewer text columns, or ask the person running veilsql to check it."
+            ) from None
 
     def _checked(self, text: str) -> str:
         # The key never reaches the SQL text, so it cannot be in a result or error.

@@ -9,7 +9,7 @@ import yaml
 
 from .tokens import check_kind
 
-KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "bigquery"}
+KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 
 
@@ -21,6 +21,7 @@ class Settings:
     max_rows: int = 100
     max_bytes: int = 1_000_000_000
     allow_functions: frozenset[str] = frozenset()
+    clean_free_text: bool = False
     bigquery_datasets: list[str] = field(default_factory=list)
     bigquery_location: str | None = None
     bigquery_policy_tags: dict[str, str] = field(default_factory=dict)
@@ -50,6 +51,7 @@ def load_settings(path: str | Path | None) -> Settings:
             max_rows=positive_int(data.get("max_rows", 100), "max_rows"),
             max_bytes=positive_int(data.get("max_bytes", 1_000_000_000), "max_bytes"),
             allow_functions=frozenset(f.lower() for f in _strings(data.get("allow_functions"), "allow_functions")),
+            clean_free_text=_flag(data.get("clean_free_text", False), "clean_free_text"),
             bigquery_datasets=_strings(bigquery.get("datasets"), "bigquery.datasets"),
             bigquery_location=bigquery.get("location"),
             bigquery_policy_tags={str(k): check_kind(v) for k, v in policy_tags.items()},
@@ -77,4 +79,10 @@ def _strings(value, name: str) -> list[str]:
 def positive_int(value, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{name} must be a positive whole number")
+    return value
+
+
+def _flag(value, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be true or false")
     return value
