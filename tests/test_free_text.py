@@ -1,8 +1,7 @@
 """Free-text cleaning: names, emails and phones inside text cells become the same tokens.
 
-Intent: SCR-326 piece 2 asks to clean names, emails and phone numbers found inside
-free-text cells of a result with the same tokens a labeled column gives. The careful
-tick on the Presidio step asks that nothing raw leaks, so a failure withholds the
+Intent: clean names, emails and phone numbers found inside
+free-text cells of a result with the same tokens a labeled column gives. Nothing raw may leak, so a failure withholds the
 result. The demo notes in src/veilsql/demo/shop.sql quote customers 7 and 1 exactly as
 the customers table spells them.
 """

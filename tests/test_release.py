@@ -1,6 +1,6 @@
 """The files that publish veilsql agree with each other.
 
-Intent: the piece 4 plan, release veilsql 0.1.0 on PyPI and list it in the MCP server
+Intent: release veilsql 0.1.0 on PyPI and list it in the MCP server
 registry. The registry accepts a version only when the PyPI package carries the
 `mcp-name` line of the same server name, so a mismatch found after the PyPI upload is
 public and cannot be undone. Expected values come from pyproject.toml, the one owner of
@@ -9,10 +9,15 @@ the version.
 
 import json
 import re
-import tomllib
+import sys
 from pathlib import Path
 
 import veilsql
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pytest requires tomli below 3.11
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]

@@ -1,6 +1,6 @@
 """veilsql flow: follow personal columns through dbt models to AI-facing tables.
 
-Intent: SCR-326 piece 3 asks for a check over dbt models that follows sensitive columns
+Intent: a check over dbt models that follows sensitive columns
 and fails when one reaches an AI-facing table unmasked, reusing the gateway's labels;
 masking functions and COUNT clear a label, MIN and MAX do not; diff mode, a pull
 request comment and SARIF. The fixtures are manifests that `dbt compile` wrote for

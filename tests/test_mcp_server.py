@@ -1,6 +1,6 @@
 """The real MCP server over stdio, started the way an agent's config line starts it.
 
-Intent: the done list of the veilsql gateway-core plan, seen by an MCP client. The
+Intent: the gateway as an MCP client sees it. The
 server offers three read-only tools; one customer keeps one token across calls and
 restarts; refusals reach the agent as tool errors; nothing the client receives and
 nothing the server writes to its log holds a raw demo value or the token key.

@@ -23,9 +23,9 @@
         {
           "type": "named",
           "name": "--duckdb",
-          "description": "Path of a DuckDB database file, opened read-only. Use --demo instead to try a built-in shop of made-up people.",
+          "description": "Path of a DuckDB database file, opened read-only.",
           "format": "filepath",
-          "isRequired": false
+          "isRequired": true
         }
       ],
       "environmentVariables": [

@@ -1,6 +1,6 @@
 """BigQuery: the dry-run byte cap and tokens computed by BigQuery itself.
 
-Intent: the gateway-core plan's done list says a BigQuery query over the byte cap is
+Intent: a BigQuery query over the byte cap is
 refused before it runs. The stand-in tests show the order of jobs the gateway sends;
 the live tests run against a real BigQuery project and are skipped unless
 VEILSQL_TEST_BIGQUERY_PROJECT names one (a free sandbox project is enough). Set

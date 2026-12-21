@@ -1,8 +1,7 @@
 """veilsql suggest: label proposals from a few sample rows, with no value shown or kept.
 
-Intent: SCR-326 piece 2 asks for a suggest command that proposes labels from a few
-sample rows, never writing rows to disk or logs; the careful tick on the Presidio step
-says it must never save or print them. The demo shop's made-up people are the sample.
+Intent: the suggest command that proposes labels from a few
+sample rows and must never write them to disk or logs, save them or print them. The demo shop's made-up people are the sample.
 """
 
 from __future__ import annotations

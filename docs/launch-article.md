@@ -68,7 +68,8 @@ I would rather you know this before you trust it.
   label, but it is a guess.
 - Free-text cleaning is a model's guess and can miss a name.
 - Postgres and BigQuery can record query parameters in their logs, which hold the
-  key pads. The README says how to turn that off.
+  key pads. The README says how to turn it off on Postgres; on BigQuery, anyone who can read the
+  project's jobs can read them.
 - It is read-only and does not turn tokens back into values.
 
 ## Links

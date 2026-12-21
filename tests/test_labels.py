@@ -1,6 +1,6 @@
 """Where personal-column labels come from: veilsql.yaml, a dbt manifest, BigQuery policy tags.
 
-Intent: the gateway-core plan names these three label sources; list_tables shows dbt
+Intent: personal columns are labeled from these three sources; list_tables shows dbt
 descriptions and token columns; a config or command line error says how to fix it.
 """
 

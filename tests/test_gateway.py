@@ -1,6 +1,6 @@
 """The gateway on the demo shop, on DuckDB and on Postgres.
 
-Intent: the done list of the veilsql gateway-core plan. An agent gets personal data
+Intent: an agent gets personal data
 only as stable tokens computed in the database; joins and counts still work; typed
 filters on personal columns are refused; the gateway is read-only with a row cap;
 no raw value or token key reaches output, logs or query text.
