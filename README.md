@@ -213,7 +213,7 @@ NULL. The same value gives the same token on DuckDB, Postgres and BigQuery
 Set the key in `PSEUDOGATE_TOKEN_KEY` (at least 16 bytes):
 
 ```sh
-claude mcp add pseudogate -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
+claude mcp add pseudogate-tokens -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
   uvx pseudogate --duckdb "$HOME/data/shop.duckdb" --config pseudogate.yaml
 ```
 
@@ -337,7 +337,7 @@ A name, email or phone token is the token that value gets in a labeled column, s
 ```sh
 pip install 'pseudogate[presidio]'
 python -m spacy download en_core_web_lg
-claude mcp add pseudogate -- pseudogate --demo --clean-free-text
+claude mcp add pseudogate-free-text -- pseudogate --demo --clean-free-text
 ```
 
 - Presidio runs inside the pseudogate process. The key stays on the server and the text
