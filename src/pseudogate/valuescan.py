@@ -2,8 +2,8 @@
 
 For each table, a sample of rows is read into memory, checked with the rule
 ``pseudogate suggest`` uses, and dropped. Only table names, column names and token kinds
-are logged or saved. Until a table is checked, queries that touch it are refused, so no
-value of a column not yet checked can reach an agent.
+are logged or saved. Until a table is checked, queries that touch it are refused. A table
+whose rows cannot be read is never checked: it is served on name rules alone until --rescan.
 """
 
 from __future__ import annotations
@@ -121,15 +121,15 @@ class ValueScan:
         """Apply the saved decisions, then check the other tables in a background thread."""
         for table in self._catalog.tables:
             columns = candidate_columns(table, self._public)
-            if table.display_name in self._saved.unreadable:
-                continue  # its rows could not be read before; --rescan tries again, so the answer stays the same
             done = self._saved.scanned.get(table.display_name, frozenset())
             for name in columns:
                 kind = self._saved.detected.get((table.display_name, name))
                 if name in done and kind:
                     self._apply(table, name, kind)
             fresh = [name for name in columns if name not in done]
-            if fresh:
+            # A table whose rows could not be read before is not sampled again until --rescan, so its
+            # answer stays the same; what was saved for it earlier still applies.
+            if fresh and table.display_name not in self._saved.unreadable:
                 self._todo.append((table, fresh))
                 self._pending.add(table.display_name)
         if self._todo:

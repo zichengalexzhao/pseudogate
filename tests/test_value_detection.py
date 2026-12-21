@@ -345,8 +345,24 @@ def test_a_table_whose_rows_cannot_be_read_is_saved_as_unreadable_and_skipped_ne
         return sample(self, table, columns, rows, **options)
 
     monkeypatch.setattr(DuckDBBackend, "sample", watch)
-    start(shop, monkeypatch).scan  # nothing left to scan, so no sample is read
+    second = start(shop, monkeypatch)
+    assert second.scan.waiting() == frozenset()  # set by start(): nothing is queued for sampling
+    second.scan.join()
     assert seen == []
+    second.backend.close()
+
+
+def test_a_saved_detection_survives_its_table_being_marked_unreadable(shop, monkeypatch):
+    first = start(shop, monkeypatch)
+    first.scan.join()
+    first.backend.close()
+    saved = read_saved(DETECTED_FILE[0])
+    from pseudogate.valuescan import Saved, write_saved
+
+    write_saved(DETECTED_FILE[0], Saved(saved.scanned, saved.detected, frozenset({"main.contacts"})))
+    gateway = start(shop, monkeypatch)
+    assert gateway.scan.waiting() == frozenset()
+    assert first_row(gateway, "SELECT box FROM contacts LIMIT 1")[0].startswith("EMAIL_")
 
 
 def test_postgres_value_scan_samples_spread_rows_and_finds_columns(postgres_demo, monkeypatch):
