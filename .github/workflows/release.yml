@@ -38,6 +38,9 @@ jobs:
   registry:
     needs: pypi
     runs-on: ubuntu-latest
+    # Required reviewers on this environment hold the job after the PyPI upload, so a
+    # PyPI-only release can leave it unapproved.
+    environment: mcp-registry
     permissions:
       id-token: write
       contents: read
