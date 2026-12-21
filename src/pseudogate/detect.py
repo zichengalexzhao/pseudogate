@@ -45,7 +45,8 @@ def holds_text(type_name: str) -> bool:
 
 
 def is_boolean_type(type_name: str) -> bool:
-    return "BOOL" in type_name.upper()
+    # Whole name: a STRUCT or array with a boolean member can still hold an address.
+    return type_name.upper() in ("BOOL", "BOOLEAN")
 
 
 def kind_for_name(column: str) -> str | None:

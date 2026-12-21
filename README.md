@@ -115,12 +115,15 @@ needs no extra install:
 
 | Column name (also as the last words of a longer name, such as `billing_phone`) | Token kind |
 | --- | --- |
-| `email`, `e_mail`, `mail` | `EMAIL` |
-| `phone`, `mobile`, `tel`, `telephone` | `PHONE` |
-| `first_name`, `last_name`, `full_name`, `surname`, `given_name` | `PERSON` |
-| `birth_date`, `date_of_birth`, `dob` | `DATE` |
-| `ssn`, `national_id`, `passport`, `tax_id` | `ID` |
-| `street`, `address`, `postcode`, `zip` | `ADDRESS` |
+| `email`, `e_mail`, `mail`, `emailaddress` | `EMAIL` |
+| `phone`, `mobile`, `tel`, `telephone`, `phonenumber` | `PHONE` |
+| `first_name`, `last_name`, `full_name`, `surname`, `given_name` (also `firstname`, `lastname`, `fullname`, `givenname`) | `PERSON` |
+| `birth_date`, `date_of_birth`, `dob` (also `birthdate`, `dateofbirth`) | `DATE` |
+| `ssn`, `national_id`, `passport`, `tax_id` (also `nationalid`, `taxid`) | `ID` |
+| `street`, `address`, `postcode`, `zip` (also `zip_code`, `zipcode`, `postal_code`, `postalcode`) | `ADDRESS` |
+
+A trailing `number`, `no`, `num` or `address` is ignored, so `email_address` is `EMAIL`.
+Columns of type boolean are skipped: `is_mobile` is a flag, not a phone number.
 
 - `list_tables` marks each such column "detected by name", and the startup log lists
   their names and kinds, never a value.
@@ -130,8 +133,8 @@ needs no extra install:
   reaches the agent as it is.
 - `detect: off` turns the name rules off. `detect: values` is accepted and works like
   `names` at startup; value checks run in `pseudogate suggest`.
-- `strict: true` goes further: every text column that is still unlabelled becomes a
-  `TEXT` token until you list it under `public:`. It is off by default.
+- `strict: true` goes further: every unlabelled column that can hold text (text, JSON,
+  array, struct, map and user-defined types) becomes a `TEXT` token until you list it under `public:`. It is off by default.
 
 ```yaml
 public: [customers.city, "*.status"]
@@ -287,7 +290,7 @@ max_rows: 100                # row cap per result
 clean_free_text: true        # tokenize names, emails and phones inside text cells
 public: [customers.city]     # columns the name rules and strict mode leave readable
 detect: names                # off | names | values; name rules run by default
-strict: false                # true: unlabelled text columns become TEXT tokens
+strict: false                # true: unlabelled text, JSON and array columns become TEXT tokens
 max_bytes: 1000000000        # BigQuery: bytes one query may scan
 allow_functions: [jaro_similarity]   # extra functions sqlglot does not know
 bigquery:
@@ -337,7 +340,7 @@ uses Application Default Credentials.
   unlabeled view over a personal table returns raw values. A `*.column` entry
   covers a column name everywhere.
 - Columns you do not label come back as they are, apart from columns whose names match
-  a rule (a guess that misses `contact` or `c1`), every unlabelled text column when
+  a rule (a guess that misses `contact` or `c1`), every unlabelled column that can hold text when
   `strict: true`, and names, emails and phone numbers that free-text cleaning finds in
   text cells. A city, a postcode and a date
   together can still point to one person.

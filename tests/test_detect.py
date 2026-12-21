@@ -152,6 +152,15 @@ def test_a_boolean_column_named_like_a_rule_stays_readable(tmp_path, monkeypatch
     ]
 
 
+def test_a_struct_with_a_boolean_member_still_matches_the_name_rules(tmp_path, monkeypatch):
+    path = tmp_path / "addr.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE homes AS SELECT {'street': 'Elm Road', 'verified': true} AS address, [true] AS flags")
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    gateway = build_gateway(parse_args(["--duckdb", str(path)]))
+    assert table_rows(gateway.run_query("SELECT address FROM homes"))[0][0].startswith("ADDRESS_")
+
+
 def test_strict_tokenizes_arrays_and_structs_even_when_their_type_names_no_text(tmp_path, monkeypatch):
     path = tmp_path / "nested.duckdb"
     with duckdb.connect(str(path)) as con:
