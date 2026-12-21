@@ -24,6 +24,27 @@ PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["
 SERVER = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
 
 
+USES_FILES = [
+    ROOT / "action.yml",
+    *sorted(p for ext in ("*.yml", "*.yaml") for p in (ROOT / ".github" / "workflows").glob(ext)),
+]
+USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s+(\S+)[ \t]*(.*)$", re.MULTILINE)
+PINNED_TO_COMMIT = re.compile(r"[\w.-]+/[\w.-]+(/[\w.-]+)*@[0-9a-f]{40}$")
+VERSION_COMMENT = re.compile(r"#\s*v\d+(\.\d+)*$")
+
+
+def test_every_uses_is_pinned_to_a_full_commit_with_a_version_comment():
+    # Intent: close release supply-chain gaps before publishing. A tag or branch can
+    # move after review, so every action must name a commit.
+    for path in USES_FILES:
+        text = path.read_text(encoding="utf-8")
+        matches = list(USES_LINE.finditer(text))
+        assert len(matches) == text.count("uses:"), f"{path.name}: a uses line did not match"
+        bad = [m.group(0).strip() for m in matches
+               if not (PINNED_TO_COMMIT.match(m.group(1)) and VERSION_COMMENT.match(m.group(2)))]
+        assert bad == [], f"{path.name}: not pinned to a full commit with a version comment: {bad}"
+
+
 def test_package_version_is_the_project_version():
     assert pseudogate.__version__ == PROJECT["version"]
 

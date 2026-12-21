@@ -256,7 +256,7 @@ jobs:
   flow:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # build target/manifest.json and base/manifest.json with `dbt compile` here
       - id: flow
         uses: zichengalexzhao/pseudogate@v0.1.0
@@ -264,7 +264,7 @@ jobs:
           manifest: target/manifest.json
           base-manifest: base/manifest.json   # optional: diff mode
       - if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with: {sarif_file: "${{ steps.flow.outputs.sarif-file }}"}
 ```
 
