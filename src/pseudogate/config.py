@@ -7,9 +7,10 @@ from pathlib import Path
 
 import yaml
 
+from .detect import DETECT_MODES
 from .tokens import check_kind
 
-KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery"}
+KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 
 
@@ -22,6 +23,9 @@ class Settings:
     max_bytes: int = 1_000_000_000
     allow_functions: frozenset[str] = frozenset()
     clean_free_text: bool = False
+    public: list[str] = field(default_factory=list)
+    detect: str = "names"
+    strict: bool = False
     bigquery_datasets: list[str] = field(default_factory=list)
     bigquery_location: str | None = None
     bigquery_policy_tags: dict[str, str] = field(default_factory=dict)
@@ -52,6 +56,9 @@ def load_settings(path: str | Path | None) -> Settings:
             max_bytes=positive_int(data.get("max_bytes", 1_000_000_000), "max_bytes"),
             allow_functions=frozenset(f.lower() for f in _strings(data.get("allow_functions"), "allow_functions")),
             clean_free_text=_flag(data.get("clean_free_text", False), "clean_free_text"),
+            public=_strings(data.get("public"), "public"),
+            detect=_detect(data.get("detect", "names")),
+            strict=_flag(data.get("strict", False), "strict"),
             bigquery_datasets=_strings(bigquery.get("datasets"), "bigquery.datasets"),
             bigquery_location=bigquery.get("location"),
             bigquery_policy_tags={str(k): check_kind(v) for k, v in policy_tags.items()},
@@ -85,4 +92,13 @@ def positive_int(value, name: str) -> int:
 def _flag(value, name: str) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"{name} must be true or false")
+    return value
+
+
+def _detect(value) -> str:
+    # YAML reads a bare `off` as false.
+    if value is False:
+        return "off"
+    if value not in DETECT_MODES:
+        raise ValueError(f"detect must be one of {', '.join(DETECT_MODES)}")
     return value

@@ -107,6 +107,37 @@ server restarts. The key reaches the database only as two bind parameters (the
 HMAC inner and outer pads), never in query text, and pseudogate withholds any reply
 that would contain it.
 
+## Unlabelled columns
+
+With no labels at all, pseudogate still guesses from column names. At startup it checks
+every column that config, dbt meta and BigQuery policy tags left unlabelled, and it
+needs no extra install:
+
+| Column name (also as the last words of a longer name, such as `billing_phone`) | Token kind |
+| --- | --- |
+| `email`, `e_mail`, `mail` | `EMAIL` |
+| `phone`, `mobile`, `tel`, `telephone` | `PHONE` |
+| `first_name`, `last_name`, `full_name`, `surname`, `given_name` | `PERSON` |
+| `birth_date`, `date_of_birth`, `dob` | `DATE` |
+| `ssn`, `national_id`, `passport`, `tax_id` | `ID` |
+| `street`, `address`, `postcode`, `zip` | `ADDRESS` |
+
+- `list_tables` marks each such column "detected by name", and the startup log lists
+  their names and kinds, never a value.
+- A name is a guess. List a column under `public:` to leave it readable; a column
+  that has an explicit label keeps that label even when `public:` lists it.
+- If no column at all is personal, pseudogate warns at startup that every value
+  reaches the agent as it is.
+- `detect: off` turns the name rules off. `detect: values` is accepted and works like
+  `names` at startup; value checks run in `pseudogate suggest`.
+- `strict: true` goes further: every text column that is still unlabelled becomes a
+  `TEXT` token until you list it under `public:`. It is off by default.
+
+```yaml
+public: [customers.city, "*.status"]
+strict: true
+```
+
 ## Free text
 
 A note such as "Kenji Bauer called from +1-202-555-0106" holds personal data in a
@@ -145,12 +176,26 @@ claude mcp add pseudogate -- pseudogate --demo --clean-free-text
 pseudogate suggest --duckdb shop.duckdb
 ```
 
+proposes a `personal:` block for pseudogate.yaml. It works on a plain `pip install
+pseudogate`: it matches column names against the rules above and prints
+`main.customers.email: EMAIL  # matched by column name`. A name match is a guess, and
+so is everything `suggest` prints, so check each line before you keep it.
+
+To check values too, install the extra and the spaCy model:
+
+```sh
+pip install 'pseudogate[presidio]' && python -m spacy download en_core_web_lg
+```
+
+Without them, `suggest` prints that line as a reminder and still exits 0. With them it
 reads the first 20 rows of each table (`--rows N` changes that), checks every text
-column that has no label, and prints a `personal:` block for pseudogate.yaml:
+column that no name matched, and proposes the ones whose values are names, email
+addresses or phone numbers:
 
 ```
 personal:
-  main.customers.email: EMAIL  # 20 of 20 sampled values
+  main.customers.email: EMAIL  # matched by column name
+  main.customers.contact: EMAIL  # 20 of 20 sampled values
 ```
 
 It also lists columns where personal data sits inside longer text, the ones that need
@@ -240,6 +285,9 @@ personal:                    # column: token kind
 dbt_manifest: target/manifest.json   # relative to this file
 max_rows: 100                # row cap per result
 clean_free_text: true        # tokenize names, emails and phones inside text cells
+public: [customers.city]     # columns the name rules and strict mode leave readable
+detect: names                # off | names | values; name rules run by default
+strict: false                # true: unlabelled text columns become TEXT tokens
 max_bytes: 1000000000        # BigQuery: bytes one query may scan
 allow_functions: [jaro_similarity]   # extra functions sqlglot does not know
 bigquery:
@@ -250,7 +298,7 @@ bigquery:
 ```
 
 Personal columns come from three places, and a column is personal if any of them
-says so:
+says so (columns still unlabelled are then checked by name, see Unlabelled columns):
 
 - `personal` in the config file; the most specific entry sets the kind
 - dbt column meta in `manifest.json`: `pii: EMAIL` sets that kind and `pii: true`
@@ -288,8 +336,10 @@ uses Application Default Credentials.
 - A view is served like a table. Label the personal columns of a view too, or an
   unlabeled view over a personal table returns raw values. A `*.column` entry
   covers a column name everywhere.
-- Columns you do not label come back as they are, apart from names, emails and phone
-  numbers that free-text cleaning finds in text cells. A city, a postcode and a date
+- Columns you do not label come back as they are, apart from columns whose names match
+  a rule (a guess that misses `contact` or `c1`), every unlabelled text column when
+  `strict: true`, and names, emails and phone numbers that free-text cleaning finds in
+  text cells. A city, a postcode and a date
   together can still point to one person.
 - Tokens are pseudonyms. Anyone with the key can compute the token of a value
   they already know. Keep the key secret, and change it to unlink old tokens.

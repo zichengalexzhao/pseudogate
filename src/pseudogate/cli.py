@@ -14,6 +14,7 @@ from pathlib import Path
 from . import __version__
 from .backends import DatabaseError
 from .config import Settings, load_settings, positive_int
+from .detect import detect_columns
 from .freetext import Cleaner, Detector
 from .gateway import Gateway
 from .catalog import Catalog
@@ -116,7 +117,7 @@ def run_flow(args: argparse.Namespace) -> tuple[str, int]:
     return flow_report.text(result, shown, diff=diff), int(failed)
 
 
-def _prepare(args: argparse.Namespace, *, demo_labels: bool = True) -> tuple[Settings, object, Catalog]:
+def _prepare(args: argparse.Namespace, *, demo_labels: bool = True, detect: bool = True) -> tuple[Settings, object, Catalog]:
     """Settings, an open backend and its catalog with every label applied."""
     if args.demo:
         from .demo import DEMO_CONFIG, build_demo_duckdb
@@ -163,6 +164,10 @@ def _prepare(args: argparse.Namespace, *, demo_labels: bool = True) -> tuple[Set
         docs = read_dbt_manifest(manifest)
         labels += docs.labels
     apply_labels(catalog.tables, labels, docs)
+    if detect:
+        detect_columns(
+            catalog.tables, labels_from_config({k: "PII" for k in settings.public}, "public"), settings.detect, settings.strict
+        )
     return settings, backend, catalog
 
 
@@ -179,6 +184,12 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
             backend.close()
             raise
     personal = sum(len(t.personal) for t in catalog.tables)
+    _log_detected(catalog)
+    if not personal:
+        logger.warning(
+            "no column is marked personal, so every value reaches the agent as it is. "
+            "Label columns in pseudogate.yaml, or run `pseudogate suggest`"
+        )
     logger.info(
         "serving %d tables with %d personal columns from %s%s",
         len(catalog.tables),
@@ -191,14 +202,28 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
     )
 
 
+def _log_detected(catalog: Catalog) -> None:
+    """Column names and kinds only, never a value."""
+    for how, text in (("name", "detected by name"), ("strict", "tokenized by strict mode")):
+        found = [
+            f"{t.display_name}.{c.name} ({c.kind})" for t in catalog.tables for c in t.columns if c.detected == how
+        ]
+        if found:
+            logger.info("%s: %s", text, ", ".join(found))
+
+
 def run_suggest(args: argparse.Namespace) -> str:
     """The suggestion text for the database the arguments name."""
     rows = positive_int(args.rows, "--rows")
-    _, backend, catalog = _prepare(args, demo_labels=False)
+    # Name rules are the proposals here, so they are not applied to the catalog first.
+    _, backend, catalog = _prepare(args, demo_labels=False, detect=False)
     try:
-        detector = Detector()
+        try:
+            detector = Detector()
+        except RuntimeError:
+            detector = None
         suggestions, skipped = suggest(backend, catalog, detector, rows)
-        return render(suggestions, skipped, rows)
+        return render(suggestions, skipped, rows, values_checked=detector is not None)
     finally:
         backend.close()
 

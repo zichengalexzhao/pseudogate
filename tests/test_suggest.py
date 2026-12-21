@@ -17,6 +17,7 @@ from pseudogate.cli import main, parse_suggest_args, run_suggest
 from pseudogate.demo import DEMO_CONFIG
 from pseudogate.freetext import Detector
 
+GUESS = "# These are guesses: check each one before you rely on it."
 HEADER = "# pseudogate suggest: checked up to {rows} rows per table; no values are shown."
 
 
@@ -30,19 +31,23 @@ def suggestion(backend_source, *extra: str) -> str:
     return run_suggest(parse_suggest_args([f"--{backend}", source, *extra]))
 
 
-def test_columns_holding_names_emails_and_phones_are_proposed(backend_source):
-    # customers.birth_date is a DATE and the order status is plain text: neither is proposed.
-    assert suggestion(backend_source, "--schema", _schema(backend_source)).splitlines() == [
+def test_columns_are_proposed_by_name_and_free_text_by_value(backend_source):
+    # Intent: VEIL-22. The demo's column names match the name rules, so each is proposed by name
+    # (birth_date too); the order status is plain text and is not.
+    schema = _schema(backend_source)
+    assert suggestion(backend_source, "--schema", schema).splitlines() == [
         HEADER.format(rows=20),
+        GUESS,
         "personal:",
-        f"  {_schema(backend_source)}.customers.full_name: PERSON  # 19 of 20 sampled values",
-        f"  {_schema(backend_source)}.customers.email: EMAIL  # 20 of 20 sampled values",
-        f"  {_schema(backend_source)}.customers.phone: PHONE  # 20 of 20 sampled values",
-        f"  {_schema(backend_source)}.newsletter_signups.email: EMAIL  # 20 of 20 sampled values",
+        f"  {schema}.customers.full_name: PERSON  # matched by column name",
+        f"  {schema}.customers.email: EMAIL  # matched by column name",
+        f"  {schema}.customers.phone: PHONE  # matched by column name",
+        f"  {schema}.customers.birth_date: DATE  # matched by column name",
+        f"  {schema}.newsletter_signups.email: EMAIL  # matched by column name",
         "",
         "# Names, emails or phone numbers appear inside longer text in these columns.",
         "# Add `clean_free_text: true` to turn them into tokens in results:",
-        f"#   {_schema(backend_source)}.support_notes.note  (3 of 5 sampled values)",
+        f"#   {schema}.support_notes.note  (3 of 5 sampled values)",
     ]
 
 
@@ -53,7 +58,7 @@ def _schema(backend_source) -> str:
 def test_the_row_count_sets_how_many_rows_are_read(demo_duckdb):
     text = suggestion(("duckdb", str(demo_duckdb)), "--rows", "5")
     assert HEADER.format(rows=5) in text
-    assert "main.customers.email: EMAIL  # 5 of 5 sampled values" in text
+    assert "main.customers.email: EMAIL  # matched by column name" in text
 
 
 def test_columns_already_labeled_are_not_proposed_again(demo_duckdb):

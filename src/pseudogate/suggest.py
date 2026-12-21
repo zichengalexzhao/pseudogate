@@ -1,6 +1,7 @@
 """``pseudogate suggest``: propose personal-column labels from a few sample rows.
 
-Rows are read into memory, checked with Presidio and dropped. Only table and column
+Column names are matched against the name rules; with Presidio installed, rows are
+also read into memory, checked and dropped. Only table and column
 names, token kinds and match counts are printed or logged, never a sampled value.
 """
 
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 
 from .backends import DatabaseError
 from .catalog import Catalog, Table
+from .detect import is_text_type, kind_for_name
 from .freetext import Detector
 
 logger = logging.getLogger("pseudogate")
@@ -20,7 +22,6 @@ DEFAULT_SAMPLE_ROWS = 20
 WHOLE_VALUE_SHARE = 0.8
 # A column is proposed when at least this share of its sampled values is the same kind.
 COLUMN_SHARE = 0.5
-_TEXT_TYPES = ("CHAR", "TEXT", "STRING")
 
 
 @dataclass
@@ -30,28 +31,33 @@ class Suggestion:
     kind: str | None  # None: personal data appears inside longer text
     matched: int
     sampled: int
-
-
-def _is_text(type_name: str) -> bool:
-    return any(word in type_name.upper() for word in _TEXT_TYPES)
+    by_name: bool = False
 
 
 def suggest(
-    backend, catalog: Catalog, detector: Detector, rows: int = DEFAULT_SAMPLE_ROWS
+    backend, catalog: Catalog, detector: Detector | None, rows: int = DEFAULT_SAMPLE_ROWS
 ) -> tuple[list[Suggestion], list[Table]]:
     """The proposals, and the tables whose rows could not be read."""
     suggestions: list[Suggestion] = []
     skipped: list[Table] = []
     for table in catalog.tables:
-        columns = [c.name for c in table.columns if not c.kind and _is_text(c.type)]
-        if not columns:
+        by_name = {c.name: kind_for_name(c.name) for c in table.columns if not c.kind}
+        by_name = {name: kind for name, kind in by_name.items() if kind}
+        columns = [
+            c.name for c in table.columns if not c.kind and c.name not in by_name and is_text_type(c.type)
+        ]
+        proposals = [Suggestion(table, name, kind, 0, 0, by_name=True) for name, kind in by_name.items()]
+        if not columns or detector is None:
+            suggestions += proposals
             continue
         try:
             sample = backend.sample(table, columns, rows)
         except DatabaseError:
             # A BigQuery view cannot be read row by row; the error text is left out in case it quotes data.
             skipped.append(table)
+            suggestions += proposals
             continue
+        found: list[Suggestion] = []
         for index, column in enumerate(columns):
             values = [r[index] for r in sample if isinstance(r[index], str) and r[index].strip()]
             if not values:
@@ -72,23 +78,36 @@ def suggest(
             if whole:
                 kind, count = max(whole.items(), key=lambda item: item[1])
                 if count >= COLUMN_SHARE * len(values):
-                    suggestions.append(Suggestion(table, column, kind, count, len(values)))
+                    found.append(Suggestion(table, column, kind, count, len(values)))
                     continue
             if inside:
-                suggestions.append(Suggestion(table, column, None, inside, len(values)))
+                found.append(Suggestion(table, column, None, inside, len(values)))
+        order = {c.name: i for i, c in enumerate(table.columns)}
+        suggestions += sorted(proposals + found, key=lambda s: order[s.column])
         logger.info("suggest table=%s sampled=%d", table.display_name, len(sample))
     return suggestions, skipped
 
 
-def render(suggestions: list[Suggestion], skipped: list[Table], rows: int) -> str:
+VALUE_CHECKS_LINE = (
+    "# For value checks too, install `pseudogate[presidio]` and the spaCy model: "
+    "pip install 'pseudogate[presidio]' && python -m spacy download en_core_web_lg"
+)
+
+
+def render(suggestions: list[Suggestion], skipped: list[Table], rows: int, *, values_checked: bool = True) -> str:
     labels = [s for s in suggestions if s.kind]
     free_text = [s for s in suggestions if not s.kind]
-    lines = [f"# pseudogate suggest: checked up to {rows} rows per table; no values are shown."]
+    if values_checked:
+        lines = [f"# pseudogate suggest: checked up to {rows} rows per table; no values are shown."]
+    else:
+        lines = ["# pseudogate suggest: proposals from column names only; no values were read.", VALUE_CHECKS_LINE]
+    lines.append("# These are guesses: check each one before you rely on it.")
     if labels:
         lines += ["personal:"]
         for s in labels:
             key = f"{s.table.schema}.{s.table.name}.{s.column}"
-            lines.append(f"  {key}: {s.kind}  # {s.matched} of {s.sampled} sampled values")
+            evidence = "matched by column name" if s.by_name else f"{s.matched} of {s.sampled} sampled values"
+            lines.append(f"  {key}: {s.kind}  # {evidence}")
     else:
         lines.append("# No column looks like a name, email address or phone number.")
     if free_text:

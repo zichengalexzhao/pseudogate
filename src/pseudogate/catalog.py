@@ -13,6 +13,7 @@ class Column:
     type: str
     kind: str | None = None  # token kind when the column is personal
     description: str = ""
+    detected: str = ""  # "name" or "strict" when pseudogate chose the kind itself
 
 
 @dataclass
