@@ -104,6 +104,14 @@ claude mcp add veilsql -- veilsql --demo --clean-free-text
   goes to no service.
 - If cleaning fails, the whole result is withheld. A cell over 20,000 characters is
   replaced by a note saying it was too long to clean.
+- A note token equals the labeled column's only when that column is labeled `PERSON`,
+  `EMAIL` or `PHONE`. A column labeled with another kind (including `PII` from dbt
+  `pii: true` or an unmapped BigQuery policy tag) gives tokens that never match.
+- Cleaning sees text as the query returns it. A query that changes the text first, such
+  as `CAST(note AS BLOB)`, `hex(note)`, `lower(note)` or splitting it into characters,
+  gets names past it. Database error messages that quote a cell are cleaned too.
+- Dict keys, lists and structs are cleaned, and a cell with more than 20,000 characters
+  of text in all is withheld whole.
 - A match must be spelled the same as the stored value to give the same token:
   `Kenji.Bauer@example.com` and `kenji.bauer@example.com` get different tokens.
 - Detection is a model's guess. Presidio can miss a name or tokenize a word that is
@@ -187,7 +195,8 @@ uses Application Default Credentials.
 - A view is served like a table. Label the personal columns of a view too, or an
   unlabeled view over a personal table returns raw values. A `*.column` entry
   covers a column name everywhere.
-- Columns you do not label come back as they are. A city, a postcode and a date
+- Columns you do not label come back as they are, apart from names, emails and phone
+  numbers that free-text cleaning finds in text cells. A city, a postcode and a date
   together can still point to one person.
 - Tokens are pseudonyms. Anyone with the key can compute the token of a value
   they already know. Keep the key secret, and change it to unlink old tokens.

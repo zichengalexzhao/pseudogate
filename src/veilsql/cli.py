@@ -148,7 +148,8 @@ def run_suggest(args: argparse.Namespace) -> str:
     _, backend, catalog = _prepare(args, demo_labels=False)
     try:
         detector = Detector()
-        return render(suggest(backend, catalog, detector, rows), rows)
+        suggestions, skipped = suggest(backend, catalog, detector, rows)
+        return render(suggestions, skipped, rows)
     finally:
         backend.close()
 

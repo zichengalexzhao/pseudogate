@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 
 import pytest
 from conftest import TEST_KEY
@@ -71,7 +72,8 @@ def test_a_rows_option_below_one_is_refused(demo_duckdb, caplog):
 
 def test_no_sampled_value_is_printed_logged_or_saved(demo_duckdb, raw_personal_values, tmp_path, monkeypatch, capsys, caplog):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    # tempfile caches its folder at first use, so the cache is pointed at tmp_path directly.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setenv("VEILSQL_TOKEN_KEY", TEST_KEY)
     caplog.set_level(logging.DEBUG)
     main(["suggest", "--duckdb", str(demo_duckdb)])
@@ -95,3 +97,21 @@ def test_a_detector_failure_prints_no_text(demo_duckdb, monkeypatch, capsys, cap
     assert stop.value.code == 2
     assert "Presidio failed with ValueError" in caplog.text
     assert "@example" not in seen.out + seen.err + caplog.text
+
+
+def test_a_table_whose_rows_cannot_be_read_is_skipped_and_named(demo_duckdb, monkeypatch):
+    from veilsql.backends import DatabaseError, DuckDBBackend
+
+    class NoNotes(DuckDBBackend):
+        def sample(self, table, columns, rows):
+            if table.name == "support_notes":
+                raise DatabaseError("Cannot list a table of type VIEW: Kenji Bauer")
+            return super().sample(table, columns, rows)
+
+    monkeypatch.setattr("veilsql.backends.DuckDBBackend", NoNotes)
+    text = run_suggest(parse_suggest_args(["--duckdb", str(demo_duckdb)]))
+    assert "main.customers.email: EMAIL" in text
+    assert text.endswith(
+        "# Could not read rows from these tables or views, so they were not checked:\n#   main.support_notes"
+    )
+    assert "Kenji" not in text

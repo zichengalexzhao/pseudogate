@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import TEST_KEY, TOP_CUSTOMER, expected_token, open_gateway, table_rows
 
+from veilsql.backends import Result
 from veilsql.cli import build_gateway, parse_args
 from veilsql.config import load_settings
 from veilsql.demo import DEMO_CONFIG
@@ -165,3 +166,46 @@ def test_config_turns_cleaning_on_and_checks_its_shape(tmp_path):
     path.write_text("clean_free_text: yes please\n")
     with pytest.raises(ValueError, match="clean_free_text must be true or false"):
         load_settings(path)
+
+
+def test_a_database_error_that_quotes_a_note_is_cleaned(cleaning_gateway):
+    with pytest.raises(GatewayError) as refusal:
+        cleaning_gateway.run_query("SELECT CAST(note AS INTEGER) FROM support_notes WHERE id = 1")
+    assert "rejected the query" in str(refusal.value)
+    assert not [raw for raw in NOTE_RAW if raw in str(refusal.value)]
+
+
+def test_names_inside_dict_keys_are_cleaned(detector):
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), detector)
+    result = cleaner.clean(Result(["j"], [({"Ana Farah": 2, "late parcel": 1},)], truncated=False))
+    assert result.rows == [({ANA: 2, "late parcel": 1},)]
+
+
+def test_a_nested_cell_over_the_size_limit_is_withheld_whole():
+    class Counting:
+        calls = 0
+
+        def analyze(self, text, **_):
+            Counting.calls += 1
+            return []
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), Detector(Counting()))
+    cell = ["a" * 15_000, {"b" * 15_000: 1}]
+    assert cleaner.clean_value(cell) == WITHHELD
+    assert Counting.calls == 0
+
+
+def test_a_span_inside_an_existing_token_is_dropped():
+    text = f"Write to {KENJI_EMAIL} today"
+    start = text.index("EMAIL_")
+    analyzer = SimpleNamespace(
+        analyze=lambda **_: [SimpleNamespace(entity_type="PERSON", start=start + 2, end=start + 9)]
+    )
+    assert Detector(analyzer).find(text) == []
+
+
+def test_a_missing_spacy_model_stops_startup_without_downloading(monkeypatch):
+    monkeypatch.setattr("spacy.util.is_package", lambda name: False)
+    monkeypatch.setattr("spacy.cli.download", lambda *a, **k: pytest.fail("the model must not be downloaded"))
+    with pytest.raises(RuntimeError, match="python -m spacy download en_core_web_lg"):
+        Detector()

@@ -70,18 +70,30 @@ def _load_analyzer():
             "free-text cleaning needs the presidio extra: pip install 'veilsql[presidio]' "
             f"and python -m spacy download {NLP_MODEL}"
         ) from None
+    import spacy.util
+
+    if not spacy.util.is_package(NLP_MODEL):
+        # Presidio would download the model itself, writing pip output to the MCP channel.
+        raise RuntimeError(
+            f"the spaCy model {NLP_MODEL} is not installed: python -m spacy download {NLP_MODEL}"
+        )
     configuration = {
         "nlp_engine_name": "spacy",
         "models": [{"lang_code": "en", "model_name": NLP_MODEL}],
     }
-    try:
-        nlp_engine = NlpEngineProvider(nlp_configuration=configuration).create_engine()
-    except (OSError, ValueError, ImportError) as error:
-        # The model is looked up by name, so it is never downloaded on the way.
-        raise RuntimeError(
-            f"the spaCy model {NLP_MODEL} is not installed: python -m spacy download {NLP_MODEL}"
-        ) from error
+    nlp_engine = NlpEngineProvider(nlp_configuration=configuration).create_engine()
     return AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
+
+
+def _text_size(value) -> int:
+    """Characters of text in a cell, counting nested values and dict keys."""
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, (list, tuple)):
+        return sum(_text_size(v) for v in value)
+    if isinstance(value, dict):
+        return sum(_text_size(k) + _text_size(v) for k, v in value.items())
+    return 0
 
 
 class Cleaner:
@@ -94,6 +106,9 @@ class Cleaner:
     def clean_text(self, text: str) -> str:
         if len(text) > MAX_CELL_CHARS:
             return WITHHELD
+        return self._replace(text)
+
+    def _replace(self, text: str) -> str:
         out, last = [], 0
         for span in self.detector.find(text):
             out.append(text[last : span.start])
@@ -103,12 +118,18 @@ class Cleaner:
         return "".join(out)
 
     def clean_value(self, value):
+        """A cell with its text, nested text and dict keys cleaned; a cell over the size limit is withheld whole."""
+        if _text_size(value) > MAX_CELL_CHARS:
+            return WITHHELD
+        return self._walk(value)
+
+    def _walk(self, value):
         if isinstance(value, str):
-            return self.clean_text(value) if value.strip() else value
+            return self._replace(value)
         if isinstance(value, (list, tuple)):
-            return type(value)(self.clean_value(v) for v in value)
+            return type(value)(self._walk(v) for v in value)
         if isinstance(value, dict):
-            return {k: self.clean_value(v) for k, v in value.items()}
+            return {self._walk(k): self._walk(v) for k, v in value.items()}
         return value
 
     def clean(self, result: Result) -> Result:

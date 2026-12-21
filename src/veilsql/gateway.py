@@ -98,7 +98,7 @@ class Gateway:
             raise GatewayError(self._checked(refusal.message)) from None
         except DatabaseError as error:
             logger.info("%s database-error", tool)
-            raise GatewayError(self._checked(f"The database rejected the query: {error}")) from None
+            raise GatewayError(self._checked(f"The database rejected the query: {self._clean_error(str(error))}")) from None
         logger.info(
             "%s ok rows=%d cut=%s tables=%s ms=%d",
             tool,
@@ -108,6 +108,16 @@ class Gateway:
             (time.monotonic() - started) * 1000,
         )
         return result
+
+    def _clean_error(self, message: str) -> str:
+        # A conversion error quotes the cell it failed on, so it is cleaned like a cell.
+        if not self.cleaner:
+            return message
+        try:
+            return self.cleaner.clean_text(message)
+        except Exception as error:
+            logger.error("free-text cleaning failed error=%s", type(error).__name__)
+            return "(details withheld because veilsql could not clean the free text in them)"
 
     def _clean(self, result: Result) -> Result:
         try:

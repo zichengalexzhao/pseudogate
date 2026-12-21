@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from .backends import DatabaseError
 from .catalog import Catalog, Table
 from .freetext import Detector
 
@@ -35,13 +36,22 @@ def _is_text(type_name: str) -> bool:
     return any(word in type_name.upper() for word in _TEXT_TYPES)
 
 
-def suggest(backend, catalog: Catalog, detector: Detector, rows: int = DEFAULT_SAMPLE_ROWS) -> list[Suggestion]:
-    suggestions = []
+def suggest(
+    backend, catalog: Catalog, detector: Detector, rows: int = DEFAULT_SAMPLE_ROWS
+) -> tuple[list[Suggestion], list[Table]]:
+    """The proposals, and the tables whose rows could not be read."""
+    suggestions: list[Suggestion] = []
+    skipped: list[Table] = []
     for table in catalog.tables:
         columns = [c.name for c in table.columns if not c.kind and _is_text(c.type)]
         if not columns:
             continue
-        sample = backend.sample(table, columns, rows)
+        try:
+            sample = backend.sample(table, columns, rows)
+        except DatabaseError:
+            # A BigQuery view cannot be read row by row; the error text is left out in case it quotes data.
+            skipped.append(table)
+            continue
         for index, column in enumerate(columns):
             values = [r[index] for r in sample if isinstance(r[index], str) and r[index].strip()]
             if not values:
@@ -67,10 +77,10 @@ def suggest(backend, catalog: Catalog, detector: Detector, rows: int = DEFAULT_S
             if inside:
                 suggestions.append(Suggestion(table, column, None, inside, len(values)))
         logger.info("suggest table=%s sampled=%d", table.display_name, len(sample))
-    return suggestions
+    return suggestions, skipped
 
 
-def render(suggestions: list[Suggestion], rows: int) -> str:
+def render(suggestions: list[Suggestion], skipped: list[Table], rows: int) -> str:
     labels = [s for s in suggestions if s.kind]
     free_text = [s for s in suggestions if not s.kind]
     lines = [f"# veilsql suggest: checked up to {rows} rows per table; no values are shown."]
@@ -91,4 +101,7 @@ def render(suggestions: list[Suggestion], rows: int) -> str:
             f"#   {s.table.schema}.{s.table.name}.{s.column}  ({s.matched} of {s.sampled} sampled values)"
             for s in free_text
         ]
+    if skipped:
+        lines += ["", "# Could not read rows from these tables or views, so they were not checked:"]
+        lines += [f"#   {t.display_name}" for t in skipped]
     return "\n".join(lines)
