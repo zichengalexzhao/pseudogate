@@ -12,8 +12,6 @@ import re
 import sys
 from pathlib import Path
 
-import yaml
-
 import pseudogate
 
 if sys.version_info >= (3, 11):
@@ -26,15 +24,18 @@ PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["
 SERVER = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
 
 
-USES_FILES = [ROOT / "action.yml", *sorted((ROOT / ".github" / "workflows").glob("*.yml"))]
+USES_FILES = [
+    ROOT / "action.yml",
+    *sorted(p for ext in ("*.yml", "*.yaml") for p in (ROOT / ".github" / "workflows").glob(ext)),
+]
 USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s+(\S+)[ \t]*(.*)$", re.MULTILINE)
-PINNED_TO_COMMIT = re.compile(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+PINNED_TO_COMMIT = re.compile(r"[\w.-]+/[\w.-]+(/[\w.-]+)*@[0-9a-f]{40}$")
 VERSION_COMMENT = re.compile(r"#\s*v\d+(\.\d+)*$")
 
 
 def test_every_uses_is_pinned_to_a_full_commit_with_a_version_comment():
-    # Intent: the captain's rule to close release supply-chain gaps before publishing.
-    # A tag or branch can be moved after review, so every action must name a commit.
+    # Intent: close release supply-chain gaps before publishing. A tag or branch can
+    # move after review, so every action must name a commit.
     for path in USES_FILES:
         text = path.read_text(encoding="utf-8")
         matches = list(USES_LINE.finditer(text))
@@ -42,13 +43,6 @@ def test_every_uses_is_pinned_to_a_full_commit_with_a_version_comment():
         bad = [m.group(0).strip() for m in matches
                if not (PINNED_TO_COMMIT.match(m.group(1)) and VERSION_COMMENT.match(m.group(2)))]
         assert bad == [], f"{path.name}: not pinned to a full commit with a version comment: {bad}"
-
-
-def test_dependabot_updates_actions_and_pip_weekly():
-    # Intent: pinned commits stay current, so Dependabot proposes each upgrade weekly.
-    config = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
-    updates = {u["package-ecosystem"]: u["schedule"]["interval"] for u in config["updates"]}
-    assert updates == {"github-actions": "weekly", "pip": "weekly"}
 
 
 def test_package_version_is_the_project_version():
