@@ -59,8 +59,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 def parse_suggest_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="pseudogate suggest",
-        description="Propose personal-column labels from a few sample rows and print them as pseudogate.yaml. "
-        "Rows are read into memory only; no value is printed, logged or saved.",
+        description="Propose personal-column labels from column names and, with the presidio extra, from a few "
+        "sample rows, and print them as pseudogate.yaml. Rows are read into memory only; "
+        "no value is printed, logged or saved.",
     )
     _add_source_options(parser)
     parser.add_argument(

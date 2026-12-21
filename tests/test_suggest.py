@@ -32,7 +32,7 @@ def suggestion(backend_source, *extra: str) -> str:
 
 
 def test_columns_are_proposed_by_name_and_free_text_by_value(backend_source):
-    # Intent: VEIL-22. The demo's column names match the name rules, so each is proposed by name
+    # The demo's column names match the name rules, so each is proposed by name
     # (birth_date too); the order status is plain text and is not.
     schema = _schema(backend_source)
     assert suggestion(backend_source, "--schema", schema).splitlines() == [
@@ -56,9 +56,11 @@ def _schema(backend_source) -> str:
 
 
 def test_the_row_count_sets_how_many_rows_are_read(demo_duckdb):
-    text = suggestion(("duckdb", str(demo_duckdb)), "--rows", "5")
-    assert HEADER.format(rows=5) in text
+    text = suggestion(("duckdb", str(demo_duckdb)), "--rows", "2")
+    assert HEADER.format(rows=2) in text
     assert "main.customers.email: EMAIL  # matched by column name" in text
+    # The note column is read by value: only the 2 sampled rows are counted.
+    assert "main.support_notes.note  (" in text and " of 2 sampled values)" in text
 
 
 def test_columns_already_labeled_are_not_proposed_again(demo_duckdb):

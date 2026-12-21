@@ -1,4 +1,4 @@
-"""Name rules, the public: list and strict mode (VEIL-22).
+"""Name rules, the public: list and strict mode.
 
 Intent: a first run with no labels must not return real names, emails or phone numbers;
 `public:` exempts a column and an explicit label always wins; `strict` tokenizes every
@@ -9,6 +9,7 @@ The scratch database holds made-up people.
 from __future__ import annotations
 
 import logging
+import sys
 
 import duckdb
 import pytest
@@ -16,7 +17,7 @@ from conftest import TEST_KEY, expected_token, table_rows
 
 from pseudogate.cli import build_gateway, main, parse_args
 from pseudogate.config import load_settings
-from pseudogate.detect import kind_for_name
+from pseudogate.detect import holds_text, kind_for_name
 
 PEOPLE = [
     (1, "Mira Okafor", "mira.okafor@example.com", "+1-202-555-0171", "1990-04-02", "Brookfield", "open", "mira.okafor@example.com"),
@@ -123,19 +124,64 @@ def test_no_warning_when_a_column_is_personal(people_db, tmp_path, monkeypatch, 
 
 def test_the_startup_log_names_columns_and_kinds_and_no_value(people_db, tmp_path, monkeypatch, caplog, capsys):
     caplog.set_level(logging.DEBUG)
-    gateway = open_gateway(people_db, tmp_path, monkeypatch, "strict: true\n")
+    # Not strict, so city, status and contact come back raw: a logged result would show.
+    gateway = open_gateway(people_db, tmp_path, monkeypatch)
     gateway.list_tables()
     gateway.describe_table("people")
-    gateway.run_query("SELECT * FROM people")
+    assert "Brookfield" in gateway.run_query("SELECT * FROM people")
     assert "detected by name: main.people.full_name (PERSON), main.people.email (EMAIL)" in caplog.text
-    assert "tokenized by strict mode: main.people.city (TEXT)" in caplog.text
     seen = capsys.readouterr()
     assert not [value for value in RAW + ["Brookfield"] if value in caplog.text + seen.err + seen.out]
+
+
+def test_strict_startup_log_names_the_tokenized_columns(people_db, tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    open_gateway(people_db, tmp_path, monkeypatch, "strict: true\n")
+    assert "tokenized by strict mode: main.people.city (TEXT)" in caplog.text
+
+
+def test_a_boolean_column_named_like_a_rule_stays_readable(tmp_path, monkeypatch):
+    path = tmp_path / "flags.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE flags AS SELECT true AS is_mobile, true AS has_email, 'a@b.example' AS email")
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    gateway = build_gateway(parse_args(["--duckdb", str(path)]))
+    assert table_rows(gateway.run_query("SELECT is_mobile, has_email, email FROM flags WHERE is_mobile"))[0][:2] == [
+        "True",
+        "True",
+    ]
+
+
+def test_strict_tokenizes_arrays_and_structs_of_text(tmp_path, monkeypatch):
+    path = tmp_path / "nested.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE nested AS SELECT ['Brookfield'] AS places, {'town': 'Ashford'} AS home, 7 AS n")
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    (tmp_path / "c.yaml").write_text("strict: true\n", encoding="utf-8")
+    gateway = build_gateway(parse_args(["--duckdb", str(path), "--config", str(tmp_path / "c.yaml")]))
+    places, home, n = table_rows(gateway.run_query("SELECT places, home, n FROM nested"))[0]
+    assert (places.startswith("TEXT_"), home.startswith("TEXT_"), n) == (True, True, "7")
+
+
+@pytest.mark.parametrize(
+    ("type_name", "tokenized"),
+    [
+        ("VARCHAR", True), ("character varying", True), ("text", True), ("STRING", True),
+        ("json", True), ("jsonb", True), ("JSON", True), ("ARRAY", True), ("USER-DEFINED", True),
+        ("RECORD", True), ("STRUCT<a STRING>", True), ("VARCHAR[]", True), ("MAP(VARCHAR, VARCHAR)", True),
+        ("INTEGER", False), ("DATE", False), ("BOOLEAN", False), ("NUMERIC", False), ("TIMESTAMP", False),
+    ],
+)
+def test_strict_covers_these_column_types(type_name, tokenized):
+    assert holds_text(type_name) is tokenized
 
 
 @pytest.mark.parametrize(
     ("column", "kind"),
     [
+        ("firstname", "PERSON"), ("LastName", "PERSON"), ("fullname", "PERSON"), ("birthdate", "DATE"),
+        ("dateofbirth", "DATE"), ("phonenumber", "PHONE"), ("emailaddress", "EMAIL"),
+        ("zipcode", "ADDRESS"), ("zip_code", "ADDRESS"), ("postal_code", "ADDRESS"),
         ("email", "EMAIL"), ("E_Mail", "EMAIL"), ("mail", "EMAIL"), ("customerEmail", "EMAIL"),
         ("email_address", "EMAIL"), ("phone", "PHONE"), ("Mobile", "PHONE"), ("tel", "PHONE"),
         ("telephone", "PHONE"), ("billing_phone_number", "PHONE"),
@@ -167,10 +213,8 @@ def test_bad_detect_values_are_refused_and_a_bare_off_is_read_as_off(tmp_path):
 def test_suggest_on_a_plain_install_proposes_by_name_and_says_how_to_check_values(
     people_db, monkeypatch, capsys
 ):
-    def no_presidio():
-        raise RuntimeError("free-text cleaning needs the presidio extra")
-
-    monkeypatch.setattr("pseudogate.cli.Detector", no_presidio)
+    # A None entry makes `import presidio_analyzer` fail, as on a plain install.
+    monkeypatch.setitem(sys.modules, "presidio_analyzer", None)
     monkeypatch.setattr(
         "pseudogate.backends.DuckDBBackend.sample", lambda *a: pytest.fail("a plain install must not read rows")
     )
