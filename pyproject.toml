@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "veilsql"
+version = "0.1.0.dev0"
+description = "An MCP server that lets AI agents query DuckDB, Postgres and BigQuery while personal data comes back as stable tokens computed in the database."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=2.3,<3",
+    "sqlglot>=30.41,<31",
+    "pyyaml>=6",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Database",
+    "Topic :: Security",
+]
+
+[project.optional-dependencies]
+duckdb = ["duckdb>=1.1"]
+postgres = ["psycopg[binary]>=3.2"]
+bigquery = ["google-cloud-bigquery>=3.20"]
+
+[project.scripts]
+veilsql = "veilsql.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "duckdb>=1.1",
+    "psycopg[binary]>=3.2",
+    "google-cloud-bigquery>=3.20",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/veilsql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

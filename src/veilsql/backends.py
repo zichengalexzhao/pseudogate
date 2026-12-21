@@ -1,0 +1,252 @@
+"""Database connections: read the catalog and run rewritten queries read-only.
+
+Each driver is an optional extra and is imported only when its backend is used.
+"""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, field
+
+from .catalog import Catalog, Column, Table
+from .labels import GENERIC_KIND
+from .rewrite import Refused, Rewritten
+from .tokens import BIGQUERY_PARAM_NAMES, TokenKey
+
+
+class DatabaseError(Exception):
+    """The database rejected a query; the message is the database's own."""
+
+
+@dataclass
+class Result:
+    columns: list[str]
+    rows: list[tuple]
+    truncated: bool
+    bytes_scanned: int | None = None
+
+
+def _missing_driver(extra: str) -> RuntimeError:
+    return RuntimeError(f"this backend needs the {extra} extra: pip install 'veilsql[{extra}]'")
+
+
+def _group_tables(rows, database: str = "") -> list[Table]:
+    tables: dict[tuple[str, str], Table] = {}
+    for schema, name, column, data_type in rows:
+        table = tables.setdefault((schema, name), Table(schema=schema, name=name, columns=[], database=database))
+        table.columns.append(Column(name=column, type=str(data_type)))
+    return list(tables.values())
+
+
+class DuckDBBackend:
+    dialect = "duckdb"
+
+    def __init__(self, path: str):
+        try:
+            import duckdb
+        except ImportError:
+            raise _missing_driver("duckdb") from None
+        self._duckdb = duckdb
+        # External access off: no file, URL or extension reads even if a path slips through.
+        self._con = duckdb.connect(
+            path,
+            read_only=True,
+            config={"enable_external_access": False, "lock_configuration": True},
+        )
+        self._lock = threading.Lock()
+
+    def load_catalog(self, schemas: list[str]) -> Catalog:
+        with self._lock:
+            database, current_schema = self._con.execute(
+                "SELECT current_database(), current_schema()"
+            ).fetchone()
+            wanted = schemas or [current_schema]
+            rows = self._con.execute(
+                """
+                SELECT table_schema, table_name, column_name, data_type
+                FROM information_schema.columns
+                WHERE table_catalog = current_database() AND table_schema IN (SELECT unnest($1))
+                ORDER BY table_schema, table_name, ordinal_position
+                """,
+                [wanted],
+            ).fetchall()
+        return Catalog("duckdb", _group_tables(rows), search_schemas=wanted, database=database)
+
+    def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
+        params = key.params() if query.uses_key else None
+        with self._lock:
+            try:
+                cursor = self._con.execute(query.sql, params)
+                columns = [d[0] for d in cursor.description]
+                rows = cursor.fetchmany(max_rows + 1)
+            except self._duckdb.Error as error:
+                raise DatabaseError(str(error)) from None
+        return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows)
+
+    def close(self) -> None:
+        self._con.close()
+
+
+class PostgresBackend:
+    dialect = "postgres"
+
+    def __init__(self, dsn: str, statement_timeout_ms: int = 30_000):
+        try:
+            import psycopg
+            from psycopg.conninfo import conninfo_to_dict, make_conninfo
+        except ImportError:
+            raise _missing_driver("postgres") from None
+        self._psycopg = psycopg
+        options = conninfo_to_dict(dsn).get("options") or ""
+        # DateStyle fixes the text form a date is hashed from, so a date gets the same
+        # token here as on DuckDB and BigQuery whatever the server's default.
+        options += (
+            f" -c default_transaction_read_only=on -c statement_timeout={int(statement_timeout_ms)}"
+            " -c DateStyle=ISO"
+        )
+        self._conn = psycopg.connect(make_conninfo(dsn, options=options.strip()), autocommit=False)
+        self._conn.read_only = True
+        self._lock = threading.Lock()
+
+    def load_catalog(self, schemas: list[str]) -> Catalog:
+        with self._lock:
+            try:
+                with self._conn.cursor() as cursor:
+                    cursor.execute("SELECT current_database(), current_schemas(false)")
+                    database, search_path = cursor.fetchone()
+                    wanted = schemas or list(search_path)
+                    cursor.execute(
+                        """
+                        SELECT table_schema, table_name, column_name, data_type
+                        FROM information_schema.columns
+                        WHERE table_schema = ANY(%s)
+                        ORDER BY table_schema, table_name, ordinal_position
+                        """,
+                        [wanted],
+                    )
+                    rows = cursor.fetchall()
+            finally:
+                self._conn.rollback()
+        return Catalog("postgres", _group_tables(rows), search_schemas=wanted, database=database)
+
+    def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
+        params = key.params() if query.uses_key else None
+        with self._lock:
+            try:
+                # RawCursor sends the SQL with $1 placeholders as is and the pads as bind
+                # parameters, so the SQL text never carries them.
+                with self._psycopg.RawCursor(self._conn) as cursor:
+                    cursor.execute(query.sql, params)
+                    columns = [d.name for d in cursor.description]
+                    rows = cursor.fetchmany(max_rows + 1)
+            except self._psycopg.Error as error:
+                raise DatabaseError(str(error).strip()) from None
+            finally:
+                self._conn.rollback()
+        return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows)
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+@dataclass
+class BigQuerySettings:
+    project: str
+    datasets: list[str] = field(default_factory=list)
+    location: str | None = None
+    max_bytes: int = 1_000_000_000
+    policy_tag_kinds: dict[str, str] = field(default_factory=dict)
+
+
+def human_bytes(count: int) -> str:
+    value = float(count)
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if value < 1000 or unit == "TB":
+            return f"{value:.0f} {unit}" if unit == "bytes" else f"{value:.1f} {unit}"
+        value /= 1000
+    return f"{count} bytes"
+
+
+class BigQueryBackend:
+    dialect = "bigquery"
+
+    def __init__(self, settings: BigQuerySettings, client=None):
+        try:
+            from google.cloud import bigquery
+        except ImportError:
+            raise _missing_driver("bigquery") from None
+        self._bigquery = bigquery
+        self.settings = settings
+        self._client = client or bigquery.Client(project=settings.project, location=settings.location)
+
+    def _kind(self, field) -> str | None:
+        names = list(getattr(field.policy_tags, "names", None) or []) if field.policy_tags else []
+        if names:
+            return next((self.settings.policy_tag_kinds[n] for n in names if n in self.settings.policy_tag_kinds), GENERIC_KIND)
+        for sub in field.fields or ():
+            if self._kind(sub):
+                # A personal field inside a RECORD makes the whole column personal.
+                return GENERIC_KIND
+        return None
+
+    def load_catalog(self, schemas: list[str]) -> Catalog:
+        project = self.settings.project
+        datasets = schemas or self.settings.datasets or [d.dataset_id for d in self._client.list_datasets(project)]
+        tables = []
+        for dataset in datasets:
+            for item in self._client.list_tables(f"{project}.{dataset}"):
+                table = self._client.get_table(item.reference)
+                columns = [
+                    Column(
+                        name=f.name,
+                        type="ARRAY" if f.mode == "REPEATED" else f.field_type,
+                        kind=self._kind(f),
+                        description=f.description or "",
+                    )
+                    for f in table.schema
+                ]
+                tables.append(
+                    Table(dataset, table.table_id, columns, table.description or "", database=project)
+                )
+        return Catalog("bigquery", tables, search_schemas=datasets[:1], database=project)
+
+    def _job_config(self, key: TokenKey, uses_key: bool, **options):
+        bigquery = self._bigquery
+        params = []
+        if uses_key:
+            params = [
+                bigquery.ScalarQueryParameter(name, "BYTES", value)
+                for name, value in zip(BIGQUERY_PARAM_NAMES, key.params())
+            ]
+        return bigquery.QueryJobConfig(query_parameters=params, use_legacy_sql=False, **options)
+
+    def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
+        from google.api_core.exceptions import GoogleAPICallError
+
+        cap = self.settings.max_bytes
+        try:
+            dry = self._client.query(
+                query.sql, job_config=self._job_config(key, query.uses_key, dry_run=True, use_query_cache=False)
+            )
+            if dry.statement_type != "SELECT":
+                raise Refused("read-only", "veilsql is read-only: only SELECT queries run.")
+            scanned = dry.total_bytes_processed or 0
+            if scanned > cap:
+                raise Refused(
+                    "byte-cap",
+                    f"Refused before running: this query would scan {human_bytes(scanned)}, over the "
+                    f"limit of {human_bytes(cap)}. Select fewer columns, filter on a partition or "
+                    "date column, or query a smaller table.",
+                )
+            job = self._client.query(
+                query.sql, job_config=self._job_config(key, query.uses_key, maximum_bytes_billed=cap)
+            )
+            rows_iter = job.result(max_results=max_rows + 1)
+            columns = [f.name for f in rows_iter.schema]
+            rows = [tuple(row.values()) for row in rows_iter]
+        except GoogleAPICallError as error:
+            raise DatabaseError(getattr(error, "message", None) or str(error)) from None
+        return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, bytes_scanned=scanned)
+
+    def close(self) -> None:
+        self._client.close()

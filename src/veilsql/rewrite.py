@@ -1,0 +1,328 @@
+"""Rewrite an agent's SQL so personal columns can only be read as tokens.
+
+Every reference to a table with personal columns is replaced by a subquery over that
+table which already returns tokens in those columns. Whatever the agent's SQL does
+next (joins, filters, functions, whole-row references, error messages), it only ever
+sees tokens, because the raw values are hidden below the subquery. The other checks
+here keep the agent away from paths around that subquery: other statements, table
+functions, functions that read data by name, and tables outside the catalog.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import ParseError
+
+from .catalog import Catalog, Table, ascii_lower, normalize
+from .tokens import TOKEN_PATTERN, token_sql
+
+DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery"}
+
+# Functions sqlglot does not recognise arrive as Anonymous. Those can read files,
+# settings or other tables by name (query_to_xml, pg_read_file, getenv, query, ...),
+# so only these known-pure ones pass unless the server owner allows more.
+DEFAULT_ALLOWED_FUNCTIONS = {
+    "duckdb": frozenset({
+        "age", "bar", "bit_count", "damerau_levenshtein", "date_part", "entropy", "even",
+        "favg", "fsum", "gcd", "hamming", "hash", "histogram", "isfinite", "jaccard", "lcm",
+        "list_agg", "ord", "prefix", "product", "reservoir_quantile", "row_to_json", "suffix",
+        "to_json", "yearweek",
+    }),
+    "postgres": frozenset({
+        "age", "isfinite", "json_build_object", "jsonb_agg", "jsonb_array_length",
+        "jsonb_build_object", "jsonb_extract_path_text", "jsonb_typeof", "num_nonnulls",
+        "num_nulls", "octet_length", "pg_typeof", "regexp_matches", "regexp_split_to_array",
+        "row_to_json", "to_json", "to_jsonb",
+    }),
+    "bigquery": frozenset({"iferror"}),
+}
+
+# Recognised functions that read files or change state.
+DENIED_FUNCTIONS = (exp.ReadCSV, exp.ReadParquet, exp.NextValueFor)
+
+WRITE_NODES = (
+    exp.DML, exp.Create, exp.Drop, exp.Alter, exp.Command, exp.Into, exp.Lock, exp.Set,
+    exp.Pragma, exp.Use, exp.Transaction, exp.Commit, exp.Rollback, exp.Describe,
+    exp.Show, exp.Grant, exp.Revoke, exp.Analyze, exp.Refresh, exp.Cache, exp.Uncache,
+    exp.LoadData, exp.Kill, exp.Summarize, exp.TruncateTable, exp.Attach, exp.Detach,
+    exp.Install, exp.Declare, exp.Execute, exp.Comment,
+)
+
+PARAMETER_NODES = (exp.Placeholder, exp.Parameter, exp.SessionParameter)
+
+COMPARISONS = (
+    exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.NullSafeNEQ, exp.GT, exp.GTE, exp.LT, exp.LTE,
+    exp.Like, exp.ILike, exp.SimilarTo, exp.Glob, exp.RegexpLike, exp.RegexpILike,
+    exp.StartsWith, exp.EndsWith, exp.Contains, exp.In, exp.Between,
+)
+
+# Table clauses that stay on the raw table inside the token subquery: they choose
+# which rows or which version are read, never which values come out.
+INNER_TABLE_ARGS = ("version", "system_time", "when", "only", "sample", "partition")
+# Table clauses that move outside, onto the token subquery.
+OUTER_TABLE_ARGS = ("alias", "pivots", "joins", "laterals")
+
+
+class Refused(Exception):
+    """A query veilsql will not run. ``message`` is written for the agent."""
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+        self.message = message
+
+
+@dataclass
+class Rewritten:
+    sql: str
+    tables: list[Table]
+    uses_key: bool
+
+
+def rewrite(
+    sql: str,
+    catalog: Catalog,
+    *,
+    max_rows: int,
+    allow_functions: frozenset[str] = frozenset(),
+) -> Rewritten:
+    dialect = catalog.dialect
+    tree = _parse_one(sql, dialect)
+    _check_nodes(tree, dialect, DEFAULT_ALLOWED_FUNCTIONS[dialect] | allow_functions)
+
+    sources: list[tuple[exp.Table, Table]] = []
+    for node in list(tree.find_all(exp.Table)):
+        if _is_cte_reference(node, dialect):
+            continue
+        table = catalog.resolve(node)
+        if table is None:
+            raise Refused(
+                "unknown-table",
+                f"Table {node.sql(dialect=dialect)} is not available. "
+                "Call list_tables to see the tables you can read.",
+            )
+        sources.append((node, table))
+
+    _refuse_typed_filters(tree, sources, dialect)
+
+    uses_key = False
+    for node, table in sources:
+        if table.personal:
+            node.replace(_token_subquery(node, table, catalog))
+            uses_key = True
+        else:
+            ref = catalog.table_ref(table)
+            for key, value in node.args.items():
+                if key not in ("this", "db", "catalog") and value is not None:
+                    ref.set(key, value)
+            node.replace(ref)
+
+    _cap_rows(tree, max_rows + 1)
+    unique = list({id(t): t for _, t in sources}.values())
+    return Rewritten(sql=tree.sql(dialect=dialect), tables=unique, uses_key=uses_key)
+
+
+def _parse_one(sql: str, dialect: str) -> exp.Expression:
+    try:
+        statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
+    except ParseError as error:
+        detail = error.errors[0] if error.errors else {}
+        where = f" (line {detail.get('line')}, column {detail.get('col')})" if detail else ""
+        description = detail.get("description", "syntax error")
+        raise Refused(
+            "parse", f"The query is not valid {DIALECT_NAMES[dialect]} SQL: {description}{where}."
+        ) from None
+    if len(statements) != 1:
+        raise Refused("statements", "Send exactly one SELECT statement at a time.")
+    tree = statements[0]
+    if not isinstance(tree, (exp.Select, exp.SetOperation)):
+        raise Refused("read-only", "veilsql is read-only: only SELECT queries run.")
+    return tree
+
+
+def _check_nodes(tree: exp.Expression, dialect: str, allowed: frozenset[str]) -> None:
+    for node in tree.walk():
+        if isinstance(node, WRITE_NODES):
+            raise Refused(
+                "read-only",
+                "veilsql is read-only: only SELECT queries run. "
+                "Writes, SELECT INTO, row locks and commands are refused.",
+            )
+        if isinstance(node, PARAMETER_NODES):
+            raise Refused(
+                "parameter", "Query parameters are not accepted; write values into the SQL instead."
+            )
+        if isinstance(node, (exp.Anonymous, exp.AnonymousAggFunc)):
+            name = node.name
+            if isinstance(node.parent, exp.Dot) or ascii_lower(name) not in allowed:
+                raise Refused(
+                    "function",
+                    f"Function {name}() is not available through veilsql. Use standard SQL "
+                    "functions, or ask the server owner to add it to allow_functions.",
+                )
+        elif isinstance(node, DENIED_FUNCTIONS):
+            raise Refused(
+                "function", f"{node.sql(dialect=dialect)} reads outside the database tables and is refused."
+            )
+        if isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier):
+            raise Refused(
+                "table-function",
+                "Table functions are not available through veilsql; "
+                "query the tables that list_tables shows.",
+            )
+
+
+def _cte_name(cte: exp.CTE, dialect: str) -> str | None:
+    alias = cte.args.get("alias")
+    ident = alias.this if isinstance(alias, exp.TableAlias) else None
+    return normalize(ident, dialect) if isinstance(ident, exp.Identifier) else None
+
+
+def _is_cte_reference(table: exp.Table, dialect: str) -> bool:
+    """True when the database will read this name from a WITH clause in scope.
+
+    When unsure this answers False: the name is then treated as a real table, which
+    is refused or tokenized, never read raw.
+    """
+    if table.args.get("db") is not None or table.args.get("catalog") is not None:
+        return False
+    if not isinstance(table.this, exp.Identifier):
+        return False
+    name = normalize(table.this, dialect)
+    child, node = table, table.parent
+    while node is not None:
+        if isinstance(node, exp.With):
+            ctes = node.expressions
+            index = next((i for i, cte in enumerate(ctes) if cte is child), None)
+            if index is not None:
+                # A non-recursive CTE sees only the CTEs before it; a recursive one also
+                # sees itself when it has the UNION form the databases accept.
+                visible = list(ctes[:index])
+                if node.args.get("recursive") and isinstance(ctes[index].this, exp.SetOperation):
+                    visible.append(ctes[index])
+                if any(_cte_name(cte, dialect) == name for cte in visible):
+                    return True
+        else:
+            with_ = node.args.get("with_")
+            if isinstance(with_, exp.With) and child is not with_:
+                if any(_cte_name(cte, dialect) == name for cte in with_.expressions):
+                    return True
+        child, node = node, node.parent
+    return False
+
+
+def _token_subquery(node: exp.Table, table: Table, catalog: Catalog) -> exp.Subquery:
+    dialect = catalog.dialect
+    unsupported = [
+        key for key, value in node.args.items()
+        if value not in (None, False, [])
+        and key not in ("this", "db", "catalog", *INNER_TABLE_ARGS, *OUTER_TABLE_ARGS)
+    ]
+    if unsupported:
+        raise Refused(
+            "table-clause",
+            f"That table clause is not supported on {table.display_name}, which has personal columns.",
+        )
+    inner = catalog.table_ref(table)
+    for key in INNER_TABLE_ARGS:
+        if node.args.get(key) is not None:
+            inner.set(key, node.args[key])
+    projection = []
+    for column in table.columns:
+        ref = exp.column(column.name, quoted=True)
+        if column.kind:
+            projection.append(
+                exp.alias_(token_sql(ref, column.kind, dialect, column.type), column.name, quoted=True)
+            )
+        else:
+            projection.append(ref)
+    subquery = exp.Subquery(this=exp.select(*projection).from_(inner))
+    alias = node.args.get("alias") or exp.TableAlias(this=node.this.copy())
+    subquery.set("alias", alias)
+    for key in ("pivots", "joins", "laterals"):
+        if node.args.get(key):
+            subquery.set(key, node.args[key])
+    return subquery
+
+
+def _refuse_typed_filters(
+    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str
+) -> None:
+    """Refuse comparisons of a personal column with a typed value.
+
+    The comparison could never match, because the column is a token by then. Refusing
+    it tells the agent why and how to filter instead.
+    """
+    by_reference: dict[str, Table] = {}
+    personal_by_name: dict[str, tuple[str, str]] = {}
+    for node, table in sources:
+        alias = node.args.get("alias")
+        ref_ident = alias.this if isinstance(alias, exp.TableAlias) and alias.this else node.this
+        by_reference[ascii_lower(ref_ident.this)] = table
+        for name, kind in table.personal.items():
+            personal_by_name.setdefault(ascii_lower(name), (name, kind))
+
+    def personal_column(side: exp.Expression) -> tuple[str, str] | None:
+        for column in side.find_all(exp.Column):
+            name = ascii_lower(column.name)
+            qualifier = ascii_lower(column.table) if column.table else ""
+            table = by_reference.get(qualifier) if qualifier else None
+            if table is not None:
+                kind = {ascii_lower(k): (k, v) for k, v in table.personal.items()}.get(name)
+            else:
+                kind = personal_by_name.get(name)
+            if kind:
+                return kind
+        return None
+
+    for node in tree.walk():
+        if not isinstance(node, COMPARISONS):
+            continue
+        sides = [node.this]
+        if isinstance(node, exp.Between):
+            sides += [node.args.get("low"), node.args.get("high")]
+        elif isinstance(node, exp.In):
+            sides += list(node.expressions)
+        else:
+            sides.append(node.args.get("expression"))
+        sides = [s for s in sides if isinstance(s, exp.Expression)]
+        for i, side in enumerate(sides):
+            found = personal_column(side)
+            if not found:
+                continue
+            if any(_is_typed_value(other) for j, other in enumerate(sides) if j != i):
+                name, kind = found
+                raise Refused(
+                    "typed-filter",
+                    f"{name} comes back as a token ({kind}_...), so it cannot be compared with a "
+                    f"typed value. Compare it with a token from an earlier result "
+                    f"({name} = '{kind}_0123456789abcdef'), join on {name}, or count it with "
+                    f"COUNT(DISTINCT {name}).",
+                )
+
+
+def _is_typed_value(side: exp.Expression) -> bool:
+    if side.find(exp.Column) is not None or side.find(exp.Query) is not None:
+        return False
+    for literal in side.find_all(exp.Literal):
+        if not (literal.is_string and TOKEN_PATTERN.match(literal.this)):
+            return True
+    return side.find(exp.Boolean) is not None
+
+
+def _cap_rows(tree: exp.Expression, cap: int) -> None:
+    current = tree.args.get("limit")
+    count = None
+    if isinstance(current, exp.Limit):
+        count = current.expression
+        if current.args.get("limit_options") is not None:  # LIMIT n PERCENT and similar
+            count = None
+    elif isinstance(current, exp.Fetch):
+        count = current.args.get("count")
+    if isinstance(count, exp.Literal) and not count.is_string and count.this.isdigit():
+        if int(count.this) <= cap:
+            return
+    tree.set("limit", exp.Limit(expression=exp.Literal.number(cap)))

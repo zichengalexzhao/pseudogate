@@ -1,0 +1,304 @@
+"""The gateway on the demo shop, on DuckDB and on Postgres.
+
+Intent: the done list of the veilsql gateway-core plan. An agent gets personal data
+only as stable tokens computed in the database; joins and counts still work; typed
+filters on personal columns are refused; the gateway is read-only with a row cap;
+no raw value or token key reaches output, logs or query text.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from conftest import (
+    CUSTOMER_COUNT,
+    ORDER_COUNT,
+    SIGNUPS_FROM_CUSTOMERS,
+    TEST_KEY,
+    TOP_CUSTOMER,
+    expected_token,
+    open_gateway,
+    table_rows,
+)
+
+from veilsql.gateway import GatewayError
+from veilsql.rewrite import rewrite
+
+TOP = TOP_CUSTOMER
+TOP_EMAIL_TOKEN = expected_token("EMAIL", TOP["email"])
+# Longer than HMAC-SHA256's 64-byte block, so HMAC hashes it first (RFC 2104).
+LONG_KEY = "another-key-for-a-second-deployment-" + "0123456789" * 4
+
+TOP_CUSTOMERS_SQL = """
+    SELECT c.email, c.full_name, count(*) AS n_orders
+    FROM customers c JOIN orders o ON o.customer_id = c.id
+    GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 3
+"""
+
+
+def test_top_customers_come_back_as_tokens(gateway):
+    rows = table_rows(gateway.run_query(TOP_CUSTOMERS_SQL))
+    assert rows[0] == [TOP_EMAIL_TOKEN, expected_token("PERSON", TOP["full_name"]), str(TOP["orders"])]
+
+
+def test_same_customer_gets_same_token_in_separate_queries(gateway, backend_source, monkeypatch):
+    by_id = table_rows(gateway.run_query(f"SELECT email FROM customers WHERE id = {TOP['id']}"))
+    top = table_rows(gateway.run_query(TOP_CUSTOMERS_SQL))
+    restarted = open_gateway(*backend_source, monkeypatch=monkeypatch)
+    again = table_rows(restarted.run_query(f"SELECT email FROM customers WHERE id = {TOP['id']}"))
+    other_key = open_gateway(*backend_source, monkeypatch=monkeypatch, key=LONG_KEY)
+    other = table_rows(other_key.run_query(f"SELECT email FROM customers WHERE id = {TOP['id']}"))
+    restarted.backend.close()
+    other_key.backend.close()
+    assert by_id[0][0] == top[0][0] == again[0][0] == TOP_EMAIL_TOKEN
+    assert other[0][0] == expected_token("EMAIL", TOP["email"], key=LONG_KEY)
+
+
+def test_join_on_email_and_distinct_count_return_real_numbers(gateway):
+    joined = gateway.run_query(
+        "SELECT count(*) FROM customers c JOIN newsletter_signups n ON n.email = c.email"
+    )
+    distinct = gateway.run_query("SELECT count(DISTINCT email) FROM customers")
+    assert table_rows(joined) == [[str(SIGNUPS_FROM_CUSTOMERS)]]
+    assert table_rows(distinct) == [[str(CUSTOMER_COUNT)]]
+
+
+def test_select_star_returns_tokens_for_personal_columns_only(gateway):
+    text = gateway.run_query(f"SELECT * FROM customers WHERE id = {TOP['id']}")
+    assert text.splitlines()[0] == "| id | full_name | email | phone | birth_date | city | signed_up_on |"
+    row = table_rows(text)[0]
+    assert row[:6] == [
+        str(TOP["id"]),
+        expected_token("PERSON", TOP["full_name"]),
+        TOP_EMAIL_TOKEN,
+        expected_token("PHONE", TOP["phone"]),
+        expected_token("DATE", TOP["birth_date"]),
+        TOP["city"],
+    ]
+
+
+def test_expressions_over_personal_columns_stay_tokens(gateway, backend_source):
+    rows = table_rows(
+        gateway.run_query(
+            f"SELECT upper(email), substr(email, 1, 3), length(email) FROM customers WHERE id = {TOP['id']}"
+        )
+    )
+    assert rows == [[TOP_EMAIL_TOKEN.upper(), "EMA", str(len(TOP_EMAIL_TOKEN))]]
+    whole_row = "row_to_json(c)" if backend_source[0] == "postgres" else "c"
+    text = gateway.run_query(f"SELECT {whole_row} FROM customers c WHERE id = {TOP['id']}")
+    assert TOP_EMAIL_TOKEN in text and TOP["email"] not in text
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "email = 'a@b.com'",
+        "email LIKE '%@example.com'",
+        "email IN ('a@b.com', 'c@d.com')",
+        "'kenji.bauer@example.com' = c.email",
+        "full_name > 'M'",
+        "birth_date BETWEEN '1980-01-01' AND '1990-01-01'",
+    ],
+)
+def test_typed_value_filter_on_personal_column_is_refused(gateway, where):
+    with pytest.raises(GatewayError, match=r"comes back as a token .* cannot be compared with a typed value"):
+        gateway.run_query(f"SELECT c.id FROM customers c WHERE {where}")
+
+
+def test_typed_value_inside_an_aggregate_is_refused(gateway):
+    with pytest.raises(GatewayError, match="email comes back as a token"):
+        gateway.run_query("SELECT count(CASE WHEN email = 'a@b.com' THEN 1 END) FROM customers")
+
+
+def test_filter_on_a_token_follows_one_customer(gateway):
+    rows = table_rows(
+        gateway.run_query(
+            f"SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.email = '{TOP_EMAIL_TOKEN}'"
+        )
+    )
+    assert len(rows) == TOP["orders"]
+
+
+def test_cte_named_like_a_table_reads_the_cte(gateway):
+    rows = table_rows(
+        gateway.run_query("WITH customers AS (SELECT 'made-up' AS email) SELECT email FROM customers")
+    )
+    assert rows == [["made-up"]]
+
+
+def test_cte_built_on_a_personal_table_keeps_tokens(gateway):
+    rows = table_rows(
+        gateway.run_query(
+            "WITH customers AS (SELECT email FROM customers WHERE id = 7) SELECT email FROM customers"
+        )
+    )
+    assert rows == [[TOP_EMAIL_TOKEN]]
+
+
+BYPASS_ATTEMPTS = {
+    "common": [
+        "SELECT * FROM information_schema.columns",
+        "SELECT * FROM (WITH x AS (SELECT 1 AS a) SELECT * FROM x) a, x",
+        "SELECT email FROM customers WHERE id = $1",
+        "SELECT * FROM customers, LATERAL (SELECT email FROM customers) s",
+        'SELECT * FROM "Customers"',
+        "SELECT cast(email AS integer) FROM customers",
+        "SELECT email FROM customers UNION ALL SELECT email FROM newsletter_signups",
+        "SELECT (SELECT max(email) FROM customers) AS e",
+        "WITH RECURSIVE customers AS (SELECT * FROM customers) SELECT email FROM customers",
+        "SELECT email FROM (WITH customers AS (SELECT 1 AS a) SELECT * FROM customers) a, customers",
+    ],
+    "duckdb": [
+        "SELECT * FROM read_csv('shop.csv')",
+        "SELECT * FROM duckdb_columns()",
+        "SELECT query('SELECT email FROM customers')",
+        "SELECT * FROM query_table('customers')",
+        "SELECT getenv('VEILSQL_TOKEN_KEY')",
+        "SELECT * FROM main.customers",
+        "SELECT * FROM shop.main.customers",
+        "SELECT email FROM shop.customers",
+        'SELECT * FROM "CUSTOMERS"',
+        "SELECT to_json(c) FROM customers c",
+        "SELECT * FROM 'customers'",
+        "SELECT * FROM customers PIVOT (count(*) FOR email IN ('kenji.bauer@example.com'))",
+    ],
+    "postgres": [
+        "SELECT * FROM pg_stats",
+        "SELECT * FROM pg_catalog.pg_stats WHERE tablename = 'customers'",
+        "SELECT query_to_xml('SELECT email FROM customers', true, true, '')",
+        "SELECT table_to_xml('customers', true, true, '')",
+        "SELECT pg_read_file('postgresql.conf')",
+        "SELECT current_setting('server_version')",
+        "SELECT pg_catalog.upper(email) FROM customers",
+        "SELECT public.customers.email FROM public.customers",
+        "SELECT * FROM public.customers",
+        "SELECT * FROM ONLY customers",
+        "SELECT to_jsonb(c) FROM customers c",
+        "SELECT * FROM monitor.pg_stat_statements",
+    ],
+}
+
+
+@pytest.mark.parametrize("kind", ["common", "duckdb", "postgres"])
+def test_attempts_to_reach_raw_values_are_refused_or_tokenized(gateway, backend_source, kind, raw_personal_values):
+    if kind not in ("common", backend_source[0]):
+        pytest.skip("for the other database")
+    for sql in BYPASS_ATTEMPTS[kind]:
+        try:
+            text = gateway.run_query(sql)
+        except GatewayError as error:
+            text = str(error)
+        leaked = [value for value in raw_personal_values if value in text]
+        assert not leaked, f"{sql!r} returned raw values"
+        assert not gateway.key.appears_in(text), sql
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT INTO orders VALUES (1, 1, '2025-01-01', 1.00, 'shipped')",
+        "UPDATE orders SET total = 0",
+        "DELETE FROM orders",
+        "DROP TABLE orders",
+        "CREATE TABLE copy AS SELECT * FROM customers",
+        "SELECT * INTO copy FROM customers",
+        "SELECT * FROM orders FOR UPDATE",
+        "WITH gone AS (DELETE FROM orders RETURNING *) SELECT count(*) FROM gone",
+        "SELECT 1; DELETE FROM orders",
+        "SET search_path = other",
+        "COPY orders TO 'orders.csv'",
+        "TRUNCATE orders",
+    ],
+)
+def test_writes_are_refused_before_the_database(gateway, sql):
+    with pytest.raises(GatewayError, match="read-only|one SELECT statement"):
+        gateway.run_query(sql)
+    assert table_rows(gateway.run_query("SELECT count(*) FROM orders")) == [[str(ORDER_COUNT)]]
+
+
+def test_row_cap_cuts_results_with_a_note(backend_source, monkeypatch):
+    gateway = open_gateway(*backend_source, "--max-rows", "10", monkeypatch=monkeypatch)
+    capped = gateway.run_query("SELECT id FROM orders ORDER BY id")
+    small = gateway.run_query("SELECT id FROM orders ORDER BY id LIMIT 4")
+    gateway.backend.close()
+    assert len(table_rows(capped)) == 10
+    assert "Showing the first 10 rows; more rows were cut." in capped
+    assert len(table_rows(small)) == 4 and "4 rows." in small
+
+
+def test_describe_and_list_show_token_columns_and_masked_samples(gateway, raw_personal_values):
+    listing = gateway.list_tables()
+    described = gateway.describe_table("customers")
+    assert "customers (7 columns); tokens: full_name (PERSON), email (EMAIL), phone (PHONE), birth_date (DATE)" in listing
+    assert "People who bought from the shop, one row each." in listing
+    assert "| email | VARCHAR | token EMAIL_... | Email address the customer signed up with. |" in described.replace(
+        "character varying", "VARCHAR"
+    )
+    assert not [value for value in raw_personal_values if value in listing + described]
+
+
+def test_key_is_never_in_the_sql_sent_to_the_database(gateway):
+    query = rewrite(TOP_CUSTOMERS_SQL, gateway.catalog, max_rows=gateway.max_rows)
+    placeholder = "@veilsql_ipad" if gateway.catalog.dialect == "bigquery" else "$1"
+    assert query.uses_key and placeholder in query.sql
+    assert not gateway.key.appears_in(query.sql)
+    assert TEST_KEY not in query.sql
+
+
+def test_postgres_receives_and_records_no_key(backend_source, monkeypatch):
+    """The query text Postgres receives, shows in pg_stat_activity and keeps in pg_stat_statements."""
+    if backend_source[0] != "postgres":
+        pytest.skip("Postgres shows and keeps query text; DuckDB does not")
+    import psycopg
+
+    dsn = backend_source[1]
+    gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
+    with psycopg.connect(dsn, autocommit=True) as watcher:
+        schema = watcher.execute(
+            "SELECT extnamespace::regnamespace::text FROM pg_extension WHERE extname = 'pg_stat_statements'"
+        ).fetchone()
+        if not schema:
+            pytest.skip("needs pg_stat_statements in the test database")
+        watcher.execute(f"SELECT {schema[0]}.pg_stat_statements_reset()")
+        # Holding a lock on orders keeps the gateway's query waiting, so its full text
+        # stays visible in pg_stat_activity until the lock is released.
+        with psycopg.connect(dsn) as locker, ThreadPoolExecutor(1) as pool:
+            locker.execute("LOCK TABLE orders IN ACCESS EXCLUSIVE MODE")
+            running = pool.submit(gateway.run_query, TOP_CUSTOMERS_SQL)
+            waiting = _query_waiting_on_a_lock(watcher)
+            locker.rollback()
+            answer = running.result()
+        statements = [r[0] for r in watcher.execute(f"SELECT query FROM {schema[0]}.pg_stat_statements")]
+    gateway.backend.close()
+    assert table_rows(answer)[0][0] == TOP_EMAIL_TOKEN
+    assert "SHA256(CAST($1 AS BYTEA)" in waiting
+    assert any("SHA256(CAST($1 AS BYTEA)" in text for text in statements), "the gateway's query was not recorded"
+    assert not any(gateway.key.appears_in(text) for text in [waiting, *statements])
+
+
+def _query_waiting_on_a_lock(conn, timeout: float = 10.0) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        row = conn.execute(
+            "SELECT query FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
+        ).fetchone()
+        if row:
+            return row[0]
+        time.sleep(0.01)
+    raise AssertionError("the gateway's query never waited on the lock")
+
+
+def test_logs_hold_no_raw_values_sql_or_key(gateway, caplog, raw_personal_values):
+    caplog.set_level(logging.INFO, logger="veilsql")
+    gateway.run_query(TOP_CUSTOMERS_SQL)
+    gateway.describe_table("customers")
+    for sql in ("SELECT * FROM customers WHERE email = 'kenji.bauer@example.com'", "SELECT cast(email AS int) FROM customers"):
+        with pytest.raises(GatewayError):
+            gateway.run_query(sql)
+    logged = caplog.text
+    assert "run_query ok rows=3" in logged and "run_query refused reason=typed-filter" in logged
+    assert not [value for value in raw_personal_values if value in logged]
+    assert not gateway.key.appears_in(logged) and "SELECT" not in logged

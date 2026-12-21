@@ -1,0 +1,61 @@
+version: 2
+
+sources:
+  - name: shop
+    schema: main
+    description: The veilsql demo shop. Every person in it is made up.
+    tables:
+      - name: customers
+        description: People who bought from the shop, one row each.
+        columns:
+          - name: id
+            description: Customer number, used by orders.customer_id.
+          - name: full_name
+            description: First and last name.
+            config:
+              meta:
+                pii: PERSON
+          - name: email
+            description: Email address the customer signed up with.
+            config:
+              meta:
+                pii: EMAIL
+          - name: phone
+            description: Phone number.
+            config:
+              meta:
+                pii: PHONE
+          - name: birth_date
+            description: Date of birth.
+            config:
+              meta:
+                pii: DATE
+          - name: city
+            description: City of the shipping address.
+          - name: signed_up_on
+            description: Day the account was created.
+      - name: orders
+        description: One row per order.
+        columns:
+          - name: id
+            description: Order number.
+          - name: customer_id
+            description: The customer who placed the order.
+          - name: ordered_on
+            description: Day the order was placed.
+          - name: total
+            description: Order total in US dollars.
+          - name: status
+            description: shipped, delivered or returned.
+      - name: newsletter_signups
+        description: Email newsletter signups, from customers and from visitors who never ordered.
+        columns:
+          - name: email
+            description: Email address that signed up.
+            config:
+              meta:
+                pii: EMAIL
+          - name: signed_up_on
+            description: Day of the signup.
+          - name: source
+            description: Where the signup came from - checkout, footer or event.

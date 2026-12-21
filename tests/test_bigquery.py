@@ -1,0 +1,172 @@
+"""BigQuery: the dry-run byte cap and tokens computed by BigQuery itself.
+
+Intent: the gateway-core plan's done list says a BigQuery query over the byte cap is
+refused before it runs. The stand-in tests show the order of jobs the gateway sends;
+the live tests run against a real BigQuery project and are skipped unless
+VEILSQL_TEST_BIGQUERY_PROJECT names one (a free sandbox project is enough). Set
+VEILSQL_TEST_BIGQUERY_ACCESS_TOKEN to use an access token instead of Application
+Default Credentials.
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+from types import SimpleNamespace
+
+import duckdb
+import pytest
+from conftest import CUSTOMER_COUNT, SIGNUPS_FROM_CUSTOMERS, TEST_KEY, TOP_CUSTOMER, expected_token, table_rows
+
+from veilsql.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend
+from veilsql.catalog import Catalog, Table
+from veilsql.config import load_settings
+from veilsql.demo import DEMO_CONFIG
+from veilsql.gateway import Gateway, GatewayError
+from veilsql.labels import apply_labels, labels_from_config
+from veilsql.tokens import TokenKey
+
+BIGQUERY_PROJECT = os.environ.get("VEILSQL_TEST_BIGQUERY_PROJECT")
+BIGQUERY_DATASET = os.environ.get("VEILSQL_TEST_BIGQUERY_DATASET", "veilsql_demo")
+GIGABYTE = 1_000_000_000
+
+
+def labelled(tables: list[Table]) -> list[Table]:
+    apply_labels(tables, labels_from_config(load_settings(DEMO_CONFIG).personal))
+    return tables
+
+
+class DryRunOnly:
+    """Stands in for the BigQuery client: records each job and answers dry runs only."""
+
+    def __init__(self, scanned: int, statement_type: str = "SELECT"):
+        self.scanned = scanned
+        self.statement_type = statement_type
+        self.jobs = []
+
+    def query(self, sql, job_config):
+        self.jobs.append(job_config)
+        if not job_config.dry_run:
+            raise AssertionError("a query ran past the dry run")
+        return SimpleNamespace(statement_type=self.statement_type, total_bytes_processed=self.scanned)
+
+
+@pytest.fixture
+def stand_in_gateway(demo_duckdb):
+    def build(client):
+        backend = DuckDBBackend(str(demo_duckdb))
+        tables = backend.load_catalog([]).tables
+        backend.close()
+        for table in tables:
+            table.schema, table.database = "shop", "demo-project"
+        catalog = Catalog("bigquery", labelled(tables), search_schemas=["shop"], database="demo-project")
+        settings = BigQuerySettings(project="demo-project", datasets=["shop"], max_bytes=GIGABYTE)
+        return Gateway(BigQueryBackend(settings, client=client), catalog, TokenKey(TEST_KEY.encode()))
+
+    return build
+
+
+def test_query_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway):
+    client = DryRunOnly(scanned=5 * GIGABYTE)
+    with pytest.raises(GatewayError, match="Refused before running: this query would scan 5.0 GB, over the limit of 1.0 GB"):
+        stand_in_gateway(client).run_query("SELECT * FROM orders")
+    assert [job.dry_run for job in client.jobs] == [True]
+
+
+def test_dry_run_that_is_not_a_select_is_refused(stand_in_gateway):
+    client = DryRunOnly(scanned=10, statement_type="SCRIPT")
+    with pytest.raises(GatewayError, match="read-only"):
+        stand_in_gateway(client).run_query("SELECT id FROM orders")
+    assert [job.dry_run for job in client.jobs] == [True]
+
+
+# Live tests on a real BigQuery project.
+
+
+@pytest.fixture(scope="module")
+def bigquery_client():
+    if not BIGQUERY_PROJECT:
+        pytest.skip("set VEILSQL_TEST_BIGQUERY_PROJECT to run the live BigQuery tests")
+    from google.cloud import bigquery
+
+    credentials = None
+    if os.environ.get("VEILSQL_TEST_BIGQUERY_ACCESS_TOKEN"):
+        from google.oauth2.credentials import Credentials
+
+        credentials = Credentials(os.environ["VEILSQL_TEST_BIGQUERY_ACCESS_TOKEN"])
+    client = bigquery.Client(project=BIGQUERY_PROJECT, credentials=credentials, location="US")
+    yield client
+    client.close()
+
+
+BIGQUERY_TYPES = {"INTEGER": "INT64", "VARCHAR": "STRING", "DATE": "DATE", "DECIMAL(10,2)": "NUMERIC"}
+
+
+@pytest.fixture(scope="module")
+def bigquery_demo(bigquery_client, tmp_path_factory):
+    """Copy the demo shop's three tables into the dataset with free load jobs (a sandbox allows no DML)."""
+    from google.cloud import bigquery
+
+    from veilsql.demo import build_demo_duckdb
+
+    source = build_demo_duckdb(tmp_path_factory.mktemp("bq") / "shop.duckdb")
+    bigquery_client.create_dataset(f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}", exists_ok=True)
+    with duckdb.connect(str(source), read_only=True) as con:
+        for table in ("customers", "orders", "newsletter_signups"):
+            described = con.execute(f"DESCRIBE {table}").fetchall()
+            schema = [bigquery.SchemaField(name, BIGQUERY_TYPES[kind]) for name, kind, *_ in described]
+            cursor = con.execute(f"SELECT * FROM {table}")
+            names = [d[0] for d in cursor.description]
+            rows = [{n: (v if isinstance(v, (int, str)) or v is None else str(v)) for n, v in zip(names, row)} for row in cursor.fetchall()]
+            config = bigquery.LoadJobConfig(schema=schema, write_disposition="WRITE_TRUNCATE")
+            bigquery_client.load_table_from_json(
+                rows, f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.{table}", job_config=config
+            ).result()
+    return bigquery_client
+
+
+def live_gateway(client, max_bytes: int) -> Gateway:
+    settings = BigQuerySettings(project=BIGQUERY_PROJECT, datasets=[BIGQUERY_DATASET], location="US", max_bytes=max_bytes)
+    backend = BigQueryBackend(settings, client=client)
+    catalog = backend.load_catalog([])
+    labelled(catalog.tables)
+    return Gateway(backend, catalog, TokenKey(TEST_KEY.encode()))
+
+
+def query_jobs_holding(client, marker: str) -> list:
+    return [job for job in client.list_jobs(max_results=50) if job.job_type == "query" and marker in (job.query or "")]
+
+
+def test_live_query_over_the_byte_cap_never_becomes_a_job(bigquery_demo):
+    marker = f"cap_{uuid.uuid4().hex[:12]}"
+    gateway = live_gateway(bigquery_demo, max_bytes=100)
+    with pytest.raises(GatewayError, match=r"Refused before running: this query would scan .* over the limit of 100 bytes"):
+        gateway.run_query(f"SELECT *, 1 AS {marker} FROM customers")
+    assert query_jobs_holding(bigquery_demo, marker) == []
+
+
+def test_live_tokens_match_duckdb_and_postgres(bigquery_demo):
+    marker = f"n_orders_{uuid.uuid4().hex[:12]}"
+    gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
+    top = gateway.run_query(
+        f"SELECT c.email, count(*) AS {marker} FROM customers c JOIN orders o ON o.customer_id = c.id "
+        "GROUP BY 1 ORDER BY 2 DESC LIMIT 1"
+    )
+    star = gateway.run_query(f"SELECT * FROM customers WHERE id = {TOP_CUSTOMER['id']}")
+    joined = gateway.run_query("SELECT count(*) FROM customers c JOIN newsletter_signups n ON n.email = c.email")
+    distinct = gateway.run_query("SELECT count(DISTINCT email) FROM customers")
+
+    assert table_rows(top) == [[expected_token("EMAIL", TOP_CUSTOMER["email"]), str(TOP_CUSTOMER["orders"])]]
+    assert "Scanned " in top
+    assert table_rows(star)[0][1:5] == [
+        expected_token("PERSON", TOP_CUSTOMER["full_name"]),
+        expected_token("EMAIL", TOP_CUSTOMER["email"]),
+        expected_token("PHONE", TOP_CUSTOMER["phone"]),
+        expected_token("DATE", TOP_CUSTOMER["birth_date"]),
+    ]
+    assert table_rows(joined) == [[str(SIGNUPS_FROM_CUSTOMERS)]]
+    assert table_rows(distinct) == [[str(CUSTOMER_COUNT)]]
+    jobs = query_jobs_holding(bigquery_demo, marker)
+    assert len(jobs) == 1 and "@veilsql_ipad" in jobs[0].query
+    assert not gateway.key.appears_in(jobs[0].query)
+

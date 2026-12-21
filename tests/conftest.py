@@ -1,0 +1,104 @@
+"""Shared fixtures: the demo shop on DuckDB and, when configured, on Postgres.
+
+Postgres tests run when VEILSQL_TEST_POSTGRES_DSN names a throwaway database; the
+fixture drops and recreates the demo tables in its default schema and sets the
+database's DateStyle to a non-ISO one. With the pg_stat_statements extension
+installed there, a test also reads query history.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+from pathlib import Path
+
+import duckdb
+import pytest
+
+from veilsql.cli import build_gateway, parse_args
+from veilsql.demo import DEMO_CONFIG, SHOP_SQL, build_demo_duckdb
+
+TEST_KEY = "veilsql-test-key-0123456789"
+POSTGRES_DSN = os.environ.get("VEILSQL_TEST_POSTGRES_DSN")
+
+# Customer 7 of the demo shop, typed from src/veilsql/demo/shop.sql. With 12 orders,
+# the most of any customer, it answers "Which customers ordered most?".
+TOP_CUSTOMER = {
+    "id": 7,
+    "full_name": "Kenji Bauer",
+    "email": "kenji.bauer@example.com",
+    "phone": "+1-202-555-0106",
+    "birth_date": "1983-08-11",
+    "city": "Milltown",
+    "orders": 12,
+}
+CUSTOMER_COUNT = 40
+ORDER_COUNT = 146
+SIGNUPS_FROM_CUSTOMERS = 18  # newsletter_signups rows whose email belongs to a customer
+
+
+def expected_token(kind: str, value: str, key: str = TEST_KEY) -> str:
+    """The token worked out with Python's own HMAC, independent of the SQL under test."""
+    digest = hmac.new(key.encode(), value.encode(), hashlib.sha256).hexdigest()
+    return f"{kind}_{digest[:16]}"
+
+
+@pytest.fixture(scope="session")
+def demo_duckdb(tmp_path_factory) -> Path:
+    return build_demo_duckdb(tmp_path_factory.mktemp("demo") / "shop.duckdb")
+
+
+@pytest.fixture(scope="session")
+def raw_personal_values(demo_duckdb) -> list[str]:
+    """Every raw personal value in the demo shop, read straight from the database."""
+    with duckdb.connect(str(demo_duckdb), read_only=True) as con:
+        rows = con.execute(
+            "SELECT full_name, email, phone, CAST(birth_date AS VARCHAR) FROM customers "
+            "UNION ALL SELECT email, NULL, NULL, NULL FROM newsletter_signups"
+        ).fetchall()
+    return sorted({value for row in rows for value in row if value})
+
+
+@pytest.fixture(scope="session")
+def postgres_demo():
+    if not POSTGRES_DSN:
+        pytest.skip("set VEILSQL_TEST_POSTGRES_DSN to run the Postgres tests")
+    import psycopg
+
+    from psycopg import sql
+
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
+        # A server whose dates print as 11/08/1983 must still give ISO-date tokens.
+        database = conn.execute("SELECT current_database()").fetchone()[0]
+        conn.execute(sql.SQL("ALTER DATABASE {} SET DateStyle = 'SQL, DMY'").format(sql.Identifier(database)))
+        conn.execute("DROP TABLE IF EXISTS customers, orders, newsletter_signups")
+        conn.execute(SHOP_SQL.read_text(encoding="utf-8"))
+        # Statistics put raw sample values in pg_stats, a view the bypass tests must not reach.
+        conn.execute("ANALYZE customers, orders, newsletter_signups")
+    return POSTGRES_DSN
+
+
+def open_gateway(backend: str, source: str, *extra: str, monkeypatch, key: str = TEST_KEY):
+    monkeypatch.setenv("VEILSQL_TOKEN_KEY", key)
+    return build_gateway(parse_args([f"--{backend}", source, "--config", str(DEMO_CONFIG), *extra]))
+
+
+@pytest.fixture(params=["duckdb", "postgres"])
+def backend_source(request, demo_duckdb):
+    if request.param == "duckdb":
+        return "duckdb", str(demo_duckdb)
+    return "postgres", request.getfixturevalue("postgres_demo")
+
+
+@pytest.fixture
+def gateway(backend_source, monkeypatch):
+    gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
+    yield gateway
+    gateway.backend.close()
+
+
+def table_rows(text: str) -> list[list[str]]:
+    """The body rows of the markdown table a tool returned, as cell strings."""
+    lines = [line for line in text.splitlines() if line.startswith("| ")]
+    return [[cell.strip() for cell in line.strip()[2:-2].split(" | ")] for line in lines[2:]]

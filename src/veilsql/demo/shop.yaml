@@ -1,0 +1,9 @@
+# Labels for the demo shop. Each personal column comes back as a token of its kind.
+personal:
+  customers.full_name: PERSON
+  customers.email: EMAIL
+  customers.phone: PHONE
+  customers.birth_date: DATE
+  "*.email": EMAIL
+dbt_manifest: manifest.json
+max_rows: 100

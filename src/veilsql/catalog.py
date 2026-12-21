@@ -1,0 +1,118 @@
+"""The tables an agent may read, and how a name in its SQL finds one of them."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from sqlglot import exp
+
+
+@dataclass
+class Column:
+    name: str
+    type: str
+    kind: str | None = None  # token kind when the column is personal
+    description: str = ""
+
+
+@dataclass
+class Table:
+    schema: str
+    name: str
+    columns: list[Column]
+    description: str = ""
+    database: str = ""  # BigQuery project; empty for DuckDB and Postgres
+
+    @property
+    def display_name(self) -> str:
+        return f"{self.schema}.{self.name}"
+
+    @property
+    def personal(self) -> dict[str, str]:
+        return {c.name: c.kind for c in self.columns if c.kind}
+
+
+def ascii_lower(text: str) -> str:
+    # Postgres folds only ASCII letters in unquoted names, so Python's lower() would
+    # match names the database keeps apart.
+    return text.translate(_ASCII_LOWER)
+
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def normalize(identifier: exp.Identifier | str, dialect: str) -> str:
+    """The name as the database resolves it."""
+    if isinstance(identifier, str):
+        name, quoted = identifier, False
+    else:
+        name, quoted = identifier.this, bool(identifier.args.get("quoted"))
+    if dialect == "duckdb":
+        return ascii_lower(name)  # DuckDB matches names case-insensitively, quoted or not
+    if dialect == "postgres":
+        return name if quoted else ascii_lower(name)
+    return name  # BigQuery dataset and table names are case-sensitive
+
+
+@dataclass
+class Catalog:
+    dialect: str
+    tables: list[Table]
+    search_schemas: list[str]  # where an unqualified table name is looked up, in order
+    database: str = ""  # current database (DuckDB, Postgres) or project (BigQuery)
+    _index: dict[tuple[str, str], Table] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        self._index = {(self._fold(t.schema), self._fold(t.name)): t for t in self.tables}
+
+    def _fold(self, stored_name: str) -> str:
+        # Names read from the database are stored as the database spells them; only
+        # DuckDB compares them case-insensitively.
+        return ascii_lower(stored_name) if self.dialect == "duckdb" else stored_name
+
+    def resolve(self, table: exp.Table) -> Table | None:
+        """Find the catalog table a FROM item names, or None."""
+        if not isinstance(table.this, exp.Identifier):
+            return None
+        name = normalize(table.this, self.dialect)
+        db = table.args.get("db")
+        catalog = table.args.get("catalog")
+        if catalog is not None:
+            if not isinstance(catalog, exp.Identifier):
+                return None
+            if normalize(catalog, self.dialect) != self._fold(self.database):
+                return None
+        if db is not None:
+            if not isinstance(db, exp.Identifier):
+                return None
+            return self._index.get((normalize(db, self.dialect), name))
+        for schema in self.search_schemas:
+            found = self._index.get((self._fold(schema), name))
+            if found is not None:
+                return found
+        return None
+
+    def find(self, display_name: str) -> Table | None:
+        """Look a table up by the name list_tables shows, or by its bare name when unique."""
+        for t in self.tables:
+            if t.display_name == display_name:
+                return t
+        lowered = ascii_lower(display_name)
+        for candidates in (
+            [t for t in self.tables if ascii_lower(t.display_name) == lowered],
+            [t for t in self.tables if ascii_lower(t.name) == lowered],
+        ):
+            if len(candidates) == 1:
+                return candidates[0]
+        return None
+
+    def table_ref(self, table: Table) -> exp.Table:
+        """A fully qualified, quoted reference, so the database resolves exactly this table."""
+        ref = exp.Table(this=_quoted(table.name), db=_quoted(table.schema))
+        if self.dialect == "bigquery":
+            ref.set("catalog", _quoted(table.database))
+        return ref
+
+
+def _quoted(name: str) -> exp.Identifier:
+    return exp.Identifier(this=name, quoted=True)
