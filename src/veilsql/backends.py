@@ -50,10 +50,8 @@ class DuckDBBackend:
     dialect = "duckdb"
 
     def __init__(self, path: str):
-        try:
-            import duckdb
-        except ImportError:
-            raise _missing_driver("duckdb") from None
+        import duckdb
+
         self._duckdb = duckdb
         # External access off: no file, URL or extension reads even if a path slips through.
         self._con = duckdb.connect(
