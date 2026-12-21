@@ -4,10 +4,13 @@
 
 <!-- mcp-name: io.github.zichengalexzhao/pseudogate -->
 
-pseudogate is an [MCP](https://modelcontextprotocol.io) server that lets an AI agent
-query your database while personal columns come back as stable tokens. The
+pseudogate is a gateway between an AI agent and your database. The agent connects
+to pseudogate, never to the database, and pseudogate decides what reaches it: one
+read-only query at a time, with personal columns returned as stable tokens. The
 database computes each token with a keyed hash, so raw names, emails and phone
 numbers never leave it, and the agent can still join, group and count on them.
+It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
+whatever language the agent or the client is written in.
 
 ```
 | full_name               | email                  | orders |
@@ -19,6 +22,20 @@ numbers never leave it, and the agent can still join, group and count on them.
 
 It works with DuckDB, Postgres and BigQuery, and it is read-only. Names, emails and
 phone numbers inside free-text cells can be tokenized too (see Free text).
+
+## Where the gateway stops
+
+pseudogate protects only what passes through it. The agent talks to pseudogate over
+MCP, and pseudogate talks to the database. If an agent, a tool or a client opens its
+own database connection (a Postgres DSN, a DuckDB file, BigQuery credentials, a
+shell or a Python session on the same machine), that traffic does not pass the
+gateway and nothing here limits it. To make the gateway the only way in, give the
+agent no database credentials and no access to the file, and let only pseudogate's
+own database role (one that can only `SELECT` the tables you serve) connect.
+
+The queries pseudogate accepts are SQL, because that is what the databases it
+serves speak. The agent does not need to write Python or any other code, and
+pseudogate does not inspect code the agent runs elsewhere.
 
 ## Try it
 

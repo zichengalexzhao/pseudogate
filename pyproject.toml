@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "pseudogate"
 version = "0.1.0"
-description = "Agent data gateway: an MCP server that lets AI agents query DuckDB, Postgres and BigQuery while personal data comes back as stable tokens computed in the database."
+description = "Agent data gateway: sits between an AI agent and DuckDB, Postgres or BigQuery over MCP, allows read-only queries only, and returns personal data as stable tokens computed in the database."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
