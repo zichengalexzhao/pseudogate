@@ -1,0 +1,88 @@
+"""Find personal columns by name, and tokenize unlabelled text columns in strict mode.
+
+Both run once at startup on columns that config, dbt meta and BigQuery policy tags left
+unlabelled. They read column names and types, never a value.
+"""
+
+from __future__ import annotations
+
+import re
+
+from .catalog import Table
+from .labels import Label
+
+DETECT_MODES = ("off", "names", "values")
+STRICT_KIND = "TEXT"
+
+# Snake_case words, matched at the end of a column name, so `voicemail` is not matched.
+NAME_RULES: dict[str, tuple[str, ...]] = {
+    "EMAIL": ("email", "e_mail", "mail", "emailaddress"),
+    "PHONE": ("phone", "mobile", "tel", "telephone", "phonenumber"),
+    "PERSON": (
+        "first_name", "last_name", "full_name", "surname", "given_name",
+        "firstname", "lastname", "fullname", "givenname",
+    ),
+    "DATE": ("birth_date", "date_of_birth", "dob", "birthdate", "dateofbirth"),
+    "ID": ("ssn", "national_id", "passport", "tax_id", "nationalid", "taxid"),
+    "ADDRESS": ("street", "address", "postcode", "zip", "zip_code", "zipcode", "postal_code", "postalcode"),
+}
+# `phone_number` is a phone and `email_address` an email, not an address.
+_QUALIFIERS = {"number", "no", "num", "address"}
+_TEXT_TYPES = ("CHAR", "TEXT", "STRING")
+# Types that can hold text without being text columns: token_sql hashes their text or JSON form.
+_NESTED_TYPES = ("JSON", "ARRAY", "STRUCT", "RECORD", "MAP", "USER-DEFINED")
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def is_text_type(type_name: str) -> bool:
+    return any(word in type_name.upper() for word in _TEXT_TYPES)
+
+
+def holds_text(type_name: str) -> bool:
+    """Whether strict mode tokenizes a column of this type: text, JSON, arrays, structs and user-defined types."""
+    upper = type_name.upper()
+    return is_text_type(upper) or upper.endswith("]") or any(word in upper for word in _NESTED_TYPES)
+
+
+def is_boolean_type(type_name: str) -> bool:
+    # Whole name: a STRUCT or array with a boolean member can still hold an address.
+    return type_name.upper() in ("BOOL", "BOOLEAN")
+
+
+def kind_for_name(column: str) -> str | None:
+    """The token kind a column's name implies, or None.
+
+    The name matches when it ends with a rule's words: `email`, `customer_email` and
+    `billing_phone_number` all match, `email_verified` does not.
+    """
+    words = re.split(r"[^a-z0-9]+", _CAMEL.sub("_", column).lower())
+    words = [w for w in words if w]
+    candidates = [words]
+    if len(words) > 1 and words[-1] in _QUALIFIERS:
+        candidates.insert(0, words[:-1])
+    for candidate in candidates:
+        for kind, terms in NAME_RULES.items():
+            for term in terms:
+                size = len(term.split("_"))
+                if candidate[-size:] == term.split("_"):
+                    return kind
+    return None
+
+
+def detect_columns(tables: list[Table], public: list[Label], mode: str, strict: bool) -> None:
+    """Label still-unlabelled columns: by name when ``mode`` is not off, then every text column when strict.
+
+    A column that matches ``public`` is left as it is. Columns already labelled are
+    never touched, so explicit labels win.
+    """
+    for table in tables:
+        for column in table.columns:
+            if column.kind or any(label.matches(table, column.name) for label in public):
+                continue
+            # A true/false flag such as is_mobile holds no email, phone or name.
+            named = mode != "off" and not is_boolean_type(column.type)
+            kind = kind_for_name(column.name) if named else None
+            if kind:
+                column.kind, column.detected = kind, "name"
+            elif strict and holds_text(column.type):
+                column.kind, column.detected = STRICT_KIND, "strict"

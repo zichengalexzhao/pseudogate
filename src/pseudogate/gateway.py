@@ -49,7 +49,7 @@ class Gateway:
         for table in self.catalog.tables:
             line = f"- {table.display_name} ({len(table.columns)} columns)"
             if table.personal:
-                line += "; tokens: " + ", ".join(f"{name} ({kind})" for name, kind in table.personal.items())
+                line += "; tokens: " + ", ".join(_listed(column) for column in table.columns if column.kind)
             if table.description:
                 line += f". {table.description}"
             lines.append(line)
@@ -137,6 +137,11 @@ class Gateway:
             logger.error("withheld a reply that contained the token key")
             raise GatewayError("The reply was withheld because it contained the server's token key.")
         return text
+
+
+def _listed(column) -> str:
+    how = {"name": ", detected by name", "strict": ", strict: not marked public"}.get(column.detected, "")
+    return f"{column.name} ({column.kind}{how})"
 
 
 def _cell(value) -> str:
