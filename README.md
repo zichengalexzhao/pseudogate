@@ -13,7 +13,8 @@ numbers never leave it, and the agent can still join, group and count on them.
 | PERSON_ed00f4473baf9592 | EMAIL_59e00f8149655aec | 9      |
 ```
 
-It works with DuckDB, Postgres and BigQuery, and it is read-only.
+It works with DuckDB, Postgres and BigQuery, and it is read-only. Names, emails and
+phone numbers inside free-text cells can be tokenized too (see Free text).
 
 ## Try it
 
