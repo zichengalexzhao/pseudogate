@@ -31,17 +31,21 @@ USES_FILES = [
 USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s+(\S+)[ \t]*(.*)$", re.MULTILINE)
 PINNED_TO_COMMIT = re.compile(r"[\w.-]+/[\w.-]+(/[\w.-]+)*@[0-9a-f]{40}$")
 VERSION_COMMENT = re.compile(r"#\s*v\d+(\.\d+)*$")
+# A workflow of this repository, read at the same commit as the workflow that calls it.
+LOCAL_WORKFLOW = re.compile(r"\./\.github/workflows/[\w.-]+\.ya?ml$")
 
 
-def test_every_uses_is_pinned_to_a_full_commit_with_a_version_comment():
+def test_every_uses_is_pinned_to_a_full_commit_or_is_a_workflow_of_this_repository():
     # Intent: close release supply-chain gaps before publishing. A tag or branch can
     # move after review, so every action must name a commit.
     for path in USES_FILES:
         text = path.read_text(encoding="utf-8")
         matches = list(USES_LINE.finditer(text))
         assert len(matches) == text.count("uses:"), f"{path.name}: a uses line did not match"
-        bad = [m.group(0).strip() for m in matches
-               if not (PINNED_TO_COMMIT.match(m.group(1)) and VERSION_COMMENT.match(m.group(2)))]
+        local = [m.group(1) for m in matches if LOCAL_WORKFLOW.match(m.group(1))]
+        assert all((ROOT / name).is_file() for name in local), f"{path.name}: calls a missing workflow: {local}"
+        bad = [m.group(0).strip() for m in matches if m.group(1) not in local
+               and not (PINNED_TO_COMMIT.match(m.group(1)) and VERSION_COMMENT.match(m.group(2)))]
         assert bad == [], f"{path.name}: not pinned to a full commit with a version comment: {bad}"
 
 
