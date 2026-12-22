@@ -5,7 +5,10 @@ names, emails, phone numbers, street addresses, card numbers, IP addresses and s
 long JSON text. Every one of them comes back as a token (a secret as a SECRET token); a long
 trace is cleaned in overlapping pieces cut at sentence or message ends instead of withheld;
 JSON stays valid JSON with its keys kept; a lone first or last name takes the token of the
-full name found in the same cell; and text repeated across rows is read once.
+full name found in the same cell; and text repeated across rows is read once. Names are
+marked even where chat text hides them from the model's entity tagger (typed in lower case,
+after a greeting, a first name the tagger leaves off): a word wrongly taken for a name is a
+smaller harm than a name left readable.
 
 Everyone, every address, card, IP address and key below is made up. Card numbers are the
 card networks' published test numbers, IP addresses come from the documentation ranges, and
@@ -249,6 +252,41 @@ def test_a_lone_first_or_last_name_takes_the_token_of_the_full_name_in_its_cell(
     # Another cell knows nothing of the full name.
     rows = cleaner.clean(Result(["note"], [(f"{INES} called.",), ("Ines called back.",)], truncated=False)).rows
     assert rows == [(f"{ines} called.",), (f"{expected_token('PERSON', 'Ines')} called back.",)]
+
+
+def test_names_typed_in_lower_case_become_tokens(cleaner):
+    assert cleaner.clean_text("thanks priya you're the best") == (
+        f"thanks {expected_token('PERSON', 'priya')} you're the best"
+    )
+    assert cleaner.clean_text("i already talked to mateo about it") == (
+        f"i already talked to {expected_token('PERSON', 'mateo')} about it"
+    )
+
+
+def test_a_name_after_a_greeting_or_an_introduction_becomes_a_token(cleaner):
+    # Written alone, Mateo and Diego are places to the model's tagger (San Mateo, San Diego).
+    assert cleaner.clean_text("Hello Mateo! Your ticket is now closed.") == (
+        f"Hello {expected_token('PERSON', 'Mateo')}! Your ticket is now closed."
+    )
+    assert cleaner.clean_text("Thanks, Diego!") == f"Thanks, {expected_token('PERSON', 'Diego')}!"
+    assert cleaner.clean_text("hey, olusegun here. still no refund") == (
+        f"hey, {expected_token('PERSON', 'olusegun')} here. still no refund"
+    )
+    assert cleaner.clean_text("this is joaquin, order 5521") == f"this is {expected_token('PERSON', 'joaquin')}, order 5521"
+
+
+def test_a_first_name_the_tagger_leaves_off_a_full_name_is_part_of_its_token(cleaner):
+    assert cleaner.clean_text("Grace Hill and Hope Martin share the account.") == (
+        f"{expected_token('PERSON', 'Grace Hill')} and {expected_token('PERSON', 'Hope Martin')} share the account."
+    )
+    assert cleaner.clean_text("Will Turner wrote back.") == f"{expected_token('PERSON', 'Will Turner')} wrote back."
+
+
+def test_a_name_from_the_cell_written_in_another_casing_takes_its_token(cleaner):
+    ines = expected_token("PERSON", INES)
+    assert cleaner.clean_text(f"{INES} opened the ticket. INES wrote again in capitals.") == (
+        f"{ines} opened the ticket. {ines} wrote again in capitals."
+    )
 
 
 def test_a_50000_character_trace_is_cleaned_not_withheld(cleaner):

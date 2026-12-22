@@ -204,7 +204,7 @@ what it finds with a token:
 
 | Found | Token |
 | --- | --- |
-| Names | `PERSON_...` |
+| Names, including names typed in lower case and names after a greeting or "this is" | `PERSON_...` |
 | Email addresses | `EMAIL_...` |
 | Phone numbers | `PHONE_...` |
 | US-style street addresses, with the city, state and ZIP code written after them; PO boxes | `ADDRESS_...` |
@@ -229,9 +229,18 @@ claude mcp add pseudogate -- pseudogate --demo --clean-free-text
   like field names (`role`, `name`, `tool_calls`) stay as they are; any other key, such as
   a person's name used as a key, is cleaned like a value. The whole string under a key
   such as `api_key`, `password` or `authorization` becomes a `SECRET` token.
+- Name finding leans toward marking: a word wrongly taken for a name costs some
+  readability, while a missed name is left readable. Besides the model's own names,
+  pseudogate takes a word the model reads as a proper noun though it is typed in lower
+  case ("talked to mateo"), a name after a greeting or an introduction ("Thanks, Diego!",
+  "this is joaquin"), and a first name the model leaves off a full name ("Hope Martin").
+  On a made-up set of 66 names in chat lines, read one message per cell, it found 64
+  (56 without these rules); 2 of 59 lines without a name had a word marked wrongly (a
+  payment service and two cities typed in lower case). A username such as
+  `tomasz.nowak` stays readable.
 - Within one cell, a lone first or last name takes the token of a full name found in
-  that cell: after "Ines Weber", "Ines" and "Ms. Weber" give her token too. When two
-  full names in the cell share the word, it gets a token of its own. Other cells do not
+  that cell, in any casing: after "Ines Weber", "Ines", "INES" and "Ms. Weber" give her
+  token too. When two full names in the cell share the word, it gets a token of its own. Other cells do not
   see the names in this one, so a query that returns one message per row makes each
   message a cell of its own.
 - Long text is read in pieces of up to 5,000 characters, cut at a line or sentence end

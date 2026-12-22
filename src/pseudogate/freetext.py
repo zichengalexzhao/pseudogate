@@ -22,10 +22,12 @@ from .tokens import TOKEN_IN_TEXT, TokenKey
 NLP_MODEL = "en_core_web_lg"
 # Presidio entity name -> token kind: what suggest and value detection look for.
 ENTITY_KINDS = {"PERSON": "PERSON", "EMAIL_ADDRESS": "EMAIL", "PHONE_NUMBER": "PHONE"}
+# Names in chat text that the model's entity tagger misses, found by chatnames.ChatNameRecognizer.
+NAME_IN_CHAT = "NAME_IN_CHAT"
 # What cleaning also replaces. Presidio's LOCATION is left out: it tags every city and country,
 # and a city alone stays readable, as a city column does; a city written after a street address
 # is part of that ADDRESS.
-CLEANING_ENTITY_KINDS = {**ENTITY_KINDS, "CREDIT_CARD": "CARD", "IP_ADDRESS": "IP"}
+CLEANING_ENTITY_KINDS = {**ENTITY_KINDS, NAME_IN_CHAT: "PERSON", "CREDIT_CARD": "CARD", "IP_ADDRESS": "IP"}
 # Presidio scores a phone number without a country code 0.4; this floor keeps those and drops weaker guesses.
 MIN_SCORE = 0.35
 # Presidio reads a long text in pieces of at most CHUNK_CHARS, cut at a message or sentence end
@@ -102,7 +104,11 @@ def _load_analyzer():
         "models": [{"lang_code": "en", "model_name": NLP_MODEL}],
     }
     nlp_engine = NlpEngineProvider(nlp_configuration=configuration).create_engine()
-    return AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
+    analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
+    from .chatnames import ChatNameRecognizer
+
+    analyzer.registry.add_recognizer(ChatNameRecognizer(NAME_IN_CHAT))
+    return analyzer
 
 
 # Regular expressions for what Presidio has no English recognizer for. They run over the whole
@@ -269,15 +275,21 @@ class _Names:
         return name
 
     def mentions(self, text: str) -> list[Span]:
-        """Where a capitalized word of a full name stands in text, spelled as in that name, whether Presidio found it or not.
+        """Where a word of a full name stands in text, whether Presidio found it there or not.
 
-        Words written in lower case are left out: a false hit such as "mi correo" would otherwise
-        turn every "mi" in the cell into a token.
+        A word is matched in any casing ("ines" after "Ines Weber"), except a common word such as
+        "will" or "may", which is matched only as the name spells it.
         """
         if self._pattern is None:
-            words = {w for name in self._full.values() for w in _name_words(name) if len(w) > 1 and w[0].isupper()}
-            alternatives = "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True)) or "(?!)"
-            self._pattern = re.compile(rf"(?<!\w)(?:{alternatives})(?!\w)")
+            from .chatnames import NOT_A_NAME
+
+            words = {w for name in self._full.values() for w in _name_words(name) if len(w) > 1}
+            alternatives = [
+                re.escape(w) if w.casefold() in NOT_A_NAME else f"(?i:{re.escape(w)})"
+                for w in sorted(words, key=len, reverse=True)
+                if w.casefold() not in NOT_A_NAME or w[0].isupper()
+            ]
+            self._pattern = re.compile(rf"(?<!\w)(?:{'|'.join(alternatives) or '(?!)'})(?!\w)")
         return [Span(m.start(), m.end(), "PERSON") for m in self._pattern.finditer(text)]
 
 
