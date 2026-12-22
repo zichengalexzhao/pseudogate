@@ -1,0 +1,101 @@
+"""The audit log: one JSON line for each query an agent sends.
+
+A line says who asked, what they sent, what pseudogate sent to the database, which tables
+and columns that reads, and how many rows came back. It never holds a value the database
+returned, nor the text of a database error, which can quote a cell.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .backends import Result
+from .rewrite import Rewritten
+from .tokens import TOKEN_HEX_DIGITS, TOKEN_IN_TEXT
+from .valuescan import FREE_TEXT
+
+
+@dataclass
+class Entry:
+    """One query, filled in as the gateway handles it."""
+
+    tool: str
+    sql: str
+    client: str | None = None
+    outcome: str = "error"  # ok, refused (before the database), error (by the database) or withheld
+    reason: str | None = None  # why pseudogate refused it
+    query: Rewritten | None = None  # set once the query is sent to the database
+    result: Result | None = None  # the rows the agent receives
+    at: datetime.datetime = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
+    started: float = field(default_factory=time.monotonic)
+
+    def fields(self) -> dict:
+        query, result = self.query, self.result
+        return {
+            "time": self.at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "client": self.client,
+            "tool": self.tool,
+            "outcome": self.outcome,
+            "reason": self.reason,
+            "sql": self.sql,
+            "rewritten_sql": query.sql if query else None,
+            "tables": [table.display_name for table in query.tables] if query else [],
+            "columns": [
+                {
+                    "table": table.display_name,
+                    "column": column.name,
+                    "kind": column.kind or (FREE_TEXT if column.clean_text else None),
+                    "how": column.labelled or column.detected or None,
+                }
+                for table, column in query.columns
+            ]
+            if query
+            else [],
+            "token_kinds": sorted(token_kinds(result.rows)) if result else [],
+            "rows": len(result.rows) if result else None,
+            "truncated": result.truncated if result else None,
+            "ms": round((time.monotonic() - self.started) * 1000),
+        }
+
+
+def token_kinds(rows: list[tuple]) -> set[str]:
+    """The kinds of the tokens in result rows, such as EMAIL; the rows themselves are not kept."""
+    kinds: set[str] = set()
+    pending = [value for row in rows for value in row]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            kinds.update(match.group(0)[: -TOKEN_HEX_DIGITS - 1] for match in TOKEN_IN_TEXT.finditer(value))
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+        elif isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+    return kinds
+
+
+class AuditLog:
+    """Appends lines to a file, one write and flush per query, safe across threads."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        # A new file is readable by its owner only: the SQL an agent sends can quote a value it was told.
+        descriptor = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        self._file = os.fdopen(descriptor, "a", encoding="utf-8")
+        self._lock = threading.Lock()
+
+    def write(self, entry: Entry) -> None:
+        line = json.dumps(entry.fields(), ensure_ascii=False)
+        with self._lock:
+            self._file.write(line + "\n")
+            self._file.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            self._file.close()

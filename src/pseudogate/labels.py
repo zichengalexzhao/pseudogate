@@ -24,6 +24,7 @@ class Label:
     table: str
     column: str
     kind: str
+    source: str = "config"  # where the label was read: "config" or "dbt"
 
     def matches(self, table: Table, column: str) -> bool:
         if ascii_lower(self.column) != ascii_lower(column):
@@ -101,7 +102,7 @@ def read_dbt_manifest(path: str | Path) -> DbtDocs:
             meta = {**(column.get("meta") or {}), **((column.get("config") or {}).get("meta") or {})}
             kind = _dbt_kind(meta)
             if kind:
-                labels.append(Label("", name, column_name, kind))
+                labels.append(Label("", name, column_name, kind, "dbt"))
             if column.get("description"):
                 columns[(ascii_lower(name), ascii_lower(column_name))] = column["description"]
     return DbtDocs(labels, tables, columns)
@@ -120,6 +121,7 @@ def apply_labels(tables: list[Table], labels: list[Label], docs: DbtDocs | None 
         for column in table.columns:
             matching = [label for label in labels if label.matches(table, column.name)]
             if matching:
-                column.kind = max(matching, key=lambda label: label.specificity).kind
+                chosen = max(matching, key=lambda label: label.specificity)
+                column.kind, column.labelled = chosen.kind, chosen.source
             if docs and not column.description:
                 column.description = docs.column_descriptions.get((name, ascii_lower(column.name)), "")

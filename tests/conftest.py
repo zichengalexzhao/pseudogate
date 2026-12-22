@@ -1,9 +1,12 @@
 """Shared fixtures: the demo shop on DuckDB and, when configured, on Postgres.
 
-Postgres tests run when PSEUDOGATE_TEST_POSTGRES_DSN names a throwaway database; the
-fixture drops and recreates the demo tables in its default schema and sets the
-database's DateStyle to a non-ISO one. With the pg_stat_statements extension
-installed there, a test also reads query history.
+Postgres tests run when PSEUDOGATE_TEST_POSTGRES_DSN names a throwaway database and a
+superuser of its server; the fixture drops and recreates the demo tables in its default
+schema, sets the database's DateStyle to a non-ISO one, adds the dblink extension when
+the server has it, and creates the roles below. The gateway refuses a superuser, so it
+connects as pseudogate_reader, which can only SELECT the demo tables, as a deployment
+would. With the pg_stat_statements extension installed there, a test also reads query
+history.
 """
 
 from __future__ import annotations
@@ -20,7 +23,11 @@ from pseudogate.cli import build_gateway, parse_args
 from pseudogate.demo import DEMO_CONFIG, SHOP_SQL, build_demo_duckdb
 
 TEST_KEY = "pseudogate-test-key-0123456789"
-POSTGRES_DSN = os.environ.get("PSEUDOGATE_TEST_POSTGRES_DSN")
+POSTGRES_DSN = os.environ.get("PSEUDOGATE_TEST_POSTGRES_DSN")  # a superuser, for setting up and watching
+READER_ROLE = "pseudogate_reader"
+READER_PASSWORD = "reader-only-test-password"
+# Can run programs on the server through COPY ... TO PROGRAM, without being a superuser.
+PROGRAM_ROLE = "pseudogate_program_runner"
 
 # Customer 7 of the demo shop, typed from src/pseudogate/demo/shop.sql. With 12 orders,
 # the most of any customer, it answers "Which customers ordered most?".
@@ -76,7 +83,26 @@ def postgres_demo():
         conn.execute(SHOP_SQL.read_text(encoding="utf-8"))
         # Statistics put raw sample values in pg_stats, a view the bypass tests must not reach.
         conn.execute("ANALYZE customers, orders, newsletter_signups, support_notes")
-    return POSTGRES_DSN
+        if conn.execute("SELECT 1 FROM pg_available_extensions WHERE name = 'dblink'").fetchone():
+            conn.execute("CREATE EXTENSION IF NOT EXISTS dblink")
+        schema = conn.execute("SELECT current_schema()").fetchone()[0]
+        for role, password in ((READER_ROLE, READER_PASSWORD), (PROGRAM_ROLE, READER_PASSWORD)):
+            if not conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", [role]).fetchone():
+                conn.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role)))
+            conn.execute(sql.SQL("ALTER ROLE {} LOGIN NOSUPERUSER PASSWORD {}").format(sql.Identifier(role), password))
+            conn.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(sql.Identifier(schema), sql.Identifier(role)))
+            conn.execute(
+                sql.SQL("GRANT SELECT ON customers, orders, newsletter_signups, support_notes TO {}").format(sql.Identifier(role))
+            )
+        conn.execute(sql.SQL("GRANT pg_execute_server_program TO {}").format(sql.Identifier(PROGRAM_ROLE)))
+    return role_dsn(READER_ROLE)
+
+
+def role_dsn(role: str) -> str:
+    """The test database's connection string, signed in as one of the roles the fixture made."""
+    from psycopg.conninfo import make_conninfo
+
+    return make_conninfo(POSTGRES_DSN, user=role, password=READER_PASSWORD)
 
 
 DETECTED_FILE: list[Path] = []  # this test's saved-detections file, set by an autouse fixture

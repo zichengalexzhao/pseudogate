@@ -15,4 +15,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - run: uv sync --python ${{ matrix.python-version }}
+      # The runner image ships Postgres, stopped. The Postgres tests, the read-only bypass
+      # set among them, sign in as this superuser only to create the demo tables and roles.
+      - name: Start Postgres
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'"
+          sudo systemctl restart postgresql.service
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres'"
+          sudo -u postgres createdb pseudogate_test
+          sudo -u postgres psql -d pseudogate_test -c "CREATE EXTENSION pg_stat_statements"
       - run: uv run pytest
+        env:
+          PSEUDOGATE_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/pseudogate_test

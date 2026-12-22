@@ -33,6 +33,8 @@ shell or a Python session on the same machine), that traffic does not pass the
 gateway and nothing here limits it. To make the gateway the only way in, give the
 agent no database credentials and no access to the file, and let only pseudogate's
 own database role (one that can only `SELECT` the tables you serve) connect.
+`pseudogate check-env` looks for those credentials where an agent would find them, and
+pseudogate warns at startup when its working folder holds them (see Credential check).
 
 The queries pseudogate accepts are SQL, because that is what the databases it
 serves speak. The agent does not need to write Python or any other code, and
@@ -422,6 +424,7 @@ clean_free_text: true        # tokenize personal data and secrets inside text ce
 public: [customers.city]     # columns the name rules and strict mode leave readable
 detect: values               # off | names | values; values when Presidio is installed, else names
 strict: false                # true: unlabelled text, JSON and array columns become TEXT tokens
+audit_log: pseudogate-audit.jsonl    # one JSON line per query, relative to this file; off when unset
 max_bytes: 1000000000        # BigQuery: bytes one query may scan
 allow_functions: [jaro_similarity]   # extra functions sqlglot does not know
 bigquery:
@@ -447,23 +450,96 @@ Command line options override the file:
 pseudogate (--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo)
         [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
         [--max-rows N] [--max-bytes N] [--clean-free-text] [--rescan] [--detected-file FILE]
+        [--audit-log FILE]
 pseudogate suggest <same source options> [--rows N]
+pseudogate check-env [--duckdb PATH | --postgres DSN | --bigquery PROJECT] [--folder DIR]
 pseudogate flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-tag TAG]...
              [--mask-function NAME]... [--path-prefix DIR] [--strict]
              [--sarif FILE] [--comment FILE]
 ```
 
-Keep a Postgres password in `PGPASSWORD` or `~/.pgpass`, not in the DSN. BigQuery
+Give pseudogate its Postgres password in its own MCP entry's environment (`PGPASSWORD`,
+or `PGPASSFILE` naming a password file outside the agent's folder), not in the DSN, the
+agent's shell or `~/.pgpass`, where psql and other tools find it by themselves. BigQuery
 uses Application Default Credentials.
 
 ## Read-only and limits
 
 - DuckDB opens the file read-only with external access off.
 - Postgres sessions run read-only with a 30-second statement timeout. Connect as
-  a role that can only `SELECT` the tables you serve.
+  a role that can only `SELECT` the tables you serve. pseudogate refuses to start as
+  a superuser or a member of `pg_execute_server_program`, `pg_read_server_files` or
+  `pg_write_server_files`, roles that can run programs or read files on the server.
+- Every query is checked before it is sent: one statement, `SELECT` only, no write,
+  `SET` or `COPY` inside it, only known pure functions, and only the tables pseudogate
+  serves. [docs/read-only-bypass-tests.md](docs/read-only-bypass-tests.md) lists the
+  attempts to get around this that the tests send, such as `COMMIT; DROP TABLE`, a
+  `DELETE` inside `WITH`, `set_config`, `COPY ... TO PROGRAM`, `pg_read_file`, large
+  objects and `dblink`, and what pseudogate answers on DuckDB and Postgres.
 - BigQuery dry-runs each query first and refuses it before it runs when it would
   scan more than `max_bytes`; the real job also carries `maximum_bytes_billed`.
 - Results stop at `max_rows` rows, with a note that rows were cut.
+
+## Audit log
+
+Set `audit_log` in the config file, or pass `--audit-log FILE`, and pseudogate appends
+one JSON line to that file for each query: each `run_query`, and the sample query of
+each `describe_table`. It is off unless set. A line holds:
+
+| Field | What it holds |
+| --- | --- |
+| `time` | when the query arrived, in UTC |
+| `client` | the name the MCP client gave when it connected, such as `claude-code` |
+| `tool` | `run_query` or `describe_table` |
+| `outcome` | `ok`; `refused` by pseudogate before the database; `error` from the database; or `withheld` when free-text cleaning failed |
+| `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter` |
+| `sql` | the SQL as the agent sent it |
+| `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
+| `tables` | the tables it read |
+| `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |
+| `token_kinds` | the token kinds in the result, such as `EMAIL` |
+| `rows`, `truncated` | how many rows the agent received, and whether they were cut at the row cap |
+| `ms` | how long it took |
+
+The log never holds a value from the database: no result cell and no database error
+text, which can quote a cell. It holds the SQL as the agent typed it, so a value the agent
+typed into a query, such as a city in a filter, is there. A new log file is readable by its
+owner only. When pseudogate cannot write a line, it withholds that query's result.
+`columns` errs on the side of more: a column name two tables share counts for both, and
+`SELECT *` counts every column.
+
+## Credential check
+
+pseudogate cannot limit an agent that reaches the database another way. `pseudogate
+check-env`, run in the agent's shell and folder, looks for the credentials pseudogate uses
+where tools pick them up by themselves:
+
+```sh
+pseudogate check-env --postgres "host=db.internal dbname=shop user=pseudogate_reader"
+```
+
+```
+FOUND .env line 2 (DATABASE_URL): a password for role pseudogate_reader on db.internal:5432, the role pseudogate signs in as.
+FOUND environment variable PGPASSWORD: a Postgres password that psql and other Postgres tools send to any server they connect to.
+Credentials for the database pseudogate serves are in 2 places above. ...
+```
+
+It reads the shell's environment variables, `.env`, `.env.*`, `*.env` and `.envrc` files
+in the folder and three levels below it, `~/.pgpass` (or `PGPASSFILE`), and for BigQuery
+`GOOGLE_APPLICATION_CREDENTIALS` and gcloud's application-default credentials. For DuckDB
+it reports the database file when it lies inside the folder. A finding names the place and
+the role, never the secret. It exits with 1 when it finds one. Without a database option,
+every database password it finds counts.
+
+At startup pseudogate runs the same check on the folder it was started in, which is
+the agent's project folder for most MCP clients, and logs a warning for each finding.
+There it leaves out the variables pseudogate reads itself, such as `PGPASSWORD`, since a
+client may have set them for pseudogate alone.
+
+The check looks where tools look without being told. A program running as the same
+user can still read any file that user can, so keep the credentials out of the agent's
+reach in the first place, for example by running the agent as another user or in a
+container.
 
 ## Known limits
 
@@ -497,9 +573,12 @@ uv run pytest
 The tests use the demo shop (free-text tests need the spaCy model `en_core_web_lg`, which `uv sync` installs) in `src/pseudogate/demo/shop.sql`, where every person is
 made up. Optional suites:
 
-- Postgres: set `PSEUDOGATE_TEST_POSTGRES_DSN` to a throwaway database. The tests
-  drop and recreate the demo tables there and change its `DateStyle`; with the
-  `pg_stat_statements` extension installed they also read query history.
+- Postgres: set `PSEUDOGATE_TEST_POSTGRES_DSN` to a throwaway database and a superuser
+  of its server. The tests drop and recreate the demo tables there, change its
+  `DateStyle`, add `dblink` when the server has it, and create the roles
+  `pseudogate_reader`, which the gateway signs in as, and `pseudogate_program_runner`;
+  with the `pg_stat_statements` extension installed they also read query history. CI
+  runs them against a Postgres on the runner.
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
   works). The tests load the demo tables into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
   (default `pseudogate_demo`). They use Application Default Credentials, or an access

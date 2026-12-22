@@ -7,6 +7,7 @@ import decimal
 import logging
 import time
 
+from .audit import AuditLog, Entry
 from .backends import DatabaseError, Result, human_bytes
 from .catalog import Catalog
 from .rewrite import DIALECT_NAMES, Refused, rewrite
@@ -19,7 +20,15 @@ SAMPLE_ROWS = 3
 
 
 class GatewayError(Exception):
-    """A refusal or database error, worded for the agent."""
+    """A refusal or database error, worded for the agent.
+
+    ``reason`` names the check that refused the query before the database saw it, such as
+    ``read-only``; it is None when the database rejected it or a result was withheld.
+    """
+
+    def __init__(self, message: str, reason: str | None = None):
+        super().__init__(message)
+        self.reason = reason
 
 
 class Gateway:
@@ -34,6 +43,7 @@ class Gateway:
         cleaner=None,
         column_cleaner=None,
         scan=None,
+        audit: AuditLog | None = None,
     ):
         self.backend = backend
         self.catalog = catalog
@@ -43,6 +53,7 @@ class Gateway:
         self.cleaner = cleaner  # cleans every result
         self.column_cleaner = column_cleaner  # cleans results that read a column found to hold personal text
         self.scan = scan
+        self.audit = audit
 
     def list_tables(self) -> str:
         lines = [
@@ -68,7 +79,7 @@ class Gateway:
         logger.info("list_tables ok tables=%d", len(self.catalog.tables))
         return self._checked("\n".join(lines))
 
-    def describe_table(self, table: str) -> str:
+    def describe_table(self, table: str, client: str | None = None) -> str:
         found = self.catalog.find(table)
         if found is None:
             logger.info("describe_table refused reason=unknown-table")
@@ -80,12 +91,13 @@ class Gateway:
             shown = f"token {column.kind}_..." if column.kind else "text, personal data replaced" if column.clean_text else "value"
             lines.append(f"| {column.name} | {column.type} | {shown} | {_cell(column.description)} |")
         ref = self.catalog.table_ref(found).sql(dialect=self.catalog.dialect)
-        result = self._run(f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}", "describe_table")
+        result = self._run(f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}", "describe_table", client)
         lines += ["", "Sample rows (personal columns already tokenized):", _table(result)]
         return self._checked("\n".join(lines))
 
-    def run_query(self, sql: str) -> str:
-        result = self._run(sql, "run_query")
+    def run_query(self, sql: str, client: str | None = None) -> str:
+        """``client`` is the name the MCP client gave, for the audit log."""
+        result = self._run(sql, "run_query", client)
         lines = [_table(result)]
         if result.truncated:
             lines.append(
@@ -98,8 +110,31 @@ class Gateway:
             lines.append(f"Scanned {human_bytes(result.bytes_scanned)}.")
         return self._checked("\n".join(lines))
 
-    def _run(self, sql: str, tool: str) -> Result:
-        started = time.monotonic()
+    def _run(self, sql: str, tool: str, client: str | None = None) -> Result:
+        entry = Entry(tool, sql, client)
+        try:
+            result = self._query(entry)
+        except Exception:
+            self._audit(entry)
+            raise
+        self._audit(entry)
+        return result
+
+    def _audit(self, entry: Entry) -> None:
+        if self.audit is None:
+            return
+        try:
+            self.audit.write(entry)
+        except (OSError, ValueError) as error:
+            # No result leaves without its line: an audit log that skips queries cannot be trusted.
+            logger.error("could not write the audit log error=%s", type(error).__name__)
+            raise GatewayError(
+                "The result was withheld because pseudogate could not write its audit log. "
+                "Ask the person running pseudogate to check it."
+            ) from None
+
+    def _query(self, entry: Entry) -> Result:
+        sql, tool = entry.sql, entry.tool
         cleaner = self.cleaner
         try:
             # Read before rewriting: a table that finishes its check during the rewrite
@@ -112,12 +147,15 @@ class Gateway:
             only = None  # clean every output column
             if cleaner is None and self.column_cleaner and query.text_columns != frozenset():
                 cleaner, only = self.column_cleaner, query.text_columns
+            entry.query = query
             result = self.backend.execute(query, self.key, self.max_rows)
             if cleaner:
+                entry.outcome = "withheld"  # until cleaning succeeds
                 result = self._clean(result, cleaner, only)
         except Refused as refusal:
+            entry.outcome, entry.reason = "refused", refusal.reason
             logger.info("%s refused reason=%s", tool, refusal.reason)
-            raise GatewayError(self._checked(refusal.message)) from None
+            raise GatewayError(self._checked(refusal.message), refusal.reason) from None
         except DatabaseError as error:
             logger.info("%s database-error", tool)
             raise GatewayError(self._checked(f"The database rejected the query: {self._clean_error(str(error), cleaner)}")) from None
@@ -127,8 +165,9 @@ class Gateway:
             len(result.rows),
             "yes" if result.truncated else "no",
             ",".join(t.display_name for t in query.tables),
-            (time.monotonic() - started) * 1000,
+            (time.monotonic() - entry.started) * 1000,
         )
+        entry.outcome, entry.result = "ok", result
         return result
 
     def _clean_error(self, message: str, cleaner) -> str:
