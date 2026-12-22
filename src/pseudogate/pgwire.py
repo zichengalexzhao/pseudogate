@@ -51,7 +51,7 @@ GSS_REQUEST = 80877104
 CANCEL_REQUEST = 80877102
 MAX_STARTUP_BYTES = 10_000
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
-AUTH_SECONDS = 30  # a client that has not authenticated by then is dropped
+AUTH_SECONDS = 30  # a client that has not signed in by then is dropped, however it paces its bytes
 MAX_CONNECTIONS = 64
 SCRAM_ITERATIONS = 4096
 SEND_BUFFER_BYTES = 64 * 1024
@@ -329,17 +329,23 @@ class Connection:
     # ---- startup and authentication ----
 
     def run(self) -> None:
-        self.sock.settimeout(AUTH_SECONDS)
-        params = self._startup()
-        user = params.get("user")
-        if not user:
-            self.fatal("28000", "no PostgreSQL user name specified in startup packet")
-        if params.get("replication", "false").lower() not in ("false", "off", "no", "0"):
-            self.fatal("28000", "pseudogate does not accept replication connections")
-        if self.server.tls and not isinstance(self.sock, ssl.SSLSocket):
-            self.fatal("28000", "pseudogate requires an encrypted connection here: connect with sslmode=require")
-        self._authenticate(user)
-        self.sock.settimeout(None)
+        # A deadline for the whole sign-in, not a timeout per read: a client that sends a
+        # byte every few seconds would otherwise hold a connection slot without a password.
+        deadline = threading.Timer(AUTH_SECONDS, self._drop)
+        deadline.daemon = True
+        deadline.start()
+        try:
+            params = self._startup()
+            user = params.get("user")
+            if not user:
+                self.fatal("28000", "no PostgreSQL user name specified in startup packet")
+            if params.get("replication", "false").lower() not in ("false", "off", "no", "0"):
+                self.fatal("28000", "pseudogate does not accept replication connections")
+            if self.server.tls and not isinstance(self.sock, ssl.SSLSocket):
+                self.fatal("28000", "pseudogate requires an encrypted connection here: connect with sslmode=require")
+            self._authenticate(user)
+        finally:
+            deadline.cancel()
         pid = secrets.randbelow(2**31 - 1) + 1
         self.session = Session(
             self.server.gateway, self.server.copy, user=user,
@@ -351,6 +357,15 @@ class Connection:
         self.send(b"K", struct.pack("!ii", pid, secrets.randbits(31)))
         self._ready()
         self._loop()
+
+    def _drop(self) -> None:
+        """End a connection that is still signing in; its blocked read then fails."""
+        try:
+            # The plain socket's shutdown: SSLSocket's own would drop the TLS state under a
+            # read in progress on another thread.
+            socket.socket.shutdown(self.sock, socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def _startup(self) -> dict[str, str]:
         while True:
@@ -366,7 +381,9 @@ class Connection:
                     self.sock.sendall(b"N")
                     continue
                 self.sock.sendall(b"S")
-                self.sock = self.server.tls.wrap_socket(self.sock, server_side=True)
+                # Handshake after self.sock is the TLS socket, so the sign-in deadline can end it.
+                self.sock = self.server.tls.wrap_socket(self.sock, server_side=True, do_handshake_on_connect=False)
+                self.sock.do_handshake()
                 continue
             if code == GSS_REQUEST:
                 self.sock.sendall(b"N")

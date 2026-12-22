@@ -19,10 +19,12 @@ import json
 import logging
 import os
 import secrets
+import select
 import shutil
 import socket
 import struct
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +41,7 @@ from conftest import (
 )
 from psycopg.conninfo import make_conninfo
 
+from pseudogate import pgwire
 from pseudogate.cli import build_endpoint, endpoint_password, main, parse_serve_pg_args
 from pseudogate.pgwire import PASSWORD_ENV, PgServer, open_tls
 from pseudogate.rewrite import rewrite
@@ -290,6 +293,51 @@ def test_serve_pg_needs_a_password_of_sixteen_characters(monkeypatch, caplog):
         assert stopped.value.code == 2
         assert f"set {PASSWORD_ENV}" in caplog.text
     assert endpoint_password({PASSWORD_ENV: "sixteen-chars!!!"}) == "sixteen-chars!!!"
+
+
+def _closed_within(sock: socket.socket, seconds: float) -> bool:
+    """Whether the server closes this connection within ``seconds``."""
+    readable, _, _ = select.select([sock], [], [], seconds)
+    if not readable:
+        return False
+    try:
+        return sock.recv(1) == b""
+    except ConnectionResetError:
+        return True
+
+
+def test_a_client_that_sends_its_startup_a_byte_at_a_time_is_dropped_at_the_deadline(endpoint, monkeypatch):
+    # Review finding: a timeout on each read let a client hold a connection slot without a
+    # password by sending a byte every few seconds; the deadline covers the whole sign-in.
+    monkeypatch.setattr(pgwire, "AUTH_SECONDS", 1)
+    body = struct.pack("!i", 3 << 16) + b"user\x00agent\x00database\x00shop\x00\x00"
+    packet = struct.pack("!i", len(body) + 4) + body  # 38 bytes: 11 seconds at 0.3 seconds a byte
+    sock = socket.create_connection((endpoint.server.host, endpoint.server.port), timeout=10)
+    started = time.monotonic()
+    try:
+        for byte in packet:
+            if _closed_within(sock, 0.3):
+                break
+            sock.sendall(bytes([byte]))
+        else:
+            pytest.fail("the whole startup packet went through, a byte at a time, without the connection ending")
+        assert time.monotonic() - started < 3
+    finally:
+        sock.close()
+
+
+def test_a_client_that_stalls_its_tls_handshake_is_dropped_at_the_deadline(gateway, certificate, monkeypatch):
+    # Review finding: the sign-in deadline must cover the TLS handshake too.
+    monkeypatch.setattr(pgwire, "AUTH_SECONDS", 1)
+    served = serve(gateway, tls=open_tls(*certificate))
+    sock = socket.create_connection((served.server.host, served.server.port), timeout=10)
+    try:
+        sock.sendall(struct.pack("!ii", 8, 80877103))  # SSLRequest
+        assert sock.recv(1) == b"S"
+        assert _closed_within(sock, 5)
+    finally:
+        sock.close()
+        served.server.close()
 
 
 def _lan_address() -> str | None:
