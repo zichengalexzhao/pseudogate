@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import hashlib
+import importlib.util
 import logging
 import os
 import secrets
@@ -16,10 +17,11 @@ from pathlib import Path
 
 from . import __version__, credentials, phi
 from .audit import AuditLog
-from .backends import DatabaseError, MissingExtra
+from .backends import DatabaseError
 from .check import HOW, Report, tables_text
 from .config import Settings, load_settings, positive_int
 from .detect import NO_PERSONAL_WARNING, detect_columns
+from .extras import MissingExtra
 from .fakes import Fakes
 from .freetext import Cleaner, Detector
 from .gateway import Gateway
@@ -228,12 +230,31 @@ def apply_source(args: argparse.Namespace, environ) -> Source | None:
     return source
 
 
-def startup_failure(error: BaseException, source: Source) -> str | None:
+def startup_failure(error: BaseException, source: Source, args: argparse.Namespace) -> str | None:
     """The one line to print for an error found while opening the source, or None for an unexpected one."""
+    if isinstance(error, MissingExtra):
+        return str(error.needing(_extras_in_use(args)))
     message = explain(error, source, os.environ)
     if message is None and isinstance(error, (ValueError, RuntimeError, OSError, DatabaseError)):
         message = str(error)
     return message
+
+
+def _extras_in_use(args: argparse.Namespace) -> set[str]:
+    """The extras this command uses: its database's, and presidio when it is asked for or installed.
+
+    A missing extra's fix names them all; naming one alone would drop another, such as
+    presidio for a server that checks values without being asked to.
+    """
+    extras = {kind for kind in ("postgres", "bigquery") if getattr(args, kind, None) is not None}
+    try:
+        settings = load_settings(getattr(args, "config", None))
+    except (ValueError, OSError):
+        settings = Settings()
+    asked = getattr(args, "clean_free_text", False) or settings.clean_free_text or settings.detect == "values"
+    if asked or importlib.util.find_spec("presidio_analyzer") is not None:
+        extras.add("presidio")
+    return extras
 
 
 def run_check_env(args: argparse.Namespace) -> tuple[str, int]:
@@ -273,7 +294,7 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
         try:
             settings, backend, catalog = _prepare(args)
         except Exception as error:
-            message = startup_failure(error, source)
+            message = startup_failure(error, source, args)
             if message is None:
                 raise
             if isinstance(error, MissingExtra):
@@ -286,7 +307,7 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
         if catalog is not None:
             _check_tables(report, args, settings, backend, catalog)
         else:
-            _check_value_extras(report, settings, args.clean_free_text or bool(settings and settings.clean_free_text))
+            _check_value_extras(report, args, settings, args.clean_free_text or bool(settings and settings.clean_free_text))
         _check_key(report, environ)
         if settings is not None:
             _check_audit(report, args, settings)
@@ -306,9 +327,15 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
                "in the config, and that pseudogate's role can read the tables",
                tables=names)
     wanted = args.clean_free_text or settings.clean_free_text
-    detector = _check_value_extras(report, settings, wanted)
+    detector = _check_value_extras(report, args, settings, wanted)
+    scan = None
     if detector is not None and settings.detect not in ("off", "names"):
-        scan = ValueScan(backend, catalog, detector, _public_labels(settings), _detected_path(args), rescan=args.rescan, save=False)
+        saved = _detected_path(args)
+        try:
+            scan = ValueScan(backend, catalog, detector, _public_labels(settings), saved, rescan=args.rescan, save=False)
+        except (ValueError, OSError) as error:
+            report.add("problem", "detected", str(error), path=str(saved))
+    if scan is not None:
         scan.start()
         scan.join()
         for name in sorted(scan.waiting()):
@@ -330,7 +357,7 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
         report.add("warn", "token", NO_PERSONAL_WARNING)
 
 
-def _check_value_extras(report: Report, settings: Settings | None, wanted: bool):
+def _check_value_extras(report: Report, args: argparse.Namespace, settings: Settings | None, wanted: bool):
     """Add the line about Presidio and its spaCy model; return a detector when the server would use one."""
     detect = settings.detect if settings is not None else None
     if detect in ("off", "names") and not wanted:
@@ -339,6 +366,8 @@ def _check_value_extras(report: Report, settings: Settings | None, wanted: bool)
     try:
         detector = Detector()
     except RuntimeError as error:
+        if isinstance(error, MissingExtra):
+            error = error.needing(_extras_in_use(args))
         if wanted or detect == "values":
             report.add("problem", "extras", str(error), missing="presidio")
         else:
@@ -379,15 +408,25 @@ def _check_audit(report: Report, args, settings: Settings) -> None:
 
 def _check_credentials(report: Report, args, source: Source, environ, folder: Path, home: Path) -> None:
     kind, target = _source(args)
+    if kind is None:  # the demo failed before its file was made; it has no credentials
+        return
     found = credentials.check(kind, target, environ, folder, home, agent_shell=False)
     for finding in found:
         report.add("problem", "credentials",
                    f"{finding.where}: {finding.what}; an agent that reads it can reach the database without pseudogate",
                    where=finding.where)
-    if not found:
-        report.add("ok", "credentials",
-                   "none found in this folder's .env files, ~/.pgpass or gcloud's folder; run pseudogate check-env "
-                   "in the agent's shell to check its environment too")
+    if found:
+        return
+    if kind == "duckdb":
+        report.add("ok", "credentials", "the DuckDB file is outside this folder, so an agent working here does not find it")
+        return
+    if kind == "postgres":
+        places = "environment variables pseudogate does not read itself, this folder's .env files or ~/.pgpass"
+    elif environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
+        places = "this folder's .env files, and the key file GOOGLE_APPLICATION_CREDENTIALS names is outside this folder"
+    else:
+        places = "this folder's .env files or gcloud's application-default credentials"
+    report.add("ok", "credentials", f"none found in {places}; run pseudogate check-env in the agent's shell to check its environment too")
 
 
 def _warn_about_credentials(args: argparse.Namespace) -> None:
@@ -777,7 +816,7 @@ def main(argv: list[str] | None = None) -> None:
         try:
             print(run_suggest(args))
         except Exception as error:
-            message = startup_failure(error, args.source)
+            message = startup_failure(error, args.source, args)
             if message is None:
                 raise
             logger.error("%s", message)
@@ -831,7 +870,7 @@ def main(argv: list[str] | None = None) -> None:
         try:
             gateway = build_gateway(args)
         except Exception as error:
-            message = startup_failure(error, source)
+            message = startup_failure(error, source, args)
             if message is None:
                 raise
             logger.error("%s", message)

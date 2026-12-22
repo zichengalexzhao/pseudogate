@@ -85,7 +85,7 @@ def test_registry_description_names_all_three_databases_within_the_limit():
 def test_the_uvx_line_for_the_spacy_model_names_the_model_the_project_installs():
     # The model is not on PyPI, so the line pseudogate prints carries its URL; it must stay
     # the one the project's own environment is built and tested with.
-    from pseudogate.freetext import NLP_MODEL_URL
+    from pseudogate.extras import NLP_MODEL_URL
 
     sources = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]["sources"]
     assert NLP_MODEL_URL == sources["en-core-web-lg"]["url"]

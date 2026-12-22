@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -71,7 +72,7 @@ def test_the_demo_is_ready_with_one_line_per_fact(capsys, monkeypatch):
     assert [line for line in lines if line.startswith("token: ")] == DEMO_TOKENS
     assert "key: PSEUDOGATE_TOKEN_KEY is set" in lines
     assert any(line.startswith("extras: columns are checked by name only") for line in lines)
-    assert any(line.startswith("credentials: none found") for line in lines)
+    assert "credentials: the DuckDB file is outside this folder, so an agent working here does not find it" in lines
     assert set(statuses(out)) == {"ok", "warn"}
     assert out[-1] == "ready: an MCP client can start pseudogate with these settings"
 
@@ -167,6 +168,50 @@ def test_without_presidio_free_text_cleaning_is_a_problem_naming_both_installs(c
     assert "pip install 'pseudogate[presidio]'" in line
 
 
+def test_an_unreadable_saved_detection_file_is_one_problem_line(capsys, monkeypatch, unlabelled_shop, detector, tmp_path):
+    # The server stops with one line for this file; the review of this command found check
+    # ending in a traceback instead.
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    saved = tmp_path / "pseudogate.detected.yaml"
+    saved.write_text("detected: [unclosed\n", encoding="utf-8")
+    code, out = check(capsys, "--duckdb", str(unlabelled_shop), "--detected-file", str(saved))
+    assert code == 1
+    assert [line for line in out if line.startswith("problem")] == [
+        f"problem detected: {saved} could not be read; delete it or start with --rescan to check the values again"
+    ]
+
+
+def test_postgres_without_presidio_names_one_install_with_both_extras(capsys, monkeypatch, postgres_demo):
+    # Following a line that names presidio alone would drop the postgres driver, and the
+    # other way round; the review of this command found the two lines sending a user back and forth.
+    from pseudogate.freetext import Detector
+
+    monkeypatch.setattr("pseudogate.cli.Detector", Detector)
+    monkeypatch.setitem(sys.modules, "presidio_analyzer", None)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    code, out = check(capsys, "--postgres", postgres_demo, "--clean-free-text")
+    assert code == 1
+    (line,) = [line for line in out if line.startswith("problem extras: ")]
+    assert "start pseudogate with uvx --from 'pseudogate[postgres,presidio]' --with 'en-core-web-lg @ https://" in line
+    assert "or pip install 'pseudogate[postgres,presidio]' and python -m spacy download en_core_web_lg" in line
+
+
+def test_bigquery_names_the_places_it_reads_for_credentials(tmp_path, shell):
+    # Run as a client would, so google.auth reads NO_GCE_CHECK when it is first imported.
+    env = {name: os.environ[name] for name in KEPT_VARIABLES if name in os.environ}
+    env.update(HOME=os.environ["HOME"], CLOUDSDK_CONFIG=str(tmp_path / "gcloud"), NO_GCE_CHECK="true", PSEUDOGATE_TOKEN_KEY=TEST_KEY)
+    finished = subprocess.run(
+        [sys.executable, "-m", "pseudogate", "check", "--bigquery", "example-project"],
+        env=env, cwd=shell, capture_output=True, text=True, timeout=60,
+    )
+    assert finished.returncode == 1
+    assert (
+        "ok      credentials: none found in this folder's .env files or gcloud's application-default credentials; "
+        "run pseudogate check-env in the agent's shell to check its environment too"
+    ) in finished.stdout.splitlines()
+
+
 def test_a_missing_duckdb_file_is_one_problem_line(capsys, monkeypatch, tmp_path):
     missing = tmp_path / "nowhere" / "shop.duckdb"
     monkeypatch.setenv("PSEUDOGATE_SOURCE", f"duckdb:{missing}")
@@ -212,6 +257,11 @@ def test_postgres_is_ready_as_the_reader_role(capsys, monkeypatch, postgres_demo
     host, port = params.get("host", "localhost"), params.get("port", "5432")
     assert out[0] == f"ok      source: Postgres database {params['dbname']} on {host}:{port} as role {READER_ROLE} (from --postgres)"
     assert "ok      token: public.customers.email becomes EMAIL tokens, labelled in the config file" in out
+    # The review of this command found the line naming places check does not read for Postgres.
+    assert (
+        "ok      credentials: none found in environment variables pseudogate does not read itself, this folder's .env "
+        "files or ~/.pgpass; run pseudogate check-env in the agent's shell to check its environment too"
+    ) in out
     assert READER_PASSWORD not in "\n".join(out)
 
 

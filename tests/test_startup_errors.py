@@ -37,11 +37,11 @@ def scratch_env(tmp_path) -> dict[str, str]:
     return env
 
 
-def start(env: dict[str, str], *args: str, cwd: Path, blocked: str | None = None) -> tuple[int, list[str]]:
-    """Start the server as a client would, with ``blocked`` made unimportable; return its exit code and stderr lines."""
-    prelude = f"import sys; sys.modules[{blocked!r}] = None; " if blocked else ""
+def start(env: dict[str, str], *args: str, cwd: Path, blocked: tuple[str, ...] = ()) -> tuple[int, list[str]]:
+    """Start the server as a client would, with ``blocked`` modules made unimportable; return its exit code and stderr lines."""
+    prelude = "".join(f"sys.modules[{name!r}] = None; " for name in blocked)
     finished = subprocess.run(
-        [sys.executable, "-c", f"{prelude}from pseudogate.cli import main; main({list(args)!r})"],
+        [sys.executable, "-c", f"import sys; {prelude}from pseudogate.cli import main; main({list(args)!r})"],
         env=env,
         cwd=cwd,
         stdin=subprocess.DEVNULL,
@@ -98,8 +98,23 @@ def test_bigquery_with_no_credentials(scratch_env, tmp_path):
 
 
 def test_a_missing_postgres_extra_names_the_uvx_and_pip_installs(scratch_env, tmp_path):
-    code, lines = start(scratch_env, "--postgres", "postgresql://reader@127.0.0.1:1/shop", cwd=tmp_path, blocked="psycopg")
+    code, lines = start(
+        scratch_env, "--postgres", "postgresql://reader@127.0.0.1:1/shop", cwd=tmp_path, blocked=("psycopg", "presidio_analyzer")
+    )
     assert one_line(code, lines) == (
         "connecting to Postgres needs the postgres extra: start pseudogate with uvx --from 'pseudogate[postgres]' "
-        "pseudogate, or install it with pip install 'pseudogate[postgres]'"
+        "pseudogate, or pip install 'pseudogate[postgres]'"
+    )
+
+
+def test_a_missing_postgres_extra_keeps_presidio_in_the_install(scratch_env, tmp_path):
+    # With presidio installed the server checks values by default; a fix naming postgres alone
+    # would drop that without a word.
+    from pseudogate.extras import NLP_MODEL_URL
+
+    code, lines = start(scratch_env, "--postgres", "postgresql://reader@127.0.0.1:1/shop", cwd=tmp_path, blocked=("psycopg",))
+    assert one_line(code, lines) == (
+        "connecting to Postgres needs the postgres extra: start pseudogate with uvx --from "
+        f"'pseudogate[postgres,presidio]' --with 'en-core-web-lg @ {NLP_MODEL_URL}' pseudogate, or pip install "
+        "'pseudogate[postgres,presidio]' and python -m spacy download en_core_web_lg"
     )

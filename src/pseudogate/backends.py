@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from sqlglot import exp
 
 from .catalog import Catalog, Column, Table
+from .extras import MissingExtra
 from .labels import GENERIC_KIND
 from .refusal import Refused
 from .rewrite import Rewritten
@@ -29,22 +30,8 @@ class Result:
     bytes_scanned: int | None = None
 
 
-class MissingExtra(RuntimeError):
-    """An optional extra pseudogate needs is not installed; the message gives the uvx and pip fixes."""
-
-    def __init__(self, extra: str, message: str):
-        super().__init__(message)
-        self.extra = extra
-
-
 def _missing_driver(extra: str, database: str) -> MissingExtra:
-    # uvx builds a fresh environment from its arguments on every start, so pip install alone
-    # does not fix a server an MCP client starts with uvx.
-    return MissingExtra(
-        extra,
-        f"connecting to {database} needs the {extra} extra: start pseudogate with "
-        f"uvx --from 'pseudogate[{extra}]' pseudogate, or install it with pip install 'pseudogate[{extra}]'",
-    )
+    return MissingExtra(extra, f"connecting to {database} needs the {extra} extra")
 
 
 def _group_tables(rows, database: str = "") -> list[Table]:
