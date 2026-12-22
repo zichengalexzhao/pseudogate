@@ -46,7 +46,7 @@ All notable changes to pseudogate are listed here. The format follows
   clients in with SCRAM-SHA-256 and the password in `PSEUDOGATE_PG_PASSWORD`, takes TLS
   with `--tls-cert` and `--tls-key`, and answers catalog queries such as psql's `\dt`
   from a copy that shows only the served tables. Its statements go to the audit log too.
-  It was tried with psql, psycopg, pgjdbc and Metabase.
+  It was tried with psql, psycopg, pgjdbc and Metabase. It does not serve PHI mode yet.
 - The audit log's `user` field names who signed in over HTTP; it is null over stdio and
   for Postgres clients.
 - Each tool has a title and is marked closed-world (`openWorldHint: false`) as well as

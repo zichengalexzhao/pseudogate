@@ -364,6 +364,20 @@ def test_serve_pg_says_why_it_could_not_start(demo_duckdb, monkeypatch, tmp_path
     assert f"could not listen on 127.0.0.1 port {port}" in caplog.text
 
 
+def test_serve_pg_refuses_to_start_in_phi_mode(monkeypatch, caplog):
+    # Intent: PHI mode came after serve-pg, whose catalog copy lists every column with its
+    # database type; PHI mode removes columns and changes types, so serve-pg refuses it until
+    # the copy follows PHI mode. The clinic demo turns PHI mode on through its config file.
+    monkeypatch.setattr(PgServer, "serve_forever", lambda server: pytest.fail("serve-pg started serving"))
+    monkeypatch.setenv(PASSWORD_ENV, secrets.token_urlsafe(24))
+    with pytest.raises(SystemExit) as stopped:
+        main(["serve-pg", "--demo", "clinic", "--port", "0"])
+    assert stopped.value.code == 2
+    assert "serve-pg does not serve PHI mode yet" in caplog.text
+    with pytest.raises(SystemExit):
+        parse_serve_pg_args(["--demo", "--phi"])
+
+
 def _lan_address() -> str | None:
     """An address of this computer that is not loopback, when it has one."""
     try:

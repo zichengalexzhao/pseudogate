@@ -317,6 +317,9 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   to its end, or to Postgres's 30-second statement timeout. On DuckDB, a long query holds
   up every other client's queries until it ends.
 - Results past `max_rows` are cut, with a warning the client shows.
+- PHI mode is not served yet: with `phi: safe_harbor` in the config, or `--demo clinic`,
+  serve-pg does not start, because its catalog copy would still list the columns PHI mode
+  removes and the types it changes. Serve PHI mode with `pseudogate` or `serve-http`.
 - Clients tried: psql 16 and 18, psycopg 3, pgjdbc 42.7 and Metabase 0.66 (adding the
   database, its sync, questions in the editor and native queries). With pgjdbc's
   `preferQueryMode=simple`, the driver writes a date parameter into the query as text
@@ -956,7 +959,7 @@ pseudogate [--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo [shop|c
         [--audit-log FILE]
 pseudogate serve-http <same options> --issuer URL --public-url URL
         [--audience VALUE] [--scope NAME]... [--host ADDRESS] [--port N]
-pseudogate serve-pg <same source options> [--host ADDRESS] [--port N]
+pseudogate serve-pg <same options but --phi> [--host ADDRESS] [--port N]
         [--tls-cert FILE --tls-key FILE]
 pseudogate check <same options as the server> [--json]
 pseudogate suggest <same source options> [--rows N]
