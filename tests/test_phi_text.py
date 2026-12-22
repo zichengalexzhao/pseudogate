@@ -521,6 +521,17 @@ REFUSED_ON_STRUCT = [
     "SELECT v.intake.reason FROM visits v",
     "SELECT intake.* FROM visits",
     "SELECT i.name FROM (SELECT intake AS i FROM visits) s",
+    # The database falls back to the struct's field when a subquery or CTE named intake lacks
+    # the column, so these read it raw; an alias of the field's name elsewhere changes nothing.
+    "SELECT 1 AS reason, count(*) FROM (SELECT * FROM visits) intake WHERE intake.reason LIKE '%cane%'",
+    "WITH intake AS (SELECT * FROM visits) SELECT 1 AS reason, intake.reason FROM intake",
+    "WITH c AS (SELECT * FROM visits) SELECT 1 AS name, intake.name FROM c AS intake",
+]
+# A table named intake counts only in the SELECT whose FROM names it: elsewhere the database
+# reads intake.reason as the field of visits' intake struct.
+REFUSED_ON_STRUCT_BESIDE_A_TABLE = [
+    "SELECT intake.reason FROM visits WHERE EXISTS (SELECT 1 FROM intake)",
+    "SELECT (SELECT intake.reason FROM visits LIMIT 1) FROM intake",
 ]
 
 
@@ -562,7 +573,9 @@ def test_a_long_cell_is_read_in_pieces_cut_from_the_cleaned_text(long_note_gatew
     record = gateway.phi.fakes.for_token(gateway.key.token("ID", "84729103"))
     cleaned = LONG_NOTE.replace("Zebadiah Quux", person).replace("84729103", record)
     assert "| piece | substr(body, 1, 5) |" in reply
-    assert table_rows(reply) == [[cleaned[380:440], "Walks"]]
+    # The raw row, not table_rows, which strips a cell: fakes are drawn at random, so the piece
+    # can end in a space.
+    assert f"| {cleaned[380:440]} | Walks |" in reply
     assert "Zebadiah" not in reply and "84729103" not in reply
 
 
@@ -631,7 +644,7 @@ def intake_tables_gateway(tmp_path, monkeypatch):
         con.execute("CREATE TABLE visits (id INTEGER, intake STRUCT(name VARCHAR, reason VARCHAR))")
         con.execute("INSERT INTO visits VALUES (1, {'name': 'Zebadiah Quux', 'reason': 'Walks with a cane'})")
         con.execute("CREATE TABLE intake (visit_id INTEGER, reason VARCHAR)")
-        con.execute("INSERT INTO intake VALUES (1, 'Walks with a cane')")
+        con.execute("INSERT INTO intake VALUES (1, 'Arrived by bus')")
     config = tmp_path / "pseudogate.yaml"
     config.write_text('detect: "off"\n')
     gateway = _phi_gateway(db, config, Marks(), tmp_path / "none.yaml", monkeypatch)
@@ -642,7 +655,14 @@ def intake_tables_gateway(tmp_path, monkeypatch):
 def test_a_table_named_like_a_cleaned_column_is_still_read_as_a_table(intake_tables_gateway):
     # intake is a table here and a struct column of visits: intake.reason names the table's column.
     reply = intake_tables_gateway.run_query("SELECT intake.reason FROM intake JOIN visits ON intake.visit_id = visits.id")
-    assert table_rows(reply) == [["Walks with a cane"]]
+    assert table_rows(reply) == [["Arrived by bus"]]
+
+
+@pytest.mark.parametrize("sql", REFUSED_ON_STRUCT_BESIDE_A_TABLE)
+def test_a_table_named_like_a_cleaned_column_counts_only_in_its_own_select(intake_tables_gateway, sql):
+    with pytest.raises(GatewayError) as refused:
+        intake_tables_gateway.run_query(sql)
+    assert refused.value.reason == "phi-text"
 
 
 def test_without_the_extra_text_is_withheld_and_the_reply_names_the_install(notes_db, tmp_path, monkeypatch):

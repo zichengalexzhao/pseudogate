@@ -779,54 +779,38 @@ def _refuse_text_fields(tree: exp.Expression, sources: list, names: dict[str, se
 
     sqlglot reads intake.name as a column named name qualified by intake, so the checks on a
     column's own name never see intake there, and the database would read the field from the
-    raw value. A qualifier counts as a relation, not a column, only when a relation in scope has
-    that name and the next part among its columns, as the database resolves it.
+    raw value. The database reads intake as a table only when its own SELECT has a table or
+    alias of that name with the next part among its columns; otherwise it falls back to a
+    column's field, in that SELECT before any outer one. So a qualifier named like a cleaned
+    column passes only as a catalog table in the column's own SELECT that has the next part. A
+    subquery, CTE or table function with that name is refused rather than having its columns
+    worked out, and a SELECT cannot hold two relations of one name; column alias lists are
+    refused earlier, in _refuse_shapes.
     """
     text = {name for name, kinds in names.items() if TEXT_KIND in kinds}
     if not text:
         return
-    relations = _relation_columns(tree, sources)
+    scopes: dict[int, dict[str, set[str]]] = {}
+    for node, table in sources:
+        tables = scopes.setdefault(id(node.find_ancestor(exp.Select)), {})
+        tables.setdefault(ascii_lower(node.alias_or_name), set()).update(ascii_lower(c.name) for c in table.columns)
     for column in tree.find_all(exp.Column):
+        tables = scopes.get(id(column.find_ancestor(exp.Select)), {})
         parts = [column.name, column.table, column.db, column.catalog]
         for inner, qualifier in zip(parts, parts[1:]):
             if not qualifier:
                 break
-            known = relations.get(ascii_lower(qualifier))
-            if ascii_lower(qualifier) in text and not (known is not None and (inner == "*" or ascii_lower(inner) in known)):
+            name = ascii_lower(qualifier)
+            if name not in text:
+                continue
+            known = tables.get(name)
+            if known is None or not (inner == "*" or ascii_lower(inner) in known):
                 raise Refused(
                     "phi-text",
                     f"{qualifier} is text or JSON that PHI mode cleans after the query runs, so SQL cannot read "
-                    f"its fields. Select {qualifier} whole; it comes back as cleaned JSON.",
+                    f"its fields. Select {qualifier} whole; it comes back as cleaned JSON. If {qualifier} is a "
+                    "table or subquery, give it another alias in the FROM clause of the SELECT that reads it.",
                 )
-
-
-def _relation_columns(tree: exp.Expression, sources: list) -> dict[str, set[str]]:
-    """Each relation name in the SQL with the column names it offers: a catalog table's columns,
-    or the output names of a subquery or CTE, where * offers every catalog column and alias."""
-    every = {ascii_lower(c.name) for _, table in sources for c in table.columns}
-    every |= {ascii_lower(alias.alias) for alias in tree.find_all(exp.Alias)}
-    relations: dict[str, set[str]] = {}
-    for node, table in sources:
-        relations.setdefault(ascii_lower(node.alias_or_name), set()).update(ascii_lower(c.name) for c in table.columns)
-    ctes: dict[str, set[str]] = {}
-    for alias in tree.find_all(exp.TableAlias):
-        parent = alias.parent
-        if not alias.name or not isinstance(parent, (exp.Subquery, exp.CTE)):
-            continue
-        offered: set[str] = set()
-        for part in _parts(parent.this):
-            for item in part.expressions if isinstance(part, exp.Select) else []:
-                star = isinstance(_item(item), exp.Star) or (isinstance(item, exp.Column) and isinstance(item.this, exp.Star))
-                offered |= every if star else {ascii_lower(_output_name(item))}
-        relations.setdefault(ascii_lower(alias.name), set()).update(offered)
-        if isinstance(parent, exp.CTE):
-            ctes[ascii_lower(alias.name)] = offered
-    # FROM x AS y, where x is a CTE: y offers x's columns.
-    for table in tree.find_all(exp.Table):
-        offered = ctes.get(ascii_lower(table.name))
-        if offered is not None and table.alias:
-            relations.setdefault(ascii_lower(table.alias), set()).update(offered)
-    return relations
 
 
 def _refuse_text(name: str) -> None:

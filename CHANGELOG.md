@@ -98,6 +98,9 @@ All notable changes to pseudogate are listed here. The format follows
 - The README's link to the read-only bypass tests works on PyPI, where it led nowhere.
 - On Postgres, a connection the server closed, after a restart or a failover, is opened
   again: the query that finds it closed fails and the next one connects.
+- Free-text cleaning keeps every entry of a JSON object, map or struct whose keys clean to
+  the same text, such as a name and its token: the later key is numbered, as in
+  `PERSON_3f9a0c51d2e8b7a4 (2)`, where one entry was dropped before.
 
 ## [0.2.0] - 2026-12-21
 
