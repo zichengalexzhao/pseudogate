@@ -396,7 +396,7 @@ class Connection:
                 self.sock.sendall(b"N")
                 continue
             if code == CANCEL_REQUEST:
-                # Queries are not cancelled: each one ends at the database's statement timeout or the row cap.
+                # Queries are not cancelled: each runs to its end, or to Postgres's statement timeout.
                 raise _Closed
             if code >> 16 != 3:
                 self.fatal("0A000", f"unsupported frontend protocol {code >> 16}.{code & 0xFFFF}: server supports 3.0")

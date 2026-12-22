@@ -307,8 +307,9 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   send them, but each statement is read on its own, with no snapshot shared between
   them; `BEGIN READ WRITE` is refused. `SET` takes only `application_name`,
   `client_encoding` (UTF8) and `extra_float_digits`; `SHOW` works. `COPY`, cursors,
-  `LISTEN` and function calls are refused, and cancel requests are ignored: a query ends
-  at the database's statement timeout or the row cap.
+  `LISTEN` and function calls are refused, and cancel requests are ignored: a query runs
+  to its end, or to Postgres's 30-second statement timeout. On DuckDB, a long query holds
+  up every other client's queries until it ends.
 - Results past `max_rows` are cut, with a warning the client shows.
 
 ## What the agent can and cannot do

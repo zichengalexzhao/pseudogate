@@ -538,7 +538,7 @@ def _literal(value, oid: int, dialect: str) -> exp.Expression:
         raise BadParameter(f"invalid input for type {type_name(oid)}: {text!r}")
     if oid == 17:
         raw = bytes(value if isinstance(value, (bytes, bytearray)) else _bytea_from_text(value))
-        # A typed string literal on each database, so no function call has to be allowed.
+        # A typed string literal where the database has one; BigQuery gets FROM_HEX, a function the rewrite knows.
         if dialect == "postgres":
             return exp.cast(exp.Literal.string("\\x" + raw.hex()), "BYTEA")
         if dialect == "duckdb":

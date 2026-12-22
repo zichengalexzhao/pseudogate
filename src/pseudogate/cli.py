@@ -45,8 +45,8 @@ def _add_source_options(parser: argparse.ArgumentParser) -> None:
     source.add_argument(
         "--postgres",
         metavar="DSN",
-        help="Postgres connection string; set the password in PGPASSWORD in pseudogate's user-level MCP entry, "
-        "not in the DSN or ~/.pgpass",
+        help="Postgres connection string; set the password in PGPASSWORD where pseudogate starts (for MCP, its "
+        "user-level entry), not in the DSN or ~/.pgpass",
     )
     source.add_argument(
         "--bigquery",
