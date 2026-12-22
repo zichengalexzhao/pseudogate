@@ -105,13 +105,13 @@ claude mcp add pseudogate -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
   uvx pseudogate --duckdb "$HOME/data/shop.duckdb" --config pseudogate.yaml
 ```
 
-Keep the database file outside the agent's project folder, where the agent could open it
-itself; pseudogate warns at startup when the folder it starts in holds it.
-
 Without it pseudogate makes a random key and warns that tokens change when the
 server restarts. The key reaches the database only as two bind parameters (the
 HMAC inner and outer pads), never in query text, and pseudogate withholds any reply
 that would contain it.
+
+Keep the database file outside the agent's project folder, where the agent could open it
+itself; pseudogate warns at startup when the folder it starts in holds it.
 
 ## Unlabelled columns
 
