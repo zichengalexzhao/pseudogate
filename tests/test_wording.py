@@ -4,19 +4,25 @@ Intent: (1) a sentence that names PHI or HIPAA never says compliant, compliance,
 certified or guaranteed, so PHI mode is never described that way, not even to deny it;
 (2) text an agent reads states facts and never ranks pseudogate or tells an agent to
 prefer it. The scan covers README.md, ROADMAP.md, docs/*.md, CHANGELOG.md,
-server.json and the server's instructions and tool descriptions. CONTRIBUTING.md states
+server.json and the server's instructions and tool descriptions, in normal mode and in PHI
+mode. CONTRIBUTING.md states
 the rules and so names the banned words; it and this file are left out.
 """
 
 from __future__ import annotations
 
 import re
+import secrets
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import pytest
 
-from pseudogate.server import INSTRUCTIONS, build_server
+from pseudogate.fakes import Fakes
+from pseudogate.phi import Mode
+from pseudogate.server import build_server
+from pseudogate.tokens import TokenKey
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -59,9 +65,14 @@ def violations(text: str) -> list[str]:
 
 
 def server_texts() -> dict[str, str]:
-    tools = anyio.run(build_server(None).list_tools)
-    texts = {"server instructions": INSTRUCTIONS}
-    texts.update({f"description of tool {tool.name}": tool.description or "" for tool in tools})
+    # build_server reads only the gateway's phi setting until a tool is called, so a namespace
+    # holding it stands in for the gateway.
+    texts = {}
+    for mode, phi_mode in (("", None), (" in PHI mode", Mode(Fakes(TokenKey(secrets.token_bytes(32)))))):
+        server = build_server(SimpleNamespace(phi=phi_mode))
+        texts[f"server instructions{mode}"] = server.instructions or ""
+        tools = anyio.run(server.list_tools)
+        texts.update({f"description of tool {tool.name}{mode}": tool.description or "" for tool in tools})
     return texts
 
 
@@ -78,6 +89,9 @@ def test_scan_reaches_every_text_it_names():
         assert texts[name].strip(), name
     assert "server instructions" in texts
     assert {"description of tool run_query", "description of tool list_tables"} <= texts.keys()
+    assert "PHI mode" in texts["server instructions in PHI mode"]
+    for tool in ("list_tables", "describe_table", "run_query"):
+        assert "PHI mode" in texts[f"description of tool {tool} in PHI mode"], tool
     assert "CONTRIBUTING.md" not in texts
 
 
