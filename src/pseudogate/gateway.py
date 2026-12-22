@@ -79,7 +79,7 @@ class Gateway:
         logger.info("list_tables ok tables=%d", len(self.catalog.tables))
         return self._checked("\n".join(lines))
 
-    def describe_table(self, table: str, client: str | None = None) -> str:
+    def describe_table(self, table: str, client: str | None = None, user: dict | None = None) -> str:
         found = self.catalog.find(table)
         if found is None:
             logger.info("describe_table refused reason=unknown-table")
@@ -91,13 +91,13 @@ class Gateway:
             shown = f"token {column.kind}_..." if column.kind else "text, personal data replaced" if column.clean_text else "value"
             lines.append(f"| {column.name} | {column.type} | {shown} | {_cell(column.description)} |")
         ref = self.catalog.table_ref(found).sql(dialect=self.catalog.dialect)
-        result = self._run(f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}", "describe_table", client)
+        result = self._run(f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}", "describe_table", client, user)
         lines += ["", "Sample rows (personal columns already tokenized):", _table(result)]
         return self._checked("\n".join(lines))
 
-    def run_query(self, sql: str, client: str | None = None) -> str:
-        """``client`` is the name the MCP client gave, for the audit log."""
-        result = self._run(sql, "run_query", client)
+    def run_query(self, sql: str, client: str | None = None, user: dict | None = None) -> str:
+        """``client`` is the name the MCP client gave and ``user`` who signed in over HTTP, for the audit log."""
+        result = self._run(sql, "run_query", client, user)
         lines = [_table(result)]
         if result.truncated:
             lines.append(
@@ -110,8 +110,8 @@ class Gateway:
             lines.append(f"Scanned {human_bytes(result.bytes_scanned)}.")
         return self._checked("\n".join(lines))
 
-    def _run(self, sql: str, tool: str, client: str | None = None) -> Result:
-        entry = Entry(tool, sql, client)
+    def _run(self, sql: str, tool: str, client: str | None = None, user: dict | None = None) -> Result:
+        entry = Entry(tool, sql, client, user)
         try:
             result = self._query(entry)
         except Exception:
