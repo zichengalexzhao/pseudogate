@@ -102,8 +102,11 @@ Set the key in `PSEUDOGATE_TOKEN_KEY` (at least 16 bytes):
 
 ```sh
 claude mcp add pseudogate -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
-  uvx pseudogate --duckdb shop.duckdb --config pseudogate.yaml
+  uvx pseudogate --duckdb "$HOME/data/shop.duckdb" --config pseudogate.yaml
 ```
+
+Keep the database file outside the agent's project folder, where the agent could open it
+itself; pseudogate warns at startup when the folder it starts in holds it.
 
 Without it pseudogate makes a random key and warns that tokens change when the
 server restarts. The key reaches the database only as two bind parameters (the
@@ -458,10 +461,17 @@ pseudogate flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-t
              [--sarif FILE] [--comment FILE]
 ```
 
-Give pseudogate its Postgres password in its own MCP entry's environment (`PGPASSWORD`,
-or `PGPASSFILE` naming a password file outside the agent's folder), not in the DSN, the
-agent's shell or `~/.pgpass`, where psql and other tools find it by themselves. BigQuery
-uses Application Default Credentials.
+Give pseudogate its credentials in the environment of a user-level MCP entry (for Claude
+Code, `claude mcp add --scope user -e ...`), not in a project file such as `.mcp.json`,
+which sits in the agent's folder:
+
+- Postgres: `PGPASSWORD`, or `PGPASSFILE` naming a password file outside the agent's
+  folder. Not in the DSN, the agent's shell or `~/.pgpass`, where psql and other tools
+  find it by themselves.
+- BigQuery: `GOOGLE_APPLICATION_CREDENTIALS` naming a service account key outside the
+  agent's folder. Without it pseudogate signs in with gcloud's application-default
+  credentials, which any Google tool the agent runs can use too, and it warns about
+  them at every start.
 
 ## Read-only and limits
 
@@ -576,8 +586,9 @@ made up. Optional suites:
 - Postgres: set `PSEUDOGATE_TEST_POSTGRES_DSN` to a throwaway database and a superuser
   of its server. The tests drop and recreate the demo tables there, change its
   `DateStyle`, add `dblink` when the server has it, and create the roles
-  `pseudogate_reader`, which the gateway signs in as, and `pseudogate_program_runner`;
-  with the `pg_stat_statements` extension installed they also read query history. CI
+  `pseudogate_reader`, which the gateway signs in as, and `pseudogate_program_runner`,
+  with a password made for the run, dropping them when they end; with the
+  `pg_stat_statements` extension installed they also read query history. CI
   runs them against a Postgres on the runner.
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
   works). The tests load the demo tables into `PSEUDOGATE_TEST_BIGQUERY_DATASET`

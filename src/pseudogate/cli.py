@@ -31,8 +31,18 @@ logger = logging.getLogger("pseudogate")
 def _add_source_options(parser: argparse.ArgumentParser) -> None:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--duckdb", metavar="PATH", help="DuckDB database file (opened read-only)")
-    source.add_argument("--postgres", metavar="DSN", help="Postgres connection string; keep passwords in PGPASSWORD or ~/.pgpass")
-    source.add_argument("--bigquery", metavar="PROJECT", help="BigQuery project; uses Application Default Credentials")
+    source.add_argument(
+        "--postgres",
+        metavar="DSN",
+        help="Postgres connection string; set the password in PGPASSWORD in pseudogate's user-level MCP entry, "
+        "not in the DSN or ~/.pgpass",
+    )
+    source.add_argument(
+        "--bigquery",
+        metavar="PROJECT",
+        help="BigQuery project; signs in with the key file GOOGLE_APPLICATION_CREDENTIALS names, "
+        "else with gcloud's application-default credentials",
+    )
     source.add_argument("--demo", action="store_true", help="serve the built-in demo shop of made-up people on DuckDB")
     parser.add_argument("--config", metavar="FILE", help="pseudogate.yaml with personal columns, schemas and limits")
     parser.add_argument("--dbt-manifest", metavar="FILE", help="dbt manifest.json for column labels and descriptions")

@@ -128,7 +128,8 @@ scratch database and a superuser of its server, which the tests use only to set 
 tests drop and recreate the demo tables there, add the `dblink` extension when the server
 has it, and create the roles `pseudogate_reader` (can only `SELECT` the demo tables; the
 gateway signs in as it) and `pseudogate_program_runner` (a member of
-`pg_execute_server_program`, for the refusal test). The project's CI runs both halves.
+`pg_execute_server_program`, for the refusal test), with a password made for the run,
+and drop both roles when they end. The project's CI runs both halves.
 
 ```sh
 PSEUDOGATE_TEST_POSTGRES_DSN=postgresql://postgres@localhost:5432/scratch uv run pytest tests/test_bypass.py

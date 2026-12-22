@@ -159,7 +159,7 @@ class PostgresBackend:
                         WHERE pg_has_role(current_user, r.oid, 'MEMBER')
                           AND (r.rolsuper OR r.rolname IN (
                               'pg_execute_server_program', 'pg_read_server_files', 'pg_write_server_files'))
-                        ORDER BY r.rolsuper DESC, r.rolname
+                        ORDER BY r.rolname = current_user DESC, r.rolsuper DESC, r.rolname
                         """
                     )
                     found = cursor.fetchall()

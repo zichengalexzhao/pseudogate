@@ -366,6 +366,6 @@ def report(findings: list[Finding], folder: Path, source: str | None) -> str:
     lines.append(
         f"Credentials for the database pseudogate serves are in {places} above. An agent that reads them can connect "
         "to the database itself, where pseudogate cannot limit it. Remove them from the agent's shell and folder, and "
-        "give the credentials to pseudogate alone, such as in the env of its own MCP entry."
+        "give the credentials to pseudogate alone, such as in the env of its user-level MCP entry."
     )
     return "\n".join(lines)

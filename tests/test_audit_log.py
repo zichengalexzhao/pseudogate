@@ -144,6 +144,18 @@ def test_the_log_holds_no_stored_value(audited):
     assert [value for value in values if value in text] == []
 
 
+@pytest.mark.parametrize("sql", ["SELECT COLUMNS('e.*') FROM customers", "SELECT COLUMNS(c -> c LIKE '%mail%') FROM customers"])
+def test_a_columns_pattern_counts_every_column(demo_duckdb, monkeypatch, tmp_path, sql):
+    """DuckDB's COLUMNS() picks columns by a pattern, so the line lists every column of the table."""
+    gateway = open_gateway("duckdb", str(demo_duckdb), "--audit-log", str(tmp_path / "audit.jsonl"), monkeypatch=monkeypatch)
+    gateway.run_query(sql)
+    gateway.audit.close()
+    gateway.backend.close()
+    assert [c["column"] for c in lines(tmp_path / "audit.jsonl")[0]["columns"]] == [
+        "id", "full_name", "email", "phone", "birth_date", "city", "signed_up_on",
+    ]
+
+
 def test_the_log_names_the_mcp_client(tmp_path):
     log = tmp_path / "audit.jsonl"
 

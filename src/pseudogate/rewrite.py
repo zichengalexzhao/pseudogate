@@ -157,7 +157,8 @@ def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) 
             whole.add("")
     if any(not isinstance(star.parent, (exp.Count, exp.Column)) for star in tree.find_all(exp.Star)):
         whole.add("")
-    if any(True for _ in tree.find_all(exp.PositionalColumn)):
+    # COLUMNS('e.*') and COLUMNS(lambda) pick columns by pattern, which is not traced.
+    if any(True for _ in tree.find_all(exp.Columns, exp.PositionalColumn)):
         whole.add("")
 
     chosen: dict[int, set[str]] = {}

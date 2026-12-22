@@ -132,12 +132,21 @@ def test_bypass_is_refused_before_the_database(gateway, backend_source, case, mo
 def test_gateway_refuses_to_start_as_a_postgres_superuser(postgres_demo):
     import psycopg
 
-    with psycopg.connect(POSTGRES_DSN) as conn:
+    # A superuser counts as a member of every role, so the refusal must name the login
+    # itself, not another superuser whose name sorts first.
+    other = "a_pseudogate_other_superuser"
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
         user, superuser = conn.execute("SELECT current_user, current_setting('is_superuser')").fetchone()
-    if superuser != "on":
-        pytest.skip("PSEUDOGATE_TEST_POSTGRES_DSN does not sign in as a superuser")
-    with pytest.raises(RuntimeError, match=f"refusing to connect to Postgres as {user}: it is a superuser"):
-        build_gateway(parse_args(["--postgres", POSTGRES_DSN]))
+        if superuser != "on":
+            pytest.skip("PSEUDOGATE_TEST_POSTGRES_DSN does not sign in as a superuser")
+        conn.execute(f"DROP ROLE IF EXISTS {other}")
+        conn.execute(f"CREATE ROLE {other} NOLOGIN SUPERUSER")
+        try:
+            with pytest.raises(RuntimeError) as refused:
+                build_gateway(parse_args(["--postgres", POSTGRES_DSN]))
+        finally:
+            conn.execute(f"DROP ROLE {other}")
+    assert str(refused.value).startswith(f"refusing to connect to Postgres as {user}: it is a superuser,")
 
 
 def test_gateway_refuses_a_role_that_can_run_server_programs(postgres_demo):
