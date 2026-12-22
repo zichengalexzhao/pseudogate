@@ -545,10 +545,36 @@ def _literal(value, oid: int, dialect: str) -> exp.Expression:
             return exp.cast(exp.Literal.string("".join(f"\\x{byte:02X}" for byte in raw)), "BLOB")
         return exp.Unhex(this=exp.Literal.string(raw.hex()))
     if oid in _CAST_TYPES:
-        text = value if isinstance(value, str) else text_value(value, oid)
+        text = _datetime_input(value, oid) if isinstance(value, str) else text_value(value, oid)
         target = "JSON" if oid == 3802 and dialect != "postgres" else _CAST_TYPES[oid]
         return exp.cast(exp.Literal.string(text), target)
     return exp.Literal.string(value if isinstance(value, str) else text_value(value, oid))
+
+
+# A date or timestamp in the forms Postgres reads, such as "2025-03-01 -08", which is how
+# pgjdbc sends setDate's value: a date, its time and its zone offset.
+_DATETIME_INPUT = re.compile(
+    r"(\d{4,}-\d{1,2}-\d{1,2})([ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?(\s*(?:Z|[+-]\d{1,2}(?::?\d{2}){0,2}))?", re.I
+)
+
+
+def _datetime_input(text: str, oid: int) -> str:
+    """The value written so DuckDB and BigQuery read it as Postgres does; other text is left as sent.
+
+    Postgres reads a date from text with a time or zone after it, and a timestamp without
+    time zone ignores the zone; DuckDB and BigQuery refuse both.
+    """
+    match = _DATETIME_INPUT.fullmatch(text.strip()) if oid in (1082, 1114, 1184) else None
+    if match is None:
+        return text
+    date, time, zone = match.groups()
+    if oid == 1082:
+        return date
+    if zone is not None and time is None:
+        time = " 00:00:00"
+    if oid == 1114 or zone is None:
+        return date + (time or "")
+    return date + time + zone.strip()
 
 
 def _array_literal(items, element: int, dialect: str) -> exp.Expression:

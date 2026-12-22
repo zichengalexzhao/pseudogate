@@ -118,6 +118,14 @@ pg_catalog.pg_settings: name text, setting text, unit text, category text, short
     text[], boot_val text, reset_val text, sourcefile text, sourceline integer, pending_restart
     boolean
 pg_catalog.pg_shdescription: objoid oid, classoid oid, description text
+pg_catalog.pg_stat_user_tables: relid oid, schemaname name, relname name, seq_scan bigint,
+    last_seq_scan timestamp with time zone, seq_tup_read bigint, idx_scan bigint, last_idx_scan
+    timestamp with time zone, idx_tup_fetch bigint, n_tup_ins bigint, n_tup_upd bigint, n_tup_del
+    bigint, n_tup_hot_upd bigint, n_tup_newpage_upd bigint, n_live_tup bigint, n_dead_tup bigint,
+    n_mod_since_analyze bigint, n_ins_since_vacuum bigint, last_vacuum timestamp with time zone,
+    last_autovacuum timestamp with time zone, last_analyze timestamp with time zone,
+    last_autoanalyze timestamp with time zone, vacuum_count bigint, autovacuum_count bigint,
+    analyze_count bigint, autoanalyze_count bigint
 pg_catalog.pg_statistic_ext: oid oid, stxrelid oid, stxname name, stxnamespace oid, stxowner oid,
     stxstattarget integer, stxkeys int2vector, stxkind "char"[], stxexprs pg_node_tree
 pg_catalog.pg_tables: schemaname name, tablename name, tableowner name, tablespace name, hasindexes

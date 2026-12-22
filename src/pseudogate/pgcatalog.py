@@ -22,9 +22,10 @@ import duckdb
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
+from sqlglot.tokens import TokenType
 
 from .backends import Result
-from .catalog import Catalog, ascii_lower
+from .catalog import Catalog, Column, ascii_lower
 from .pgcatalog_columns import COLUMNS
 from .pgtypes import ARRAYS, BUILTIN, SCALARS, TEXT, database_oid
 from .rewrite import _is_cte_reference
@@ -40,6 +41,12 @@ _NAMESPACE_OIDS = {"pg_catalog": 11, "information_schema": 13000}
 _DATABASE_OID = 16384
 _FIRST_OID = 16385
 _PG_CLASS_OID = 1259  # pg_description.classoid for tables and columns
+# Catalog tables a query names as 'pg_class'::regclass to match pg_description.classoid (as
+# Metabase does for table descriptions): their oids, the same in every PostgreSQL version.
+_CATALOG_TABLE_OIDS = {
+    "pg_class": _PG_CLASS_OID, "pg_type": 1247, "pg_proc": 1255, "pg_attribute": 1249,
+    "pg_namespace": 2615, "pg_constraint": 2606,
+}
 _TEXT_LIKE = {18, 19, 25, 1042, 1043}
 _DEFAULT_COLLATION = 100
 
@@ -96,8 +103,11 @@ MACROS = {
     "has_any_column_privilege", "has_function_privilege", "has_sequence_privilege",
     "pg_has_role", "to_regclass", "to_regtype", "to_regnamespace", "quote_ident",
     "array_upper", "array_lower", "pg_is_in_recovery", "pg_tablespace_location",
-    "pg_partition_ancestors", "pg_partition_root",
+    "pg_partition_ancestors", "pg_partition_root", "_pg_expandarray",
 }
+# The functions information_schema itself defines that a catalog query may call: pgjdbc's
+# getPrimaryKeys and getIndexInfo call information_schema._pg_expandarray.
+INFORMATION_SCHEMA_FUNCTIONS = {"_pg_expandarray"}
 _SESSION_FUNCTIONS = {"current_setting", "pg_backend_pid", "inet_server_addr", "inet_server_port", "inet_client_addr", "inet_client_port"}
 CATALOG_FUNCTIONS = MACROS | _SESSION_FUNCTIONS | {"version", "current_database", "current_schema", "current_schemas"}
 
@@ -113,10 +123,46 @@ class CatalogError(Exception):
     """A catalog query the copy cannot answer, worded for the client."""
 
 
+def parse_postgres(sql: str) -> list[exp.Expression]:
+    """The statements as Postgres reads them; raises ParseError or TokenError."""
+    try:
+        return [s for s in sqlglot.parse(sql, read="postgres") if s is not None]
+    except ParseError:
+        labelled = _quote_keyword_labels(sql)
+        if labelled == sql:
+            raise
+        return [s for s in sqlglot.parse(labelled, read="postgres") if s is not None]
+
+
+# Postgres takes any keyword as a column label after AS, and Metabase's table-privileges
+# query names its columns select, insert, update and delete; sqlglot refuses AS SELECT.
+_LABEL_KEYWORDS = {TokenType.SELECT, TokenType.NOT}
+_AFTER_LABEL = {TokenType.COMMA, TokenType.R_PAREN, TokenType.FROM, TokenType.SEMICOLON}
+
+
+def _quote_keyword_labels(sql: str) -> str:
+    """The SQL with a keyword written as a column label after AS quoted, as Postgres folds it."""
+    try:
+        tokens = sqlglot.tokenize(sql, read="postgres")
+    except TokenError:
+        return sql
+    parts, done = [], 0
+    for i in range(1, len(tokens)):
+        token, after = tokens[i], tokens[i + 1] if i + 1 < len(tokens) else None
+        if (
+            tokens[i - 1].token_type == TokenType.ALIAS
+            and token.token_type in _LABEL_KEYWORDS
+            and (after is None or after.token_type in _AFTER_LABEL)
+        ):
+            parts += [sql[done:token.start], '"' + token.text.lower() + '"']
+            done = token.end + 1
+    return "".join(parts) + sql[done:]
+
+
 def catalog_query(sql: str) -> exp.Query | None:
     """The parsed query when it reads only the PostgreSQL catalog, else None (for the gateway)."""
     try:
-        statements = [s for s in sqlglot.parse(sql, read="postgres") if s is not None]
+        statements = parse_postgres(sql)
     except (ParseError, TokenError):
         return None
     if len(statements) != 1 or not isinstance(statements[0], exp.Query):
@@ -246,6 +292,21 @@ class CatalogCopy:
         con.execute("COMMIT")
         self._shape = shape
 
+    def _fill_settings(self, settings: dict[str, str]) -> None:
+        """pg_settings as this session sees it, as SHOW and current_setting() do.
+
+        pgjdbc's getIndexInfo reads max_index_keys from it and fails when the row is missing.
+        """
+        con = self._con
+        con.execute("BEGIN")
+        con.execute(f'DELETE FROM {COPY_SCHEMAS["pg_catalog"]}."pg_settings"')
+        con.executemany(
+            f'INSERT INTO {COPY_SCHEMAS["pg_catalog"]}."pg_settings" (name, setting, vartype, source, pending_restart) '
+            "VALUES (?, ?, 'string', 'session', false)",
+            sorted(settings.items()),
+        )
+        con.execute("COMMIT")
+
     def _create_macros(self) -> None:
         none = "NULL::VARCHAR"
         definitions = {
@@ -266,6 +327,9 @@ class CatalogCopy:
             # No served table is a partition, so a table is its own root and only ancestor.
             "pg_partition_ancestors": [("o", "TRY_CAST(o AS BIGINT)")],
             "pg_partition_root": [("o", "TRY_CAST(o AS BIGINT)")],
+            # Set-returning, as in Postgres: one (x, n) row per element, n counting from 1. Two
+            # unnests of one length pair up row by row; a lambda would need DuckDB 1.3 or later.
+            "_pg_expandarray": [("a", "{'x': unnest(a), 'n': unnest(range(1, len(a) + 1))}")],
             "quote_ident": [("s", "CASE WHEN regexp_full_match(s, '[a-z_][a-z0-9_$]*') THEN s ELSE '\"' || replace(s, '\"', '\"\"') || '\"' END")],
             "array_upper": [("a", "d", "CASE WHEN d = 1 AND len(a) > 0 THEN len(a) END")],
             "array_lower": [("a", "d", "CASE WHEN d = 1 AND len(a) > 0 THEN 1 END")],
@@ -305,6 +369,8 @@ class CatalogCopy:
         sql = self.to_copy_sql(tree, user=user, settings=settings, pid=pid)
         with self._lock:
             self._fill()
+            if '"pg_settings"' in sql:
+                self._fill_settings(settings)
             cursor = self._con.cursor()
             timer = threading.Timer(CATALOG_TIMEOUT_SECONDS, cursor.interrupt)
             timer.start()
@@ -352,8 +418,16 @@ class CatalogCopy:
                 return exp.Literal.string(self.version)
             if isinstance(node, (exp.CurrentUser, exp.SessionUser)):
                 return exp.Literal.string(user)
-            if isinstance(node, exp.Dot) and isinstance(node.this, exp.Identifier) and _folded(node.this) == "pg_catalog" and isinstance(node.expression, exp.Func):
-                return visit(node.expression)
+            if isinstance(node, exp.Dot) and isinstance(node.this, exp.Identifier) and isinstance(node.expression, exp.Func):
+                schema = _folded(node.this)
+                # The function was visited first, so it already has its macro's name.
+                if schema == "pg_catalog" or (
+                    schema == "information_schema"
+                    and ascii_lower(node.expression.name) in {f"pgfn_{name}" for name in INFORMATION_SCHEMA_FUNCTIONS}
+                ):
+                    return visit(node.expression)
+            if isinstance(node, exp.Format):
+                return _copy_format(node.this, node.expressions)
             if isinstance(node, exp.Anonymous):
                 return _copy_function(node, settings, pid)
             if isinstance(node, exp.Collate):
@@ -470,6 +544,8 @@ def _copy_function(node: exp.Anonymous, settings: dict[str, str], pid: int) -> e
                 return exp.Null()
             raise CatalogError(f'unrecognized configuration parameter "{args[0].this}"')
         return exp.Literal.string(value)
+    if name == "format" and node.expressions:
+        return _copy_format(node.expressions[0], node.expressions[1:])
     if name == "pg_backend_pid":
         return exp.Literal.number(pid)
     if name in ("inet_server_addr", "inet_server_port", "inet_client_addr", "inet_client_port"):
@@ -477,6 +553,35 @@ def _copy_function(node: exp.Anonymous, settings: dict[str, str], pid: int) -> e
     if name in MACROS:
         node.set("this", f"pgfn_{name}")
     return node
+
+
+def _copy_format(template: exp.Expression, args: list[exp.Expression]) -> exp.Expression:
+    """Postgres's format() with the %s, %I and %% specifiers catalog queries use.
+
+    DuckDB's format() and printf() know neither %I nor %L; Metabase quotes table names with
+    format('%I.%I', schema, table).
+    """
+    if not (isinstance(template, exp.Literal) and template.is_string):
+        raise CatalogError("format() needs its format written as a string")
+    parts, remaining = [], list(args)
+    for piece in re.split(r"(%.?)", template.this):
+        if not piece.startswith("%"):
+            if piece:
+                parts.append(exp.Literal.string(piece))
+            continue
+        if piece == "%%":
+            parts.append(exp.Literal.string("%"))
+            continue
+        if piece[1:] not in ("s", "I"):
+            raise CatalogError(f'unrecognized format() type specifier "{piece[1:]}"')
+        if not remaining:
+            raise CatalogError("too few arguments for format()")
+        value = exp.cast(remaining.pop(0), "VARCHAR")
+        if piece == "%s":  # a NULL is written as nothing
+            parts.append(exp.Coalesce(this=value, expressions=[exp.Literal.string("")]))
+        else:
+            parts.append(exp.Anonymous(this="pgfn_quote_ident", expressions=[value]))
+    return exp.Concat(expressions=parts or [exp.Literal.string("")])
 
 
 def _copy_operator(node: exp.Operator) -> exp.Expression:
@@ -522,8 +627,16 @@ def _copy_cast(node: exp.Cast) -> exp.Expression:
     literal = isinstance(value, exp.Literal) and value.is_string
     if literal and name.startswith("reg") and value.this.isdigit():
         return exp.cast(value, exp.DataType.build("BIGINT", dialect="duckdb"))  # '16385'::regclass is an oid
+    if name == "regclass" and literal:
+        catalog_table = _CATALOG_TABLE_OIDS.get(ascii_lower(value.this).removeprefix("pg_catalog."))
+        if catalog_table is not None:
+            return exp.Literal.number(catalog_table)
     if name == "regclass":
-        return exp.Anonymous(this="pgfn_to_regclass" if literal else "pgfn_regclass", expressions=[value])
+        # A name, written out or built from text (Metabase's format('%I.%I', ...)::regclass),
+        # is looked up; anything else is an oid, named.
+        to_text = isinstance(value, exp.Cast) and (value.to.is_type("text", "varchar", "char") or _type_name(value.to) in _TEXT_CASTS)
+        named = literal or to_text or isinstance(value, (exp.Concat, exp.DPipe))
+        return exp.Anonymous(this="pgfn_to_regclass" if named else "pgfn_regclass", expressions=[value])
     if name == "regtype":
         if literal:
             return exp.Anonymous(this="pgfn_to_regtype", expressions=[value])
@@ -556,6 +669,11 @@ def _type_rows():
     for t in BUILTIN:
         yield t.oid, t.name, t.sql
         yield t.array, "_" + t.name, t.sql + "[]"
+
+
+def served_column_oid(dialect: str, column: Column) -> int:
+    """The PostgreSQL type a served column is listed with: text for a personal one, whose values come back as tokens."""
+    return TEXT if column.kind else _pg_type_oid(dialect, column.type)
 
 
 def _pg_type_oid(dialect: str, column_type: str) -> int:
@@ -654,7 +772,7 @@ class _CatalogRows:
             if table.description:
                 pg("pg_description").append({"objoid": oid, "classoid": _PG_CLASS_OID, "objsubid": 0, "description": table.description})
             for number, column in enumerate(table.columns, start=1):
-                type_oid = TEXT if column.kind else _pg_type_oid(self.dialect, column.type)
+                type_oid = served_column_oid(self.dialect, column)
                 element = ARRAYS.get(type_oid)
                 scalar = SCALARS.get(element if element else type_oid)
                 length = -1 if element else scalar.length if scalar else -1

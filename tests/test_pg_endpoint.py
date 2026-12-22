@@ -634,6 +634,157 @@ def test_with_a_certificate_clients_must_use_tls(gateway, certificate):
         served.server.close()
 
 
+# ---- pgjdbc and Metabase -----------------------------------------------------------------
+# Intent: pgjdbc (the JDBC driver) and Metabase, a BI tool, were tried against serve-pg, and
+# each statement here failed until the fix it tests. fixtures/clients holds statements as they
+# reached serve-pg from pgjdbc 42.7.15's DatabaseMetaData and from Metabase 0.66's sync, with
+# Metabase's bound values written in.
+
+CLIENTS = Path(__file__).parent / "fixtures" / "clients"
+
+
+def client_statement(name: str, schema: str = "main") -> str:
+    """A captured statement, for the served schema: the captures were made on DuckDB's main."""
+    return (CLIENTS / name).read_text(encoding="utf-8").replace("'main'", f"'{schema}'")
+
+
+def test_pgjdbc_reads_keys_and_indexes(endpoint, sent_to_database):
+    with endpoint.connect() as conn:
+        keys = conn.execute(client_statement("pgjdbc-get-primary-keys.sql"))
+        indexes = conn.execute(client_statement("pgjdbc-get-index-info.sql"))
+        # getIndexInfo reads this first, and fails when pg_settings has no such row.
+        index_keys = conn.execute("SELECT setting FROM pg_catalog.pg_settings WHERE name='max_index_keys'").fetchall()
+        expanded = conn.execute(
+            "SELECT (information_schema._pg_expandarray(ARRAY[30, 10, 20])).x, "
+            "(information_schema._pg_expandarray(ARRAY[30, 10, 20])).n"
+        ).fetchall()
+    assert [d.name for d in keys.description] == ["TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME", "KEY_SEQ", "PK_NAME"]
+    assert [d.name for d in indexes.description][:6] == [
+        "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "NON_UNIQUE", "INDEX_QUALIFIER", "INDEX_NAME",
+    ]
+    assert index_keys == [("32",)]  # PostgreSQL's INDEX_MAX_KEYS
+    assert expanded == [(30, 1), (10, 2), (20, 3)]  # each element with its position, as PostgreSQL 16 gives them
+    assert sent_to_database == []
+
+
+def test_metabase_sync_lists_the_served_tables_readable_and_their_columns(endpoint, gateway, backend_source, sent_to_database):
+    schema = gateway.catalog.search_schemas[0]
+    with endpoint.connect() as conn:
+        privileges = conn.execute(client_statement("metabase-table-privileges.sql", schema)).fetchall()
+        tables = conn.execute(client_statement("metabase-tables.sql", schema)).fetchall()
+        fields = conn.execute(client_statement("metabase-fields.sql", schema)).fetchall()
+    # role, schema, table, then update, select, insert and delete: readable, never writable.
+    assert privileges == [(None, schema, table, False, True, False, False) for table in SERVED]
+    # schema, name, type, description, estimated row count: the copy holds no row counts.
+    assert [(row[:3], row[4]) for row in tables] == [((schema, table, "TABLE"), None) for table in SERVED]
+    assert tables[SERVED.index("orders")][3] == "One row per order."  # its description in the demo's dbt manifest
+    customers = [(row[0], row[1]) for row in fields if row[4] == "customers"]
+    # shop.sql's columns, with the personal ones as text, since their values come back as tokens.
+    # city is a VARCHAR, which Postgres lists as varchar and DuckDB, whose VARCHAR has no length, as text.
+    city = "varchar" if backend_source[0] == "postgres" else "text"
+    assert customers == [
+        ("id", "int4"), ("full_name", "text"), ("email", "text"), ("phone", "text"),
+        ("birth_date", "text"), ("city", city), ("signed_up_on", "date"),
+    ]
+    comment = next(row[6] for row in fields if row[4] == "customers" and row[0] == "full_name")
+    assert comment.startswith("Comes back as a token (PERSON_...).")
+    assert sent_to_database == []
+
+
+def test_jdbc_session_statements_are_answered_and_read_write_refused(endpoint, sent_to_database):
+    with endpoint.connect() as conn:
+        # pgjdbc's setTransactionIsolation, and the getTransactionIsolation Metabase's pool calls.
+        isolation = conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        shown = conn.execute("SHOW TRANSACTION ISOLATION LEVEL").fetchall()
+        with pytest.raises(psycopg.errors.ReadOnlySqlTransaction, match="pseudogate is read-only"):
+            conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+        with conn.transaction():
+            in_block = conn.execute("SET TRANSACTION READ ONLY")
+    assert isolation.statusmessage == "SET" and in_block.statusmessage == "SET"
+    assert shown == [("read committed",)]
+    assert sent_to_database == []
+
+
+@pytest.mark.parametrize(
+    "statements, answer",
+    [
+        (['SAVEPOINT "before"', 'ROLLBACK TO SAVEPOINT "before"'], None),  # pgjdbc's setSavepoint("before")
+        (["SAVEPOINT Mixed", "RELEASE SAVEPOINT mixed"], None),
+        (['SAVEPOINT "Mixed"', "ROLLBACK TO mixed"], 'savepoint "mixed" does not exist'),  # as in PostgreSQL
+        (["SHOW TimeZone"], [("UTC",)]),
+        (["DISCARD ALL"], None),
+    ],
+    ids=["quoted", "folded", "case-kept-when-quoted", "show-mixed-case", "discard-all"],
+)
+def test_names_after_savepoint_show_and_discard_are_read_as_postgres_reads_them(endpoint, statements, answer):
+    with endpoint.connect(autocommit=statements[0] == "DISCARD ALL") as conn:
+        for sql in statements[:-1]:
+            conn.execute(sql)
+        if isinstance(answer, str):
+            with pytest.raises(psycopg.errors.InvalidSavepointSpecification, match=answer):
+                conn.execute(statements[-1])
+        else:
+            last = conn.execute(statements[-1])
+            assert (last.fetchall() if last.description else None) == answer
+
+
+def test_an_untyped_parameter_takes_the_type_postgres_would_give_it(endpoint):
+    statements = {
+        "SELECT id FROM orders WHERE customer_id = $1 AND ordered_on >= $2 AND total > $3 LIMIT $4": [
+            23, 1082, 1700, 20,  # int4 and date and numeric columns in shop.sql, then LIMIT's bigint
+        ],
+        "SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.id IN ($1, $2) "
+        "AND o.ordered_on BETWEEN $3 AND $4": [23, 23, 1082, 1082],
+        "SELECT CAST($1 AS date), $2::timestamp": [1082, 1114],
+        "SELECT id FROM customers WHERE email = $1": [25],  # a personal column is text: it holds tokens
+    }
+    # psycopg's binary build holds the GIL while describe_prepared waits, which would stop this in-process server.
+    client = RawClient(endpoint.server.host, endpoint.server.port)
+    client.startup("agent")
+    client.scram("agent", endpoint.password)
+    client.until(b"Z")
+    for sql, oids in statements.items():
+        client.send(b"P", b"\x00" + sql.encode() + b"\x00" + struct.pack("!h", 0))
+        client.send(b"D", b"S\x00")
+        client.send(b"S")
+        replies = dict(client.until(b"Z"))
+        assert b"E" not in replies, replies[b"E"]
+        count = struct.unpack("!h", replies[b"t"][:2])[0]
+        assert list(struct.unpack(f"!{count}i", replies[b"t"][2:])) == oids, sql
+    client.close()
+
+
+UTC = datetime.timezone.utc
+
+
+@pytest.mark.parametrize(
+    "sql, sent, expected",
+    [
+        # pgjdbc's setDate sends a date with the JVM's zone offset and no type.
+        ("SELECT count(*) FROM orders WHERE ordered_on >= %s", "2025-03-01 -08", "orders-from-march"),
+        # A timestamp without time zone ignores the zone; with one, it is converted to the session's UTC.
+        ("SELECT CAST(%s AS timestamp)", "2025-03-01 12:34:56-08", datetime.datetime(2025, 3, 1, 12, 34, 56)),
+        ("SELECT CAST(%s AS timestamptz)", "2025-03-01 -08", datetime.datetime(2025, 3, 1, 8, 0, tzinfo=UTC)),
+    ],
+    ids=["date-column", "timestamp", "timestamptz"],
+)
+def test_a_date_sent_with_a_zone_is_read_as_postgres_reads_it(endpoint, gateway, sql, sent, expected):
+    if expected == "orders-from-march":
+        counted = table_rows(gateway.run_query("SELECT count(*) FROM orders WHERE ordered_on >= DATE '2025-03-01'"))
+        expected = int(counted[0][0])
+    with endpoint.connect() as conn:
+        assert conn.execute(sql, [sent]).fetchone() == (expected,)
+
+
+def test_pg_settings_shows_this_sessions_settings(endpoint):
+    with endpoint.connect() as conn:
+        conn.execute("SET application_name TO 'renamed'")
+        rows = conn.execute(
+            "SELECT name, setting FROM pg_catalog.pg_settings WHERE name IN ('application_name', 'max_index_keys') ORDER BY 1"
+        ).fetchall()
+    assert rows == [("application_name", "renamed"), ("max_index_keys", "32")]
+
+
 # ---- a minimal client, for messages psycopg does not send on its own --------------------
 
 

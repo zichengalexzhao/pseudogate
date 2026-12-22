@@ -8,8 +8,9 @@ refuses $1-style parameters, because it sends the token key's pads as $1 and $2 
 The statements a driver sends around its queries are answered here and never reach the
 database: BEGIN, COMMIT, ROLLBACK and savepoints (so the transaction status a client sees
 behaves as in Postgres, though each query still runs in its own read-only transaction),
-SET of a few session settings, SHOW, RESET, DISCARD and DEALLOCATE. Any other SET goes to
-the gateway, which refuses it.
+SET of a few session settings, SET TRANSACTION and SET SESSION CHARACTERISTICS (their
+modes are accepted and ignored, as BEGIN's are), SHOW, RESET, DISCARD and DEALLOCATE. Any
+other SET goes to the gateway, which refuses it.
 """
 
 from __future__ import annotations
@@ -25,8 +26,9 @@ from sqlglot.tokens import TokenType
 
 from .audit import Entry
 from .backends import Result
+from .catalog import normalize
 from .gateway import Gateway, GatewayError
-from .pgcatalog import CatalogCopy, CatalogError, catalog_query
+from .pgcatalog import CatalogCopy, CatalogError, catalog_query, parse_postgres, served_column_oid
 from .pgtypes import ARRAYS, SCALARS, TEXT, BadParameter, column_oid, parameter_literal, type_name
 from .rewrite import TABLE_FUNCTION_HINT, UNKNOWN_TABLE_HINT
 
@@ -163,15 +165,23 @@ def split_statements(sql: str) -> list[str]:
     return [s.strip() for s in statements if s.strip()]
 
 
-def _words(sql: str) -> list[str]:
+_COMMAND_TOKENS = Dialect.get_or_raise("postgres").tokenizer_class.COMMANDS
+
+
+def _words(sql: str, *, command: bool = False) -> list[str]:
     """The statement's leading tokens: keywords upper-cased, names as written."""
     try:
         tokens = _tokens(sql)
     except (TokenError, ParseError):
         return ["?"]
-    words = []
-    for token in tokens[:40]:
-        if token.token_type in (TokenType.STRING, TokenType.NATIONAL_STRING):
+    words: list[str] = []
+    for i, token in enumerate(tokens[:40]):
+        if token.token_type == TokenType.STRING and i and tokens[i - 1].token_type in _COMMAND_TOKENS and not command:
+            # sqlglot reads the rest of SHOW, SAVEPOINT, RELEASE, RESET, DISCARD and DEALLOCATE
+            # as one string, the text as written: read its words, so SHOW TimeZone, DISCARD ALL
+            # and SAVEPOINT "a" give the names Postgres reads.
+            words.extend(_words(token.text, command=True))
+        elif token.token_type in (TokenType.STRING, TokenType.NATIONAL_STRING):
             words.append("'" + token.text)
         elif token.token_type == TokenType.IDENTIFIER:
             words.append('"' + token.text)
@@ -196,6 +206,8 @@ def classify(sql: str) -> tuple[str, list[str]]:
         return "savepoint", words
     if first == "RELEASE":
         return "release", words
+    if first == "SET" and _transaction_modes(words) is not None:
+        return "set-transaction", words
     if first == "SET" and _setting(words) is not None:
         return "set", words
     if first == "SHOW":
@@ -216,6 +228,16 @@ def _name(word: str) -> str:
     if word.startswith("'"):
         return word[1:]
     return word.lower()
+
+
+def _transaction_modes(words: list[str]) -> list[str] | None:
+    """The modes of SET TRANSACTION or SET SESSION CHARACTERISTICS AS TRANSACTION, else None."""
+    rest = words[1:]
+    if rest[:4] == ["SESSION", "CHARACTERISTICS", "AS", "TRANSACTION"]:
+        return rest[4:]
+    if rest[:1] == ["TRANSACTION"] and rest[1:2] != ["SNAPSHOT"]:
+        return rest[1:]
+    return None
 
 
 def _setting(words: list[str]) -> tuple[str, str] | None:
@@ -262,6 +284,7 @@ class Session:
             "lc_collate": "C",
             "lc_ctype": "C",
             "max_identifier_length": "63",
+            "max_index_keys": "32",
             "search_path": ", ".join(gateway.catalog.search_schemas),
             "server_encoding": "UTF8",
             "server_version": SERVER_VERSION,
@@ -301,7 +324,60 @@ class Session:
         if kind == "query":
             prepared.catalog = catalog_query(sql) is not None
             prepared.param_oids += [0] * (self._parameter_count(prepared) - len(prepared.param_oids))
+            if not prepared.catalog and 0 in prepared.param_oids:
+                found = self._parameter_types(prepared)
+                prepared.param_oids = [oid or found.get(n, 0) for n, oid in enumerate(prepared.param_oids, start=1)]
         return prepared
+
+    def _parameter_types(self, prepared: Prepared) -> dict[int, int]:
+        """The type Postgres would give each parameter the client left untyped, where it can be told.
+
+        A parameter compared with a served column takes the column's type, one in a cast the
+        cast's type, one in LIMIT or OFFSET bigint. pgjdbc sends a date with no type and its
+        zone offset, which DuckDB refuses as text but reads as a date.
+        """
+        dialect = self._dialect(prepared)
+        tree = self._parse(prepared.sql, dialect)
+        if tree is None:
+            return {}
+        catalog = self.gateway.catalog
+        tables = {}
+        for node in tree.find_all(exp.Table):
+            table = catalog.resolve(node)
+            if table is not None:
+                tables[normalize(node.args["alias"].this if node.alias else node.this, dialect)] = table
+
+        def column_type(column: exp.Column) -> int | None:
+            if not isinstance(column.this, exp.Identifier):
+                return None
+            if column.table:
+                table = tables.get(normalize(column.args["table"], dialect))
+                candidates = [table] if table is not None else []
+            else:
+                candidates = list({id(t): t for t in tables.values()}.values())
+            name = normalize(column.this, dialect)
+            oids = {
+                served_column_oid(catalog.dialect, c)
+                for t in candidates for c in t.columns if normalize(c.name, dialect) == name
+            }
+            return oids.pop() if len(oids) == 1 else None
+
+        found: dict[int, int] = {}
+        for node in tree.find_all(exp.Parameter, exp.Placeholder):
+            number, parent = _parameter_number(node), node.parent
+            oid = None
+            if isinstance(parent, exp.Cast):
+                oid = _CAST_OIDS.get(parent.to.this)
+            elif isinstance(parent, (exp.Limit, exp.Offset)):
+                oid = 20
+            elif isinstance(parent, _COMPARISONS):
+                other = parent.expression if parent.this is node else parent.this
+                oid = column_type(other) if isinstance(other, exp.Column) else None
+            elif isinstance(parent, (exp.Between, exp.In)) and parent.this is not node and isinstance(parent.this, exp.Column):
+                oid = column_type(parent.this)
+            if oid is not None:
+                found.setdefault(number, oid)
+        return found
 
     def _parameter_count(self, prepared: Prepared) -> int:
         tree = self._parse(prepared.sql, self._dialect(prepared))
@@ -315,7 +391,7 @@ class Session:
     @staticmethod
     def _parse(sql: str, dialect: str):
         try:
-            statements = sqlglot.parse(sql, read=dialect)
+            statements = parse_postgres(sql) if dialect == "postgres" else sqlglot.parse(sql, read=dialect)
         except (ParseError, TokenError):
             return None
         return statements[0] if len(statements) == 1 else None
@@ -511,6 +587,17 @@ class Session:
         del self.savepoints[len(self.savepoints) - 1 - self.savepoints[::-1].index(name):]
         return self._session(sql, Outcome("RELEASE"))
 
+    def _set_transaction(self, prepared: Prepared, sql: str) -> Outcome:
+        # JDBC drivers send these to set an isolation level or read-only mode. The modes are
+        # accepted and ignored as BEGIN's are: each statement is read on its own.
+        if _check_modes(_transaction_modes(prepared.words)):
+            self._session(sql, Outcome(), refused="read-only")
+            raise PgError("25006", "pseudogate is read-only: a transaction cannot be READ WRITE.")
+        outcome = Outcome("SET")
+        if prepared.words[1] == "TRANSACTION" and self.status == "I":
+            outcome.notices.append(Notice("WARNING", "25P01", "SET TRANSACTION can only be used in transaction blocks"))
+        return self._session(sql, outcome)
+
     # ---- settings -----------------------------------------------------------------------
 
     def _set(self, prepared: Prepared, sql: str) -> Outcome:
@@ -609,6 +696,17 @@ def _without_rows(sql: str, dialect: str) -> str:
     tree = statements[0]
     tree.set("limit", exp.Limit(expression=exp.Literal.number(0)))
     return tree.sql(dialect=dialect)
+
+
+_COMPARISONS = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.NullSafeEQ, exp.NullSafeNEQ)
+_TYPE = exp.DataType.Type
+_CAST_OIDS = {
+    _TYPE.BOOLEAN: 16, _TYPE.SMALLINT: 21, _TYPE.INT: 23, _TYPE.BIGINT: 20, _TYPE.FLOAT: 700, _TYPE.DOUBLE: 701,
+    _TYPE.DECIMAL: 1700, _TYPE.TEXT: TEXT, _TYPE.VARCHAR: 1043, _TYPE.CHAR: 1042, _TYPE.DATE: 1082,
+    _TYPE.TIME: 1083, _TYPE.TIMESTAMP: 1114, _TYPE.TIMESTAMPNTZ: 1114, _TYPE.DATETIME: 1114,
+    _TYPE.TIMESTAMPTZ: 1184, _TYPE.TIMESTAMPLTZ: 1184, _TYPE.INTERVAL: 1186, _TYPE.UUID: 2950,
+    _TYPE.JSON: 114, _TYPE.JSONB: 3802,
+}
 
 
 def _parameter_number(node: exp.Expression) -> int:
