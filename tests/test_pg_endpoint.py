@@ -762,9 +762,15 @@ UTC = datetime.timezone.utc
     [
         # pgjdbc's setDate sends a date with the JVM's zone offset and no type.
         ("SELECT count(*) FROM orders WHERE ordered_on >= %s", "2025-03-01 -08", "orders-from-march"),
-        # A timestamp without time zone ignores the zone; with one, it is converted to the session's UTC.
+        # A timestamp without time zone ignores the zone; with one, it is the instant the offset names.
         ("SELECT CAST(%s AS timestamp)", "2025-03-01 12:34:56-08", datetime.datetime(2025, 3, 1, 12, 34, 56)),
-        ("SELECT CAST(%s AS timestamptz)", "2025-03-01 -08", datetime.datetime(2025, 3, 1, 8, 0, tzinfo=UTC)),
+        # Read as seconds since 1970: DuckDB 1.x, which the lock installs on Python 3.10, needs pytz
+        # to return a timestamptz, and the lock has none.
+        (
+            "SELECT extract(epoch FROM CAST(%s AS timestamptz))",
+            "2025-03-01 -08",
+            datetime.datetime(2025, 3, 1, 8, 0, tzinfo=UTC).timestamp(),
+        ),
     ],
     ids=["date-column", "timestamp", "timestamptz"],
 )
