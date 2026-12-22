@@ -138,9 +138,25 @@ class PostgresBackend:
             f" -c default_transaction_read_only=on -c statement_timeout={int(statement_timeout_ms)}"
             " -c DateStyle=ISO"
         )
-        self._conn = psycopg.connect(make_conninfo(dsn, options=options.strip()), autocommit=False)
-        self._conn.read_only = True
+        self._conninfo = make_conninfo(dsn, options=options.strip())
+        self._conn = self._connect()
         self._lock = threading.Lock()
+
+    def _connect(self):
+        conn = self._psycopg.connect(self._conninfo, autocommit=False)
+        conn.read_only = True
+        return conn
+
+    def _open(self):
+        """The connection, opened again when the server closed it.
+
+        A restart, a failover or a proxy that drops idle connections closes it. The query that
+        finds it closed fails; the next one gets a new connection with the same settings, so a
+        long-running serve-http needs no restart.
+        """
+        if self._conn.closed:
+            self._conn = self._connect()
+        return self._conn
 
     def refuse_powerful_role(self) -> None:
         """Stop when the login role can read or write server files or run programs on the server.
@@ -151,7 +167,7 @@ class PostgresBackend:
         """
         with self._lock:
             try:
-                with self._conn.cursor() as cursor:
+                with self._open().cursor() as cursor:
                     cursor.execute(
                         """
                         SELECT current_user, r.rolname, r.rolsuper
@@ -181,7 +197,7 @@ class PostgresBackend:
     def load_catalog(self, schemas: list[str]) -> Catalog:
         with self._lock:
             try:
-                with self._conn.cursor() as cursor:
+                with self._open().cursor() as cursor:
                     cursor.execute("SELECT current_database(), current_schemas(false)")
                     database, search_path = cursor.fetchone()
                     wanted = schemas or list(search_path)
@@ -205,7 +221,7 @@ class PostgresBackend:
             try:
                 # RawCursor sends the SQL with $1 placeholders as is and the pads as bind
                 # parameters, so the SQL text never carries them.
-                with self._psycopg.RawCursor(self._conn) as cursor:
+                with self._psycopg.RawCursor(self._open()) as cursor:
                     cursor.execute(query.sql, params)
                     columns = [d.name for d in cursor.description]
                     rows = cursor.fetchmany(max_rows + 1)
@@ -221,7 +237,7 @@ class PostgresBackend:
         sql = _sample_sql(table, columns, rows, self.dialect, spread=spread, cell_chars=cell_chars)
         with self._lock:
             try:
-                with self._conn.cursor() as cursor:
+                with self._open().cursor() as cursor:
                     cursor.execute(sql)
                     return cursor.fetchall()
             except self._psycopg.Error as error:

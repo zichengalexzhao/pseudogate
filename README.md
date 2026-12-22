@@ -629,6 +629,10 @@ pseudogate serve-http --postgres "host=db.internal dbname=shop user=pseudogate_r
 - `--host` and `--port`: where it listens, `127.0.0.1:8000` by default. It speaks plain
   HTTP, so a reverse proxy in front terminates TLS.
 
+On Postgres it keeps one connection open while it runs. When the server closes it, after
+a restart or a failover, the query that finds it closed fails and the next one connects
+again with the same settings.
+
 What the identity provider needs:
 
 - JWT access tokens signed with a public-key algorithm (RS256, ES256 and the like) that
