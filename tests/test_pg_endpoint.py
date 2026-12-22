@@ -45,6 +45,7 @@ from pseudogate import pgwire
 from pseudogate.cli import build_endpoint, endpoint_password, main, parse_serve_pg_args
 from pseudogate.pgwire import PASSWORD_ENV, PgServer, open_tls
 from pseudogate.rewrite import rewrite
+from pseudogate.source import SOURCE_ENV, SOURCE_OPTIONS
 
 SERVED = ["customers", "newsletter_signups", "orders", "support_notes"]
 KENJI = expected_token("PERSON", TOP_CUSTOMER["full_name"])
@@ -372,6 +373,36 @@ def test_serve_pg_says_why_it_could_not_start(demo_duckdb, monkeypatch, tmp_path
             main(["serve-pg", "--duckdb", str(demo_duckdb), "--port", str(port)])
     assert stopped.value.code == 2
     assert f"could not listen on 127.0.0.1 port {port}" in caplog.text
+
+
+def test_serve_pg_reads_the_database_from_pseudogate_source(demo_duckdb, monkeypatch, tmp_path, caplog):
+    # Intent: the database can come from PSEUDOGATE_SOURCE, as for the MCP server, and a
+    # database that cannot be opened stops serve-pg with one line naming the cause and the fix.
+    served = []
+
+    def started(server):
+        served.append(sorted(table.name for table in server.gateway.catalog.tables))
+        server.close()
+
+    monkeypatch.setattr(PgServer, "serve_forever", started)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "pseudogate-test-key-0123456789")
+    monkeypatch.setenv(PASSWORD_ENV, secrets.token_urlsafe(24))
+    monkeypatch.setenv(SOURCE_ENV, f"duckdb:{demo_duckdb}")
+    main(["serve-pg", "--port", "0"])
+    assert served == [SERVED]
+    missing = tmp_path / "missing.duckdb"
+    monkeypatch.setenv(SOURCE_ENV, f"duckdb:{missing}")
+    with pytest.raises(SystemExit) as stopped:
+        main(["serve-pg", "--port", "0"])
+    assert stopped.value.code == 2
+    assert f"the DuckDB file {missing} does not exist" in caplog.text
+    assert "Traceback" not in caplog.text
+    monkeypatch.delenv(SOURCE_ENV)
+    with pytest.raises(SystemExit) as stopped:
+        main(["serve-pg", "--port", "0"])
+    assert stopped.value.code == 2
+    assert f"no database is set: pass {SOURCE_OPTIONS}, or set {SOURCE_ENV}" in caplog.text
+    assert served == [SERVED]
 
 
 def test_serve_pg_refuses_to_start_in_phi_mode(monkeypatch, caplog):

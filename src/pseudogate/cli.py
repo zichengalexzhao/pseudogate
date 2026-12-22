@@ -1041,10 +1041,22 @@ def main(argv: list[str] | None = None) -> None:
         print(report)
         raise SystemExit(code)
     if argv and argv[0] == "serve-pg":
+        args = parse_serve_pg_args(argv[1:])
         try:
-            run_serve_pg(parse_serve_pg_args(argv[1:]))
-        except (ValueError, RuntimeError, OSError, DatabaseError) as error:
+            # Like serve-http, it does not start without a database: a person runs it and reads this line.
+            source = apply_source(args, os.environ)
+            if source is None:
+                raise ValueError(f"no database is set: pass {SOURCE_OPTIONS}, or set {SOURCE_ENV}")
+        except ValueError as error:
             logger.error("%s", error)
+            raise SystemExit(2) from None
+        try:
+            run_serve_pg(args)
+        except Exception as error:
+            message = startup_failure(error, source, args)
+            if message is None:
+                raise
+            logger.error("%s", message)
             raise SystemExit(2) from None
         return
     if argv and argv[0] == "flow":

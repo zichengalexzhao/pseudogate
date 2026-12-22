@@ -1006,7 +1006,7 @@ With no database set, the server still starts and logs a line saying so. Every t
 answers that no database is set and that the user should set one in this server's settings,
 not in the chat, so an agent that installed pseudogate by itself knows what to ask for.
 The same goes for a database the server cannot open (see [Checking a setup](#checking-a-setup)).
-`serve-http` reads the variable too, but stops with that line when no database is set.
+`serve-http` and `serve-pg` read the variable too, but stop with that line when no database is set.
 
 ## Checking a setup
 
@@ -1053,8 +1053,8 @@ cause is fixed and the server restarts. This covers a missing extra, a wrong pas
 unreachable host, a missing DuckDB file, missing Google credentials, an unreadable
 `PSEUDOGATE_SOURCE` and every other startup failure that has such a line. A command line
 it cannot read, such as an unknown option, still stops it with a usage message.
-`serve-http` and `suggest` print the line and exit with 2, since a person runs them and
-reads it.
+`serve-http`, `serve-pg` and `suggest` print the line and exit with 2, since a person runs
+them and reads it.
 
 ## Serving over HTTP
 
