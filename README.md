@@ -121,6 +121,32 @@ code --add-mcp '{"name":"pseudogate","command":"uvx","args":["pseudogate","--dem
 
 On [Glama](https://glama.ai/mcp/servers/zichengalexzhao/pseudogate), Try in Browser runs the made-up demo shop without a paid plan. A Glama deploy serves the same demo shop only, does not take a database password, and needs a paid Glama plan.
 
+## Plugins
+
+The repository is also a plugin marketplace for Claude Code and Codex, and a Gemini CLI
+extension. Each starts the same server, pinned to one released version by a lockfile
+(`plugins/pseudogate/uv.lock`), and adds two skills: one on what the tools and tokens are,
+and one that walks through connecting a real database. With no setting it serves the
+made-up demo shop. Install [uv](https://docs.astral.sh/uv/) first.
+
+```sh
+claude plugin marketplace add zichengalexzhao/pseudogate
+claude plugin install pseudogate@pseudogate
+
+codex plugin marketplace add zichengalexzhao/pseudogate
+codex plugin add pseudogate@pseudogate
+
+gemini extensions install https://github.com/zichengalexzhao/pseudogate
+```
+
+The database and the token key are settings of the plugin. Claude Code asks for them when
+the plugin is enabled and Gemini CLI when the extension is installed; values marked secret
+(`PSEUDOGATE_TOKEN_KEY`, `PGPASSWORD`) go to the system credential store, so a password is
+never typed in chat or saved in a project file. Codex has no settings screen for plugins and
+reads the same variables from its environment. The skills alone install into any agent with
+`npx skills add zichengalexzhao/pseudogate`. The
+[plugin README](https://github.com/zichengalexzhao/pseudogate/blob/main/plugins/pseudogate/README.md) lists every setting.
+
 ## Try it
 
 These steps work on a scratch database. Run them from a clone of this repository, so the

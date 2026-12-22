@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "pseudogate": {
+      "command": "sh",
+      "args": [
+        "./serve.sh"
+      ],
+      "cwd": "./",
+      "env_vars": [
+        "PSEUDOGATE_SOURCE",
+        "PSEUDOGATE_TOKEN_KEY",
+        "PGPASSWORD",
+        "GOOGLE_APPLICATION_CREDENTIALS"
+      ]
+    }
+  }
+}

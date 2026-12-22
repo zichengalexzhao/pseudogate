@@ -7,6 +7,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Added
 
+- A Claude Code plugin and a Codex plugin (`plugins/pseudogate`, listed by `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`) and a Gemini CLI extension (`gemini-extension.json`). They start `uv run --locked` from a lockfile that pins pseudogate 0.2.1, serve the made-up demo shop until a database is set, and keep the token key and Postgres password in secret settings. Two skills, one on tokens and one for connecting a real database, install on their own with `npx skills add`. The plugin has `claude plugin eval` cases that fail when the agent opens the database directly or asks for a password in chat.
 - In PHI mode, text, JSON and checkpoint blobs are cleaned in this process when
   `pseudogate[phi]` is installed; without it, text and JSON are withheld with the install
   command and checkpoint blobs removed. JSON keys are cleaned too. The finder can miss

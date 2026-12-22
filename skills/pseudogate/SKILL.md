@@ -1,0 +1,37 @@
+---
+name: pseudogate
+description: Facts about the pseudogate MCP server's tools and tokens. Use when querying a database through pseudogate's list_tables, describe_table or run_query tools, or when a column shows values such as PERSON_ or EMAIL_ followed by hex.
+---
+
+# Querying through pseudogate
+
+pseudogate is an MCP server between this agent and a database. It has three tools:
+`list_tables`, `describe_table` and `run_query`. `run_query` takes one read-only `SELECT`
+at a time.
+
+## Personal columns come back as tokens
+
+A column that holds personal data, such as a name, email or phone number, returns a token
+like `PERSON_afd1c68414659734` or `EMAIL_ede6d8b11ab23e6d` in place of the value.
+
+- A token is the same for the same value, in every table and every query. Join, group,
+  count and `COUNT(DISTINCT ...)` on token columns as on any other column.
+- A token is not reversible and not a placeholder to fill in. `WHERE email = 'x@y.com'`
+  matches nothing, because the comparison is on the token.
+- Columns that are not personal come back as they are.
+- Free-text cells can hold names, emails and phone numbers; with free-text cleaning on,
+  those parts come back as the same kinds of tokens.
+
+## What the tools do
+
+- `list_tables` lists the tables served and marks the columns that become tokens.
+- `describe_table` lists one table's columns and which become tokens.
+- `run_query` runs a single `SELECT`. Any other statement, a second statement, a file
+  read or a write is refused, and a reply is cut at the row, time and byte limits it
+  states.
+
+## When a tool reports a problem
+
+A tool that says no database or token key is set means the user has not finished setup;
+`pseudogate check` says what is missing. Passwords and the token key belong in the
+plugin's or extension's secret settings, never in the chat.
