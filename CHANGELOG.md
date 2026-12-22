@@ -12,6 +12,8 @@ All notable changes to pseudogate are listed here. The format follows
   and `public:` control it, and `strict: true` tokenizes every unlabelled text, JSON or
   array column until it is listed under `public:`.
 - `pseudogate suggest` works on a plain install, proposing labels from column names.
+- Value detection: with the `presidio` extra and its spaCy model installed, startup also
+  checks sampled values of unlabelled columns, and `detect` defaults to `values`.
 - A demo recording and install snippets for Claude Code, Claude Desktop, Cursor and VS Code.
 - Try-it steps for Postgres and BigQuery with the packaged demo labels and the demo data
   (`examples/bigquery_demo` holds the CSV files for BigQuery).
