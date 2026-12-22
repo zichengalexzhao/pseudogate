@@ -501,7 +501,8 @@ How they work:
   memory. A stand-in is never computed from the value, and the keyed tokens and the table
   never leave the process: no reply, log line or audit line holds them.
 - The same value gets the same stand-in for the whole server run, so joins, `GROUP BY` and
-  `COUNT(DISTINCT ...)` give real answers. A new run draws new stand-ins.
+  `COUNT(DISTINCT ...)` give real answers. A new run draws new stand-ins. Over `serve-http`,
+  everyone signed in to one server shares its run and sees the same stand-ins.
 - The agent can name a stand-in it was shown, as in `WHERE mrn = '76271480'`: pseudogate
   swaps it back to its keyed token before the database sees the query. A value that is not a
   stand-in from this run is refused without being repeated.
@@ -520,7 +521,9 @@ would run on the keyed token. `*` works in `COUNT(*)` and in the select list of 
 is not part of a `UNION`.
 
 The audit log marks each line with `"phi": "safe_harbor"`, and its `rewritten_sql` holds the
-stand-ins the agent typed where the database received keyed tokens.
+stand-ins the agent typed where the database received keyed tokens. Its `sql` field keeps the
+agent's SQL as sent, so a real value the agent typed, such as an SSN in a filter that was
+refused, stays on record there: keep the audit log where you keep PHI.
 
 The ZIP areas come from `src/pseudogate/data/zip3_2020.csv`, the population of each 3-digit
 area summed from the 2020 Census ZIP Code Tabulation Areas, as HHS's
