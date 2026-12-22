@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import hashlib
 import logging
 import os
 import shutil
@@ -75,7 +76,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--detected-file",
         metavar="FILE",
-        help=f"where to keep the columns found by value (default {SAVED_FILE} beside the config file, or in the current folder)",
+        help=f"where to keep the columns found by value (default {SAVED_FILE} beside the config file, else in the current folder, else in the user cache folder)",
     )
     parser.add_argument(
         "--audit-log",
@@ -303,7 +304,7 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         elif args.demo:
             saved = Path(args.duckdb).parent / SAVED_FILE  # the demo's scratch folder, removed at exit
         else:
-            saved = (Path(args.config).parent if args.config else Path.cwd()) / SAVED_FILE
+            saved = Path(args.config).parent / SAVED_FILE if args.config else _default_detected_file(args)
         try:
             scan = ValueScan(backend, catalog, detector, _public_labels(settings), saved, rescan=args.rescan)
             scan.start()
@@ -344,6 +345,33 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         audit=audit,
     )
     return gateway
+
+
+def _cache_folder() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "pseudogate"
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "pseudogate" / "Cache"
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pseudogate"
+
+
+def _default_detected_file(args: argparse.Namespace) -> Path:
+    """The current folder's file, else a per-database file in the user's cache folder.
+
+    Claude Desktop on macOS starts servers in /, which cannot be written, so the file would
+    never be saved and every start would scan again. The cache name is a hash of the source,
+    so a DSN's password never appears in a path.
+    """
+    here = Path.cwd() / SAVED_FILE
+    if here.exists() or os.access(here.parent, os.W_OK):
+        return here
+    source = str(Path(args.duckdb).resolve()) if args.duckdb else args.postgres or f"bigquery:{args.bigquery}"
+    folder = _cache_folder()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return here
+    return folder / f"{hashlib.sha256(source.encode()).hexdigest()[:16]}.detected.yaml"
 
 
 def _log_detected(catalog: Catalog) -> None:

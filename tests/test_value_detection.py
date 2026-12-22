@@ -116,6 +116,23 @@ def test_a_second_start_reads_the_saved_file_and_does_not_scan(shop, monkeypatch
     assert first_row(second, "SELECT note FROM support_notes WHERE id = 2")[0].startswith("PERSON_")
 
 
+def test_a_start_in_an_unwritable_folder_saves_to_the_cache_and_the_next_start_reads_it(shop, tmp_path, monkeypatch, caplog):
+    cache = tmp_path / "cache"
+    monkeypatch.setattr("pseudogate.cli._cache_folder", lambda: cache)
+    monkeypatch.setattr("pseudogate.cli.os.access", lambda *_: False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    caplog.set_level(logging.INFO)
+    build_gateway(parse_args(["--duckdb", str(shop)])).scan.join()
+    saved = list(cache.glob("*.detected.yaml"))
+    assert len(saved) == 1 and not (tmp_path / "pseudogate.detected.yaml").exists()
+    assert "could not save" not in caplog.text
+    caplog.clear()
+    second = build_gateway(parse_args(["--duckdb", str(shop)]))
+    assert second.scan.waiting() == frozenset()
+    assert "values were checked on an earlier start" in caplog.text
+
+
 def test_rescan_reads_rows_again_and_a_new_column_is_checked_alone(shop, monkeypatch):
     first = start(shop, monkeypatch)
     first.scan.join()

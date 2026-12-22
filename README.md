@@ -174,7 +174,9 @@ each cell.
   and `list_tables` says which tables are still being checked. If a table's check
   fails, the table stays closed and the log names the error class.
 - The decisions are saved to `pseudogate.detected.yaml` beside the config file (or in
-  the current folder, or where `--detected-file` says): table, column, kind and
+  the current folder, or where `--detected-file` says; when the current folder cannot be
+  written, as when Claude Desktop starts the server in `/`, in the user cache folder, one
+  file per database): table, column, kind and
   `how: values`, never a value. Later starts read it and do not scan. A table or column
   that is new since is checked alone. A table whose rows could not be read is saved as
   `unreadable` and skipped on later starts, so the same columns stay raw or tokens
