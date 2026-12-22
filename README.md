@@ -356,8 +356,11 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   up every other client's queries until it ends.
 - Results past `max_rows` are cut, with a warning the client shows.
 - PHI mode: with `phi: safe_harbor` in the config, `--phi` or `--demo clinic`, each query
-  gets PHI mode's changes, as with `run_query`, and the catalog copy follows them. Removed
-  and withheld columns are not listed. Each other column is typed as it comes back:
+  gets PHI mode's changes, as with `run_query`, and the catalog copy follows them. Each
+  client is told on connecting that identifiers come back as made-up stand-ins, in a notice
+  that psql prints and pgjdbc keeps as a connection warning; psycopg drops it, since its
+  notice handlers are added after the connection opens. Removed and withheld columns are
+  not listed. Each other column is typed as it comes back:
   stand-ins, birth-year and age groups, 3-digit ZIP codes and cleaned text, JSON and
   checkpoint blobs are `text`, and years are `integer` (`bigint` on BigQuery). `\d+` with
   a table's name says what each column comes back as, and naming a removed or withheld

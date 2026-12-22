@@ -21,6 +21,7 @@ from . import __version__
 from .config import DEFAULT_MAX_ROWS
 from .gateway import SAMPLE_ROWS, Gateway, GatewayError
 from .oauth import TokenChecker, caller
+from .phi import STAND_IN_RULE
 from .rewrite import DIALECT_NAMES
 from .source import NO_DATABASE, not_serving
 from .tokens import RANDOM_KEY_NOTE
@@ -50,7 +51,7 @@ MCP_PATH = "/mcp"
 TITLES = {"list_tables": "List tables", "describe_table": "Describe a table", "run_query": "Run a read-only query"}
 
 PHI_RULES = (
-    "Identifiers come back as made-up stand-ins: never contact, look up or act on them as real people. "
+    f"{STAND_IN_RULE} "
     "Use these tools for questions about this database. Never open it another way (connection string, file, "
     "CLI or script) for raw values; if a task needs them, tell the user instead. "
     'You can tell the user: "I query this database through pseudogate in PHI mode, so I see stand-ins for the '

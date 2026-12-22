@@ -56,6 +56,9 @@ NOTICE_CLEAN = (
     "and in columns whose name and type do not show it; it alone does not make data de-identified "
     "under HIPAA; this is not legal advice"
 )
+# What every client is told about stand-ins: the MCP server's instructions and serve-pg's notice
+# on sign-in both read this one sentence, so the two cannot drift apart.
+STAND_IN_RULE = "Identifiers come back as made-up stand-ins: never contact, look up or act on them as real people."
 
 # What a column becomes in PHI mode.
 FAKE = "fake"

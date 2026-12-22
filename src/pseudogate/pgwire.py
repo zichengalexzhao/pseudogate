@@ -37,6 +37,7 @@ from .pgsession import (
     split_statements,
 )
 from .pgtypes import TEXT, UnsupportedBinary, binary_value, text_value, type_name
+from .phi import STAND_IN_RULE
 
 logger = logging.getLogger("pseudogate")
 
@@ -363,6 +364,8 @@ class Connection:
         for key, label in Session.REPORTED.items():
             self.send(b"S", _cstring(label) + _cstring(self.session.settings[key]))
         self.send(b"K", struct.pack("!ii", pid, secrets.randbits(31)))
+        if self.server.gateway.phi:
+            self._notice(Notice("NOTICE", "00000", f"pseudogate serves this database in PHI mode. {STAND_IN_RULE}"))
         self._ready()
         self._loop()
 

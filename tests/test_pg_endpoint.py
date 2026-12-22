@@ -778,6 +778,21 @@ def described_types(endpoint: Endpoint, sql: str) -> list[tuple[str, int]]:
     return fields
 
 
+def notices_on_sign_in(endpoint: Endpoint) -> list[dict[str, str]]:
+    """The fields of each notice the endpoint sends between sign-in and its first ReadyForQuery."""
+    client = RawClient(endpoint.server.host, endpoint.server.port)
+    try:
+        client.startup("agent")
+        client.scram("agent", endpoint.password)
+        replies = client.until(b"Z")
+    finally:
+        client.close()
+    return [
+        {field[:1].decode(): field[1:].decode() for field in body.split(b"\x00") if field}
+        for kind, body in replies if kind == b"N"
+    ]
+
+
 def test_phi_catalog_lists_only_the_served_columns_typed_as_they_come_back(clinic_endpoint, monkeypatch):
     served, backend, gateway = clinic_endpoint
     sent_to_database = watch_database(gateway, monkeypatch)
@@ -857,6 +872,21 @@ def test_a_column_phi_mode_hides_is_refused_as_a_missing_column_pointing_at_d_pl
     assert "Run \\d+ with the table's name" in message
     assert "describe_table" not in message
     assert sent_to_database == []
+
+
+# Intent: in PHI mode a Postgres client is told what the MCP server tells every agent, that
+# identifiers are made-up stand-ins, in one notice when it connects, which psql prints.
+def test_a_phi_mode_client_is_told_on_connecting_that_identifiers_are_made_up(clinic_endpoint):
+    served, _, _ = clinic_endpoint
+    assert notices_on_sign_in(served) == [{
+        "S": "NOTICE", "V": "NOTICE", "C": "00000",
+        "M": "pseudogate serves this database in PHI mode. Identifiers come back as made-up stand-ins: "
+             "never contact, look up or act on them as real people.",
+    }]
+
+
+def test_a_client_outside_phi_mode_gets_no_notice_on_connecting(endpoint):
+    assert notices_on_sign_in(endpoint) == []
 
 
 @pytest.fixture
