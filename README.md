@@ -161,8 +161,8 @@ each cell.
   column's output is cleaned as with `--clean-free-text`. For a plain `SELECT`, pseudogate
   follows each output column back to the columns it reads (through aliases, expressions
   and whole-row reads such as `to_json(t)`) and cleans only the ones that read the
-  detected column. For anything it cannot follow (`*`, `COLUMNS()`, subqueries, CTEs,
-  `UNION`, column alias lists), it cleans every column of the result.
+  detected column. For anything it cannot follow (`*`, `COLUMNS()`, positional references
+  such as `#2`, `SELECT AS STRUCT`, subqueries, CTEs, `UNION`, column alias lists), it cleans every column of the result.
 - The scan runs in the background after startup. Until a table has been checked, a
   query that touches it is refused with "Still checking this table, try again shortly",
   and `list_tables` says which tables are still being checked. If a table's check

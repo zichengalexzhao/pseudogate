@@ -135,7 +135,7 @@ def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Ta
     Traced only for one plain SELECT whose output columns line up with its select list. The
     trace is by name: a select item is marked when it mentions such a column, a table (a
     whole-row read such as ``to_json(s)``) that has one, or an earlier marked item's alias.
-    Anything it cannot follow (stars, ``COLUMNS()``, subqueries, set operations, CTEs, column
+    Anything it cannot follow (stars, ``COLUMNS()``, ``#2`` positions, ``SELECT AS STRUCT``, subqueries, set operations, CTEs, column
     alias lists, table functions) gives None, which means every output column is cleaned.
     """
     flagged = {ascii_lower(c.name) for _, table in sources for c in table.columns if c.clean_text}
@@ -145,7 +145,9 @@ def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Ta
         return None
     if any(isinstance(n, exp.Star) and not isinstance(n.parent, exp.Count) for n in tree.find_all(exp.Star)):
         return None
-    if any(True for _ in tree.find_all(exp.Columns, exp.Unnest, exp.Lateral, exp.Pivot, exp.Values, exp.With)):
+    if any(True for _ in tree.find_all(exp.Columns, exp.PositionalColumn, exp.Unnest, exp.Lateral, exp.Pivot, exp.Values, exp.With)):
+        return None
+    if tree.args.get("kind"):  # BigQuery SELECT AS STRUCT / AS VALUE: the output is one value, not the select list
         return None
     if any(alias.args.get("columns") for alias in tree.find_all(exp.TableAlias)):
         return None

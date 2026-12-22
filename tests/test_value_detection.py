@@ -257,6 +257,8 @@ def test_cleaning_follows_the_detected_column_and_leaves_the_other_output_column
         "SELECT s FROM tickets s WHERE s.id = 1",
         "SELECT COLUMNS('b.*') FROM tickets WHERE id = 1",
         "SELECT * FROM tickets WHERE id = 1",
+        "SELECT id, #2 FROM tickets WHERE id = 1",  # a positional reference names no column
+        "SELECT upper(#2) FROM tickets WHERE id = 1",
         "SELECT x FROM (SELECT body AS x FROM tickets WHERE id = 1)",
         "WITH t AS (SELECT body AS x FROM tickets WHERE id = 1) SELECT x FROM t",
         "SELECT body FROM tickets WHERE id = 1 UNION ALL SELECT remark FROM tickets WHERE id = 1",
@@ -410,3 +412,14 @@ def test_postgres_value_scan_samples_spread_rows_and_finds_columns(postgres_demo
 def build_postgres(dsn, monkeypatch):
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
     return build_gateway(parse_args(["--postgres", dsn, "--detected-file", str(DETECTED_FILE[0])]))
+
+
+def test_a_select_as_struct_is_not_traced_by_position():
+    import sqlglot
+
+    from pseudogate.catalog import Column, Table
+    from pseudogate.rewrite import _text_output_columns
+
+    table = Table("shop", "notes", [Column("id", "INT64"), Column("note", "STRING", clean_text=True)])
+    tree = sqlglot.parse_one("SELECT AS STRUCT id, note FROM shop.notes", read="bigquery")
+    assert _text_output_columns(tree, [(tree.find(sqlglot.exp.Table), table)]) is None
