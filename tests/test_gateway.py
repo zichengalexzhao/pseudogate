@@ -8,6 +8,7 @@ no raw value or token key reaches output, logs or query text.
 
 from __future__ import annotations
 
+import datetime
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -155,6 +156,12 @@ def test_null_personal_value_stays_null(gateway):
     counted = table_rows(gateway.run_query("SELECT count(phone), count(DISTINCT phone) FROM customers"))
     assert missing == [["NULL"]]
     assert counted == [[str(CUSTOMER_COUNT - 1), str(CUSTOMER_COUNT - 1)]]
+
+
+def test_a_timestamp_with_time_zone_comes_back_as_the_same_instant(gateway):
+    # On Python 3.10 this fails without pytz: DuckDB 1.x's client needs it for this type.
+    rows = table_rows(gateway.run_query("SELECT CAST('2025-03-01 08:00:00+00' AS TIMESTAMPTZ) AS t"))
+    assert datetime.datetime.fromisoformat(rows[0][0]) == datetime.datetime(2025, 3, 1, 8, tzinfo=datetime.timezone.utc)
 
 
 BYPASS_ATTEMPTS = {
