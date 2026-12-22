@@ -9,15 +9,12 @@ description = "Agent data gateway: sits between an AI agent and DuckDB, Postgres
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.3,<3",
     "sqlglot>=30.41,<31",
     "pyyaml>=6",
     "duckdb>=1.1",
-    # DuckDB 2.0 needs Python 3.11, so Python 3.10 gets DuckDB 1.x, whose client
-    # needs pytz to return a timestamp with time zone.
-    "pytz; python_version < '3.11'",
     "pyjwt[crypto]>=2.10.1",
     "uvicorn>=0.31.1",
     "anyio>=4.9",
@@ -33,7 +30,6 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",

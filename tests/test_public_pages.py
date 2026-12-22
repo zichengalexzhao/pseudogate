@@ -21,7 +21,7 @@ import json
 import re
 import secrets
 import struct
-import sys
+import tomllib
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -34,11 +34,6 @@ from pseudogate.catalog import Catalog
 from pseudogate.gateway import Gateway
 from pseudogate.server import build_server, instructions
 from pseudogate.tokens import TokenKey
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # pytest requires tomli below 3.11
-    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]

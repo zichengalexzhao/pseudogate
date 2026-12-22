@@ -9,15 +9,11 @@ the version.
 
 import json
 import re
-import sys
 from pathlib import Path
 
 import pseudogate
 
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # pytest requires tomli below 3.11
-    import tomli as tomllib
+import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]

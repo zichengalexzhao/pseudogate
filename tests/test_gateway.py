@@ -210,7 +210,6 @@ def test_null_personal_value_stays_null(gateway):
 
 
 def test_a_timestamp_with_time_zone_comes_back_as_the_same_instant(gateway):
-    # On Python 3.10 this fails without pytz: DuckDB 1.x's client needs it for this type.
     rows = table_rows(gateway.run_query("SELECT CAST('2025-03-01 08:00:00+00' AS TIMESTAMPTZ) AS t"))
     assert datetime.datetime.fromisoformat(rows[0][0]) == datetime.datetime(2025, 3, 1, 8, tzinfo=datetime.timezone.utc)
 
