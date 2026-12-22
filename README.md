@@ -511,7 +511,7 @@ jobs:
       - uses: actions/checkout@v7
       # build target/manifest.json and base/manifest.json with `dbt compile` here
       - id: flow
-        uses: zichengalexzhao/pseudogate@v0.1.0
+        uses: zichengalexzhao/pseudogate@v0.2.0
         with:
           manifest: target/manifest.json
           base-manifest: base/manifest.json   # optional: diff mode

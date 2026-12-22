@@ -5,6 +5,8 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
 ### Added
 
 - Personal columns are detected by name when no config labels them: `email`, `phone`,
@@ -18,11 +20,31 @@ All notable changes to pseudogate are listed here. The format follows
 - Try-it steps for Postgres and BigQuery with the packaged demo labels and the demo data
   (`examples/bigquery_demo` holds the CSV files for BigQuery).
 - `SECURITY.md`, `CONTRIBUTING.md`, issue templates and `glama.json`.
+- Free-text cleaning handles conversation logs such as LLM traces: long text is read in
+  overlapping pieces (a cell is withheld only past 200,000 characters), JSON text is
+  cleaned value by value and stays valid JSON, and new token kinds cover addresses, card
+  numbers, IP addresses and secrets such as API keys. Within one cell a lone first or last
+  name takes the token of the full name. The README has a recipe for a Langfuse export.
+- An optional audit log (`audit_log` in the config, or `--audit-log`) writes one JSON line
+  per query with the SQL before and after rewriting, tables, columns, token kinds and row
+  count, never result values. A result is withheld when its line cannot be written.
+- A read-only bypass test set of 35 cases, run on DuckDB and on Postgres in CI;
+  `docs/read-only-bypass-tests.md` lists them.
+- `pseudogate check-env`, and a startup warning, name the places where an agent could read
+  the database credentials pseudogate uses.
 
 ### Changed
 
+- **Breaking:** on Postgres, pseudogate refuses to start as a superuser or as a member of
+  `pg_execute_server_program`, `pg_read_server_files` or `pg_write_server_files`. Connect
+  as a role that can only SELECT the tables it serves.
 - The README's Try-it steps set `PSEUDOGATE_TOKEN_KEY`, so tokens stay the same across
   starts.
+
+### Fixed
+
+- Columns found by value are saved to the user cache folder when the current folder is not
+  writable, and later starts read them back.
 
 ## [0.1.0] - 2026-12-21
 
