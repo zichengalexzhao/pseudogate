@@ -80,6 +80,9 @@ class Rewritten:
     sql: str
     tables: list[Table]
     uses_key: bool
+    # Output columns (by position) whose text may come from a column found to hold personal
+    # data inside text; None when that cannot be traced, so every output column counts.
+    text_columns: frozenset[int] | None = frozenset()
 
 
 def rewrite(
@@ -107,6 +110,7 @@ def rewrite(
         sources.append((node, table))
 
     _refuse_typed_filters(tree, sources, dialect)
+    text_columns = _text_output_columns(tree, sources)
 
     uses_key = False
     for node, table in sources:
@@ -122,7 +126,50 @@ def rewrite(
 
     _cap_rows(tree, max_rows + 1)
     unique = list({id(t): t for _, t in sources}.values())
-    return Rewritten(sql=tree.sql(dialect=dialect), tables=unique, uses_key=uses_key)
+    return Rewritten(sql=tree.sql(dialect=dialect), tables=unique, uses_key=uses_key, text_columns=text_columns)
+
+
+def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> frozenset[int] | None:
+    """Which output columns may carry text from a column detected to hold personal data inside text.
+
+    Traced only for one plain SELECT whose output columns line up with its select list. The
+    trace is by name: a select item is marked when it mentions such a column, a table (a
+    whole-row read such as ``to_json(s)``) that has one, or an earlier marked item's alias.
+    Anything it cannot follow (stars, ``COLUMNS()``, ``#2`` positions, ``SELECT AS STRUCT``, subqueries, set operations, CTEs, column
+    alias lists, table functions) gives None, which means every output column is cleaned.
+    """
+    flagged = {ascii_lower(c.name) for _, table in sources for c in table.columns if c.clean_text}
+    if not flagged:
+        return frozenset()
+    if not isinstance(tree, exp.Select) or len(list(tree.find_all(exp.Select))) != 1:
+        return None
+    if any(isinstance(n, exp.Star) and not isinstance(n.parent, exp.Count) for n in tree.find_all(exp.Star)):
+        return None
+    if any(True for _ in tree.find_all(exp.Columns, exp.PositionalColumn, exp.Unnest, exp.Lateral, exp.Pivot, exp.Values, exp.With)):
+        return None
+    if tree.args.get("kind"):  # BigQuery SELECT AS STRUCT / AS VALUE: the output is one value, not the select list
+        return None
+    if any(alias.args.get("columns") for alias in tree.find_all(exp.TableAlias)):
+        return None
+    holders = {  # a table's names in this query, for whole-row reads
+        ascii_lower(node.alias_or_name)
+        for node, table in sources
+        if any(c.clean_text for c in table.columns)
+    }
+    marked = flagged | holders
+    found: set[int] = set()
+    changed = True
+    while changed:
+        changed = False
+        for index, item in enumerate(tree.expressions):
+            if index in found:
+                continue
+            if any(ascii_lower(c.name) in marked for c in item.find_all(exp.Column)):
+                found.add(index)
+                changed = True
+                if item.alias:
+                    marked = marked | {ascii_lower(item.alias)}
+    return frozenset(found)
 
 
 def _parse_one(sql: str, dialect: str) -> exp.Expression:

@@ -13,7 +13,8 @@ class Column:
     type: str
     kind: str | None = None  # token kind when the column is personal
     description: str = ""
-    detected: str = ""  # "name" or "strict" when pseudogate chose the kind itself
+    detected: str = ""  # "name", "values" or "strict" when pseudogate chose the kind or the cleaning itself
+    clean_text: bool = False  # personal data was found inside this text: results that read it are cleaned
 
 
 @dataclass

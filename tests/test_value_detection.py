@@ -1,0 +1,425 @@
+"""Value detection: columns found by sampling values at startup.
+
+Intent (the task's words): with Presidio installed, sample 20 rows per table, make a
+column the one Presidio kind at least half its values are, turn on cleaning for a column
+with personal data inside longer text, refuse queries on a table until its scan ends,
+save decisions without values and reuse them on the next start, and let `--rescan` check
+again. The demo shop's and the scratch tables' people are made up.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+
+import duckdb
+import pytest
+from conftest import DETECTED_FILE, TEST_KEY, expected_token, table_rows
+
+from pseudogate.backends import DuckDBBackend
+from pseudogate.cli import build_gateway, parse_args
+from pseudogate.demo import SHOP_SQL
+from pseudogate.gateway import GatewayError
+from pseudogate.valuescan import CELL_CHARS, FREE_TEXT, SAMPLE_ROWS, read_saved
+
+WAIT = "Still checking this table, try again shortly"
+
+
+@pytest.fixture(autouse=True)
+def presidio_installed(monkeypatch, detector):
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+
+
+@pytest.fixture
+def shop(tmp_path):
+    """The demo shop with no labels, plus a table whose column names give nothing away."""
+    path = tmp_path / "shop.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute(SHOP_SQL.read_text(encoding="utf-8"))
+        con.execute("CREATE TABLE contacts AS SELECT full_name AS who, email AS box, phone AS ring, city FROM customers")
+    return path
+
+
+def start(path, monkeypatch, *extra: str, config: str | None = None):
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    args = ["--duckdb", str(path), "--detected-file", str(DETECTED_FILE[0]), *extra]
+    if config is not None:
+        config_path = DETECTED_FILE[0].with_name("pseudogate.yaml")
+        config_path.write_text(config, encoding="utf-8")
+        args += ["--config", str(config_path)]
+    return build_gateway(parse_args(args))
+
+
+def first_row(gateway, sql: str) -> list[str]:
+    return table_rows(gateway.run_query(sql))[0]
+
+
+def test_the_unlabelled_demo_shop_gets_tokens_and_note_cleaning(shop, monkeypatch):
+    gateway = start(shop, monkeypatch)
+    gateway.scan.join()
+    assert first_row(gateway, "SELECT full_name, email, phone FROM customers WHERE id = 7") == [
+        expected_token("PERSON", "Kenji Bauer"),
+        expected_token("EMAIL", "kenji.bauer@example.com"),
+        expected_token("PHONE", "+1-202-555-0106"),
+    ]
+    assert first_row(gateway, "SELECT email FROM newsletter_signups LIMIT 1")[0].startswith("EMAIL_")
+    note = first_row(gateway, "SELECT note FROM support_notes WHERE id = 1")[0]
+    assert note == (
+        f"{expected_token('PERSON', 'Kenji Bauer')} called from {expected_token('PHONE', '+1-202-555-0106')} "
+        f"about a late parcel. Send the update to {expected_token('EMAIL', 'kenji.bauer@example.com')}."
+    )
+    assert "note (detected by values)" in gateway.list_tables()
+
+
+def test_a_column_is_found_by_its_values_when_its_name_says_nothing(shop, monkeypatch):
+    gateway = start(shop, monkeypatch)
+    gateway.scan.join()
+    who, box, ring, city = first_row(gateway, "SELECT who, box, ring, city FROM contacts WHERE city = 'Milltown' LIMIT 1")
+    assert who.startswith("PERSON_") and box.startswith("EMAIL_") and ring.startswith("PHONE_")
+    assert city == "Milltown"
+    assert "who (PERSON, detected by values)" in gateway.list_tables()
+
+
+def test_a_query_during_the_scan_is_refused_then_runs_when_the_table_is_checked(shop, monkeypatch):
+    release = threading.Event()
+    sample = DuckDBBackend.sample
+
+    def slow(self, table, columns, rows, **options):
+        release.wait(10)
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", slow)
+    gateway = start(shop, monkeypatch)
+    try:
+        with pytest.raises(GatewayError, match=WAIT):
+            gateway.run_query("SELECT note FROM support_notes")
+        with pytest.raises(GatewayError, match=WAIT):
+            gateway.describe_table("main.contacts")
+        with pytest.raises(GatewayError, match=WAIT):  # a join reaches the table as well
+            gateway.run_query("SELECT 1 FROM customers c JOIN contacts k ON c.id = k.ring")
+        assert "still checking this table" in gateway.list_tables()
+    finally:
+        release.set()
+    gateway.scan.join()
+    assert first_row(gateway, "SELECT who FROM contacts LIMIT 1")[0].startswith("PERSON_")
+    assert "still checking" not in gateway.list_tables()
+
+
+def test_a_second_start_reads_the_saved_file_and_does_not_scan(shop, monkeypatch):
+    first = start(shop, monkeypatch)
+    first.scan.join()
+    first.backend.close()
+    monkeypatch.setattr(DuckDBBackend, "sample", lambda *a, **k: pytest.fail("a second start must not read rows"))
+    second = start(shop, monkeypatch)
+    assert second.scan.waiting() == frozenset()
+    assert first_row(second, "SELECT who FROM contacts LIMIT 1")[0].startswith("PERSON_")
+    assert first_row(second, "SELECT note FROM support_notes WHERE id = 2")[0].startswith("PERSON_")
+
+
+def test_rescan_reads_rows_again_and_a_new_column_is_checked_alone(shop, monkeypatch):
+    first = start(shop, monkeypatch)
+    first.scan.join()
+    first.backend.close()
+    with duckdb.connect(str(shop)) as con:
+        con.execute("ALTER TABLE contacts ADD COLUMN backup VARCHAR")
+        con.execute("UPDATE contacts SET backup = box")
+    seen = []
+    sample = DuckDBBackend.sample
+
+    def watch(self, table, columns, rows, **options):
+        seen.append((table.name, list(columns)))
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", watch)
+    second = start(shop, monkeypatch)
+    second.scan.join()
+    assert seen == [("contacts", ["backup"])]
+    assert first_row(second, "SELECT backup FROM contacts LIMIT 1")[0].startswith("EMAIL_")
+    seen.clear()
+    third = start(shop, monkeypatch, "--rescan")
+    third.scan.join()
+    assert {name for name, _ in seen} >= {"contacts", "support_notes"}
+
+
+def test_the_saved_file_holds_names_and_kinds_but_no_value(shop, monkeypatch, caplog, raw_personal_values):
+    caplog.set_level(logging.INFO, logger="pseudogate")
+    gateway = start(shop, monkeypatch)
+    gateway.scan.join()
+    output = "\n".join(
+        [
+            gateway.list_tables(),
+            gateway.describe_table("main.contacts"),
+            gateway.run_query("SELECT * FROM support_notes"),
+            gateway.run_query("SELECT * FROM contacts"),
+        ]
+    )
+    saved_text = DETECTED_FILE[0].read_text(encoding="utf-8")
+    saved = read_saved(DETECTED_FILE[0])
+    assert saved.detected[("main.support_notes", "note")] == FREE_TEXT
+    assert saved.detected[("main.contacts", "box")] == "EMAIL"
+    assert "how: values" in saved_text and "table: main.contacts" in saved_text
+    note_words = ["+1-202-555-0106", "kenji.bauer@example.com", "Ana Farah"]
+    for text in (output, saved_text, caplog.text):
+        for value in raw_personal_values + note_words:
+            assert value not in text
+
+
+def test_a_scan_reads_20_rows_spread_through_the_table(tmp_path, monkeypatch):
+    # The first 300 rows hold no email; the other 1,700 do. Only a spread sample sees most of them.
+    path = tmp_path / "wide.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute(
+            "CREATE TABLE wide AS SELECT i AS id, CASE WHEN i <= 300 THEN 'order ' || i "
+            "ELSE 'user' || i || '@example.com' END AS ref FROM range(1, 2001) t(i)"
+        )
+    seen = []
+    sample = DuckDBBackend.sample
+
+    def watch(self, table, columns, rows, **options):
+        seen.append((rows, options))
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", watch)
+    gateway = start(path, monkeypatch)
+    gateway.scan.join()
+    assert seen == [(SAMPLE_ROWS, {"spread": True, "cell_chars": CELL_CHARS})]
+    assert first_row(gateway, "SELECT ref FROM wide WHERE id = 1500")[0] == expected_token("EMAIL", "user1500@example.com")
+
+
+def test_a_cell_is_cut_at_1000_characters_before_it_reaches_the_scan(tmp_path):
+    path = tmp_path / "long.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE long AS SELECT repeat('x', 5000) AS body")
+    backend = DuckDBBackend(str(path))
+    table = backend.load_catalog([]).tables[0]
+    [(cell,)] = backend.sample(table, ["body"], 20, spread=True, cell_chars=CELL_CHARS)
+    assert len(cell) == 1000
+
+
+def test_public_and_explicit_labels_are_not_scanned(shop, monkeypatch):
+    seen = []
+    sample = DuckDBBackend.sample
+
+    def watch(self, table, columns, rows, **options):
+        seen.append((table.name, list(columns)))
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", watch)
+    gateway = start(shop, monkeypatch, config="public: [contacts.box]\npersonal:\n  contacts.ring: PII\n")
+    gateway.scan.join()
+    assert ("contacts", ["who", "city"]) in seen
+    box, ring = first_row(gateway, "SELECT box, ring FROM contacts WHERE city = 'Milltown' LIMIT 1")
+    assert box.endswith("@example.com")
+    assert ring.startswith("PII_")
+
+
+def test_a_column_found_by_values_can_be_made_public_on_the_next_start(shop, monkeypatch):
+    start(shop, monkeypatch).scan.join()
+    gateway = start(shop, monkeypatch, config="public: [contacts.box]\n")
+    assert first_row(gateway, "SELECT box FROM contacts WHERE city = 'Milltown' LIMIT 1")[0].endswith("@example.com")
+
+
+@pytest.fixture
+def tickets(tmp_path, monkeypatch):
+    """`body` is found to hold personal text; `remark` is public and holds a name on purpose."""
+    path = tmp_path / "mixed.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE tickets (id INTEGER, body VARCHAR, remark VARCHAR)")
+        con.executemany(
+            "INSERT INTO tickets VALUES (?, ?, ?)",
+            [(1, "Ana Farah wrote from ana.farah@example.com about her order.", "Kenji Bauer packed it")]
+            + [(i, f"Parcel {i} left at the door.", f"Packed by hand on shift {i}") for i in range(2, 8)],
+        )
+    gateway = start(path, monkeypatch, config="public: [tickets.remark]\n")
+    gateway.scan.join()
+    return gateway
+
+
+CLEANED_BODY = (
+    f"{expected_token('PERSON', 'Ana Farah')} wrote from {expected_token('EMAIL', 'ana.farah@example.com')} about her order."
+)
+
+
+def test_cleaning_follows_the_detected_column_and_leaves_the_other_output_columns_alone(tickets):
+    assert first_row(tickets, "SELECT body, remark FROM tickets WHERE id = 1") == [CLEANED_BODY, "Kenji Bauer packed it"]
+    assert first_row(tickets, "SELECT remark FROM tickets WHERE id = 1") == ["Kenji Bauer packed it"]
+    # An alias of the detected column, and an expression over it, are traced to it.
+    assert first_row(tickets, "SELECT body AS b, upper(remark) AS r FROM tickets WHERE id = 1")[0] == CLEANED_BODY
+    lowered = first_row(tickets, "SELECT body AS b, lower(b) AS c, remark FROM tickets WHERE id = 1")[1]
+    assert "ana.farah" not in lowered and "PERSON_" in lowered  # a later item built on a marked alias is marked too
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT n FROM tickets AS s(i, n, r) WHERE i = 1",  # renamed by a column alias list
+        "SELECT to_json(s) FROM tickets s WHERE s.id = 1",  # a whole-row read
+        "SELECT s FROM tickets s WHERE s.id = 1",
+        "SELECT COLUMNS('b.*') FROM tickets WHERE id = 1",
+        "SELECT * FROM tickets WHERE id = 1",
+        "SELECT id, #2 FROM tickets WHERE id = 1",  # a positional reference names no column
+        "SELECT upper(#2) FROM tickets WHERE id = 1",
+        "SELECT x FROM (SELECT body AS x FROM tickets WHERE id = 1)",
+        "WITH t AS (SELECT body AS x FROM tickets WHERE id = 1) SELECT x FROM t",
+        "SELECT body FROM tickets WHERE id = 1 UNION ALL SELECT remark FROM tickets WHERE id = 1",
+    ],
+)
+def test_a_query_that_cannot_be_traced_has_every_output_column_cleaned(tickets, sql):
+    output = tickets.run_query(sql)
+    assert "Ana Farah" not in output and "ana.farah@example.com" not in output
+    assert "PERSON_" in output or "person_" in output.lower()
+
+
+def test_a_scan_that_fails_closes_only_its_table_and_says_only_the_error_class(shop, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="pseudogate")
+    sample = DuckDBBackend.sample
+
+    def broken_for_notes(self, table, columns, rows, **options):
+        if table.name == "support_notes":
+            raise KeyError("Kenji Bauer")
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", broken_for_notes)
+    gateway = start(shop, monkeypatch)
+    gateway.scan.join()
+    with pytest.raises(GatewayError, match="could not be checked for personal data"):
+        gateway.run_query("SELECT note FROM support_notes")
+    assert "main.support_notes could not be checked" in gateway.list_tables()
+    assert first_row(gateway, "SELECT who FROM contacts LIMIT 1")[0].startswith("PERSON_")
+    assert ("main.contacts", "who") in read_saved(DETECTED_FILE[0]).detected
+    assert "error=KeyError" in caplog.text and "Kenji" not in caplog.text
+
+
+def test_a_table_with_a_nested_text_column_is_still_checked_for_its_plain_columns(tmp_path, monkeypatch):
+    path = tmp_path / "nested.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE people AS SELECT ['a', 'b'] AS tags, 'user' || i || '@example.com' AS handle FROM range(1, 9) t(i)")
+    gateway = start(path, monkeypatch)
+    gateway.scan.join()
+    assert first_row(gateway, "SELECT handle FROM people LIMIT 1")[0].startswith("EMAIL_")
+
+
+def test_a_table_empty_at_the_first_start_is_checked_again_at_the_next(tmp_path, monkeypatch):
+    path = tmp_path / "empty.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE people (handle VARCHAR)")
+    start(path, monkeypatch).scan.join()
+    with duckdb.connect(str(path)) as con:
+        con.execute("INSERT INTO people SELECT 'user' || i || '@example.com' FROM range(1, 9) t(i)")
+    gateway = start(path, monkeypatch)
+    gateway.scan.join()
+    assert first_row(gateway, "SELECT handle FROM people LIMIT 1")[0].startswith("EMAIL_")
+
+
+def test_values_are_the_default_with_presidio_and_names_alone_without_it(shop, monkeypatch):
+    gateway = start(shop, monkeypatch)
+    assert gateway.scan is not None
+    gateway.scan.join()  # a scan left running would read rows during the next test
+
+    def missing():
+        raise RuntimeError("presidio is not installed")
+
+    monkeypatch.setattr("pseudogate.cli.Detector", missing)
+    assert start(shop, monkeypatch).scan is None
+    with pytest.raises(RuntimeError, match="presidio is not installed"):
+        start(shop, monkeypatch, config="detect: values\n")
+
+
+def test_detect_names_does_not_read_rows(shop, monkeypatch):
+    monkeypatch.setattr(DuckDBBackend, "sample", lambda *a, **k: pytest.fail("detect: names reads no rows"))
+    gateway = start(shop, monkeypatch, config="detect: names\n")
+    assert gateway.scan is None
+    assert not first_row(gateway, "SELECT who FROM contacts LIMIT 1")[0].startswith("PERSON_")
+
+
+def test_bigquery_reads_the_first_rows_through_list_rows_which_bills_no_bytes():
+    from pseudogate.backends import BigQueryBackend, BigQuerySettings
+    from pseudogate.catalog import Table
+
+    calls = []
+
+    class Row:
+        def __init__(self, *values):
+            self._values = values
+
+        def values(self):
+            return self._values
+
+    class Client:
+        def list_rows(self, reference, selected_fields, max_results):
+            calls.append((str(reference), [f.name for f in selected_fields], max_results))
+            return [Row("Ana Farah")]
+
+        def query(self, *a, **k):
+            pytest.fail("a scan must not run a billed query")
+
+    backend = BigQueryBackend(BigQuerySettings(project="p"), client=Client())
+    table = Table("shop", "customers", [], database="p")
+    assert backend.sample(table, ["who"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS) == [("Ana Farah",)]
+    assert calls == [("p.shop.customers", ["who"], 20)]
+
+
+def test_a_table_whose_rows_cannot_be_read_is_saved_as_unreadable_and_skipped_next_start(shop, monkeypatch):
+    from pseudogate.backends import DatabaseError
+
+    sample = DuckDBBackend.sample
+
+    def unreadable_notes(self, table, columns, rows, **options):
+        if table.name == "support_notes":
+            raise DatabaseError("a view that cannot be read row by row")
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", unreadable_notes)
+    start(shop, monkeypatch).scan.join()
+    assert read_saved(DETECTED_FILE[0]).unreadable == {"main.support_notes"}
+    seen = []
+
+    def watch(self, table, columns, rows, **options):
+        seen.append(table.name)
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", watch)
+    second = start(shop, monkeypatch)
+    assert second.scan.waiting() == frozenset()  # set by start(): nothing is queued for sampling
+    second.scan.join()
+    assert seen == []
+    second.backend.close()
+
+
+def test_a_saved_detection_survives_its_table_being_marked_unreadable(shop, monkeypatch):
+    first = start(shop, monkeypatch)
+    first.scan.join()
+    first.backend.close()
+    saved = read_saved(DETECTED_FILE[0])
+    from pseudogate.valuescan import Saved, write_saved
+
+    write_saved(DETECTED_FILE[0], Saved(saved.scanned, saved.detected, frozenset({"main.contacts"})))
+    gateway = start(shop, monkeypatch)
+    assert gateway.scan.waiting() == frozenset()
+    assert first_row(gateway, "SELECT box FROM contacts LIMIT 1")[0].startswith("EMAIL_")
+
+
+def test_postgres_value_scan_samples_spread_rows_and_finds_columns(postgres_demo, monkeypatch):
+    gateway = build_postgres(postgres_demo, monkeypatch)
+    gateway.scan.join()
+    assert first_row(gateway, "SELECT note FROM support_notes WHERE id = 1")[0].startswith(
+        expected_token("PERSON", "Kenji Bauer")
+    )
+    assert "note (detected by values)" in gateway.list_tables()
+    gateway.backend.close()
+
+
+def build_postgres(dsn, monkeypatch):
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    return build_gateway(parse_args(["--postgres", dsn, "--detected-file", str(DETECTED_FILE[0])]))
+
+
+def test_a_select_as_struct_is_not_traced_by_position():
+    import sqlglot
+
+    from pseudogate.catalog import Column, Table
+    from pseudogate.rewrite import _text_output_columns
+
+    table = Table("shop", "notes", [Column("id", "INT64"), Column("note", "STRING", clean_text=True)])
+    tree = sqlglot.parse_one("SELECT AS STRUCT id, note FROM shop.notes", read="bigquery")
+    assert _text_output_columns(tree, [(tree.find(sqlglot.exp.Table), table)]) is None

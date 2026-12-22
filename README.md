@@ -131,8 +131,8 @@ Columns of type boolean are skipped: `is_mobile` is a flag, not a phone number.
   that has an explicit label keeps that label even when `public:` lists it.
 - If no column at all is personal, pseudogate warns at startup that every value
   reaches the agent as it is.
-- `detect: off` turns the name rules off. `detect: values` is accepted and works like
-  `names` at startup; value checks run in `pseudogate suggest`.
+- `detect: off` turns the name rules off. `detect: names` uses the name rules only.
+  `detect: values` (the default when Presidio is installed) adds the value checks below.
 - `strict: true` goes further: every unlabelled column that can hold text (text, JSON,
   array, struct, map and user-defined types) becomes a `TEXT` token until you list it under `public:`. It is off by default.
 
@@ -140,6 +140,58 @@ Columns of type boolean are skipped: `is_mobile` is a flag, not a phone number.
 public: [customers.city, "*.status"]
 strict: true
 ```
+
+## Detection by values
+
+Names miss a column called `contact` or `c1`. When the `presidio` extra and the spaCy
+model are installed (see Free text), pseudogate also reads values at startup, with the
+rule `pseudogate suggest` uses, and `detect` defaults to `values`. Without them it uses
+names only. `detect: values` without them stops startup and says what to install.
+
+For each table it samples 20 rows into memory, spread through the table on DuckDB
+(`USING SAMPLE`) and Postgres (`ORDER BY random() LIMIT 20`), and the first 20 rows on
+BigQuery through the table data API, which bills no bytes. A table whose rows cannot be
+read, such as a BigQuery view, is skipped and logged. It checks only unlabelled text
+columns that you have not listed under `public:`, and only the first 1,000 characters of
+each cell.
+
+- If at least half of a column's sampled values are wholly one Presidio kind (`PERSON`,
+  `EMAIL_ADDRESS` or `PHONE_NUMBER`, score 0.35 or more), the column becomes a token of
+  that kind. If the sampled values only hold personal data inside longer text, that
+  column's output is cleaned as with `--clean-free-text`. For a plain `SELECT`, pseudogate
+  follows each output column back to the columns it reads (through aliases, expressions
+  and whole-row reads such as `to_json(t)`) and cleans only the ones that read the
+  detected column. For anything it cannot follow (`*`, `COLUMNS()`, positional references
+  such as `#2`, `SELECT AS STRUCT`, subqueries, CTEs, `UNION`, column alias lists), it cleans every column of the result.
+- The scan runs in the background after startup. Until a table has been checked, a
+  query that touches it is refused with "Still checking this table, try again shortly",
+  and `list_tables` says which tables are still being checked. If a table's check
+  fails, the table stays closed and the log names the error class.
+- The decisions are saved to `pseudogate.detected.yaml` beside the config file (or in
+  the current folder, or where `--detected-file` says): table, column, kind and
+  `how: values`, never a value. Later starts read it and do not scan. A table or column
+  that is new since is checked alone. A table whose rows could not be read is saved as
+  `unreadable` and skipped on later starts, so the same columns stay raw or tokens
+  every start, until `--rescan`. `--rescan` ignores the file and checks everything again.
+- The sampled rows stay in memory and are dropped. They are never printed, logged,
+  saved or sent anywhere; the log has table names, column names and kinds.
+- `list_tables` marks these columns "detected by values".
+
+This is a guess from 20 rows. A column that is mostly empty, or whose first rows differ
+from the rest, can be missed, and a column of people's names in a product table
+can be hit. To fix a **false hit**, list the column under `public:` (and delete its line
+from `pseudogate.detected.yaml`, or `--rescan`). To fix a **miss**, label the column
+under `personal:`, or set `strict: true` so every unlabelled text column is tokenized
+until you list it under `public:`.
+
+**Startup cost.** Loading Presidio takes about 1 to 2 seconds each start, and scanning
+takes about 0.15 seconds per table of four text columns on a laptop. Measured on DuckDB:
+the unlabelled demo shop is ready in 1.5 seconds and fully checked in 1.8; a second start
+reads the saved file and is ready in 0.7. A scratch database of 200 tables with four
+text columns and 1,000 rows each is ready to serve in 0.9 seconds and fully checked in
+29; the second start takes 1.6. On Postgres, `ORDER BY random()` reads each whole table,
+so a very large table can hit the 30-second statement timeout and be skipped; label its
+columns, or list them under `public:`.
 
 ## Free text
 
@@ -289,7 +341,7 @@ dbt_manifest: target/manifest.json   # relative to this file
 max_rows: 100                # row cap per result
 clean_free_text: true        # tokenize names, emails and phones inside text cells
 public: [customers.city]     # columns the name rules and strict mode leave readable
-detect: names                # off | names | values; name rules run by default
+detect: values               # off | names | values; values when Presidio is installed, else names
 strict: false                # true: unlabelled text, JSON and array columns become TEXT tokens
 max_bytes: 1000000000        # BigQuery: bytes one query may scan
 allow_functions: [jaro_similarity]   # extra functions sqlglot does not know
@@ -315,7 +367,7 @@ Command line options override the file:
 ```
 pseudogate (--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo)
         [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
-        [--max-rows N] [--max-bytes N] [--clean-free-text]
+        [--max-rows N] [--max-bytes N] [--clean-free-text] [--rescan] [--detected-file FILE]
 pseudogate suggest <same source options> [--rows N]
 pseudogate flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-tag TAG]...
              [--mask-function NAME]... [--path-prefix DIR] [--strict]
@@ -340,7 +392,9 @@ uses Application Default Credentials.
   unlabeled view over a personal table returns raw values. A `*.column` entry
   covers a column name everywhere.
 - Columns you do not label come back as they are, apart from columns whose names match
-  a rule (a guess that misses `contact` or `c1`), every unlabelled column that can hold text when
+  a rule (a guess that misses `contact` or `c1`), plain text columns whose sampled values look
+  like names, emails or phones when Presidio is installed (a guess from 20 rows that can miss
+  or hit wrongly, see Detection by values), every unlabelled column that can hold text when
   `strict: true`, and names, emails and phone numbers that free-text cleaning finds in
   text cells. A city, a postcode and a date
   together can still point to one person.
