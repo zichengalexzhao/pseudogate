@@ -30,6 +30,10 @@ All notable changes to pseudogate are listed here. The format follows
 - pseudogate has a mark: a yellow `p_` on a dark tile, kept in `docs/brand` with light
   and dark wordmarks, 512 and 400 px icons and a 1280×640 link-preview picture. The MCP
   registry entry names the icon, and the README opens with the wordmark and five badges.
+- pseudogate has a one-page site at https://zichengalexzhao.github.io/pseudogate/, published
+  from `site/` by GitHub Pages. It works without JavaScript, follows the light or dark
+  setting, keeps WCAG AA contrast, and shows the link-preview picture when shared. Its
+  `llms.txt` links each section of the README.
 
 ### Changed
 

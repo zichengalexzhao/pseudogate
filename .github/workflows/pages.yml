@@ -1,0 +1,50 @@
+name: pages
+# Publishes the one-page site at https://zichengalexzhao.github.io/pseudogate/ from main.
+# A pull request that touches the site runs only the build, so a broken page fails there.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "docs/brand/**"
+      - "docs/demo-no-config.gif"
+      - "scripts/build_site.py"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "site/**"
+      - "docs/brand/**"
+      - "docs/demo-no-config.gif"
+      - "scripts/build_site.py"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: python3 scripts/build_site.py _site
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf  # v5.0.1
+        with:
+          path: _site
+  deploy:
+    needs: build
+    # Pages is turned on in the repository's settings, not here. While it is off, a push
+    # to main skips the deploy instead of failing it.
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.event.repository.has_pages
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    # A deploy already running finishes before the next one starts.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346  # v5.0.1

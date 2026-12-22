@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pseudogate: agent data gateway</title>
+<meta name="description" content="Read-only SQL for AI agents. Personal columns come back as tokens made in the database.">
+<link rel="canonical" href="https://zichengalexzhao.github.io/pseudogate/">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1219" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="mark.svg" type="image/svg+xml">
+<link rel="icon" href="mark-512.png" type="image/png" sizes="512x512">
+<link rel="apple-touch-icon" href="mark-512.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="pseudogate">
+<meta property="og:title" content="pseudogate: agent data gateway">
+<meta property="og:description" content="Read-only SQL for AI agents. Personal columns come back as tokens made in the database.">
+<meta property="og:url" content="https://zichengalexzhao.github.io/pseudogate/">
+<meta property="og:image" content="https://zichengalexzhao.github.io/pseudogate/social-preview.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The pseudogate mark and name over the line Agent data gateway, and a row of PERSON and EMAIL tokens.">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+/* Colors from docs/brand. Every --fg color reads at 4.5:1 or more on --bg, and every
+   --term-fg color on --term-bg, in both schemes; tests/test_public_pages.py checks it. */
+:root {
+  --bg: #ffffff;
+  --fg: #1f2328;
+  --fg-muted: #59636e;
+  --fg-link: #1a6aa0;
+  --term-bg: #12151c;
+  --term-fg: #d3d4da;
+  --term-fg-token: #f2c86b;
+  --term-fg-label: #9a9da4;
+  --edge: #d0d7de;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1219;
+    --fg: #e6edf3;
+    --fg-muted: #b0b3ba;
+    --fg-link: #80c4ef;
+    --term-bg: #1b1f27;
+    --term-fg: #d3d4da;
+    --term-fg-token: #f2c86b;
+    --term-fg-label: #9a9da4;
+    --edge: #3d444d;
+  }
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); color: var(--fg); }
+body {
+  margin: 0 auto;
+  max-width: 46rem;
+  padding: 2.5rem 1.25rem 3rem;
+  font: 1rem/1.6 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+code, pre, table, .name {
+  font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+a { color: var(--fg-link); text-underline-offset: 0.15em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--fg-link); outline-offset: 2px; }
+h1 {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 0;
+  font-size: clamp(2.25rem, 8vw, 3rem);
+  line-height: 1.1;
+}
+h1 img {
+  width: 1.25em;
+  height: 1.25em;
+  /* The tile's own corner: 15 of 72 units. */
+  border-radius: 20.8%;
+}
+@media (prefers-color-scheme: dark) {
+  /* The #12151c tile all but disappears on a dark page, so it gets an edge, as in the
+     dark wordmark. */
+  h1 img { box-shadow: 0 0 0 1px var(--edge); }
+}
+.tagline { margin: 0.75rem 0 1.5rem; font-size: 1.375rem; font-weight: 600; }
+h2 { margin: 2.5rem 0 0.75rem; font-size: 1.375rem; line-height: 1.3; }
+p, ul, figure { margin: 0 0 1rem; }
+.muted { color: var(--fg-muted); }
+.term {
+  overflow-x: auto;
+  margin: 0 0 1rem;
+  padding: 1rem 1.25rem;
+  border-radius: 0.5rem;
+  background: var(--term-bg);
+  color: var(--term-fg);
+  font-size: 0.9375rem;
+}
+.term table { border-collapse: collapse; }
+/* A paragraph, not a <caption>: a caption is as wide as the table and would scroll out of
+   sight on a phone, where the table is wider than the screen. */
+.term .caption { margin: 0 0 0.5rem; color: var(--term-fg-label); }
+.term th, .term td { padding: 0.25rem 2rem 0.25rem 0; text-align: left; white-space: nowrap; }
+.term th { color: var(--term-fg-label); font-weight: 400; }
+.term td.token { color: var(--term-fg-token); }
+.term td:last-child, .term th:last-child { padding-right: 0; text-align: right; }
+/* The command wraps at a space on a narrow screen; copying it still gives one line. */
+pre.term { line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.links code { overflow-wrap: anywhere; }
+figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 0.5rem;
+  border: 1px solid var(--edge);
+}
+figcaption { margin-top: 0.5rem; color: var(--fg-muted); font-size: 0.9375rem; }
+.links { padding-left: 1.25rem; }
+.links li { margin-bottom: 0.5rem; }
+footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--edge); color: var(--fg-muted); font-size: 0.9375rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1><img src="mark.svg" alt="" width="60" height="60"><span class="name">pseudogate</span></h1>
+  <p class="tagline">Agent data gateway.</p>
+</header>
+<main>
+  <p>pseudogate sits between an AI agent and your database. The agent sends one read-only
+  query at a time, and personal columns come back as stable tokens. The database computes
+  each token with a keyed hash, so raw names, emails and phone numbers never leave it, and
+  the agent can still join, group and count on them.</p>
+  <p>It speaks <a href="https://modelcontextprotocol.io">MCP</a>, so any MCP client can use
+  it, and it serves DuckDB, Postgres and BigQuery.</p>
+  <p class="muted">It protects only what passes through it: an agent that holds its own
+  database credentials can go around it. The README says
+  <a href="https://github.com/zichengalexzhao/pseudogate#where-the-gateway-stops">how to make
+  the gateway the only way in</a>.</p>
+
+  <h2>What the agent sees</h2>
+  <div class="term" role="region" aria-labelledby="tokens-caption" tabindex="0">
+    <p class="caption" id="tokens-caption">The made-up demo shop's top customers, as the agent gets them</p>
+    <table aria-labelledby="tokens-caption">
+      <thead>
+        <tr><th scope="col">full_name</th><th scope="col">email</th><th scope="col">orders</th></tr>
+      </thead>
+      <tbody>
+        <tr><td class="token">PERSON_afd1c68414659734</td><td class="token">EMAIL_ede6d8b11ab23e6d</td><td>12</td></tr>
+        <tr><td class="token">PERSON_69474da55045901d</td><td class="token">EMAIL_04066821811334fb</td><td>10</td></tr>
+        <tr><td class="token">PERSON_ed00f4473baf9592</td><td class="token">EMAIL_59e00f8149655aec</td><td>9</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <figure>
+    <img src="demo-last-frame.png" width="960" height="540" loading="lazy"
+      alt="A terminal. Asked which customers ordered most, the agent calls list_tables, which shows full_name, email, phone and birth_date as personal columns, then run_query, which returns five rows of PERSON and EMAIL tokens with 12, 10, 9, 5 and 5 orders.">
+    <figcaption>The demo's last frame: with no config, the agent gets names and emails as
+    tokens. <a href="demo-no-config.gif">Play the demo</a> (a 15-second animated GIF).</figcaption>
+  </figure>
+
+  <h2>Install</h2>
+  <p>Install <a href="https://docs.astral.sh/uv/">uv</a>, then add the made-up demo shop to
+  Claude Code. It needs no database and no config:</p>
+  <pre class="term"><code id="install-command">claude mcp add pseudogate -- uvx pseudogate --demo</code></pre>
+  <p>The README has the same server for
+  <a href="https://github.com/zichengalexzhao/pseudogate#install">Claude Desktop, Cursor and
+  VS Code</a>, and the steps to
+  <a href="https://github.com/zichengalexzhao/pseudogate#try-it">serve your own database</a>.</p>
+
+  <h2>Read more</h2>
+  <ul class="links">
+    <li><a href="https://github.com/zichengalexzhao/pseudogate#readme">README on GitHub</a>:
+    setup, configuration, tools and known limits</li>
+    <li><a href="https://pypi.org/project/pseudogate/">pseudogate on PyPI</a>: the Python
+    package</li>
+    <li><a href="https://registry.modelcontextprotocol.io/?q=io.github.zichengalexzhao/pseudogate">MCP
+    registry entry</a>: <code>io.github.<wbr>zichengalexzhao/<wbr>pseudogate</code></li>
+  </ul>
+</main>
+<footer>
+  <p>pseudogate is open source under the Apache License 2.0.
+  <a href="https://github.com/zichengalexzhao/pseudogate">Source on GitHub</a>.
+  Every person in the demo shop is made up.</p>
+</footer>
+</body>
+</html>

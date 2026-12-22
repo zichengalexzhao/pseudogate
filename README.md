@@ -939,6 +939,11 @@ dbt-duckdb, then copy `target/manifest.json` and trim it to the three sources.
 `scripts/build_brand.py` rebuilds the mark, wordmarks, icons and link-preview picture in
 `docs/brand`; its first lines name the two open fonts it needs.
 
+`site/` holds the one-page site at https://zichengalexzhao.github.io/pseudogate/ and its
+`llms.txt`. `python scripts/build_site.py _site` adds the mark, the link-preview picture
+and the demo from `docs` and writes the folder that the pages workflow publishes from
+`main`.
+
 ## Contributing and security
 
 Bug reports, feature ideas and database requests are welcome as issues. See

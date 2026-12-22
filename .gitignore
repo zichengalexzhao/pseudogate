@@ -9,3 +9,4 @@ build/
 *.duckdb.wal
 target/
 logs/
+_site/
