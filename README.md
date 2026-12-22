@@ -678,8 +678,9 @@ Health names join the name rules in PHI mode: `mrn`, `member_id`, `subscriber_id
 kind. Primary and foreign keys are read from the database, and a foreign key gets the kind
 of the column it points to, so the two still join. Removed and withheld columns are left out
 of `SELECT *`, and naming one is refused with the reason. `list_tables` and
-`describe_table`, and psql's `\d+` through `serve-pg`, say what each column becomes, and the
-startup log names each column's change, never a value.
+`describe_table` say what each column becomes, and psql's `\d+` through `serve-pg` says it
+for each column it lists, which leaves out removed and withheld columns. The startup log
+names each column's change, never a value.
 
 ### Made-up stand-ins
 
@@ -713,8 +714,9 @@ How they work:
   the value, and the keyed tokens and the table never leave the process: no reply, log line
   or audit line holds them.
 - The same value gets the same stand-in for the whole server run, so joins, `GROUP BY` and
-  `COUNT(DISTINCT ...)` give real answers. A new run draws new stand-ins. Over `serve-http`,
-  everyone signed in to one server shares its run and sees the same stand-ins.
+  `COUNT(DISTINCT ...)` give real answers. A new run draws new stand-ins. Over `serve-http`
+  and `serve-pg`, everyone signed in to one server shares its run and sees the same
+  stand-ins.
 - The agent can name a stand-in it was shown, as in `WHERE mrn = '76271480'`: pseudogate
   swaps it back to its keyed token before the database sees the query. A value that is not a
   stand-in from this run is refused without being repeated.
