@@ -1,0 +1,649 @@
+"""PHI mode on the demo clinic, on DuckDB and on Postgres.
+
+Intent: PHI mode is off by default and on with `phi: safe_harbor` or `--phi`. When on, each
+column gets a Safe Harbor change inside the database: identifiers come back as realistic
+made-up stand-ins drawn at random for the run (the same value gets the same stand-in, so joins
+and counts work, and a stand-in in the agent's SQL is swapped back); dates become years; birth
+years 90 or more years back and ages over 89 are grouped; ZIP codes keep 3 digits, or 000 where
+the area had 20,000 people or fewer in the 2020 Census; places, pictures and binary data are
+removed; text and JSON are withheld. Anything but =, IN, joins, grouping and counting on an
+identifier is refused. A fixed query set returns no source value of any identifier column.
+"""
+
+from __future__ import annotations
+
+import datetime
+import ipaddress
+import json
+import logging
+import random
+import re
+from urllib.parse import urlparse
+
+import duckdb
+import pytest
+from conftest import CLINIC_SCHEMA, TEST_KEY, table_rows
+
+from pseudogate import phi
+from pseudogate.catalog import Column, Table
+from pseudogate.cli import build_gateway, parse_args
+from pseudogate.demo import CLINIC_CONFIG, build_demo_duckdb
+from pseudogate.fakes import Fakes, names
+from pseudogate.gateway import GatewayError
+from pseudogate.tokens import TokenKey
+
+# The clock for these tests: birth years 1936 and earlier are 90 or more years back.
+TODAY = datetime.date(2026, 12, 21)
+
+# Identifier columns of the demo clinic, typed from src/pseudogate/demo/clinic.sql by the rules
+# PHI mode was asked for: names, the 164.514(b)(2)(i) identifiers, id, *_id and keys.
+IDENTIFIERS = {
+    "providers": ["id", "full_name", "license_number"],
+    "patients": [
+        "id", "mrn", "first_name", "last_name", "full_name", "ssn", "drivers_license",
+        "email", "phone", "fax", "primary_provider_id",
+    ],
+    "visits": ["id", "patient_id", "provider_id"],
+    "coverage": ["id", "patient_id", "member_id", "policy_number", "account_number"],
+    "devices": ["id", "patient_id", "udi", "serial_number"],
+    "portal_logins": ["id", "patient_id", "ip_address", "login_url"],
+    "transport": ["id", "patient_id", "vin", "plate"],
+}
+# Columns that never come back: places, pictures and binary data are removed, text and JSON withheld.
+HIDDEN = {
+    "patients": ["sex", "street_address", "city", "county", "photo", "intake", "notes"],
+    "visits": ["diagnosis_notes"],
+    "coverage": ["plan_name"],
+    "transport": ["pickup_lat", "pickup_lng"],
+}
+# Columns whose other values must not come back whole: full dates, 5-digit ZIP codes and coordinates.
+OTHER_SOURCE_COLUMNS = {
+    "providers": ["office_zip"],
+    "patients": ["birth_date", "death_date", "zip"],
+    "visits": ["admit_date", "discharge_date"],
+    "devices": ["implanted_on"],
+    "portal_logins": ["logged_in_at"],
+    "transport": ["trip_date", "pickup_lat", "pickup_lng"],
+}
+# 3-digit ZIP areas with 20,000 people or fewer in the 2020 Census, read from the DHC national
+# geography file (POP100 of summary level 860, summed by prefix) when the data file was built.
+SMALL_ZIP_AREAS_2020 = {
+    "036", "059", "102", "202", "203", "204", "205", "369", "556",
+    "692", "753", "772", "821", "823", "878", "879", "884", "893",
+}
+LOOSE_TOKEN = re.compile(r"[A-Z][A-Z0-9_]*_[0-9a-fA-F]{16}")
+
+
+@pytest.fixture(scope="session")
+def clinic_duckdb(tmp_path_factory):
+    return build_demo_duckdb(tmp_path_factory.mktemp("clinic") / "clinic.duckdb", "clinic")
+
+
+@pytest.fixture(params=["duckdb", "postgres"])
+def clinic_source(request, clinic_duckdb):
+    if request.param == "duckdb":
+        return "duckdb", str(clinic_duckdb)
+    return "postgres", request.getfixturevalue("postgres_clinic")
+
+
+def open_clinic(backend: str, source: str, *extra: str, monkeypatch, config=CLINIC_CONFIG):
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    args = [f"--{backend}", source, *extra]
+    if config:
+        args += ["--config", str(config)]
+    if backend == "postgres":
+        args += ["--schema", CLINIC_SCHEMA]
+    gateway = build_gateway(parse_args(args))
+    if gateway.phi:
+        gateway.phi.today = lambda: TODAY
+    return gateway
+
+
+@pytest.fixture
+def clinic(clinic_source, monkeypatch):
+    gateway = open_clinic(*clinic_source, monkeypatch=monkeypatch)
+    yield gateway
+    gateway.backend.close()
+
+
+@pytest.fixture
+def duckdb_clinic(clinic_duckdb, monkeypatch):
+    gateway = open_clinic("duckdb", str(clinic_duckdb), monkeypatch=monkeypatch)
+    yield gateway
+    gateway.backend.close()
+
+
+@pytest.fixture(scope="session")
+def clinic_values(clinic_duckdb) -> dict[tuple[str, str], set[str]]:
+    """Every non-null value of every column, read straight from the demo database as text.
+
+    Read once, before any gateway holds the file open with its own settings.
+    """
+    found: dict[tuple[str, str], set[str]] = {}
+    with duckdb.connect(str(clinic_duckdb), read_only=True) as con:
+        columns = con.execute("SELECT table_name, column_name FROM information_schema.columns").fetchall()
+        for table, name in columns:
+            rows = con.execute(f'SELECT CAST("{name}" AS VARCHAR) FROM "{table}" WHERE "{name}" IS NOT NULL').fetchall()
+            found[(table, name)] = {row[0] for row in rows}
+    return found
+
+
+def source_values(values, *groups: dict[str, list[str]]) -> list[str]:
+    return sorted({value for columns in groups for table, names_ in columns.items() for name in names_ for value in values[(table, name)]})
+
+
+def counts(text: str) -> dict[str, str]:
+    return {row[0]: row[1] for row in table_rows(text)}
+
+
+def columns_of(text: str) -> list[str]:
+    header = next(line for line in text.splitlines() if line.startswith("| "))
+    return [cell.strip() for cell in header.strip()[2:-2].split(" | ")]
+
+
+# --- on and off -------------------------------------------------------------------------
+
+
+def test_phi_mode_is_off_by_default(clinic_duckdb, monkeypatch):
+    gateway = open_clinic("duckdb", str(clinic_duckdb), monkeypatch=monkeypatch, config=None)
+    rows = table_rows(gateway.run_query("SELECT age, length_of_stay_days FROM patients p JOIN visits v ON v.patient_id = p.id WHERE p.id = 'PT-0001' ORDER BY 2"))
+    gateway.backend.close()
+    assert gateway.phi is None
+    assert rows == [["93", "3"], ["93", "6"]]
+
+
+@pytest.mark.parametrize("how", ["config", "flag"])
+def test_phi_mode_turns_on_with_config_or_flag(how, clinic_duckdb, tmp_path, monkeypatch):
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text("phi: safe_harbor\n" if how == "config" else "max_rows: 100\n", encoding="utf-8")
+    extra = ["--phi"] if how == "flag" else []
+    gateway = open_clinic("duckdb", str(clinic_duckdb), *extra, monkeypatch=monkeypatch, config=config)
+    rows = table_rows(gateway.run_query("SELECT age FROM patients WHERE deceased"))
+    gateway.backend.close()
+    assert rows == [["90 or older"]]
+
+
+@pytest.mark.parametrize("line", ["phi: off", 'phi: "off"'])
+def test_phi_setting_accepts_off(line, clinic_duckdb, tmp_path, monkeypatch):
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(line + "\n", encoding="utf-8")
+    off = open_clinic("duckdb", str(clinic_duckdb), monkeypatch=monkeypatch, config=config)
+    off.backend.close()
+    assert off.phi is None
+
+
+def test_phi_setting_refuses_other_values(clinic_duckdb, tmp_path, monkeypatch):
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text("phi: hipaa\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="phi must be safe_harbor or off"):
+        open_clinic("duckdb", str(clinic_duckdb), monkeypatch=monkeypatch, config=config)
+
+
+# --- what each column becomes ------------------------------------------------------------
+
+
+def test_dates_come_back_as_years(clinic):
+    rows = table_rows(clinic.run_query("SELECT charge, admit_date, discharge_date FROM visits ORDER BY charge"))
+    assert rows == [
+        ["95.00", "2026", "NULL"],
+        ["180.00", "2025", "2025"],
+        ["210.00", "2025", "2025"],
+        ["1460.00", "2026", "2026"],
+        ["1840.00", "2024", "2024"],
+        ["2675.25", "2026", "2026"],
+        ["5120.50", "2025", "2025"],
+    ]
+
+
+def test_birth_years_90_or_more_years_back_are_one_group(clinic):
+    years = counts(clinic.run_query("SELECT birth_date, COUNT(*) FROM patients GROUP BY birth_date"))
+    clinic.phi.today = lambda: datetime.date(2027, 1, 1)
+    next_year = counts(clinic.run_query("SELECT birth_date, COUNT(*) FROM patients GROUP BY birth_date"))
+    assert years == {"1936 or earlier": "2", "1937": "1", "1949": "1", "1965": "1", "1974": "1", "1981": "1", "1996": "1"}
+    assert next_year["1937 or earlier"] == "3"
+
+
+def test_ages_over_89_are_one_group(clinic):
+    ages = counts(clinic.run_query("SELECT age, COUNT(*) FROM patients GROUP BY age"))
+    assert ages == {"90 or older": "2", "89": "1", "77": "1", "61": "1", "52": "1", "45": "1", "30": "1"}
+
+
+# Review finding: an age kept as an interval, such as the output of age(), is exact to the day
+# and came back unchanged, so ages over 89 were not grouped.
+@pytest.mark.parametrize("name", ["age", "age_at_admission"])
+def test_an_age_kept_as_an_interval_is_withheld(name):
+    column = Column(name, "INTERVAL")
+    phi.classify([Table("main", "t", [column])], [])
+    assert (column.change, column.why) == (phi.WITHHELD, phi.DATE_INTERVAL)
+
+
+def test_zip_codes_keep_3_digits_or_000_for_small_areas(clinic):
+    # 82190, 05901 and 20202 lie in areas 821, 059 and 202, each 20,000 people or fewer.
+    patients = counts(clinic.run_query("SELECT zip, COUNT(*) FROM patients GROUP BY zip"))
+    # Kept as numbers: 97405, 2134 (02134 without its leading zero) and 82190.
+    offices = counts(clinic.run_query("SELECT specialty, office_zip FROM providers"))
+    assert patients == {"974": "2", "000": "3", "100": "1", "021": "1", "NULL": "1"}
+    assert offices == {"cardiology": "974", "family medicine": "021", "pulmonology": "000"}
+
+
+def test_zip_data_file_names_its_source_and_drops_small_areas():
+    text = phi.ZIP_DATA.read_text(encoding="utf-8")
+    listed = {line.split(",")[0] for line in text.splitlines() if line[:1].isdigit()}
+    assert "2020 Census" in text and "census.gov" in text and "scripts/build_phi_data.py" in text
+    assert listed - set(phi.large_zip_areas()) == SMALL_ZIP_AREAS_2020
+
+
+@pytest.mark.parametrize("table", sorted(HIDDEN))
+def test_places_pictures_binary_and_text_never_come_back(clinic, table):
+    shown = columns_of(clinic.run_query(f"SELECT * FROM {table}"))
+    for column in HIDDEN[table]:
+        with pytest.raises(GatewayError) as refused:
+            clinic.run_query(f"SELECT {column} FROM {table}")
+        assert refused.value.reason == "phi-hidden-column"
+        assert column not in shown
+
+
+def test_why_a_column_is_hidden_is_said(duckdb_clinic):
+    with pytest.raises(GatewayError, match="city is removed in PHI mode: a place smaller than a state"):
+        duckdb_clinic.run_query("SELECT city FROM patients")
+    with pytest.raises(GatewayError, match="notes is withheld in PHI mode: text or JSON"):
+        duckdb_clinic.run_query("SELECT p.notes FROM patients p")
+
+
+# Names the task asked PHI mode to know, with the change each gets on a text or date column.
+HEALTH_NAMES = [
+    ("mrn", "VARCHAR", phi.FAKE, "MRN"),
+    ("member_id", "VARCHAR", phi.FAKE, "PLAN"),
+    ("subscriber_id", "VARCHAR", phi.FAKE, "PLAN"),
+    ("policy_number", "VARCHAR", phi.FAKE, "PLAN"),
+    ("account_number", "VARCHAR", phi.FAKE, "ACCOUNT"),
+    ("license_number", "VARCHAR", phi.FAKE, "LICENSE"),
+    ("vin", "VARCHAR", phi.FAKE, "VIN"),
+    ("plate", "VARCHAR", phi.FAKE, "PLATE"),
+    ("serial", "VARCHAR", phi.FAKE, "DEVICE"),
+    ("udi", "VARCHAR", phi.FAKE, "UDI"),
+    ("device_id", "VARCHAR", phi.FAKE, "DEVICE"),
+    ("ip_address", "VARCHAR", phi.FAKE, "IP"),
+    ("url", "VARCHAR", phi.FAKE, "URL"),
+    ("fax", "VARCHAR", phi.FAKE, "FAX"),
+    ("admit_date", "TIMESTAMP", phi.YEAR, None),
+    ("discharge_date", "DATE", phi.YEAR, None),
+    ("death_date", "DATE", phi.YEAR, None),
+    ("admitted_at", "BIGINT", phi.WITHHELD, None),
+    ("age", "INTEGER", phi.AGE, None),
+    ("zip", "VARCHAR", phi.ZIP3, None),
+    ("city", "VARCHAR", phi.REMOVED, None),
+    ("county", "VARCHAR", phi.REMOVED, None),
+    ("emergency_contact_name", "VARCHAR", phi.FAKE, "PERSON"),
+    ("chief_complaint", "VARCHAR", phi.WITHHELD, None),
+    ("guardian_name", "VARCHAR", phi.FAKE, "PERSON"),
+    ("visit_id", "INTEGER", phi.FAKE, "KEY"),
+    ("checked_in", "TIME", phi.REMOVED, None),
+    ("x_ray", "BLOB", phi.REMOVED, None),
+    ("is_mobile", "BOOLEAN", phi.VALUE, None),
+    ("charge", "DECIMAL(10,2)", phi.VALUE, None),
+]
+
+
+@pytest.mark.parametrize(("name", "type_", "change", "kind"), HEALTH_NAMES)
+def test_column_change_follows_its_name_and_type(name, type_, change, kind):
+    column = Column(name, type_)
+    phi.classify([Table("main", "t", [column])], [])
+    assert (column.change, column.kind) == (change, kind)
+
+
+# --- stand-ins ---------------------------------------------------------------------------
+
+SHAPES = {
+    "phone": re.compile(r"[2-9]\d\d-555-01\d\d"),  # the range kept for fiction
+    "fax": re.compile(r"[2-9]\d\d-555-01\d\d"),
+    "email": re.compile(r"[a-z]+\.[a-z]+\d+@example\.com"),  # RFC 2606
+    "ssn": re.compile(r"9\d\d-\d\d-\d{4}"),  # area numbers 900 to 999 are never issued
+}
+DOCUMENTATION_NETWORKS = [ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")]
+
+
+def test_identifiers_come_back_as_realistic_stand_ins(clinic, clinic_values):
+    rows = table_rows(clinic.run_query("SELECT full_name, first_name, last_name, phone, fax, email, ssn FROM patients"))
+    logins = table_rows(clinic.run_query("SELECT ip_address, login_url FROM portal_logins"))
+    real = source_values(clinic_values, IDENTIFIERS)
+    firsts, lasts = set(names("first_names.txt")), set(names("last_names.txt"))
+    for full, first, last, *numbers in rows:
+        assert full.split(" ")[0] in firsts and full.split(" ")[1] in lasts
+        assert first in firsts and last in lasts
+        for (column, shape), value in zip(SHAPES.items(), numbers):
+            assert value == "NULL" or shape.fullmatch(value), column
+    for ip, url in logins:
+        assert any(ipaddress.ip_address(ip) in network for network in DOCUMENTATION_NETWORKS)
+        assert urlparse(url).scheme == "https" and urlparse(url).hostname.endswith(".example.com")
+    assert not {cell for row in rows + logins for cell in row} & set(real)
+
+
+# Shapes of the other identifier kinds, as fakes.SHAPES draws them for every value of a kind.
+ID_SHAPES = {
+    ("patients", "mrn"): r"[1-9]\d{7}",
+    ("patients", "drivers_license"): r"[A-Z][1-9]\d{6}",
+    ("providers", "license_number"): r"[A-Z][1-9]\d{6}",
+    ("coverage", "member_id"): r"[A-Z]{3}[1-9]\d{8}",
+    ("coverage", "policy_number"): r"[A-Z]{3}[1-9]\d{8}",
+    ("coverage", "account_number"): r"[1-9]\d{9}",
+    ("devices", "udi"): r"\(01\)[1-9]\d{13}\(21\)[A-Z0-9]{8}",
+    ("devices", "serial_number"): r"SN[A-Z0-9]{10}",
+    ("transport", "vin"): r"[A-HJ-NPR-Z0-9]{17}",  # never I, O or Q
+    ("transport", "plate"): r"[1-9][A-Z]{3}\d{3}",
+    ("visits", "patient_id"): r"[1-9]\d{6}",
+}
+
+
+@pytest.mark.parametrize(("table", "column"), sorted(ID_SHAPES))
+def test_other_identifiers_come_back_in_their_kinds_shape(duckdb_clinic, table, column):
+    values = [row[0] for row in table_rows(duckdb_clinic.run_query(f"SELECT {column} FROM {table}"))]
+    assert values and all(re.fullmatch(ID_SHAPES[(table, column)], v) for v in values if v != "NULL"), values
+
+
+def test_same_value_gets_same_stand_in_and_joins_still_work(clinic):
+    visits = counts(clinic.run_query("SELECT patient_id, COUNT(*) FROM visits GROUP BY patient_id"))
+    patients = table_rows(clinic.run_query("SELECT id, mrn FROM patients WHERE deceased"))
+    joined = table_rows(
+        clinic.run_query(
+            "SELECT p.mrn, COUNT(*), COUNT(DISTINCT v.provider_id) FROM patients p "
+            "JOIN visits v ON v.patient_id = p.id GROUP BY p.mrn"
+        )
+    )
+    distinct = table_rows(clinic.run_query("SELECT COUNT(DISTINCT patient_id), COUNT(DISTINCT ip_address) FROM portal_logins"))
+    deceased_id, deceased_mrn = patients[0]
+    assert visits[deceased_id] == "2"  # PT-0001, who died, had two visits
+    assert [deceased_mrn, "2", "1"] in joined
+    assert distinct == [["3", "3"]]
+
+
+def test_stand_in_named_in_sql_reads_its_row(clinic):
+    patient_id, mrn = table_rows(clinic.run_query("SELECT id, mrn FROM patients WHERE deceased"))[0]
+    by_id = table_rows(clinic.run_query(f"SELECT mrn, birth_date FROM patients WHERE id = '{patient_id}'"))
+    unquoted = table_rows(clinic.run_query(f"SELECT COUNT(*) FROM visits WHERE patient_id = {patient_id}"))
+    listed = table_rows(clinic.run_query(f"SELECT COUNT(*) FROM patients WHERE mrn IN ('{mrn}', NULL) OR mrn IS NULL"))
+    assert by_id == [[mrn, "1936 or earlier"]]
+    assert unquoted == [["2"]]
+    assert listed == [["1"]]
+
+
+def test_a_new_run_draws_new_stand_ins(clinic_source, monkeypatch):
+    sql = "SELECT full_name, mrn, ssn, email, phone FROM patients WHERE deceased"
+    first = open_clinic(*clinic_source, monkeypatch=monkeypatch)
+    second = open_clinic(*clinic_source, monkeypatch=monkeypatch)
+    one, two = table_rows(first.run_query(sql)), table_rows(second.run_query(sql))
+    first.backend.close()
+    second.backend.close()
+    assert one != two
+
+
+# Review finding: keyed with PSEUDOGATE_TOKEN_KEY, a token that a server in normal mode showed
+# for the same value matched a stand-in column through a subquery or a CTE, linking the
+# stand-in to that server's exact dates and values.
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT email, birth_date FROM patients WHERE email = (SELECT '{token}')",
+        "WITH shown AS (SELECT '{token}' AS e) SELECT p.email, p.birth_date FROM patients p JOIN shown ON p.email = shown.e",
+    ],
+)
+def test_a_token_shown_in_normal_mode_matches_nothing_in_phi_mode(clinic_source, monkeypatch, tmp_path, sql):
+    names_only = tmp_path / "normal-mode.yaml"
+    names_only.write_text("detect: names\n", encoding="utf-8")
+    normal = open_clinic(*clinic_source, monkeypatch=monkeypatch, config=names_only)
+    try:
+        [[token]] = table_rows(normal.run_query("SELECT email FROM patients WHERE age = 93"))
+    finally:
+        normal.backend.close()
+    phi_mode = open_clinic(*clinic_source, monkeypatch=monkeypatch)
+    try:
+        rows = table_rows(phi_mode.run_query(sql.format(token=token)))
+    finally:
+        phi_mode.backend.close()
+    assert token.startswith("EMAIL_")
+    assert rows == []
+
+
+def test_stand_in_is_drawn_without_reading_the_value():
+    key = TokenKey(TEST_KEY.encode())
+    one = Fakes(key, rng=random.Random(7)).for_value("PERSON", "Zephyrine Quillfeather")
+    two = Fakes(key, rng=random.Random(7)).for_value("PERSON", "Odalric Brisevaine")
+    assert one == two
+
+
+def test_stand_in_is_never_a_value_already_read():
+    key = TokenKey(TEST_KEY.encode())
+    drawn = Fakes(key, rng=random.Random(11)).for_value("KEY", "first record")
+    fakes = Fakes(key, rng=random.Random(11))
+    # The same draw would give `drawn` again; a record whose real value is `drawn` was read first.
+    assert fakes.for_value("KEY", drawn) != drawn
+
+
+def test_value_equal_to_an_earlier_stand_in_gets_its_own():
+    key = TokenKey(TEST_KEY.encode())
+    fakes = Fakes(key, rng=random.Random(11))
+    earlier = fakes.for_value("KEY", "first record")
+    later = fakes.for_value("KEY", earlier)  # read after `earlier` was shown for another record
+    assert later != earlier
+    assert fakes.token_for("KEY", earlier) == key.token("KEY", "first record")
+    assert fakes.token_for("KEY", later) == key.token("KEY", earlier)
+    assert fakes.late_matches == 1
+
+
+def test_many_values_never_share_a_stand_in():
+    # RFC 5737 holds 762 IPv4 hosts; past them stand-ins move to the IPv6 documentation block.
+    fakes = Fakes(TokenKey(TEST_KEY.encode()), rng=random.Random(3))
+    drawn = [fakes.for_value("IP", f"10.0.{i // 250}.{i % 250}") for i in range(900)]
+    assert len(set(drawn)) == 900
+    assert all(any(ipaddress.ip_address(ip) in network for network in DOCUMENTATION_NETWORKS) for ip in drawn)
+
+
+# --- what PHI mode refuses -----------------------------------------------------------------
+
+REFUSED = [
+    ("SELECT upper(full_name) FROM patients", "phi-expression"),
+    ("SELECT mrn FROM patients WHERE mrn LIKE 'CLN%'", "phi-expression"),
+    ("SELECT substr(ssn, 1, 3) FROM patients", "phi-expression"),
+    ("SELECT max(mrn) FROM patients", "phi-expression"),
+    ("SELECT mrn || '' FROM patients", "phi-expression"),
+    ("SELECT CAST(id AS VARCHAR) FROM patients", "phi-expression"),
+    ("SELECT * FROM patients ORDER BY mrn", "phi-order"),
+    ("SELECT mrn, age FROM patients ORDER BY 1", "phi-order"),
+    ("SELECT row_number() OVER (ORDER BY mrn) FROM patients", "phi-order"),
+    ("SELECT lower(m) FROM (SELECT mrn AS m FROM patients) s", "phi-expression"),
+    ("SELECT lower(a) FROM (SELECT age AS a FROM patients UNION ALL SELECT mrn FROM patients) s", "phi-expression"),
+    ("SELECT lower(state) FROM (SELECT * REPLACE (mrn AS state) FROM patients) s", "phi-expression"),
+    ("SELECT substr(m, 1, 2) FROM (SELECT (SELECT mrn FROM patients LIMIT 1) AS m) s", "phi-expression"),
+    ("SELECT ARRAY(SELECT mrn FROM patients)", "phi-subquery"),
+    ("SELECT (SELECT mrn FROM patients LIMIT 1)", "phi-subquery"),
+    ("SELECT to_json(p) FROM patients p", "phi-whole-row"),
+    ("SELECT * FROM patients AS p(a, b)", "phi-unsupported"),
+    ("SELECT COLUMNS('m.*') FROM patients", "phi-unsupported"),
+    ("SELECT #2 FROM patients", "phi-unsupported"),
+    ("SELECT * RENAME (mrn AS m) FROM patients", "phi-unsupported"),
+    ("SELECT struct_pack(*) FROM patients", "phi-star"),
+    ("SELECT * FROM patients UNION ALL SELECT * FROM patients", "phi-star"),
+    ("SELECT mrn FROM patients WHERE mrn = 'CLN-48213'", "phi-unknown-stand-in"),
+]
+
+
+@pytest.mark.parametrize(("sql", "reason"), REFUSED)
+def test_anything_but_equality_grouping_and_counting_on_an_identifier_is_refused(duckdb_clinic, sql, reason):
+    with pytest.raises(GatewayError) as refused:
+        duckdb_clinic.run_query(sql)
+    assert refused.value.reason == reason
+
+
+def test_refusal_does_not_repeat_a_value_the_agent_typed(duckdb_clinic):
+    with pytest.raises(GatewayError) as refused:
+        duckdb_clinic.run_query("SELECT * FROM patients WHERE ssn = '666-01-4821'")
+    assert "666-01-4821" not in str(refused.value)
+
+
+ALLOWED = [
+    "SELECT DISTINCT p.mrn, v.provider_id FROM patients p JOIN visits v ON p.id = v.patient_id",
+    "SELECT patient_id, COUNT(*) FROM devices JOIN portal_logins USING (patient_id) GROUP BY patient_id",
+    "SELECT COUNT(mrn), COUNT(DISTINCT mrn), COUNT(*) FROM patients WHERE ssn IS NOT NULL",
+    "SELECT mrn, rank() OVER (PARTITION BY primary_provider_id ORDER BY age) FROM patients",
+    "SELECT primary_provider_id, COUNT(*) FROM patients GROUP BY ROLLUP (primary_provider_id)",
+    "SELECT m FROM (SELECT mrn AS m FROM patients) s WHERE m IN (SELECT mrn FROM patients)",
+    "SELECT id FROM patients WHERE EXISTS (SELECT 1 FROM visits WHERE visits.patient_id = patients.id)",
+    "WITH p AS (SELECT id, mrn FROM patients) SELECT p.mrn FROM p JOIN visits v ON v.patient_id = p.id",
+    "SELECT mrn FROM patients UNION SELECT mrn FROM patients",
+    "SELECT state, COUNT(*) FROM patients GROUP BY state ORDER BY 2 DESC",
+]
+
+
+@pytest.mark.parametrize("sql", ALLOWED)
+def test_equality_joins_grouping_and_counting_on_identifiers_run(duckdb_clinic, sql):
+    assert table_rows(duckdb_clinic.run_query(sql))
+
+
+def test_reply_holding_a_keyed_token_in_any_spelling_is_withheld(duckdb_clinic):
+    with pytest.raises(GatewayError, match="held a keyed token"):
+        duckdb_clinic.run_query("SELECT 'MRN_0123456789ABCDEF' AS copied")
+
+
+def test_database_error_shows_stand_ins_not_keyed_tokens(clinic):
+    mrn = table_rows(clinic.run_query("SELECT mrn FROM patients WHERE deceased"))[0][0]
+    with pytest.raises(GatewayError) as rejected:
+        clinic.run_query(f"SELECT mrn FROM patients WHERE mrn = '{mrn}' AND no_such_column = 1")
+    message = str(rejected.value)
+    assert "The database rejected the query" in message
+    assert not LOOSE_TOKEN.search(message)
+
+
+# --- what the agent and the person running pseudogate are told -----------------------------
+
+
+def test_list_and_describe_say_what_each_column_becomes(duckdb_clinic):
+    listed = duckdb_clinic.list_tables()
+    described = duckdb_clinic.describe_table("patients")
+    rows = {row[0]: row[2] for row in table_rows(described.split("\n\n")[0])}
+    assert "made-up stand-ins: id (KEY), mrn (MRN), first_name (FIRST_NAME)" in listed
+    assert "removed: street_address (a place smaller than a state)" in listed
+    assert "never act on them as real" in listed
+    assert rows["mrn"] == "made-up MRN stand-in, not the real value"
+    assert rows["birth_date"] == "birth year; 1936 or earlier shown as '1936 or earlier'"
+    assert rows["age"] == "age; over 89 shown as '90 or older'"
+    assert rows["zip"] == "first 3 ZIP digits; 000 where that area has 20,000 people or fewer"
+    assert rows["photo"] == "removed: binary data"
+    assert rows["intake"] == "withheld: text or JSON, which PHI mode does not clean yet"
+    assert rows["state"] == "value, listed under public: and served unchanged"
+
+
+def test_startup_says_once_what_phi_mode_cannot_do_and_logs_no_value(clinic_duckdb, clinic_values, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="pseudogate")
+    gateway = open_clinic("duckdb", str(clinic_duckdb), monkeypatch=monkeypatch)
+    gateway.run_query("SELECT * FROM patients")
+    gateway.backend.close()
+    notices = [r.getMessage() for r in caplog.records if "PHI mode is on" in r.getMessage()]
+    public = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "listed under public:" in r.getMessage()]
+    logged = caplog.text
+    real = source_values(clinic_values, IDENTIFIERS, OTHER_SOURCE_COLUMNS)
+    assert len(notices) == 1
+    assert "can miss PHI in text" in notices[0] and "does not make data de-identified" in notices[0] and "not legal advice" in notices[0]
+    assert sorted(m.split(" ")[2] for m in public) == ["main.patients.state", "main.providers.specialty", "main.visits.reason_code"]
+    assert [value for value in real if value in logged] == []
+    assert not LOOSE_TOKEN.search(logged)
+
+
+def test_audit_log_keeps_stand_ins_and_marks_phi_mode(clinic_duckdb, clinic_values, tmp_path, monkeypatch):
+    log = tmp_path / "queries.jsonl"
+    gateway = open_clinic("duckdb", str(clinic_duckdb), "--audit-log", str(log), monkeypatch=monkeypatch)
+    mrn = table_rows(gateway.run_query("SELECT mrn FROM patients WHERE deceased"))[0][0]
+    gateway.run_query(f"SELECT age FROM patients WHERE mrn = '{mrn}'")
+    gateway.audit.close()
+    gateway.backend.close()
+    lines = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    text = log.read_text(encoding="utf-8")
+    real = source_values(clinic_values, IDENTIFIERS)
+    assert [line["phi"] for line in lines] == ["safe_harbor", "safe_harbor"]
+    assert [line["token_kinds"] for line in lines] == [["MRN"], []]  # the second query reads only age
+    assert f"= '{mrn}'" in lines[1]["rewritten_sql"]
+    assert not LOOSE_TOKEN.search(text)
+    assert [value for value in real if value in text] == []
+
+
+def test_clean_free_text_is_not_used_in_phi_mode(clinic_duckdb, monkeypatch, caplog):
+    gateway = open_clinic("duckdb", str(clinic_duckdb), "--clean-free-text", monkeypatch=monkeypatch)
+    gateway.backend.close()
+    assert gateway.cleaner is None and gateway.column_cleaner is None and gateway.scan is None
+    assert "clean_free_text has nothing to clean" in caplog.text
+
+
+def test_foreign_key_takes_the_kind_it_points_to(tmp_path, monkeypatch):
+    path = tmp_path / "keys.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute(
+            "CREATE TABLE charts (mrn VARCHAR PRIMARY KEY, opened DATE);"
+            "CREATE TABLE scans (scan_ref VARCHAR REFERENCES charts (mrn), taken DATE);"
+            "INSERT INTO charts VALUES ('CLN-1', '2020-01-02'), ('CLN-2', '2021-03-04');"
+            "INSERT INTO scans VALUES ('CLN-1', '2022-05-06'), ('CLN-1', '2023-07-08');"
+        )
+    gateway = open_clinic("duckdb", str(path), "--phi", monkeypatch=monkeypatch, config=None)
+    rows = table_rows(gateway.run_query("SELECT c.opened, COUNT(*) FROM charts c JOIN scans s ON s.scan_ref = c.mrn GROUP BY c.opened"))
+    gateway.backend.close()
+    assert rows == [["2020", "2"]]
+
+
+# --- the leak scan ---------------------------------------------------------------------------
+
+
+def leak_scan_replies(gateway) -> list[str]:
+    """Replies to a fixed query set: every table whole, joins, groups, stand-ins named in SQL,
+    database errors and refusals."""
+    replies = [gateway.list_tables()]
+    tables = list(IDENTIFIERS)
+    replies += [gateway.describe_table(table) for table in tables]
+    replies += [gateway.run_query(f"SELECT * FROM {table}") for table in tables]
+    replies += [
+        gateway.run_query(sql)
+        for sql in (
+            "SELECT p.full_name, p.mrn, v.admit_date, pr.full_name AS provider FROM patients p "
+            "JOIN visits v ON v.patient_id = p.id JOIN providers pr ON pr.id = v.provider_id",
+            "SELECT p.email, c.member_id, c.policy_number, c.account_number FROM patients p JOIN coverage c ON c.patient_id = p.id",
+            "SELECT d.udi, d.serial_number, l.ip_address, l.login_url FROM devices d JOIN portal_logins l USING (patient_id)",
+            "SELECT t.vin, t.plate, p.phone, p.fax, p.ssn, p.drivers_license FROM transport t JOIN patients p ON p.id = t.patient_id",
+            "SELECT primary_provider_id, zip, COUNT(*) FROM patients GROUP BY primary_provider_id, zip",
+        )
+    ]
+    patient_id, mrn = table_rows(gateway.run_query("SELECT id, mrn FROM patients WHERE deceased"))[0]
+    replies.append(gateway.run_query(f"SELECT *, mrn = '{mrn}' FROM patients WHERE id = '{patient_id}'"))
+    for sql in (
+        f"SELECT mrn FROM patients WHERE mrn = '{mrn}' AND no_such_column = 1",
+        "SELECT CAST(birth_date AS INTEGER) FROM patients",
+        "SELECT upper(full_name) FROM patients",
+        "SELECT * FROM patients WHERE ssn = '666-01-4821'",
+        "SELECT notes, intake FROM patients",
+        "SELECT to_json(p) FROM patients p",
+    ):
+        with pytest.raises(GatewayError) as refused:
+            gateway.run_query(sql)
+        replies.append(str(refused.value))
+    return replies
+
+
+def test_leak_scan_finds_no_identifier_value(clinic, clinic_values):
+    real = source_values(clinic_values, IDENTIFIERS)
+    # Precondition for an exact scan: no real value can occur inside a name a stand-in uses.
+    listed = "\n".join(names("first_names.txt") + names("last_names.txt"))
+    assert [value for value in real if value in listed] == []
+    text = "\n".join(leak_scan_replies(clinic))
+    found = sum(text.count(value) for value in real)
+    assert found == 0
+
+
+def test_leak_scan_finds_no_full_date_zip_code_place_or_text(clinic, clinic_values):
+    others = source_values(clinic_values, OTHER_SOURCE_COLUMNS)
+    dates = {value[:10] for value in others if re.match(r"\d{4}-\d\d-\d\d", value)}
+    zips = {value[:5] for value in others if re.fullmatch(r"\d{5}(-\d{4})?", value)}
+    # Every removed or withheld value but a one-letter sex or the plan name "Gold".
+    hidden = {value for value in source_values(clinic_values, HIDDEN) if len(value) >= 6}
+    text = "\n".join(leak_scan_replies(clinic))
+    found = [d for d in dates if d in text]
+    found += [z for z in zips if re.search(rf"(?<!\d){z}(?!\d)", text)]
+    found += [h for h in hidden if h in text]
+    # Distinct values in clinic.sql: 25 full dates, 7 five-digit ZIP codes, 41 hidden values.
+    assert (len(dates), len(zips), len(hidden)) == (25, 7, 41)
+    assert found == []

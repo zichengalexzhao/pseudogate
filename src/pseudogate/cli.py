@@ -7,17 +7,19 @@ import atexit
 import hashlib
 import logging
 import os
+import secrets
 import shutil
 import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
 
-from . import __version__, credentials
+from . import __version__, credentials, phi
 from .audit import AuditLog
 from .backends import DatabaseError
 from .config import Settings, load_settings, positive_int
 from .detect import NO_PERSONAL_WARNING, detect_columns
+from .fakes import Fakes
 from .freetext import Cleaner, Detector
 from .gateway import Gateway
 from .catalog import Catalog
@@ -44,7 +46,13 @@ def _add_source_options(parser: argparse.ArgumentParser) -> None:
         help="BigQuery project; signs in with the key file GOOGLE_APPLICATION_CREDENTIALS names, "
         "else with gcloud's application-default credentials",
     )
-    source.add_argument("--demo", action="store_true", help="serve the built-in demo shop of made-up people on DuckDB")
+    source.add_argument(
+        "--demo",
+        nargs="?",
+        const="shop",
+        choices=["shop", "clinic"],
+        help="serve a built-in demo of made-up people on DuckDB: the shop (default), or the clinic, served in PHI mode",
+    )
     parser.add_argument("--config", metavar="FILE", help="pseudogate.yaml with personal columns, schemas and limits")
     parser.add_argument("--dbt-manifest", metavar="FILE", help="dbt manifest.json for column labels and descriptions")
     parser.add_argument("--schema", action="append", default=[], metavar="NAME", help="schema or dataset to serve; repeat for more")
@@ -59,6 +67,13 @@ def _add_gateway_options(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="replace names, emails, phone numbers, addresses, card numbers, IP addresses and secrets "
         "inside text cells, JSON text included, with tokens (needs the presidio extra)",
+    )
+    parser.add_argument(
+        "--phi",
+        action="store_true",
+        help="PHI mode: give every column a Safe Harbor change inside the database (identifiers become made-up "
+        "stand-ins, dates become years, ZIP codes 3 digits, places and pictures are removed, text is withheld); "
+        "the same as phi: safe_harbor in the config file",
     )
     parser.add_argument(
         "--rescan",
@@ -243,13 +258,13 @@ def _prepare(
     no value, so it may connect as any role.
     """
     if args.demo:
-        from .demo import DEMO_CONFIG, build_demo_duckdb
+        from .demo import DEMO_CONFIGS, build_demo_duckdb
 
         workdir = Path(tempfile.mkdtemp(prefix="pseudogate-demo-"))
         atexit.register(shutil.rmtree, workdir, ignore_errors=True)
-        args.duckdb = str(build_demo_duckdb(workdir / "shop.duckdb"))
+        args.duckdb = str(build_demo_duckdb(workdir / f"{args.demo}.duckdb", args.demo))
         if demo_labels:
-            args.config = args.config or str(DEMO_CONFIG)
+            args.config = args.config or str(DEMO_CONFIGS[args.demo])
 
     settings: Settings = load_settings(args.config)
     if args.max_rows is not None:
@@ -320,6 +335,15 @@ def _value_detector(settings: Settings, wanted: bool):
 
 def build_gateway(args: argparse.Namespace) -> Gateway:
     settings, backend, catalog = _prepare(args)
+    if args.phi or settings.phi:
+        # A key of its own for every run, never PSEUDOGATE_TOKEN_KEY: with the key a server in
+        # normal mode uses, an agent could match a stand-in column against a keyed token that
+        # server showed, as in mrn = (SELECT 'MRN_...'), and link the row to its exact values.
+        try:
+            return _build_phi_gateway(args, settings, backend, catalog, TokenKey(secrets.token_bytes(32)))
+        except Exception:
+            backend.close()
+            raise
     key, generated = TokenKey.from_env()
     if generated:
         logger.warning("%s is not set; tokens stay the same only until this server restarts", KEY_ENV)
@@ -360,15 +384,11 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         backend.dialect,
         ", cleaning free text" if cleaner else "",
     )
-    audit_path = Path(args.audit_log) if args.audit_log else settings.audit_log
-    audit = None
-    if audit_path:
-        try:
-            audit = AuditLog(audit_path)
-        except OSError as error:
-            backend.close()
-            raise OSError(f"audit_log: could not open {audit_path}: {error.strerror}") from None
-        logger.info("writing one audit line per query to %s", audit_path)
+    try:
+        audit = _open_audit(args, settings)
+    except OSError:
+        backend.close()
+        raise
     gateway = Gateway(
         backend,
         catalog,
@@ -381,6 +401,44 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         audit=audit,
     )
     return gateway
+
+
+def _open_audit(args: argparse.Namespace, settings: Settings) -> AuditLog | None:
+    audit_path = Path(args.audit_log) if args.audit_log else settings.audit_log
+    if not audit_path:
+        return None
+    try:
+        audit = AuditLog(audit_path)
+    except OSError as error:
+        raise OSError(f"audit_log: could not open {audit_path}: {error.strerror}") from None
+    logger.info("writing one audit line per query to %s", audit_path)
+    return audit
+
+
+def _build_phi_gateway(args: argparse.Namespace, settings: Settings, backend, catalog: Catalog, key: TokenKey) -> Gateway:
+    """A gateway in PHI mode: every column gets its Safe Harbor change (phi.py).
+
+    ``key`` is drawn for this run alone: stand-ins are drawn anew each run, so keyed tokens never
+    need to stay the same across restarts. Text and JSON are withheld, so free-text cleaning and
+    the value scan have nothing to do.
+    """
+    logger.warning(phi.NOTICE)
+    if args.clean_free_text or settings.clean_free_text:
+        logger.warning("PHI mode withholds text and JSON columns, so clean_free_text has nothing to clean")
+    backend.load_keys(catalog)
+    phi.classify(catalog.tables, _public_labels(settings))
+    phi.log_changes(catalog.tables)
+    _warn_about_credentials(args)
+    logger.info("serving %d tables in PHI mode from %s", len(catalog.tables), backend.dialect)
+    return Gateway(
+        backend,
+        catalog,
+        key,
+        max_rows=settings.max_rows,
+        allow_functions=settings.allow_functions,
+        audit=_open_audit(args, settings),
+        phi=phi.Mode(Fakes(key)),
+    )
 
 
 def _cache_folder() -> Path:

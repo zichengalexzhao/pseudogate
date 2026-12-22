@@ -44,7 +44,10 @@ projects.
 Changes must keep these, or say why they change them in the pull request:
 
 - The gateway stays read-only and serves one `SELECT` at a time.
-- A personal value comes back only as a token, computed in the database.
+- A personal value comes back only as a token, computed in the database. In PHI mode the
+  database still computes the change (the keyed token, the year, the 3-digit ZIP), and an
+  identifier's keyed token is then swapped in memory for a made-up stand-in that never
+  leaves with its token.
 - The token key never appears in a query, a reply or a log line.
 - PHI mode is never described as compliant, certified or guaranteed, not even to deny
   it. Say what it does and that it can miss PHI.

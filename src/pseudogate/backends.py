@@ -12,7 +12,8 @@ from sqlglot import exp
 
 from .catalog import Catalog, Column, Table
 from .labels import GENERIC_KIND
-from .rewrite import Refused, Rewritten
+from .refusal import Refused
+from .rewrite import Rewritten
 from .tokens import BIGQUERY_PARAM_NAMES, TokenKey
 
 
@@ -38,6 +39,21 @@ def _group_tables(rows, database: str = "") -> list[Table]:
         table = tables.setdefault((schema, name), Table(schema=schema, name=name, columns=[], database=database))
         table.columns.append(Column(name=column, type=str(data_type)))
     return list(tables.values())
+
+
+def _mark_keys(catalog: Catalog, keys) -> None:
+    """Mark primary and foreign key columns from (schema, table, column, schema, table, column) rows.
+
+    The last three are the column a foreign key points to, or None for a primary key.
+    """
+    columns = {(t.schema, t.name, c.name): c for t in catalog.tables for c in t.columns}
+    for schema, table, column, ref_schema, ref_table, ref_column in keys:
+        found = columns.get((schema, table, column))
+        if found is None:
+            continue
+        found.key = True
+        if ref_table and ref_column:
+            found.references = (ref_schema or schema, ref_table, ref_column)
 
 
 def _sample_sql(
@@ -94,6 +110,25 @@ class DuckDBBackend:
                 [wanted],
             ).fetchall()
         return Catalog("duckdb", _group_tables(rows), search_schemas=wanted, database=database)
+
+    def load_keys(self, catalog: Catalog) -> None:
+        """Mark primary and foreign keys; PHI mode treats them as identifiers."""
+        with self._lock:
+            rows = self._con.execute(
+                """
+                SELECT schema_name, table_name, constraint_column_names, referenced_table, referenced_column_names
+                FROM duckdb_constraints()
+                WHERE database_name = current_database() AND constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY')
+                """
+            ).fetchall()
+        keys = []
+        for schema, table, columns, ref_table, ref_columns in rows:
+            ref_columns = list(ref_columns or [])
+            for i, column in enumerate(columns):
+                # DuckDB refuses foreign keys across schemas, so the target shares the schema.
+                ref = ref_columns[i] if i < len(ref_columns) else None
+                keys.append((schema, table, column, schema, ref_table, ref))
+        _mark_keys(catalog, keys)
 
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         params = key.params() if query.uses_key else None
@@ -215,6 +250,34 @@ class PostgresBackend:
                 self._end_transaction()
         return Catalog("postgres", _group_tables(rows), search_schemas=wanted, database=database)
 
+    def load_keys(self, catalog: Catalog) -> None:
+        """Mark primary and foreign keys; PHI mode treats them as identifiers."""
+        # pg_constraint, not information_schema: the latter hides constraints from a role
+        # that can only SELECT the table.
+        schemas = sorted({t.schema for t in catalog.tables})
+        with self._lock:
+            try:
+                with self._conn.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT n.nspname, c.relname, a.attname, rn.nspname, rc.relname, ra.attname
+                        FROM pg_constraint k
+                        JOIN pg_class c ON c.oid = k.conrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        CROSS JOIN LATERAL unnest(k.conkey) WITH ORDINALITY AS u(attnum, i)
+                        JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.attnum
+                        LEFT JOIN pg_class rc ON rc.oid = k.confrelid
+                        LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+                        LEFT JOIN pg_attribute ra ON ra.attrelid = k.confrelid AND ra.attnum = k.confkey[u.i]
+                        WHERE k.contype IN ('p', 'f') AND n.nspname = ANY(%s)
+                        """,
+                        [schemas],
+                    )
+                    rows = cursor.fetchall()
+            finally:
+                self._end_transaction()
+        _mark_keys(catalog, rows)
+
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         params = key.params() if query.uses_key else None
         with self._lock:
@@ -284,6 +347,7 @@ class BigQueryBackend:
         self._bigquery = bigquery
         self.settings = settings
         self._client = client or bigquery.Client(project=settings.project, location=settings.location)
+        self._constraints: dict[tuple[str, str], object] = {}
 
     def _kind(self, field) -> str | None:
         names = list(getattr(field.policy_tags, "names", None) or []) if field.policy_tags else []
@@ -317,7 +381,23 @@ class BigQueryBackend:
                 tables.append(
                     Table(dataset, table.table_id, columns, table.description or "", database=project)
                 )
+                self._constraints[(dataset, table.table_id)] = getattr(table, "table_constraints", None)
         return Catalog("bigquery", tables, search_schemas=datasets[:1], database=project)
+
+    def load_keys(self, catalog: Catalog) -> None:
+        """Mark primary and foreign keys, which BigQuery keeps unenforced; PHI mode treats them as identifiers."""
+        keys = []
+        for (dataset, name), constraints in self._constraints.items():
+            if constraints is None:
+                continue
+            primary = getattr(constraints, "primary_key", None)
+            for column in getattr(primary, "columns", None) or []:
+                keys.append((dataset, name, column, None, None, None))
+            for foreign in getattr(constraints, "foreign_keys", None) or []:
+                target = foreign.referenced_table
+                for pair in foreign.column_references or []:
+                    keys.append((dataset, name, pair.referencing_column, target.dataset_id, target.table_id, pair.referenced_column))
+        _mark_keys(catalog, keys)
 
     def _job_config(self, key: TokenKey, uses_key: bool, **options):
         bigquery = self._bigquery

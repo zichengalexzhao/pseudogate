@@ -10,7 +10,7 @@ import yaml
 from .detect import DETECT_MODES
 from .tokens import check_kind
 
-KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log"}
+KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 
 
@@ -27,6 +27,7 @@ class Settings:
     detect: str | None = None  # None: values when Presidio is installed, else names
     strict: bool = False
     audit_log: Path | None = None  # off unless set
+    phi: bool = False  # PHI mode (phi.py): `phi: safe_harbor`
     bigquery_datasets: list[str] = field(default_factory=list)
     bigquery_location: str | None = None
     bigquery_policy_tags: dict[str, str] = field(default_factory=dict)
@@ -64,6 +65,7 @@ def load_settings(path: str | Path | None) -> Settings:
             detect=_detect(data.get("detect")),
             strict=_flag(data.get("strict", False), "strict"),
             audit_log=(path.parent / audit_log) if audit_log else None,
+            phi=_phi(data.get("phi")),
             bigquery_datasets=_strings(bigquery.get("datasets"), "bigquery.datasets"),
             bigquery_location=bigquery.get("location"),
             bigquery_policy_tags={str(k): check_kind(v) for k, v in policy_tags.items()},
@@ -109,3 +111,12 @@ def _detect(value) -> str:
     if value not in DETECT_MODES:
         raise ValueError(f"detect must be one of {', '.join(DETECT_MODES)}")
     return value
+
+
+def _phi(value) -> bool:
+    # YAML reads a bare `off` as false.
+    if value is None or value is False or value == "off":
+        return False
+    if value != "safe_harbor":
+        raise ValueError("phi must be safe_harbor or off")
+    return True

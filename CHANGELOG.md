@@ -18,6 +18,13 @@ All notable changes to pseudogate are listed here. The format follows
 - The audit log's `user` field names who signed in over HTTP; it is null over stdio.
 - Each tool has a title and is marked closed-world (`openWorldHint: false`) as well as
   read-only.
+- PHI mode (`phi: safe_harbor` or `--phi`, off by default): each column gets a Safe Harbor
+  change inside the database. Identifiers come back as realistic made-up stand-ins drawn at
+  random for the server run, dates as years, ZIP codes as 3 digits (or 000 for areas of
+  20,000 people or fewer in the 2020 Census), ages over 89 and birth years 90 or more years
+  back grouped; places, pictures and binary data are removed and text is withheld. Anything
+  but `=`, `IN`, joins, grouping and counting on an identifier is refused. `--demo clinic`
+  serves a made-up clinic in PHI mode.
 
 ### Fixed
 

@@ -16,6 +16,10 @@ class Column:
     detected: str = ""  # "name", "values" or "strict" when pseudogate chose the kind or the cleaning itself
     labelled: str = ""  # "config", "dbt" or "policy_tag" for the label that set the kind; "public" when listed public
     clean_text: bool = False  # personal data was found inside this text: results that read it are cleaned
+    change: str = ""  # in PHI mode, what the column becomes (phi.FAKE, phi.YEAR, ...); empty otherwise
+    why: str = ""  # in PHI mode, the reason a column is removed or withheld, as list_tables words it
+    key: bool = False  # part of a primary or foreign key
+    references: tuple[str, str, str] | None = None  # schema, table and column a foreign key points to
 
 
 @dataclass
