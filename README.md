@@ -544,7 +544,9 @@ every database password it finds counts.
 At startup pseudogate runs the same check on the folder it was started in, which is
 the agent's project folder for most MCP clients, and logs a warning for each finding.
 There it leaves out the variables pseudogate reads itself, such as `PGPASSWORD`, since a
-client may have set them for pseudogate alone.
+client may have set them for pseudogate alone. When it was started in the filesystem root
+or the home folder, as some clients do, it reads only that folder's own `.env` files and
+not the folders below, which would include Desktop, Documents and Downloads.
 
 The check looks where tools look without being told. A program running as the same
 user can still read any file that user can, so keep the credentials out of the agent's

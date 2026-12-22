@@ -78,12 +78,16 @@ def check(
     """
     folder = folder.resolve()
     shown = _shown_path(folder, home)
+    # An MCP client may start pseudogate in / (Claude Desktop on macOS) or the home folder,
+    # not in a project. Walking those reads Desktop, Documents and Downloads, which makes
+    # macOS ask for access on every start, so startup reads only their own .env files.
+    depth = 0 if not agent_shell and folder in (Path(folder.anchor), home.resolve()) else MAX_DEPTH
     variables = [
         (f"environment variable {k}", k, v) for k, v in sorted(environ.items()) if agent_shell or k not in OWN_VARIABLES
     ]
     file_entries = [
         (f"{shown(path)} line {number} ({key})", key, value)
-        for path in _env_files(folder)
+        for path in _env_files(folder, depth)
         for number, key, value in _dotenv_entries(path)
     ]
 
@@ -297,13 +301,13 @@ def _passfile_lines(path: Path):
             yield number, fields
 
 
-def _env_files(folder: Path) -> list[Path]:
+def _env_files(folder: Path, max_depth: int) -> list[Path]:
     found: list[Path] = []
     visited = 0
     for root, dirs, files in os.walk(folder):
         visited += 1
         depth = len(Path(root).relative_to(folder).parts)
-        dirs[:] = sorted(d for d in dirs if d not in SKIPPED_FOLDERS) if depth < MAX_DEPTH and visited < MAX_FOLDERS else []
+        dirs[:] = sorted(d for d in dirs if d not in SKIPPED_FOLDERS) if depth < max_depth and visited < MAX_FOLDERS else []
         found += [Path(root) / name for name in sorted(files) if ENV_FILE_NAME.match(name)]
     return found
 

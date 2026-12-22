@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from conftest import DETECTED_FILE, READER_PASSWORD, READER_ROLE, TEST_KEY, role_dsn
 
+from pseudogate import credentials
 from pseudogate.cli import build_gateway, main, parse_args
 
 GATEWAY_DSN = "host=db.internal port=5432 dbname=shop user=pseudogate_reader"
@@ -190,3 +191,40 @@ def test_startup_warns_when_the_duckdb_file_is_in_the_working_folder(demo_duckdb
     monkeypatch.chdir(folder)
     warned = warnings_at_start(caplog, "--duckdb", str(database))
     assert warned[0].startswith(f"the database file {Path('data') / 'shop.duckdb'}: it is the DuckDB file pseudogate serves")
+
+
+# Some MCP clients start servers in / (Claude Desktop on macOS) or the home folder. The
+# chosen behaviour there: read only that folder's own .env files, not the folders below.
+
+
+def test_startup_in_the_home_folder_reads_only_its_own_env_files(shell, tmp_path):
+    (shell / ".env").write_text(f"DATABASE_URL={GATEWAY_URL}\n", encoding="utf-8")
+    (shell / "Documents" / "shop").mkdir(parents=True)
+    (shell / "Documents" / "shop" / ".env").write_text(f"DATABASE_URL={GATEWAY_URL}\n", encoding="utf-8")
+    project = tmp_path / "work"
+    (project / "app").mkdir(parents=True)
+    (project / "app" / ".env").write_text(f"DATABASE_URL={GATEWAY_URL}\n", encoding="utf-8")
+
+    def places(folder: Path) -> list[str]:
+        found = credentials.check("postgres", GATEWAY_DSN, os.environ, folder, shell, agent_shell=False)
+        return [finding.where for finding in found]
+
+    assert places(shell) == [".env line 1 (DATABASE_URL)"]
+    assert places(project) == [f"{Path('app') / '.env'} line 1 (DATABASE_URL)"]
+
+
+def test_startup_in_the_filesystem_root_does_not_walk_below_it(shell, monkeypatch):
+    root = Path(Path.cwd().anchor)
+    walked = []
+    walk = os.walk
+
+    def recording(top, *args, **kwargs):
+        for entry in walk(top, *args, **kwargs):
+            walked.append(entry[0])
+            if len(walked) > 1:
+                return  # one folder below the root is enough to fail, without reading more of the disk
+            yield entry
+
+    monkeypatch.setattr(credentials.os, "walk", recording)
+    credentials.check("postgres", GATEWAY_DSN, os.environ, root, shell, agent_shell=False)
+    assert walked == [str(root)]
