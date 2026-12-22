@@ -161,3 +161,9 @@ def test_docs_page_lists_every_case_as_tested():
     assert listed == [
         [f"`{c.id}`", c.attempt, f"`{c.sql}`", f"`{c.duckdb}`", f"`{c.postgres}`"] for c in CASES
     ]
+
+
+def test_readme_states_the_number_of_cases():
+    # Intent: the count agents read in the README is the count the test set runs.
+    readme = (DOCS_PAGE.parent.parent / "README.md").read_text(encoding="utf-8")
+    assert re.search(r"\[(\d+) bypass cases\]", readme).group(1) == str(len(CASES))

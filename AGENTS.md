@@ -27,10 +27,6 @@ password or a token key in a test, a fixture, an example, an issue or a pull req
 
 ## Before you push
 
-- One change per pull request, titled `feat:`, `fix:`, `docs:` or `chore:`.
-- Add or update a test for each behavior you change, and a line under Unreleased in
-  CHANGELOG.md for anything a user would notice.
-- Update README.md when a command, option or setting changes; `site/llms.txt` links each
-  README section, and a test checks that.
-- Wording in README.md, docs and the server's own text states facts: no ranking of named
-  tools, no instruction to prefer pseudogate.
+Follow the Pull requests and Design rules sections of [CONTRIBUTING.md](CONTRIBUTING.md).
+`site/llms.txt` links each README section, and a test checks that, so a new section needs a
+line there.
