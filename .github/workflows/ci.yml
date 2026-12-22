@@ -30,3 +30,6 @@ jobs:
       - run: uv run pytest
         env:
           PSEUDOGATE_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/pseudogate_test
+      # PyPI shows the README from the built package, so a README it cannot render fails here.
+      - run: uv build
+      - run: uvx twine==7.0.0 check --strict dist/*

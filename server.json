@@ -8,6 +8,22 @@
     "url": "https://github.com/zichengalexzhao/pseudogate",
     "source": "github"
   },
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/docs/brand/mark-512.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "512x512"
+      ]
+    },
+    {
+      "src": "https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/docs/brand/mark.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": [
+        "any"
+      ]
+    }
+  ],
   "version": "0.2.0",
   "packages": [
     {
