@@ -30,8 +30,6 @@ reaches its first tokens on the made-up demo shop.
 
 - A Postgres endpoint: a Postgres client such as `psql` connects to pseudogate instead of
   to the database.
-- HTTP sign-in, through your own identity provider.
-- Conversation logs: personal values inside free-text cells.
 - PHI mode. It is opt-in, it can miss PHI, and it is not legal advice.
 
 ## Later
