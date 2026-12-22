@@ -361,7 +361,8 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   stand-ins, birth-year and age groups, 3-digit ZIP codes and cleaned text, JSON and
   checkpoint blobs are `text`, and years are `integer` (`bigint` on BigQuery). `\d+` with
   a table's name says what each column comes back as, and naming a removed or withheld
-  column is refused as a column that does not exist.
+  column is refused as a column that does not exist. PHI mode was tried with psql 16 and
+  18, psycopg 3 and pgjdbc 42.7, on DuckDB and Postgres.
 - Clients tried: psql 16 and 18, psycopg 3, pgjdbc 42.7 and Metabase 0.66 (adding the
   database, its sync, questions in the editor and native queries). With pgjdbc's
   `preferQueryMode=simple`, the driver writes a date parameter into the query as text
