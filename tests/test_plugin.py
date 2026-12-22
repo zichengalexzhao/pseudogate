@@ -146,3 +146,8 @@ def test_every_eval_case_has_a_prompt_and_a_grader():
     for case in cases:
         assert (case / "prompt.md").is_file(), case
         assert list((case / "graders").glob("*.md")), case
+
+
+def test_root_mcp_json_runs_the_demo_server_for_directories_that_read_it():
+    server = load(ROOT / ".mcp.json")["mcpServers"]["pseudogate"]
+    assert (server["command"], server["args"]) == ("uvx", ["pseudogate", "--demo"])
