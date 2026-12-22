@@ -140,9 +140,11 @@ def rewrite(
     uses_key = False
     for node, table in sources:
         if phi and any(c.change not in (phi_rules.VALUE, phi_rules.PUBLIC) for c in table.columns):
+            _unqualify_columns(tree, node)
             node.replace(_token_subquery(node, table, catalog, phi.cutoff()))
             uses_key = uses_key or any(c.change == phi_rules.FAKE for c in table.columns)
         elif table.personal and not phi:
+            _unqualify_columns(tree, node)
             node.replace(_token_subquery(node, table, catalog))
             uses_key = True
         else:
@@ -445,6 +447,24 @@ def _in_recursive_term(table: exp.Table, body: exp.Expression) -> bool:
             return True
         node = node.parent
     return False
+
+
+def _unqualify_columns(tree: exp.Expression, node: exp.Table) -> None:
+    """Drop the schema from columns that name it with an unaliased table: main.customers.id.
+
+    The table becomes a subquery named after the table alone, which a column naming the
+    schema too no longer finds. BI tools such as Metabase write every column this way.
+    """
+    if node.args.get("alias") is not None or not node.db:
+        return
+    names = [ascii_lower(node.catalog), ascii_lower(node.db), ascii_lower(node.name)]
+    for column in tree.find_all(exp.Column):
+        if not column.args.get("db"):
+            continue
+        written = [ascii_lower(column.catalog), ascii_lower(column.db), ascii_lower(column.table)]
+        if written[1:] == names[1:] and written[0] in ("", names[0]):
+            column.set("db", None)
+            column.set("catalog", None)
 
 
 def _token_subquery(node: exp.Table, table: Table, catalog: Catalog, birth_cutoff: int | None = None) -> exp.Subquery:

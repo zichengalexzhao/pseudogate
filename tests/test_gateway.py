@@ -162,6 +162,19 @@ def test_filter_on_a_token_follows_one_customer(gateway):
     assert len(rows) == TOP["orders"]
 
 
+def test_columns_named_with_schema_and_table_read_tokens(gateway):
+    # Intent: Metabase, tried against serve-pg, names every column as schema.table.column, and
+    # such a column failed on a table with personal columns.
+    table = f'"{gateway.catalog.search_schemas[0]}"."customers"'
+    rows = table_rows(
+        gateway.run_query(
+            f'SELECT {table}."id" AS "id", {table}."email" AS "email" FROM {table} '
+            f'WHERE {table}."id" = {TOP["id"]} ORDER BY {table}."id" ASC'
+        )
+    )
+    assert rows == [[str(TOP["id"]), TOP_EMAIL_TOKEN]]
+
+
 def test_cte_named_like_a_table_reads_the_cte(gateway):
     rows = table_rows(
         gateway.run_query("WITH customers AS (SELECT 'made-up' AS email) SELECT email FROM customers")
