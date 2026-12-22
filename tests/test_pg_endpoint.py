@@ -347,6 +347,16 @@ def test_catalog_queries_show_only_the_served_tables(endpoint, sent_to_database)
     assert sent_to_database == []
 
 
+def test_a_set_returning_functions_alias_names_its_column_as_in_postgres(endpoint):
+    # psql's \d indexes an array with the alias of generate_series, as here.
+    with endpoint.connect() as conn:
+        rows = conn.execute(
+            "SELECT (ARRAY[10, 20, 30])[s] FROM pg_catalog.generate_series(1, 2) s, pg_catalog.pg_class c "
+            "WHERE c.relname = 'customers' ORDER BY 1"
+        ).fetchall()
+    assert rows == [(10,), (20,)]
+
+
 @pytest.mark.parametrize(
     "sql",
     ["SELECT * FROM pg_stats", "SELECT relname FROM pg_class, customers", "SELECT * FROM pg_catalog.pg_largeobject"],

@@ -329,6 +329,10 @@ class CatalogCopy:
         def visit(node: exp.Expression) -> exp.Expression:
             if isinstance(node, exp.Table):
                 return _copy_table(node)
+            if isinstance(node, exp.Unnest) and isinstance(node.parent, (exp.From, exp.Join)):
+                if len(node.expressions) == 1 and not node.args.get("offset"):
+                    _name_function_column(node.args.get("alias"))
+                return node
             if isinstance(node, exp.Column):
                 if not node.table and _session_word(node):
                     return exp.Literal.string(self.database if ascii_lower(node.name) == "current_catalog" else user)
@@ -425,6 +429,8 @@ def _copy_table(node: exp.Table) -> exp.Expression:
             alias = node.args.get("alias") or exp.TableAlias(this=exp.to_identifier(ascii_lower(node.this.name)))
             return exp.Subquery(this=empty.this if isinstance(empty, exp.Subquery) else empty, alias=alias)
         node.set("db", None)  # a set-returning function such as pg_catalog.unnest
+        if not isinstance(node.this, exp.Unnest) or len(node.this.expressions) == 1:
+            _name_function_column(node.args.get("alias"))
         return node
     if _is_cte_reference(node, "postgres"):
         return node
@@ -439,6 +445,16 @@ def _copy_table(node: exp.Table) -> exp.Expression:
     if copy.args.get("alias") is None:
         copy.set("alias", exp.TableAlias(this=exp.to_identifier(name, quoted=True)))
     return copy
+
+
+def _name_function_column(alias: exp.TableAlias | None) -> None:
+    """Name the one column of a set-returning function after its alias, as Postgres does.
+
+    In FROM generate_series(0, 2) s, Postgres reads s as the number. DuckDB before 2.0 reads
+    it as the whole row, a struct, and psql's \\d then fails to index an array with it.
+    """
+    if alias is not None and alias.name and not alias.columns:
+        alias.set("columns", [alias.this.copy()])
 
 
 def _copy_function(node: exp.Anonymous, settings: dict[str, str], pid: int) -> exp.Expression:
