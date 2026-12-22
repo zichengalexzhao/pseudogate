@@ -430,6 +430,21 @@ def _lan_address() -> str | None:
     return None if address.startswith("127.") or address == "0.0.0.0" else address
 
 
+def _lan_blocks_inbound(lan: str) -> bool:
+    """Whether this computer drops inbound connections to its own LAN address, as a firewall does.
+
+    Tried with a bare listener on 0.0.0.0, so a failure here says nothing about pseudogate.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("0.0.0.0", 0))
+        listener.listen()
+        try:
+            socket.create_connection((lan, listener.getsockname()[1]), timeout=2).close()
+        except OSError:
+            return True
+    return False
+
+
 def test_it_listens_on_localhost_unless_told_otherwise(demo_duckdb, monkeypatch, caplog):
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "pseudogate-test-key-0123456789")
     monkeypatch.setenv(PASSWORD_ENV, secrets.token_urlsafe(24))
@@ -446,6 +461,8 @@ def test_it_listens_on_localhost_unless_told_otherwise(demo_duckdb, monkeypatch,
         server.close()
     if lan is None:
         pytest.skip("this computer has no address beyond loopback to try")
+    if _lan_blocks_inbound(lan):
+        pytest.skip("this computer blocks inbound connections to its own LAN address, even to a bare socket")
     caplog.set_level(logging.WARNING, logger="pseudogate")
     wide = build_endpoint(parse_serve_pg_args(["--duckdb", str(demo_duckdb), "--port", "0", "--host", "0.0.0.0"]))
     wide.start()
