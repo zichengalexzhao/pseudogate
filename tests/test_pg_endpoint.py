@@ -837,9 +837,9 @@ UTC = datetime.timezone.utc
         # A timestamp without time zone ignores the zone; with one, it is the instant the offset names.
         ("SELECT CAST(%s AS timestamp)", "2025-03-01 12:34:56-08", datetime.datetime(2025, 3, 1, 12, 34, 56)),
         (
-            "SELECT extract(epoch FROM CAST(%s AS timestamptz))",
+            "SELECT CAST(%s AS timestamptz)",
             "2025-03-01 -08",
-            datetime.datetime(2025, 3, 1, 8, 0, tzinfo=UTC).timestamp(),
+            datetime.datetime(2025, 3, 1, 8, 0, tzinfo=UTC),
         ),
     ],
     ids=["date-column", "timestamp", "timestamptz"],
