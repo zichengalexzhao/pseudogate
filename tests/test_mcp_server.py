@@ -34,6 +34,13 @@ def serve(errlog: Path, calls: list[tuple[str, dict]]):
         with errlog.open("a", encoding="utf-8") as log:
             async with Client(stdio_client(params, errlog=log)) as client:
                 tools = (await client.list_tools()).tools
+                # A started server checks values in the background and refuses queries on a
+                # table until it is checked; an agent retries, and so does this client.
+                for _ in range(120):
+                    listing = await client.call_tool("list_tables", {})
+                    if "still checking" not in "\n".join(part.text for part in listing.content):
+                        break
+                    await anyio.sleep(0.5)
                 results = [await client.call_tool(name, arguments) for name, arguments in calls]
         return tools, results
 
