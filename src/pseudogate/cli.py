@@ -19,7 +19,7 @@ from . import __version__, credentials, phi
 from .audit import AuditLog
 from .backends import DatabaseError
 from .check import HOW, Report, tables_text
-from .config import Settings, load_settings, positive_int
+from .config import DEFAULT_MAX_ROWS, Settings, load_settings, positive_int
 from .detect import NO_PERSONAL_WARNING, detect_columns
 from .extras import MissingExtra
 from .fakes import Fakes
@@ -65,7 +65,7 @@ def _add_source_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", metavar="FILE", help="pseudogate.yaml with personal columns, schemas and limits")
     parser.add_argument("--dbt-manifest", metavar="FILE", help="dbt manifest.json for column labels and descriptions")
     parser.add_argument("--schema", action="append", default=[], metavar="NAME", help="schema or dataset to serve; repeat for more")
-    parser.add_argument("--max-rows", type=int, metavar="N", help="row cap per result (default 100)")
+    parser.add_argument("--max-rows", type=int, metavar="N", help=f"row cap per result (default {DEFAULT_MAX_ROWS})")
     parser.add_argument("--max-bytes", type=int, metavar="N", help="BigQuery bytes a query may scan (default 1000000000)")
 
 

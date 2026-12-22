@@ -10,7 +10,10 @@ characters of the instructions say when to use the tools, never to open the data
 another way, and what to tell the user, and under --demo that the data is made up; the
 server names its version and website, and each tool has a title. From the first-use
 research: with PSEUDOGATE_TOKEN_KEY unset, the instructions and list_tables say tokens
-change on restart.
+change on restart. From the tool-definitions plan: every tool parameter has a description
+in its input schema, in normal mode, PHI mode and with no database (Glama's tool scoring
+found 0% of them described), and run_query's description names the row cap the server
+enforces.
 """
 
 from __future__ import annotations
@@ -198,6 +201,35 @@ def test_the_server_names_its_version_and_website_and_each_tool_has_a_title(tmp_
         "run_query": "Run a read-only query",
     }
     assert "The data is made up." in session.instructions[:SELF_CONTAINED_CHARS]
+
+
+@pytest.mark.parametrize("args", [["--demo"], ["--demo", "clinic"], []], ids=["shop", "clinic-phi", "no-database"])
+def test_every_tool_parameter_has_a_description_in_the_input_schema(tmp_path, args):
+    session = connect(tmp_path / "server.log", args, [])
+    described = {
+        tool.name: {name: bool(schema.get("description", "").strip()) for name, schema in tool.input_schema["properties"].items()}
+        for tool in session.tools
+    }
+    assert described == {"list_tables": {}, "describe_table": {"table": True}, "run_query": {"sql": True}}
+
+
+# Each cap is below its table's row count (146 orders, 7 visits), so the answer is cut.
+@pytest.mark.parametrize(
+    "args, sql",
+    [
+        (["--demo", "--max-rows", "7"], "SELECT id FROM orders"),
+        (["--demo", "clinic", "--max-rows", "5"], "SELECT charge FROM visits"),
+    ],
+    ids=["shop", "clinic-phi"],
+)
+def test_run_query_description_names_the_row_cap_the_server_enforces(tmp_path, args, sql):
+    cap = int(args[-1])
+    session = connect(tmp_path / "server.log", args, [("run_query", {"sql": sql})])
+    description = next(tool.description for tool in session.tools if tool.name == "run_query")
+    answer = text_of(session.results[0])
+    assert f"cut at {cap} rows" in description
+    assert len(table_rows(answer)) == cap
+    assert f"Showing the first {cap} rows; more rows were cut." in answer
 
 
 @pytest.mark.parametrize(

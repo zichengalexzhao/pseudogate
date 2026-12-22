@@ -12,6 +12,7 @@ from . import phi as phi_rules
 from .audit import AuditLog, Entry, token_kinds
 from .backends import DatabaseError, Result, human_bytes
 from .catalog import Catalog, Column
+from .config import DEFAULT_MAX_ROWS
 from .fakes import has_token
 from .refusal import Refused
 from .rewrite import DIALECT_NAMES, rewrite
@@ -42,7 +43,7 @@ class Gateway:
         catalog: Catalog,
         key: TokenKey,
         *,
-        max_rows: int = 100,
+        max_rows: int = DEFAULT_MAX_ROWS,
         allow_functions: frozenset[str] = frozenset(),
         cleaner=None,
         column_cleaner=None,

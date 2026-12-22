@@ -6,6 +6,7 @@ be served.
 
 from __future__ import annotations
 
+from typing import Annotated
 from urllib.parse import urlsplit
 
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -14,9 +15,11 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from . import __version__
-from .gateway import Gateway, GatewayError
+from .config import DEFAULT_MAX_ROWS
+from .gateway import SAMPLE_ROWS, Gateway, GatewayError
 from .oauth import TokenChecker, caller
 from .rewrite import DIALECT_NAMES
 from .source import NO_DATABASE, not_serving
@@ -64,19 +67,71 @@ and text columns are removed or withheld. Start with list_tables, then describe_
 then run_query.
 """
 
-PHI_LIST_TABLES = "List the tables you can read, their descriptions, and what each column comes back as in PHI mode."
+# tools/list carries these in each tool's input schema, where clients and tool scorers such as
+# Glama's read what a parameter takes.
+TableName = Annotated[
+    str,
+    Field(
+        description="A table name as list_tables shows it, such as sales.orders. The name without its schema, "
+        "such as orders, works when no other schema has a table of that name."
+    ),
+]
+SelectSql = Annotated[
+    str,
+    Field(
+        description="One SELECT statement in the database's SQL dialect; WITH and UNION are accepted. "
+        "Writes and more than one statement are refused."
+    ),
+]
 
-PHI_DESCRIBE_TABLE = """Show a table's columns, what each comes back as in PHI mode, and a few sample rows with those changes applied.
+LIST_TABLES_ROUTES = (
+    "Call it first to get the table names describe_table and run_query take. It holds no column types or rows; "
+    "describe_table shows those for one table. Every table comes in this one reply, with no paging."
+)
+DESCRIBE_TABLE_ROUTES = (
+    "Use it to learn column names and how values look before writing SQL; for more rows, filters, joins or "
+    "counts, use run_query. An unknown table name returns an error saying to call list_tables."
+)
+REFUSALS = "A refused query is not run: its error says why and, for most refusals, what to send instead."
 
-table: a name from list_tables, such as main.patients.
-"""
 
-PHI_RUN_QUERY = """Run one read-only SELECT query and return a short table.
-
-PHI mode is on: identifier columns come back as made-up stand-ins and can only be selected,
-compared with = or IN, joined, grouped and counted. Dates come back as years. Results are cut
-at the row cap, with a note.
-"""
+def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
+    """Each tool's description: PHI mode's wording when the gateway is in PHI mode, and the SQL dialect and
+    row cap it serves. With no gateway, normal mode's wording, and the row cap a server takes by default."""
+    if gateway is None:
+        phi = False
+        dialect = "the database's SQL dialect"
+        cap = f"the row cap ({DEFAULT_MAX_ROWS} rows unless --max-rows or max_rows sets another)"
+    else:
+        phi = gateway.phi is not None
+        dialect = f"{DIALECT_NAMES[gateway.catalog.dialect]} SQL"
+        cap = f"{gateway.max_rows} row{'' if gateway.max_rows == 1 else 's'}"
+    query = (
+        f"Run one read-only SELECT statement in {dialect} and return the rows as a table, cut at {cap} "
+        "with a note when more rows match."
+    )
+    if phi:
+        return {
+            "list_tables": "List every table you can read, one line each: its name, column count, description, "
+            "and which columns PHI mode changes and how, such as made-up stand-ins, years or 3-digit ZIP codes. "
+            + LIST_TABLES_ROUTES,
+            "describe_table": "Show one table's columns (type, what each comes back as in PHI mode, description) "
+            f"and up to {SAMPLE_ROWS} sample rows with those changes applied; the stand-ins in them are made up, "
+            "not real values. " + DESCRIBE_TABLE_ROUTES,
+            "run_query": f"{query} PHI mode is on: identifier columns come back as made-up stand-ins and can only "
+            "be selected, compared with = or IN, joined, grouped and counted; dates come back as years. "
+            f"{REFUSALS} Table names come from list_tables, and column names and what each comes back as from "
+            "describe_table.",
+        }
+    return {
+        "list_tables": "List every table you can read, one line each: its name, column count, description, and "
+        "which columns come back as tokens. " + LIST_TABLES_ROUTES,
+        "describe_table": "Show one table's columns (type, what each comes back as, description) and up to "
+        f"{SAMPLE_ROWS} sample rows with personal columns already tokenized. " + DESCRIBE_TABLE_ROUTES,
+        "run_query": f"{query} Personal columns come back as tokens; a filter comparing one with a typed value is "
+        f"refused, so filter on a token from an earlier result. {REFUSALS} Table names come from list_tables and "
+        "column names from describe_table.",
+    }
 
 
 def _read_only(tool: str) -> ToolAnnotations:
@@ -157,35 +212,24 @@ def build_server(
         token_verifier=checker,
     )
 
+    descriptions = tool_descriptions(gateway)
+
     @server.tool(
-        title=TITLES["list_tables"], annotations=_read_only("list_tables"), description=PHI_LIST_TABLES if phi else None
+        title=TITLES["list_tables"], annotations=_read_only("list_tables"), description=descriptions["list_tables"]
     )
     def list_tables() -> str:
-        """List the tables you can read, their descriptions, and which columns come back as tokens."""
         return _call(gateway, unavailable, "list_tables")
 
     @server.tool(
         title=TITLES["describe_table"],
         annotations=_read_only("describe_table"),
-        description=PHI_DESCRIBE_TABLE if phi else None,
+        description=descriptions["describe_table"],
     )
-    def describe_table(table: str, ctx: Context) -> str:
-        """Show a table's columns, types, descriptions and a few sample rows with personal columns tokenized.
-
-        table: a name from list_tables, such as main.customers.
-        """
+    def describe_table(table: TableName, ctx: Context) -> str:
         return _call(gateway, unavailable, "describe_table", table, _client_name(ctx), _caller())
 
-    @server.tool(
-        title=TITLES["run_query"], annotations=_read_only("run_query"), description=PHI_RUN_QUERY if phi else None
-    )
-    def run_query(sql: str, ctx: Context) -> str:
-        """Run one read-only SELECT query and return a short table.
-
-        Personal columns come back as tokens. Results are cut at the row cap, with a note.
-        A filter that compares a personal column with a typed value is refused; filter on a
-        token from an earlier result instead.
-        """
+    @server.tool(title=TITLES["run_query"], annotations=_read_only("run_query"), description=descriptions["run_query"])
+    def run_query(sql: SelectSql, ctx: Context) -> str:
         return _call(gateway, unavailable, "run_query", sql, _client_name(ctx), _caller())
 
     return server

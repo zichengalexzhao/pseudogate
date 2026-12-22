@@ -6,10 +6,10 @@ certified or guaranteed, so PHI mode is never described that way, not even to de
 prefer it. The scan covers README.md, ROADMAP.md, docs/*.md, CHANGELOG.md,
 server.json, the site's page (its text, alt text and descriptions) and llms.txt, the
 server's instructions for each database, in normal mode and in PHI mode and without a
-token key, its tool descriptions in both modes, its answers when no database is set or the
-one set could not be served, and its answer when a query needs a token column's stored
-type. CONTRIBUTING.md states the rules and so names the banned words; it and this file are
-left out.
+token key, its tool descriptions and their parameters' descriptions with no database, with
+a database and in PHI mode, its answers when no database is set or the one set could not be
+served, and its answer when a query needs a token column's stored type. CONTRIBUTING.md
+states the rules and so names the banned words; it and this file are left out.
 """
 
 from __future__ import annotations
@@ -18,14 +18,13 @@ import re
 import secrets
 from html.parser import HTMLParser
 from pathlib import Path
-from types import SimpleNamespace
 
 import anyio
 import pytest
 
-from pseudogate.catalog import Column
+from pseudogate.catalog import Catalog, Column
 from pseudogate.fakes import Fakes
-from pseudogate.gateway import token_type_error
+from pseudogate.gateway import Gateway, token_type_error
 from pseudogate.phi import Mode
 from pseudogate.rewrite import DIALECT_NAMES
 from pseudogate.server import build_server, instructions
@@ -135,14 +134,17 @@ def server_texts() -> dict[str, str]:
     visited_at = Column("visited_at", "TIMESTAMP", kind="DATE")
     texts["tool answer for a date function on a token column"] = token_type_error([birth_date])
     texts["tool answer for date functions on two token columns"] = token_type_error([birth_date, visited_at])
-    # build_server reads only the gateway's phi and random_key settings and its catalog's
-    # dialect until a tool is called, so a namespace holding them stands in for the gateway.
-    phi_gateway = SimpleNamespace(
-        phi=Mode(Fakes(TokenKey(secrets.token_bytes(32)))), random_key=False, catalog=SimpleNamespace(dialect="duckdb")
-    )
-    for mode, gateway in (("", None), (" in PHI mode", phi_gateway)):
+    # build_server reads only the gateway's settings until a tool is called, so a gateway with no
+    # database behind it serves the same text.
+    key = TokenKey(secrets.token_bytes(32))
+    normal_gateway = Gateway(None, Catalog("duckdb", [], ["main"]), key)
+    phi_gateway = Gateway(None, Catalog("duckdb", [], ["main"]), key, phi=Mode(Fakes(key)))
+    for mode, gateway in (("", None), (" with a database", normal_gateway), (" in PHI mode", phi_gateway)):
         tools = anyio.run(build_server(gateway).list_tools)
-        texts.update({f"description of tool {tool.name}{mode}": tool.description or "" for tool in tools})
+        for tool in tools:
+            texts[f"description of tool {tool.name}{mode}"] = tool.description or ""
+            for name, schema in tool.input_schema["properties"].items():
+                texts[f"description of parameter {tool.name}.{name}{mode}"] = schema.get("description", "")
     return texts
 
 
@@ -169,7 +171,11 @@ def test_scan_reaches_every_text_it_names():
     assert "PHI mode" in texts["server instructions for Postgres in PHI mode"]
     assert "PHI mode" in texts["server instructions for the demo clinic in PHI mode"]
     for tool in ("list_tables", "describe_table", "run_query"):
+        assert texts[f"description of tool {tool} with a database"].strip(), tool
         assert "PHI mode" in texts[f"description of tool {tool} in PHI mode"], tool
+    for mode in ("", " with a database", " in PHI mode"):
+        for parameter in ("describe_table.table", "run_query.sql"):
+            assert texts[f"description of parameter {parameter}{mode}"].strip(), parameter + mode
     assert "CONTRIBUTING.md" not in texts
 
 
