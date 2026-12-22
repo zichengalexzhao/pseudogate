@@ -1,26 +1,45 @@
-"""Find names, emails and phone numbers in free text with Presidio.
+"""Find personal data in free text and replace it with tokens.
 
-The gateway uses it to give each one the token the same value gets in a labeled
-column; ``pseudogate suggest`` uses it to propose labels. Presidio runs in this
-process on rows already read, so no text goes to a service.
+The gateway uses it to give each name, email address and phone number the token the same
+value gets in a labeled column, and to tokenize street addresses, card numbers, IP addresses
+and secrets as well. ``pseudogate suggest`` and value detection use its name, email and phone
+finder. Presidio runs in this process on rows already read, so no text goes to a service.
 """
 
 from __future__ import annotations
 
+import bisect
+import hashlib
+import json
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from .backends import Result
 from .tokens import TOKEN_IN_TEXT, TokenKey
 
 NLP_MODEL = "en_core_web_lg"
-# Presidio entity name -> token kind, the kinds the demo labels use.
+# Presidio entity name -> token kind: what suggest and value detection look for.
 ENTITY_KINDS = {"PERSON": "PERSON", "EMAIL_ADDRESS": "EMAIL", "PHONE_NUMBER": "PHONE"}
+# What cleaning also replaces. Presidio's LOCATION is left out: it tags every city and country,
+# and a city alone stays readable, as a city column does; a city written after a street address
+# is part of that ADDRESS.
+CLEANING_ENTITY_KINDS = {**ENTITY_KINDS, "CREDIT_CARD": "CARD", "IP_ADDRESS": "IP"}
 # Presidio scores a phone number without a country code 0.4; this floor keeps those and drops weaker guesses.
 MIN_SCORE = 0.35
-# The spaCy model takes a cell at a time; a cell this long is withheld rather than guessed at.
-MAX_CELL_CHARS = 20_000
+# Presidio reads a long text in pieces of at most CHUNK_CHARS, cut at a message or sentence end
+# where there is one. Each piece starts at least CHUNK_OVERLAP characters before the last one
+# ended, more than any name, email, phone, card or IP address is long, so one that a cut splits is
+# whole in the next piece.
+CHUNK_CHARS = 5_000
+CHUNK_OVERLAP = 200
+# Cleaning takes about 30 ms per 1,000 characters on a laptop, so a cell this long takes about
+# 6 seconds; a longer one is withheld rather than cleaned.
+MAX_CELL_CHARS = 200_000
 WITHHELD = "[withheld: text too long to clean]"
+# Texts whose spans are kept, by hash, so text repeated across rows, such as a system prompt, is read once.
+CACHE_ENTRIES = 4096
 
 
 class DetectionError(RuntimeError):
@@ -38,19 +57,20 @@ class Detector:
     def __init__(self, analyzer=None):
         self._analyzer = analyzer or _load_analyzer()
 
-    def find(self, text: str) -> list[Span]:
-        """Non-overlapping spans of personal data, leaving out anything inside an existing token."""
+    def spans(self, text: str, entities: dict[str, str] = ENTITY_KINDS) -> list[Span]:
+        """Every span Presidio finds of the given entities, in token kinds, overlapping ones included."""
         try:
             found = self._analyzer.analyze(
-                text=text, language="en", entities=list(ENTITY_KINDS), score_threshold=MIN_SCORE
+                text=text, language="en", entities=list(entities), score_threshold=MIN_SCORE
             )
         except Exception as error:
             raise DetectionError(f"Presidio failed with {type(error).__name__}") from None
+        return [Span(r.start, r.end, entities[r.entity_type]) for r in found if r.entity_type in entities]
+
+    def find(self, text: str) -> list[Span]:
+        """Non-overlapping spans of names, emails and phones, leaving out anything inside an existing token."""
         protected = [m.span() for m in TOKEN_IN_TEXT.finditer(text)]
-        spans = sorted(
-            (Span(r.start, r.end, ENTITY_KINDS[r.entity_type]) for r in found),
-            key=lambda s: (s.start, s.start - s.end),
-        )
+        spans = sorted(self.spans(text), key=lambda s: (s.start, s.start - s.end))
         kept: list[Span] = []
         for span in spans:
             if kept and span.start < kept[-1].end:
@@ -85,6 +105,198 @@ def _load_analyzer():
     return AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
 
 
+# Regular expressions for what Presidio has no English recognizer for. They run over the whole
+# text, not in pieces, so a private key longer than the overlap is still found whole. Where a
+# pattern has a group named "v", only that group is replaced.
+_STREET_SUFFIX = (
+    r"(?i:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|Place|Pl|Terrace|Ter"
+    r"|Way|Circle|Cir|Parkway|Pkwy|Highway|Hwy|Square|Sq|Trail|Trl|Crescent|Close|Row|Alley|Plaza|Loop)"
+)
+_DIRECTION = r"(?:N|S|E|W|NE|NW|SE|SW|North|South|East|West)"
+_PATTERNS: list[tuple[str, re.Pattern]] = [
+    (
+        "SECRET",  # a private key block, or everything after its first line when the text cuts it off
+        re.compile(r"-----BEGIN[A-Z ]*PRIVATE KEY-----.*?(?:-----END[A-Z ]*PRIVATE KEY-----|$)", re.DOTALL),
+    ),
+    (
+        "SECRET",
+        re.compile(
+            r"\b(?:sk-[A-Za-z0-9_-]{20,}"  # OpenAI, Anthropic and Langfuse secret keys
+            r"|pk-lf-[A-Za-z0-9-]{20,}"
+            r"|[spr]k_(?:live|test)_[A-Za-z0-9]{10,}"  # Stripe
+            r"|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"
+            r"|(?:AKIA|ASIA)[0-9A-Z]{16}"  # AWS access key IDs
+            r"|AIza[0-9A-Za-z_-]{35}"  # Google API keys
+            r"|xox[abprs]-[A-Za-z0-9-]{10,}"  # Slack
+            r"|hf_[A-Za-z0-9]{30,}"  # Hugging Face
+            r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"  # JSON web tokens
+        ),
+    ),
+    ("SECRET", re.compile(r"(?i)\bbearer\s+(?P<v>[A-Za-z0-9._~+/-]{16,}=*)")),
+    ("SECRET", re.compile(r"://[^/\s:@]+:(?P<v>[^/\s@]+)@")),  # the password in user:password@host
+    (
+        "SECRET",
+        re.compile(
+            r"(?i)\b(?:api[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?|client[_-]?secret|password|passwd|pwd"
+            r"|(?:access|refresh|auth|id)[_-]?token|private[_-]?key|access[_-]?key(?:[_-]?id)?)"
+            r"[\"']?\s*[:=]\s*[\"']?(?P<v>[^\s\"',;]{6,})"
+        ),
+    ),
+    (
+        "ADDRESS",
+        re.compile(
+            r"\b\d{1,6}[A-Za-z]?\s+"  # house number
+            rf"(?:{_DIRECTION}\.?\s+)?"
+            r"(?:(?:[A-Z][A-Za-z'.-]*|\d{1,3}(?:st|nd|rd|th))\s+){1,4}"  # street name
+            rf"{_STREET_SUFFIX}\b\.?"
+            rf"(?:\s+{_DIRECTION}\b\.?)?"
+            r"(?:,?\s+(?:Apt|Apartment|Suite|Ste|Unit|Floor|Fl|Room|Rm|#)\.?\s*#?[A-Za-z0-9-]+)?"
+            r"(?:,\s*[A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+){0,2})?"  # city, without a sentence's last period
+            r"(?:,?\s+[A-Z]{2}\b)?"  # state
+            r"(?:,?\s+\d{5}(?:-\d{4})?)?"  # ZIP code
+        ),
+    ),
+    ("ADDRESS", re.compile(r"\bP\.?\s?O\.?\s+Box\s+\d+", re.IGNORECASE)),
+    # The last four digits of a card, which Presidio's card recognizer needs all of.
+    (
+        "CARD",
+        re.compile(
+            r"(?i)\b(?:(?:card|visa|mastercard|amex)\b[^\n.]{0,30}?\b(?:ending|ends)(?:\s+(?:in|with))?"
+            r"|last\s+(?:4|four)(?:\s+digits)?(?:\s+(?:are|is|of))?)\s*[:#]?\s*(?P<v>\d{4})\b"
+        ),
+    ),
+]
+
+# A JSON field whose whole string value is a secret, compared in lower case with "-" as "_".
+SECRET_FIELDS = frozenset(
+    {
+        "api_key", "apikey", "x_api_key", "secret", "secret_key", "client_secret", "password", "passwd",
+        "access_token", "refresh_token", "auth_token", "id_token", "authorization", "private_key",
+        "access_key", "secret_access_key",
+    }
+)
+# A JSON object key that looks like a field name, such as role, content or tool_calls, is kept as it
+# is. Any other key, such as a person's name used as a key, is cleaned like a value.
+_FIELD_NAME = re.compile(r"[@$]?[A-Za-z_][A-Za-z0-9_.:-]{0,63}")
+
+# Words of a person's name: letters, with apostrophes and hyphens inside (O'Neil, Weber-Ruiz).
+_NAME_WORD = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*")
+# Titles and name particles, which are never a lone first or last name.
+_NOT_A_NAME = frozenset(
+    "mr mrs ms miss mx dr prof sir madam dame de da del della der den di du la le van von bin al el jr sr".split()
+)
+
+# Where a piece may end, best first: a blank line, a line end, a sentence end, a space, any other
+# character that is not part of a word. A piece that starts inside a word can show the model a
+# word that is not there, such as "ED-CUP", and get a name back.
+_BOUNDARIES = [re.compile(p) for p in (r"\n[ \t]*\n", r"\n", r"[.!?][\"')\]]*\s", r"\s", r"\W")]
+
+
+def _cut(text: str, low: int, high: int) -> int:
+    """The end of the last and best boundary in text[low:high]; high when there is none."""
+    for boundary in _BOUNDARIES:
+        last = None
+        for match in boundary.finditer(text, low, high):
+            last = match.end()
+        if last is not None and last > low:
+            return last
+    return high
+
+
+def chunks(text: str) -> list[tuple[int, int]]:
+    """The (start, end) pieces Presidio reads a text in; consecutive pieces share at least CHUNK_OVERLAP characters."""
+    pieces: list[tuple[int, int]] = []
+    start = 0
+    while len(text) - start > CHUNK_CHARS:
+        end = _cut(text, start + CHUNK_CHARS // 2, start + CHUNK_CHARS)
+        pieces.append((start, end))
+        start = _cut(text, end - 2 * CHUNK_OVERLAP, end - CHUNK_OVERLAP)
+    pieces.append((start, len(text)))
+    return pieces
+
+
+def _merge(spans: list[Span], text: str) -> tuple[Span, ...]:
+    """Spans with overlapping ones joined into one, so no part of either is left raw; anything inside an existing token is left out."""
+    protected = [m.span() for m in TOKEN_IN_TEXT.finditer(text)]
+    merged: list[Span] = []
+    for span in sorted(spans, key=lambda s: (s.start, s.start - s.end)):
+        if _overlaps(span, protected):
+            continue
+        if merged and span.start < merged[-1].end:
+            if span.end > merged[-1].end:
+                merged[-1] = Span(merged[-1].start, span.end, merged[-1].kind)
+            continue
+        merged.append(span)
+    return tuple(merged)
+
+
+def _overlaps(span: Span, ranges: list[tuple[int, int]]) -> bool:
+    """Whether the span overlaps any of the sorted, non-overlapping ranges."""
+    index = bisect.bisect_left(ranges, (span.end,))
+    return index > 0 and ranges[index - 1][1] > span.start
+
+
+def _name_words(name: str) -> list[str]:
+    words = [re.sub(r"['’]s$", "", w) for w in _NAME_WORD.findall(name)]
+    return [w for w in words if w.casefold() not in _NOT_A_NAME]
+
+
+class _Names:
+    """The full names found in one cell, so a lone first or last name takes its full name's token."""
+
+    def __init__(self):
+        self._full: dict[tuple[str, ...], str] = {}  # the name's words in lower case -> the name as first found
+        self._parts: dict[str, tuple[str, ...] | None] = {}  # a word in lower case -> its full name; None when two share it
+        self._pattern: re.Pattern | None = None
+
+    def add(self, name: str) -> None:
+        words = _name_words(name)
+        if len(words) < 2:
+            return
+        full = tuple(w.casefold() for w in words)
+        self._full.setdefault(full, name)
+        for word in full:
+            self._parts[word] = full if self._parts.get(word, full) == full else None
+        self._pattern = None
+
+    def value(self, name: str) -> str:
+        """What a PERSON token is made from: a lone first or last name of one full name gives that full name."""
+        words = _name_words(name)
+        if len(words) == 1:
+            full = self._parts.get(words[0].casefold())
+            if full:
+                return self._full[full]
+        return name
+
+    def mentions(self, text: str) -> list[Span]:
+        """Where a capitalized word of a full name stands in text, spelled as in that name, whether Presidio found it or not.
+
+        Words written in lower case are left out: a false hit such as "mi correo" would otherwise
+        turn every "mi" in the cell into a token.
+        """
+        if self._pattern is None:
+            words = {w for name in self._full.values() for w in _name_words(name) if len(w) > 1 and w[0].isupper()}
+            alternatives = "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True)) or "(?!)"
+            self._pattern = re.compile(rf"(?<!\w)(?:{alternatives})(?!\w)")
+        return [Span(m.start(), m.end(), "PERSON") for m in self._pattern.finditer(text)]
+
+
+def _json_container(text: str):
+    """The object or array a text holds as JSON, or None."""
+    stripped = text.lstrip()
+    if not stripped.startswith(("{", "[")):
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, (dict, list)) else None
+
+
+def _is_secret_field(key) -> bool:
+    return isinstance(key, str) and key.strip().lower().replace("-", "_") in SECRET_FIELDS
+
+
 def _text_size(value) -> int:
     """Characters of text in a cell, counting nested values and dict keys."""
     if isinstance(value, str):
@@ -102,35 +314,39 @@ class Cleaner:
     def __init__(self, key: TokenKey, detector: Detector):
         self.key = key
         self.detector = detector
+        # Keyed by a hash so the raw text is not kept after the query that read it.
+        self._cache: OrderedDict[bytes, tuple[Span, ...]] = OrderedDict()
+        self._lock = threading.Lock()
 
     def clean_text(self, text: str) -> str:
-        if len(text) > MAX_CELL_CHARS:
-            return WITHHELD
-        return self._replace(text)
-
-    def _replace(self, text: str) -> str:
-        out, last = [], 0
-        for span in self.detector.find(text):
-            out.append(text[last : span.start])
-            out.append(self.key.token(span.kind, text[span.start : span.end]))
-            last = span.end
-        out.append(text[last:])
-        return "".join(out)
+        return self.clean_value(text)
 
     def clean_value(self, value):
-        """A cell with its text, nested text and dict keys cleaned; a cell over the size limit is withheld whole."""
+        """A cell with its text, nested text and JSON cleaned; a cell over MAX_CELL_CHARS is withheld whole.
+
+        The cell is read twice: first to find every full name in it, then to replace, so a lone
+        first or last name anywhere in the cell takes the token of its full name.
+        """
         if _text_size(value) > MAX_CELL_CHARS:
             return WITHHELD
-        return self._walk(value)
+        names = _Names()
+        found: dict[str, tuple[Span, ...]] = {}
 
-    def _walk(self, value):
-        if isinstance(value, str):
-            return self._replace(value)
-        if isinstance(value, (list, tuple)):
-            return type(value)(self._walk(v) for v in value)
-        if isinstance(value, dict):
-            return {self._walk(k): self._walk(v) for k, v in value.items()}
-        return value
+        def collect(text: str, secret: bool) -> str:
+            if not secret and text not in found:
+                found[text] = self._spans(text)
+                for span in found[text]:
+                    if span.kind == "PERSON":
+                        names.add(text[span.start : span.end])
+            return text
+
+        def replace(text: str, secret: bool) -> str:
+            if secret:
+                return self.key.token("SECRET", text)
+            return self._replace(text, found[text], names)
+
+        self._walk(value, collect)
+        return self._walk(value, replace)
 
     def clean(self, result: Result, only: frozenset[int] | None = None) -> Result:
         """Clean every column, or only the columns at the positions in ``only``."""
@@ -139,3 +355,80 @@ class Cleaner:
             for row in result.rows
         ]
         return Result(result.columns, rows, result.truncated, result.bytes_scanned)
+
+    def _walk(self, value, clean):
+        if isinstance(value, str):
+            return self._walk_text(value, clean)
+        if isinstance(value, (list, tuple)):
+            return type(value)(self._walk(v, clean) for v in value)
+        if isinstance(value, dict):
+            return {self._walk(k, clean): self._field(k, v, clean, self._walk) for k, v in value.items()}
+        return value
+
+    def _walk_text(self, text: str, clean) -> str:
+        parsed = _json_container(text)
+        if parsed is None:
+            return clean(text, False)
+        cleaned = self._walk_json(parsed, clean)
+        # Unchanged JSON keeps its own spacing; changed JSON is written again, still valid JSON.
+        return text if cleaned == parsed else json.dumps(cleaned, ensure_ascii=False)
+
+    def _walk_json(self, value, clean):
+        if isinstance(value, str):
+            return self._walk_text(value, clean)  # JSON inside a string, such as a tool call's arguments
+        if isinstance(value, list):
+            return [self._walk_json(v, clean) for v in value]
+        if isinstance(value, dict):
+            return {
+                (k if _FIELD_NAME.fullmatch(k) else clean(k, False)): self._field(k, v, clean, self._walk_json)
+                for k, v in value.items()
+            }
+        return value
+
+    @staticmethod
+    def _field(key, value, clean, walk):
+        if _is_secret_field(key) and isinstance(value, str) and value.strip():
+            return clean(value, True)
+        return walk(value, clean)
+
+    def _spans(self, text: str) -> tuple[Span, ...]:
+        if not text.strip():
+            return ()
+        digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+        with self._lock:
+            spans = self._cache.get(digest)
+            if spans is not None:
+                self._cache.move_to_end(digest)
+                return spans
+        spans = self._find(text)
+        with self._lock:
+            self._cache[digest] = spans
+            if len(self._cache) > CACHE_ENTRIES:
+                self._cache.popitem(last=False)
+        return spans
+
+    def _find(self, text: str) -> tuple[Span, ...]:
+        found: list[Span] = []
+        for kind, pattern in _PATTERNS:
+            for match in pattern.finditer(text):
+                start, end = match.span("v") if "v" in pattern.groupindex else match.span()
+                found.append(Span(start, end, kind))
+        for start, end in chunks(text):
+            for span in self.detector.spans(text[start:end], CLEANING_ENTITY_KINDS):
+                found.append(Span(start + span.start, start + span.end, span.kind))
+        return _merge(found, text)
+
+    def _replace(self, text: str, spans: tuple[Span, ...], names: _Names) -> str:
+        taken = [(s.start, s.end) for s in spans]
+        protected = sorted(taken + [m.span() for m in TOKEN_IN_TEXT.finditer(text)])
+        alone = [s for s in names.mentions(text) if not _overlaps(s, protected)]
+        out, last = [], 0
+        for span in sorted(spans + tuple(alone), key=lambda s: s.start):
+            value = text[span.start : span.end]
+            if span.kind == "PERSON":
+                value = names.value(value)
+            out.append(text[last : span.start])
+            out.append(self.key.token(span.kind, value))
+            last = span.end
+        out.append(text[last:])
+        return "".join(out)

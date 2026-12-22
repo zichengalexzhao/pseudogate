@@ -51,7 +51,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--clean-free-text",
         action="store_true",
-        help="replace names, emails and phone numbers inside text cells with tokens (needs the presidio extra)",
+        help="replace names, emails, phone numbers, addresses, card numbers, IP addresses and secrets "
+        "inside text cells, JSON text included, with tokens (needs the presidio extra)",
     )
     parser.add_argument(
         "--rescan",
