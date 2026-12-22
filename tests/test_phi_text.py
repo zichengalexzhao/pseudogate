@@ -34,7 +34,7 @@ from pseudogate.cli import build_gateway, parse_args
 from pseudogate.demo import CLINIC_CONFIG, build_demo_duckdb
 from pseudogate.fakes import Fakes
 from pseudogate.gateway import GatewayError
-from pseudogate.phi import CLEAN, FAKE, REMOVED, ZIP3
+from pseudogate.phi import birth_cutoff, CLEAN, FAKE, REMOVED, ZIP3
 from pseudogate.phitext import WINDOW_CHARS, WINDOW_STEP, Cleaner, PhiFinder, Span, unpack_msgpack
 from pseudogate.tokens import TokenKey
 
@@ -115,6 +115,15 @@ def test_a_fake_is_not_computed_from_the_value():
 
 
 # --- JSON, structs and blobs ---------------------------------------------------------------
+
+
+def test_birth_year_cutoff_follows_the_clock_it_is_given():
+    today = [datetime.date(2026, 12, 31)]
+    made = Cleaner(fakes(), cutoff=lambda: birth_cutoff(today[0]))
+    raw = json.dumps({"dob": "1937-02-01"})
+    assert json.loads(made.clean_text(raw))["dob"] == "1937"
+    today[0] = datetime.date(2027, 1, 1)
+    assert json.loads(made.clean_text(raw))["dob"] == "1937 or earlier"
 
 
 def test_json_keys_get_the_column_change_and_stay_valid_json():

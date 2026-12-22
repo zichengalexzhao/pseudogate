@@ -40,6 +40,8 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Fixed
 
+- In PHI mode, birth years under JSON keys such as `dob` use the cutoff of the day of the
+  query, as SQL columns do, so a server running across January 1 groups both alike.
 - The README no longer says the Postgres password may live in `~/.pgpass`; it says to use
   `PGPASSWORD`, as `--help` does.
 - Free-text cleaning keeps every entry of a JSON object, map or struct whose keys clean to

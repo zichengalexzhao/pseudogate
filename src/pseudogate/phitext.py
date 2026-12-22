@@ -16,6 +16,7 @@ import json
 import re
 import struct
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .backends import Result
@@ -378,10 +379,16 @@ class Cleaner:
     keys included, which the finder reads in one batch, then to replace what it found.
     """
 
-    def __init__(self, fakes: Fakes, finder=None, *, cutoff: int | None = None):
+    def __init__(self, fakes: Fakes, finder=None, *, cutoff: Callable[[], int] | int | None = None):
         self.fakes = fakes
         self.finder = finder
-        self.cutoff = birth_cutoff() if cutoff is None else cutoff
+        # A callable is read for every value, so a server running across January 1 groups
+        # birth years like the SQL path does on the day of each query.
+        self._cutoff = birth_cutoff if cutoff is None else cutoff
+
+    @property
+    def cutoff(self) -> int:
+        return self._cutoff() if callable(self._cutoff) else self._cutoff
 
     def clean_text(self, text: str) -> str:
         return self.clean_value(text)
