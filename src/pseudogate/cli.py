@@ -1,4 +1,4 @@
-"""Command line: start the MCP server over stdio or HTTP, and the helper commands."""
+"""Command line: start the MCP server over stdio or HTTP, the Postgres endpoint, and the helper commands."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import logging
 import os
 import secrets
 import shutil
+import ssl
 import sys
 import tempfile
 from dataclasses import replace
@@ -27,6 +28,7 @@ from .freetext import Cleaner, Detector
 from .gateway import Gateway
 from .catalog import Catalog
 from .labels import apply_labels, labels_from_config, read_dbt_manifest
+from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, PgServer, open_tls
 from .source import NO_DATABASE_LOG, SOURCE_ENV, SOURCE_FORMS, SOURCE_OPTIONS, Source, describe, explain, from_args, postgres_target
 from .suggest import DEFAULT_SAMPLE_ROWS, render, suggest
 from .tokens import KEY_ENV, TokenKey
@@ -117,6 +119,7 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
             f"Without a database option it reads {SOURCE_ENV}: {SOURCE_FORMS}. "
             "Run `pseudogate check --help` to check a setup, "
             "`pseudogate serve-http --help` to serve it over HTTP with sign-in, "
+            "`pseudogate serve-pg --help` to serve the same queries to Postgres clients, "
             "`pseudogate suggest --help` for the label suggestion command, "
             "`pseudogate flow --help` for the dbt check "
             "and `pseudogate check-env --help` for the credential check.",
@@ -125,6 +128,25 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
     if check:
         parser.add_argument("--json", action="store_true", help="print the lines as JSON")
     parser.add_argument("--version", action="version", version=f"pseudogate {__version__}")
+    return parser.parse_args(argv)
+
+
+def parse_serve_pg_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="pseudogate serve-pg",
+        description="Serve the same read-only, tokenized queries to any Postgres client (psql, psycopg, "
+        "JDBC, a BI tool): give the client this address instead of the database's. Clients sign in with "
+        f"SCRAM-SHA-256 and the password in {PASSWORD_ENV} (at least {MIN_PASSWORD_CHARS} characters), "
+        "under any user name.",
+    )
+    _add_gateway_options(parser)
+    parser.add_argument(
+        "--host", default=DEFAULT_HOST, metavar="ADDRESS",
+        help=f"address to listen on (default {DEFAULT_HOST}, this computer only)",
+    )
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, metavar="N", help=f"port to listen on (default {DEFAULT_PORT})")
+    parser.add_argument("--tls-cert", metavar="FILE", help="TLS certificate (PEM); with --tls-key, clients must connect with TLS")
+    parser.add_argument("--tls-key", metavar="FILE", help="private key of the TLS certificate (PEM)")
     return parser.parse_args(argv)
 
 
@@ -837,6 +859,48 @@ def _log_detected(catalog: Catalog) -> None:
             logger.info("%s: %s", text, ", ".join(found))
 
 
+def endpoint_password(environ=os.environ) -> str:
+    password = environ.get(PASSWORD_ENV, "")
+    if len(password) < MIN_PASSWORD_CHARS:
+        raise ValueError(
+            f"set {PASSWORD_ENV} to the password Postgres clients will sign in with, "
+            f"at least {MIN_PASSWORD_CHARS} characters" + (" (it is shorter)" if password else "")
+        )
+    return password
+
+
+def build_endpoint(args: argparse.Namespace) -> PgServer:
+    """The Postgres endpoint for the arguments, listening but not yet serving."""
+    password = endpoint_password()
+    if bool(args.tls_cert) != bool(args.tls_key):
+        raise ValueError("give --tls-cert and --tls-key together")
+    tls = open_tls(args.tls_cert, args.tls_key) if args.tls_cert else None
+    gateway = build_gateway(args)
+    try:
+        return PgServer(gateway, password=password, host=args.host, port=args.port, tls=tls)
+    except (OSError, ValueError):
+        gateway.backend.close()
+        raise
+
+
+def run_serve_pg(args: argparse.Namespace) -> None:
+    try:
+        server = build_endpoint(args)
+    except ssl.SSLError as error:
+        raise ValueError(f"could not load the TLS certificate and key: {error.reason or error}") from None
+    except OSError as error:
+        raise OSError(f"could not listen on {args.host} port {args.port}: {error.strerror or error}") from None
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.close()
+        server.gateway.backend.close()
+        if server.gateway.audit:
+            server.gateway.audit.close()
+
+
 def run_suggest(args: argparse.Namespace) -> str:
     """The suggestion text for the database the arguments name."""
     rows = positive_int(args.rows, "--rows")
@@ -967,6 +1031,13 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(2) from None
         print(report)
         raise SystemExit(code)
+    if argv and argv[0] == "serve-pg":
+        try:
+            run_serve_pg(parse_serve_pg_args(argv[1:]))
+        except (ValueError, RuntimeError, OSError, DatabaseError) as error:
+            logger.error("%s", error)
+            raise SystemExit(2) from None
+        return
     if argv and argv[0] == "flow":
         from .flow import FlowError
 

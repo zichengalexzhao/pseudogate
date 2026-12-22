@@ -25,8 +25,9 @@ class DatabaseError(Exception):
     comparison or cast to a value of the type it was given, such as year() on text.
     """
 
-    def __init__(self, message: str, *, type_error: bool = False):
+    def __init__(self, message: str, sqlstate: str | None = None, *, type_error: bool = False):
         super().__init__(message)
+        self.sqlstate = sqlstate  # Postgres's error code, passed on by the Postgres endpoint
         self.type_error = type_error
 
 
@@ -60,6 +61,9 @@ class Result:
     rows: list[tuple]
     truncated: bool
     bytes_scanned: int | None = None
+    # Each column's type as the database names it (a DuckDB type name, a Postgres type OID
+    # or a BigQuery type); the Postgres endpoint describes columns with it.
+    types: list | None = None
 
 
 def _missing_driver(extra: str, database: str) -> MissingExtra:
@@ -169,10 +173,11 @@ class DuckDBBackend:
             try:
                 cursor = self._con.execute(query.sql, params)
                 columns = [d[0] for d in cursor.description]
+                types = [str(d[1]) for d in cursor.description]
                 rows = cursor.fetchmany(max_rows + 1)
             except self._duckdb.Error as error:
                 raise DatabaseError(str(error), type_error=self._type_error(error)) from None
-        return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows)
+        return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
 
     def _type_error(self, error) -> bool:
         if isinstance(error, self._duckdb.ConversionException):
@@ -327,12 +332,15 @@ class PostgresBackend:
                 with self._psycopg.RawCursor(self._open()) as cursor:
                     cursor.execute(query.sql, params)
                     columns = [d.name for d in cursor.description]
+                    types = [d.type_code for d in cursor.description]
                     rows = cursor.fetchmany(max_rows + 1)
             except self._psycopg.Error as error:
-                raise DatabaseError(str(error).strip(), type_error=error.sqlstate in POSTGRES_TYPE_ERRORS) from None
+                raise DatabaseError(
+                    str(error).strip(), error.sqlstate, type_error=error.sqlstate in POSTGRES_TYPE_ERRORS
+                ) from None
             finally:
                 self._end_transaction()
-        return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows)
+        return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
 
     def sample(
         self, table: Table, columns: list[str], rows: int, *, spread: bool = False, cell_chars: int | None = None
@@ -472,11 +480,12 @@ class BigQueryBackend:
             )
             rows_iter = job.result(max_results=max_rows + 1)
             columns = [f.name for f in rows_iter.schema]
+            types = [f.field_type + ("[]" if f.mode == "REPEATED" else "") for f in rows_iter.schema]
             rows = [tuple(row.values()) for row in rows_iter]
         except GoogleAPICallError as error:
             message = getattr(error, "message", None) or str(error)
             raise DatabaseError(message, type_error=any(w in message for w in BIGQUERY_TYPE_ERRORS)) from None
-        return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, bytes_scanned=scanned)
+        return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, bytes_scanned=scanned, types=types)
 
     def sample(
         self, table: Table, columns: list[str], rows: int, *, spread: bool = False, cell_chars: int | None = None

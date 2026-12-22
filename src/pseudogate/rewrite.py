@@ -68,6 +68,11 @@ INNER_TABLE_ARGS = ("version", "system_time", "when", "only", "sample", "partiti
 OUTER_TABLE_ARGS = ("alias", "pivots", "joins", "laterals")
 
 
+# The endpoint for Postgres clients swaps these for hints that name its own commands.
+UNKNOWN_TABLE_HINT = "Call list_tables to see the tables you can read."
+TABLE_FUNCTION_HINT = "query the tables that list_tables shows."
+
+
 @dataclass
 class Rewritten:
     sql: str
@@ -112,8 +117,7 @@ def rewrite(
         if table is None:
             raise Refused(
                 "unknown-table",
-                f"Table {node.sql(dialect=dialect)} is not available. "
-                "Call list_tables to see the tables you can read.",
+                f"Table {node.sql(dialect=dialect)} is not available. {UNKNOWN_TABLE_HINT}",
             )
         sources.append((node, table))
 
@@ -385,8 +389,7 @@ def _check_nodes(tree: exp.Expression, dialect: str, allowed: frozenset[str]) ->
         if isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier):
             raise Refused(
                 "table-function",
-                "Table functions are not available through pseudogate; "
-                "query the tables that list_tables shows.",
+                f"Table functions are not available through pseudogate; {TABLE_FUNCTION_HINT}",
             )
 
 

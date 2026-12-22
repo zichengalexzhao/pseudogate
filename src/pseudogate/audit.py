@@ -1,4 +1,4 @@
-"""The audit log: one JSON line for each query an agent sends.
+"""The audit log: one JSON line for each query an agent or a Postgres client sends.
 
 A line says who asked (the MCP client and, over HTTP, the person signed in), what they
 sent, what pseudogate sent to the database, which tables and columns that reads, and how
