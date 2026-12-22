@@ -1161,8 +1161,10 @@ proxy works the same way when it passes the `Host` header on.
 
 Set `audit_log` in the config file, or pass `--audit-log FILE`, and pseudogate appends
 one JSON line to that file for each query: each `run_query`, the sample query of
-each `describe_table`, and each statement a Postgres client sends to `serve-pg`. It is
-off unless set. A line holds:
+each `describe_table`, and each statement a Postgres client sends to `serve-pg`. When a
+Postgres client asks for a prepared statement's columns before binding its parameters,
+pseudogate writes one more line, for the query it sends to learn them: the statement
+with every parameter NULL and `LIMIT 0`. It is off unless set. A line holds:
 
 | Field | What it holds |
 | --- | --- |
