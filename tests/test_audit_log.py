@@ -89,7 +89,7 @@ def test_each_query_writes_one_line(audited, backend_source):
     top, described, typed, write, rejected = lines(log)  # list_tables reads no rows and writes no line
     assert all(list(line) == FIELDS for line in (top, described, typed, write, rejected))
     assert {line["client"] for line in (top, described, typed, write, rejected)} == {None}
-    assert {line["user"] for line in (top, described, typed, write, rejected)} == {None}  # set only over HTTP
+    assert [line["user"] for line in (top, described, typed, write, rejected)] == [None] * 5  # set only over HTTP
 
     assert datetime.datetime.fromisoformat(top["time"].replace("Z", "+00:00")).tzinfo is not None
     assert top["tool"] == "run_query"
