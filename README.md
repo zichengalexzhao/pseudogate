@@ -157,10 +157,12 @@ each cell.
 
 - If at least half of a column's sampled values are wholly one Presidio kind (`PERSON`,
   `EMAIL_ADDRESS` or `PHONE_NUMBER`, score 0.35 or more), the column becomes a token of
-  that kind. If the sampled values only hold personal data inside longer text, results
-  that read the column are cleaned as with `--clean-free-text`. Cleaning is switched on
-  per query, not per cell: a query that reads a detected text column is cleaned in
-  full, and one that does not is left alone.
+  that kind. If the sampled values only hold personal data inside longer text, that
+  column's output is cleaned as with `--clean-free-text`. For a plain `SELECT`, pseudogate
+  follows each output column back to the columns it reads (through aliases, expressions
+  and whole-row reads such as `to_json(t)`) and cleans only the ones that read the
+  detected column. For anything it cannot follow (`*`, `COLUMNS()`, subqueries, CTEs,
+  `UNION`, column alias lists), it cleans every column of the result.
 - The scan runs in the background after startup. Until a table has been checked, a
   query that touches it is refused with "Still checking this table, try again shortly",
   and `list_tables` says which tables are still being checked. If a table's check

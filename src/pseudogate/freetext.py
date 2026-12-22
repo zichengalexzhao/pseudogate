@@ -132,6 +132,10 @@ class Cleaner:
             return {self._walk(k): self._walk(v) for k, v in value.items()}
         return value
 
-    def clean(self, result: Result) -> Result:
-        rows = [tuple(self.clean_value(v) for v in row) for row in result.rows]
+    def clean(self, result: Result, only: frozenset[int] | None = None) -> Result:
+        """Clean every column, or only the columns at the positions in ``only``."""
+        rows = [
+            tuple(self.clean_value(v) if only is None or i in only else v for i, v in enumerate(row))
+            for row in result.rows
+        ]
         return Result(result.columns, rows, result.truncated, result.bytes_scanned)

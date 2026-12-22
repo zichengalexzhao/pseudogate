@@ -219,7 +219,9 @@ def test_a_column_found_by_values_can_be_made_public_on_the_next_start(shop, mon
     assert first_row(gateway, "SELECT box FROM contacts WHERE city = 'Milltown' LIMIT 1")[0].endswith("@example.com")
 
 
-def test_cleaning_covers_only_queries_that_read_the_flagged_column(tmp_path, monkeypatch):
+@pytest.fixture
+def tickets(tmp_path, monkeypatch):
+    """`body` is found to hold personal text; `remark` is public and holds a name on purpose."""
     path = tmp_path / "mixed.duckdb"
     with duckdb.connect(str(path)) as con:
         con.execute("CREATE TABLE tickets (id INTEGER, body VARCHAR, remark VARCHAR)")
@@ -230,10 +232,40 @@ def test_cleaning_covers_only_queries_that_read_the_flagged_column(tmp_path, mon
         )
     gateway = start(path, monkeypatch, config="public: [tickets.remark]\n")
     gateway.scan.join()
-    assert first_row(gateway, "SELECT body FROM tickets WHERE id = 1")[0] == (
-        f"{expected_token('PERSON', 'Ana Farah')} wrote from {expected_token('EMAIL', 'ana.farah@example.com')} about her order."
-    )
-    assert first_row(gateway, "SELECT remark FROM tickets WHERE id = 1")[0] == "Kenji Bauer packed it"
+    return gateway
+
+
+CLEANED_BODY = (
+    f"{expected_token('PERSON', 'Ana Farah')} wrote from {expected_token('EMAIL', 'ana.farah@example.com')} about her order."
+)
+
+
+def test_cleaning_follows_the_detected_column_and_leaves_the_other_output_columns_alone(tickets):
+    assert first_row(tickets, "SELECT body, remark FROM tickets WHERE id = 1") == [CLEANED_BODY, "Kenji Bauer packed it"]
+    assert first_row(tickets, "SELECT remark FROM tickets WHERE id = 1") == ["Kenji Bauer packed it"]
+    # An alias of the detected column, and an expression over it, are traced to it.
+    assert first_row(tickets, "SELECT body AS b, upper(remark) AS r FROM tickets WHERE id = 1")[0] == CLEANED_BODY
+    lowered = first_row(tickets, "SELECT body AS b, lower(b) AS c, remark FROM tickets WHERE id = 1")[1]
+    assert "ana.farah" not in lowered and "PERSON_" in lowered  # a later item built on a marked alias is marked too
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT n FROM tickets AS s(i, n, r) WHERE i = 1",  # renamed by a column alias list
+        "SELECT to_json(s) FROM tickets s WHERE s.id = 1",  # a whole-row read
+        "SELECT s FROM tickets s WHERE s.id = 1",
+        "SELECT COLUMNS('b.*') FROM tickets WHERE id = 1",
+        "SELECT * FROM tickets WHERE id = 1",
+        "SELECT x FROM (SELECT body AS x FROM tickets WHERE id = 1)",
+        "WITH t AS (SELECT body AS x FROM tickets WHERE id = 1) SELECT x FROM t",
+        "SELECT body FROM tickets WHERE id = 1 UNION ALL SELECT remark FROM tickets WHERE id = 1",
+    ],
+)
+def test_a_query_that_cannot_be_traced_has_every_output_column_cleaned(tickets, sql):
+    output = tickets.run_query(sql)
+    assert "Ana Farah" not in output and "ana.farah@example.com" not in output
+    assert "PERSON_" in output or "person_" in output.lower()
 
 
 def test_a_scan_that_fails_closes_only_its_table_and_says_only_the_error_class(shop, monkeypatch, caplog):

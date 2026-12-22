@@ -8,7 +8,7 @@ import logging
 import time
 
 from .backends import DatabaseError, Result, human_bytes
-from .catalog import Catalog, ascii_lower
+from .catalog import Catalog
 from .rewrite import DIALECT_NAMES, Refused, rewrite
 from .tokens import TokenKey
 
@@ -109,11 +109,12 @@ class Gateway:
             for table in query.tables:
                 if table.display_name in waiting:
                     raise Refused("still-checking", self.scan.refusal(table))
-            if cleaner is None and self.column_cleaner and _reads_personal_text(query):
-                cleaner = self.column_cleaner
+            only = None  # clean every output column
+            if cleaner is None and self.column_cleaner and query.text_columns != frozenset():
+                cleaner, only = self.column_cleaner, query.text_columns
             result = self.backend.execute(query, self.key, self.max_rows)
             if cleaner:
-                result = self._clean(result, cleaner)
+                result = self._clean(result, cleaner, only)
         except Refused as refusal:
             logger.info("%s refused reason=%s", tool, refusal.reason)
             raise GatewayError(self._checked(refusal.message)) from None
@@ -142,9 +143,9 @@ class Gateway:
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
             return "(details withheld because pseudogate could not clean the free text in them)"
 
-    def _clean(self, result: Result, cleaner) -> Result:
+    def _clean(self, result: Result, cleaner, only=None) -> Result:
         try:
-            return cleaner.clean(result)
+            return cleaner.clean(result, only)
         except Exception as error:
             # Fail closed, and say only the error's class: its message may quote the text.
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
@@ -160,15 +161,6 @@ class Gateway:
             logger.error("withheld a reply that contained the token key")
             raise GatewayError("The reply was withheld because it contained the server's token key.")
         return text
-
-
-def _reads_personal_text(query) -> bool:
-    """Whether the query mentions a column found to hold personal data inside text (any column, with a star)."""
-    return any(
-        c.clean_text and (query.has_star or ascii_lower(c.name) in query.columns)
-        for table in query.tables
-        for c in table.columns
-    )
 
 
 def _listed(column) -> str:
