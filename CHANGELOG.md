@@ -23,7 +23,7 @@ All notable changes to pseudogate are listed here. The format follows
 ### Documentation
 
 - The README's Tools section states the plain size facts of the tool text: 3 tools, all
-  read-only, about 440 tokens of definitions and about 830 characters of instructions. A test
+  read-only, about 350 tokens of definitions and about 830 characters of instructions. A test
   recomputes them. The registry link in `llms.txt` asks for the latest version only, since the
   registry still lists 0.1.0 and 0.2.0 beside 0.2.1.
 
