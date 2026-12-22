@@ -523,8 +523,8 @@ PHI mode gives every column one change from the HIPAA Safe Harbor method
 ([45 CFR 164.514(b)(2)](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-E/section-164.514)).
 A column's change is made inside the database, so its raw value never leaves it, except for
 text, JSON and binary columns: with the phi extra, pseudogate reads those raw and cleans them
-in its own process before any reply, and without it they are withheld. It is off unless you
-turn it on:
+in its own process before any reply. Without it, text and JSON are withheld with the command
+that installs it, and binary columns are removed. It is off unless you turn it on:
 
 ```yaml
 # pseudogate.yaml
