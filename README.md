@@ -120,6 +120,11 @@ Each suggestion goes in a `personal:` block of a `pseudogate.yaml` file (see
 
 ### Postgres
 
+Needs a Postgres server you can create a database on, and its `psql` and `createdb` tools;
+no Postgres? Use the demo above or a DuckDB file. The commands assume the server is on
+`localhost:5432`. If it is elsewhere, set `PGHOST`, `PGPORT` and `PGUSER` for `psql` and
+`createdb`, and change the host and port in the connection string below.
+
 Create the demo shop and a read-only role for pseudogate. The demo file runs unchanged
 on Postgres:
 
@@ -136,11 +141,33 @@ psql shop -c "\password pseudogate_reader"   # set a password if your server ask
 Serve it with a key that stays the same across starts (see [Tokens](#tokens)):
 
 ```sh
-claude mcp add pseudogate-postgres -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
+claude mcp add --scope user pseudogate-postgres -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
   uvx --from 'pseudogate[postgres]' pseudogate \
   --postgres postgresql://pseudogate_reader@localhost:5432/shop \
   --config src/pseudogate/demo/shop.yaml
 ```
+
+If your server asks for the password you set above, do not add `-e PGPASSWORD=...` to that
+command, which would keep it in your shell history. Add `PGPASSWORD` to the server's `env` in
+the client's user-level MCP settings instead. For Claude Code, that is the `pseudogate-postgres`
+entry under `mcpServers` in `~/.claude.json`. For Claude Desktop, add the entry to
+`claude_desktop_config.json`, with the key you generated in place of `KEY` and the full path to `shop.yaml`:
+
+```json
+{
+  "mcpServers": {
+    "pseudogate-postgres": {
+      "command": "uvx",
+      "args": ["--from", "pseudogate[postgres]", "pseudogate",
+               "--postgres", "postgresql://pseudogate_reader@localhost:5432/shop",
+               "--config", "/FULL/PATH/TO/shop.yaml"],
+      "env": { "PSEUDOGATE_TOKEN_KEY": "KEY", "PGPASSWORD": "the password you set" }
+    }
+  }
+}
+```
+
+Both files hold the password and the key in plain text, so keep them private.
 
 Keep the password in `PGPASSWORD` or `~/.pgpass`, not in the DSN. The key is stored in the
 client's MCP configuration, so keep that file private.
