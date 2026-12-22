@@ -22,6 +22,7 @@ from conftest import READER_PASSWORD, READER_ROLE, TEST_KEY, role_dsn
 
 from pseudogate.cli import main
 from pseudogate.demo import DEMO_CONFIG, SHOP_SQL
+from pseudogate.extras import NLP_MODEL_URL
 from pseudogate.tokens import TokenKey
 
 KEPT_VARIABLES = ("PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP")  # what Python and the databases need to run
@@ -218,6 +219,39 @@ def test_a_missing_duckdb_file_is_one_problem_line(capsys, monkeypatch, tmp_path
     assert code == 1
     assert [line for line in out if line.startswith("problem")] == [
         f"problem database: the DuckDB file {missing} does not exist; give the full path of an existing file in PSEUDOGATE_SOURCE"
+    ]
+
+
+def test_a_missing_duckdb_file_named_inside_the_agents_folder_is_one_problem_line(capsys, monkeypatch, shell):
+    # A file that does not exist is no credential an agent can open, wherever it was named.
+    monkeypatch.setenv("PSEUDOGATE_SOURCE", "duckdb:data/shop.duckdb")
+    code, out = check(capsys)
+    assert code == 1
+    assert [line for line in out if line.startswith("problem")] == [
+        f"problem database: the DuckDB file {shell / 'data' / 'shop.duckdb'} does not exist (a relative path is read "
+        "from the folder pseudogate starts in); give the full path of an existing file in PSEUDOGATE_SOURCE"
+    ]
+
+
+def test_value_detection_in_the_config_makes_missing_presidio_a_problem_without_the_driver(capsys, monkeypatch, shell):
+    # With detect: values the server stops without presidio, so check must not say it would
+    # check columns by name only, even when the database's driver is missing too.
+    from pseudogate.freetext import Detector
+
+    monkeypatch.setattr("pseudogate.cli.Detector", Detector)
+    monkeypatch.setitem(sys.modules, "psycopg", None)  # as on an install without the postgres extra
+    monkeypatch.setitem(sys.modules, "presidio_analyzer", None)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    (shell / "values.yaml").write_text("detect: values\n", encoding="utf-8")
+    code, out = check(capsys, "--postgres", "postgresql://reader@127.0.0.1:1/shop", "--config", "values.yaml")
+    assert code == 1
+    fix = (
+        f"start pseudogate with uvx --from 'pseudogate[postgres,presidio]' --with 'en-core-web-lg @ {NLP_MODEL_URL}' "
+        "pseudogate, or pip install 'pseudogate[postgres,presidio]' and python -m spacy download en_core_web_lg"
+    )
+    assert [line for line in out if " extras: " in line] == [
+        f"problem extras: connecting to Postgres needs the postgres extra: {fix}",
+        f"problem extras: checking values and cleaning free text need the presidio extra and the spaCy model en_core_web_lg: {fix}",
     ]
 
 

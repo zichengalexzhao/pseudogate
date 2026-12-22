@@ -247,14 +247,19 @@ def _extras_in_use(args: argparse.Namespace) -> set[str]:
     presidio for a server that checks values without being asked to.
     """
     extras = {kind for kind in ("postgres", "bigquery") if getattr(args, kind, None) is not None}
-    try:
-        settings = load_settings(getattr(args, "config", None))
-    except (ValueError, OSError):
-        settings = Settings()
+    settings = _readable_settings(args) or Settings()
     asked = getattr(args, "clean_free_text", False) or settings.clean_free_text or settings.detect == "values"
     if asked or importlib.util.find_spec("presidio_analyzer") is not None:
         extras.add("presidio")
     return extras
+
+
+def _readable_settings(args: argparse.Namespace) -> Settings | None:
+    """The config's settings, or None when the config cannot be read."""
+    try:
+        return load_settings(getattr(args, "config", None))
+    except (ValueError, OSError):
+        return None
 
 
 def run_check_env(args: argparse.Namespace) -> tuple[str, int]:
@@ -307,7 +312,10 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
         if catalog is not None:
             _check_tables(report, args, settings, backend, catalog)
         else:
-            _check_value_extras(report, args, settings, args.clean_free_text or bool(settings and settings.clean_free_text))
+            # No database means no settings from _prepare, but the config still says whether
+            # the server would stop without presidio.
+            readable = _readable_settings(args)
+            _check_value_extras(report, args, readable, args.clean_free_text or bool(readable and readable.clean_free_text))
         _check_key(report, environ)
         if settings is not None:
             _check_audit(report, args, settings)
@@ -409,6 +417,8 @@ def _check_audit(report: Report, args, settings: Settings) -> None:
 def _check_credentials(report: Report, args, source: Source, environ, folder: Path, home: Path) -> None:
     kind, target = _source(args)
     if kind is None:  # the demo failed before its file was made; it has no credentials
+        return
+    if kind == "duckdb" and not Path(target).exists():  # the database line says so; no agent can open a missing file
         return
     found = credentials.check(kind, target, environ, folder, home, agent_shell=False)
     for finding in found:
