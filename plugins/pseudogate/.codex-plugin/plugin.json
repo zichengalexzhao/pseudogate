@@ -8,7 +8,7 @@
   "license": "Apache-2.0",
   "keywords": ["mcp", "sql", "privacy", "pii", "postgres", "bigquery", "duckdb"],
   "skills": "./skills/",
-  "mcpServers": "./.mcp.json",
+  "mcpServers": "./codex-mcp.json",
   "interface": {
     "displayName": "pseudogate",
     "shortDescription": "Read-only SQL with personal columns as tokens",

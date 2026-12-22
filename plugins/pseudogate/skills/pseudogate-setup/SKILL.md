@@ -14,12 +14,16 @@ Follow them in order.
    columns it tokenizes and every other column as it is. Ask whether to go ahead. Stop
    if the answer is no.
 2. **Name the database.** Ask which one: Postgres, BigQuery or a DuckDB file. The setting
-   `PSEUDOGATE_SOURCE` takes `postgresql://USER@HOST:5432/DB`, `bigquery:PROJECT` (with a
-   dataset in the schema setting) or `duckdb:PATH`. Ask for a read-only database user.
-3. **Run the check.** Run `pseudogate check` with those settings, as the plugin's README
-   describes. It lists the tables it would serve and which columns become tokens, prints no
-   value or secret, and exits 0 when ready. Show the user the list. If it exits non-zero,
-   say what it printed and fix that first.
+   `PSEUDOGATE_SOURCE` takes `postgresql://USER@HOST:5432/DB`, `bigquery:PROJECT` (every
+   dataset in the project is served) or `duckdb:PATH` (a relative path is read from the
+   plugin's folder on Codex and Gemini CLI, so give a full path). Ask for a read-only database user.
+3. **Run the check on the database setting alone.** Run
+   `uvx --from 'pseudogate[postgres,bigquery]==0.2.1' pseudogate check --postgres "postgresql://USER@HOST:5432/DB"` (or `--bigquery PROJECT`
+   or `--duckdb PATH`) in a terminal. It lists the tables it would serve and which columns
+   become tokens, prints no value or secret, and exits 0 when ready. A Postgres that needs a
+   password will not pass until step 4, so for that database skip to step 4 and use
+   `list_tables` after the restart as the check. Show the user what it lists. If it exits
+   non-zero, say what it printed.
 4. **The user enters secrets, not you.** The password (`PGPASSWORD` for Postgres, a
    credentials file for BigQuery) and `PSEUDOGATE_TOKEN_KEY` go in the plugin's or
    extension's settings, where they are marked secret. Ask the user to open that settings

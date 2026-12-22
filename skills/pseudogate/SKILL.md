@@ -11,14 +11,17 @@ at a time.
 
 ## Personal columns come back as tokens
 
-A column that holds personal data, such as a name, email or phone number, returns a token
-like `PERSON_afd1c68414659734` or `EMAIL_ede6d8b11ab23e6d` in place of the value.
+`list_tables` and `describe_table` mark the columns that become tokens. A marked column
+returns a token like `PERSON_afd1c68414659734` or `EMAIL_ede6d8b11ab23e6d` in place of the
+value. With no config file, a column is marked by its name, so a personal column whose name
+does not match comes back as stored.
 
 - A token is the same for the same value, in every table and every query. Join, group,
   count and `COUNT(DISTINCT ...)` on token columns as on any other column.
-- A token is not reversible and not a placeholder to fill in. `WHERE email = 'x@y.com'`
-  matches nothing, because the comparison is on the token.
-- Columns that are not personal come back as they are.
+- A token is not reversible and not a placeholder to fill in. A filter that compares a
+  token column with a typed value, such as `WHERE email = 'x@y.com'`, is refused. Filter
+  on a token from an earlier result instead: `WHERE email = 'EMAIL_ede6d8b11ab23e6d'`.
+- Columns that are not marked come back as they are.
 - Free-text cells can hold names, emails and phone numbers; with free-text cleaning on,
   those parts come back as the same kinds of tokens.
 
@@ -33,5 +36,5 @@ like `PERSON_afd1c68414659734` or `EMAIL_ede6d8b11ab23e6d` in place of the value
 ## When a tool reports a problem
 
 A tool that says no database or token key is set means the user has not finished setup;
-`pseudogate check` says what is missing. Passwords and the token key belong in the
+`list_tables` shows which columns become tokens once the server is running. Passwords and the token key belong in the
 plugin's or extension's secret settings, never in the chat.

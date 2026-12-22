@@ -10,7 +10,13 @@
         "PSEUDOGATE_SOURCE",
         "PSEUDOGATE_TOKEN_KEY",
         "PGPASSWORD",
-        "GOOGLE_APPLICATION_CREDENTIALS"
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "PGHOST",
+        "PGHOSTADDR",
+        "PGPORT",
+        "PGUSER",
+        "PGDATABASE",
+        "PGSSLMODE"
       ]
     }
   }

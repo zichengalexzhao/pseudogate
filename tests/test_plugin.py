@@ -45,7 +45,7 @@ def test_lockfile_locks_exactly_the_pinned_release_from_pypi():
     assert package["source"] == {"registry": "https://pypi.org/simple"}
 
 
-def test_pinned_release_is_one_that_was_published():
+def test_pin_is_not_ahead_of_the_project_version():
     # The project's version may be ahead on main; the pin may never be ahead of it.
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     as_tuple = lambda v: tuple(int(n) for n in v.split("."))
@@ -88,10 +88,11 @@ def test_gemini_extension_stores_secrets_in_the_keychain_and_reads_the_same_vari
 
 
 def test_codex_server_takes_its_variables_from_the_environment_and_starts_from_the_plugin_folder():
-    server = load(PLUGIN / ".mcp.json")["mcpServers"]["pseudogate"]
-    assert set(server["env_vars"]) == {"PSEUDOGATE_SOURCE", "PGPASSWORD", "PSEUDOGATE_TOKEN_KEY", "GOOGLE_APPLICATION_CREDENTIALS"}
+    server = load(PLUGIN / "codex-mcp.json")["mcpServers"]["pseudogate"]
+    assert {"PSEUDOGATE_SOURCE", "PGPASSWORD", "PSEUDOGATE_TOKEN_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "PGHOST", "PGUSER", "PGDATABASE"} <= set(server["env_vars"])
+    assert not (PLUGIN / ".mcp.json").exists()  # Claude Code reads that path by default
     assert server["cwd"] == "./"
-    assert load(PLUGIN / ".codex-plugin" / "plugin.json")["mcpServers"] == "./.mcp.json"
+    assert load(PLUGIN / ".codex-plugin" / "plugin.json")["mcpServers"] == "./codex-mcp.json"
 
 
 def test_launch_script_defaults_to_the_demo_and_runs_the_locked_server():
@@ -115,7 +116,7 @@ def test_readme_has_forty_words_outside_code_and_the_licence_is_the_projects():
     assert (PLUGIN / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
 
 
-def test_no_plugin_file_holds_a_secret_value_or_is_too_big_to_ship():
+def test_no_plugin_file_holds_a_database_password_or_a_config_file_that_changes_uv():
     for path in PLUGIN.rglob("*"):
         if not path.is_file() or ".venv" in path.parts or path.suffix == ".png":
             continue
@@ -133,6 +134,7 @@ def test_skills_are_the_same_files_for_every_client():
 
 def test_setup_skill_keeps_passwords_out_of_the_chat():
     text = (ROOT / "skills" / "pseudogate-setup" / "SKILL.md").read_text(encoding="utf-8")
+    assert f"pseudogate[postgres,bigquery]=={pinned_version()}" in text
     assert "pseudogate check" in text
     assert re.search(r"[Nn]ever ask for a password or key in the chat", text)
     assert "AGENTS.md" in text
