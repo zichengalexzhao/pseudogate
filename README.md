@@ -146,7 +146,7 @@ gcloud auth login --update-adc
 bq mk --dataset YOUR_PROJECT:shop
 cd examples/bigquery_demo
 for t in customers orders support_notes newsletter_signups; do
-  bq load --autodetect --skip_leading_rows=1 --source_format=CSV YOUR_PROJECT:shop.$t $t.csv
+  bq --project_id=YOUR_PROJECT load --autodetect --skip_leading_rows=1 --source_format=CSV YOUR_PROJECT:shop.$t $t.csv
 done
 cd ../..
 ```
