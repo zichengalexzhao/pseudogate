@@ -16,7 +16,7 @@ jobs:
         run: |
           version=$(uv run --no-project python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
-      # Outside the checkout: the sdist packs every file in it that .gitignore leaves out.
+      # Outside the checkout: the sdist packs every file in it that .gitignore does not exclude.
       - name: Release notes come from the CHANGELOG section for this version
         run: uv run --no-project python scripts/changelog_notes.py "${GITHUB_REF_NAME#v}" > "$RUNNER_TEMP/notes.md"
       - run: uv sync
