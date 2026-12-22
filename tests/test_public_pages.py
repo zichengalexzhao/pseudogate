@@ -19,14 +19,21 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import secrets
 import struct
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import anyio
 import pytest
 from markdown_it import MarkdownIt
+
+from pseudogate.catalog import Catalog
+from pseudogate.gateway import Gateway
+from pseudogate.server import build_server, instructions
+from pseudogate.tokens import TokenKey
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -586,3 +593,24 @@ def test_readme_anchors_github_gives_pass():
 def test_planted_reference_to_an_unpublished_file_is_caught(html, tmp_path):
     published = {path.name for path in _build_site(tmp_path / "_site")}
     assert unpublished_references(html, published)
+
+
+def test_readme_size_facts_match_what_the_server_sends():
+    """The README's plain facts about the tool text (3 tools, tokens of definitions, characters
+    of instructions) are what the server sends, so they cannot drift from it."""
+    key = TokenKey(secrets.token_bytes(32))
+    gateway = Gateway(None, Catalog("postgres", [], ["public"]), key)
+    tools = anyio.run(build_server(gateway).list_tools)
+    definitions = json.dumps(
+        [{"name": t.name, "description": t.description, "inputSchema": t.input_schema} for t in tools],
+        separators=(",", ":"),
+    )
+    text = readme()
+    assert len(tools) == 3 and "- 3 tools, all read-only." in text
+    assert all(t.annotations.read_only_hint for t in tools)
+    stated_characters = int(re.search(r"([\d,]+)\s+characters as compact JSON", text).group(1).replace(",", ""))
+    assert stated_characters == len(definitions)
+    stated_tokens = int(re.search(r"About (\d+) tokens of tool definitions", text).group(1))
+    assert abs(stated_tokens - len(definitions) / 4) <= 10
+    stated_instructions = int(re.search(r"About (\d+) characters of server instructions", text).group(1))
+    assert abs(stated_instructions - len(instructions("postgres"))) <= 10

@@ -20,8 +20,17 @@ All notable changes to pseudogate are listed here. The format follows
   with a null `user`. It was tried with psql, psycopg, pgjdbc and Metabase. It does not
   serve PHI mode yet.
 
+### Documentation
+
+- The README's Tools section states the plain size facts of the tool text: 3 tools, all
+  read-only, about 440 tokens of definitions and about 830 characters of instructions. A test
+  recomputes them. The registry link in `llms.txt` asks for the latest version only, since the
+  registry still lists 0.1.0 and 0.2.0 beside 0.2.1.
+
 ### Fixed
 
+- The README no longer says the Postgres password may live in `~/.pgpass`; it says to use
+  `PGPASSWORD`, as `--help` does.
 - Free-text cleaning keeps every entry of a JSON object, map or struct whose keys clean to
   the same text, such as a name and its token: the later key is numbered, as in
   `PERSON_3f9a0c51d2e8b7a4 (2)`, where one entry was dropped before.
