@@ -19,6 +19,7 @@ import threading
 from dataclasses import dataclass
 
 from .backends import Result
+from .detect import name_words
 from .fakes import SHAPES, Fakes
 from .freetext import MAX_CELL_CHARS, WALK_ON, WITHHELD, walk
 from .phi import (
@@ -350,6 +351,16 @@ def _key_change(key, value) -> tuple[str, str | None] | None:
     return change
 
 
+def _field_key(key: str) -> bool:
+    """A key that is one word naming an identifier field, such as dob or mrn, stays as written.
+
+    The model can read such a short word as a code and give it a fake, though its value already
+    takes the field's change. A key of more words can hold a name or an ID beside the field's
+    word, so it still goes through the finder.
+    """
+    return len(name_words(key)) == 1 and json_key_change(key) is not None and not code_spans(key)
+
+
 def _is_number(value) -> bool:
     if isinstance(value, bool):
         return False
@@ -433,7 +444,7 @@ class Cleaner:
 
         for cell in cells:
             if cell is not WITHHELD:
-                walk(cell, collect, keyed, every_key=True)
+                walk(cell, collect, keyed, every_key=True, keep_key=_field_key)
         unique = list(texts)
         model = self.finder.find_batch(unique) if self.finder is not None and unique else [[] for _ in unique]
         found = {text: spans_in(text, spans) for text, spans in zip(unique, model)}
@@ -465,7 +476,7 @@ class Cleaner:
             change = _key_change(key, value)
             return WALK_ON if change is None else self._keyed(change, value)
 
-        return walk(cell, replace, keyed, every_key=True)
+        return walk(cell, replace, keyed, every_key=True, keep_key=_field_key)
 
     def _keyed(self, change: tuple[str, str | None], value):
         """A JSON field named like an identifier column: its whole value gets that column's change."""
@@ -733,7 +744,12 @@ class AsDetector:
         self._finder = finder
 
     def find_all(self, texts: list[str]) -> list[list[Span]]:
-        """The spans in each of a column's sampled values, read by the model in one batch."""
+        """The spans in each of a column's sampled values, read by the model in one batch.
+
+        Base64 pictures and sounds are taken out first, as the cleaner removes them, so a column
+        is judged by the text it serves: media alone does not make a notes column a stand-in.
+        """
+        texts = [_strip_media(text) for text in texts]
         return [spans_in(text, spans) for text, spans in zip(texts, self._finder.find_batch(texts))]
 
 

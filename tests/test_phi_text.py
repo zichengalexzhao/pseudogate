@@ -171,6 +171,20 @@ def test_json_keys_go_through_the_finder_and_rules_and_no_entry_is_lost():
     }
 
 
+def test_a_key_that_is_one_field_word_stays_as_written():
+    # The first live run with the model renamed the keys dob and mrn to fakes, though their
+    # values took the field's change. A key of more words still goes through the finder.
+    made = cleaner(Marks(dob="ACCOUNT", mrn="LICENSE"))
+    raw = json.dumps({"dob": "1951-04-17", "mrn": "MRN84729103", "patient_dob": "1951-04-17"})
+    parsed = json.loads(made.clean_text(raw))
+    renamed = "patient_" + made.fakes.for_token(KEY.token("ACCOUNT", "dob"))
+    assert parsed == {
+        "dob": "1951",
+        "mrn": made.fakes.for_token(KEY.token("MRN", "MRN84729103")),
+        renamed: "1951",
+    }
+
+
 def test_an_age_key_groups_a_number_and_cleans_any_other_value():
     # Review of this change found an age key returned words beside a young age raw.
     made = cleaner(Marks(**{"Mary Jones": "PERSON"}))
@@ -355,6 +369,30 @@ def test_value_detection_marks_a_text_column(tmp_path, monkeypatch):
     assert not any(value in text for value in ("84729103", "10293847", "56473829", "91827364"))
 
 
+def test_value_detection_reads_a_column_without_its_base64_media(tmp_path, monkeypatch):
+    # The first live run made a notes column a stand-in, because the model read one of its two
+    # samples, mostly a base64 picture, as a secret. The cleaner removes the picture anyway.
+    picture = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 2).decode()
+    db = tmp_path / "notes.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE notes (body VARCHAR)")
+        con.executemany(
+            "INSERT INTO notes VALUES (?)",
+            [(f"Photo of the rash: data:image/png;base64,{picture}",), ("Walks with a cane",)],
+        )
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "values"\n')
+    gateway = _phi_gateway(db, config, Marks(**{picture: "SECRET"}), tmp_path / "detected.yaml", monkeypatch)
+    try:
+        gateway.scan.join()
+        listed = gateway.describe_table("notes")
+        rows = table_rows(gateway.run_query("SELECT body FROM notes"))
+    finally:
+        gateway.backend.close()
+    assert "made-up SECRET stand-in" not in listed
+    assert sorted(rows) == [["Photo of the rash:"], ["Walks with a cane"]]
+
+
 def test_value_detection_reads_each_columns_samples_in_one_finder_call(tmp_path, monkeypatch):
     # The goal asks to batch strings into model calls; review found value detection made one
     # call per sampled value.
@@ -452,6 +490,35 @@ def test_naming_text_like_a_public_column_does_not_skip_cleaning(notes_db, tmp_p
     for sql, reply in zip(queries, replies):
         assert "Ada Lovelace" not in reply, sql
         assert "84729103" not in reply, sql
+
+
+@pytest.fixture
+def changed_columns_db(tmp_path):
+    db = tmp_path / "patients.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE patients (birth_date DATE, zip VARCHAR, age INTEGER, note VARCHAR)")
+        con.execute("INSERT INTO patients VALUES (DATE '1951-04-17', '94110', 94, 'Ada Lovelace called back')")
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\n')
+    return db, config
+
+
+@pytest.mark.parametrize(
+    "sql", ["SELECT * FROM patients", "SELECT p.* FROM patients p", "SELECT birth_date, zip, age, note FROM patients"]
+)
+def test_columns_the_database_changed_are_not_cleaned_again(changed_columns_db, tmp_path, monkeypatch, sql):
+    # The first live run with the model showed a 1951 birth year as '90 or older', ZIP3 941 as a
+    # fake and '90 or older' as '90 or older or older': it read the database's changed values.
+    finder = Marks(**{"1951": "AGE", "941": "ID", "90": "AGE", "Ada Lovelace": "PERSON"})
+    gateway = _phi_gateway(*changed_columns_db, finder, tmp_path / "none.yaml", monkeypatch)
+    try:
+        rows = table_rows(gateway.run_query(sql))
+        sample = gateway.describe_table("patients")
+        stand_in = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Ada Lovelace"))
+    finally:
+        gateway.backend.close()
+    assert rows == [["1951", "941", "90 or older", f"{stand_in} called back"]]
+    assert f"| 1951 | 941 | 90 or older | {stand_in} called back |" in sample
 
 
 REFUSED_ON_TEXT = [

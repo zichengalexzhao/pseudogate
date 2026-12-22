@@ -324,18 +324,19 @@ def _text_size(value) -> int:
 WALK_ON = object()
 
 
-def walk(value, clean, keyed=None, *, every_key: bool = False):
+def walk(value, clean, keyed=None, *, every_key: bool = False, keep_key=None):
     """``value`` with each string in it passed through ``clean(text, secret)``.
 
     Lists, tuples and dicts are walked, and a string that holds a JSON object or array is
     parsed and walked too, such as a tool call's arguments. Inside JSON a key that looks like
     a field name is kept and any other key, such as a person's name used as a key, is cleaned;
     with ``every_key`` every key is cleaned, as an ID shaped like a field name can be a key. A
-    key that cleans to the same text as another is numbered rather than dropped. A secret
-    field's whole string value is cleaned as a secret. ``keyed(key, value)``, when given, sees
-    each field first, by its stored key, and returns its value, or WALK_ON.
+    key ``keep_key(key)`` accepts is kept in either case, in a dict cell too. A key that cleans
+    to the same text as another is numbered rather than dropped. A secret field's whole string
+    value is cleaned as a secret. ``keyed(key, value)``, when given, sees each field first, by
+    its stored key, and returns its value, or WALK_ON.
     """
-    return _Walk(clean, keyed, every_key).cell(value)
+    return _Walk(clean, keyed, every_key, keep_key).cell(value)
 
 
 def _entries(pairs) -> dict:
@@ -349,10 +350,14 @@ def _entries(pairs) -> dict:
 
 
 class _Walk:
-    def __init__(self, clean, keyed, every_key: bool = False):
+    def __init__(self, clean, keyed, every_key: bool = False, keep_key=None):
         self.clean = clean
         self.keyed = keyed
         self.every_key = every_key
+        self.keep_key = keep_key
+
+    def kept(self, key) -> bool:
+        return self.keep_key is not None and isinstance(key, str) and bool(self.keep_key(key))
 
     def cell(self, value):
         if isinstance(value, str):
@@ -360,7 +365,7 @@ class _Walk:
         if isinstance(value, (list, tuple)):
             return type(value)(self.cell(v) for v in value)
         if isinstance(value, dict):
-            return _entries((self.cell(k), self.field(k, v, self.cell)) for k, v in value.items())
+            return _entries((k if self.kept(k) else self.cell(k), self.field(k, v, self.cell)) for k, v in value.items())
         return value
 
     def text(self, text: str) -> str:
@@ -378,7 +383,10 @@ class _Walk:
             return [self.parsed(v) for v in value]
         if isinstance(value, dict):
             return _entries(
-                (k if not self.every_key and _FIELD_NAME.fullmatch(k) else self.clean(k, False), self.field(k, v, self.parsed))
+                (
+                    k if (not self.every_key and _FIELD_NAME.fullmatch(k)) or self.kept(k) else self.clean(k, False),
+                    self.field(k, v, self.parsed),
+                )
                 for k, v in value.items()
             )
         return value

@@ -704,9 +704,10 @@ What this does and does not do:
 JSON, JSONB, arrays and structs are walked the same way as free-text cleaning. A string that
 holds JSON is parsed again. A key named like an identifier column, such as `dob`, `mrn`, `ssn`,
 `patient_name` or `email`, gets that column's change for its whole value; a key named like an
-age groups a number and cleans any other value as text. Every key also goes through the finder
-and the rules, since a patient ID or a name can be a key, so some ordinary keys, such as
-`item_001`, come back changed. A key that cleans to the same text as another is numbered, as in
+age groups a number and cleans any other value as text. A key that is one such word, such as
+`dob` or `mrn`, stays as written. Every other key also goes through the finder and the rules,
+since a patient ID or a name can be a key, so some ordinary keys, such as `item_001`, come back
+changed. A key that cleans to the same text as another is numbered, as in
 `2019 (2)`, so no entry is lost. The cell comes back as valid JSON. A byte cell whose row says
 `msgpack` (LangGraph `checkpoint_blobs` and `checkpoint_writes`) is decoded without importing
 the class named in the bytes, and comes back as cleaned JSON. Pickle and other unknown bytes are
@@ -722,12 +723,14 @@ as `intake.name`, is refused with what it can do instead, since a filter such as
 pieces: `substr(notes, 198, 200)`, as an item of the outermost select list, has the database
 return the whole cell, and pseudogate cuts that piece from the cleaned text. Positions count the
 cleaned text, whose stand-ins differ in length from the values they replace. Every output column
-is cleaned except a column listed under `public:` selected by its own name; text selected under
-a public column's name is still cleaned.
+is cleaned except one whose change the database already made (a stand-in, a year, 3 ZIP digits,
+an age, a number, or a column listed under `public:`), selected by its own name or by `*`; text
+selected under such a column's name is still cleaned.
 
 Value detection uses this finder, when `detect` is not `off` or `names`, to mark a text column
 whose values are wholly one identifier kind as that kind. It then comes back as a stand-in, and
-a column wholly of street addresses or towns is removed. Value detection does not change a
+a column wholly of street addresses or towns is removed. It reads the values without their
+base64 pictures and sounds, which the cleaner removes anyway. Value detection does not change a
 column that PHI mode already removes, groups or keeps to 3 ZIP digits.
 
 `clean_free_text` has nothing to do in PHI mode: text is cleaned here, or withheld when the extra

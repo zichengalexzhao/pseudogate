@@ -83,10 +83,10 @@ class Rewritten:
     # Token columns stored as another type than text (a date, a number) that the query hands
     # to a function, cast, arithmetic or comparison, which would need that type.
     typed_tokens: list[Column] = field(default_factory=list)
-    # PHI mode: for each select item, its output name when it reads a column listed as public
-    # unchanged, else None. None when the select list cannot be traced. Every output column but
-    # those is cleaned.
-    public_outputs: tuple[str | None, ...] | None = None
+    # PHI mode: for each output column, its name when it reads a column whose change the
+    # database already made, else None. None when the select list cannot be traced. Every output
+    # column but those is cleaned.
+    settled_outputs: tuple[str | None, ...] | None = None
     # PHI mode: for each output position, the piece of cleaned text to cut from its whole cell,
     # or None; None for the whole tuple when the query reads no piece.
     text_pieces: tuple[phi_rules.Piece | None, ...] | None = None
@@ -119,13 +119,13 @@ def rewrite(
 
     swaps: list[tuple[exp.Literal, str]] = []
     typed_tokens: list[Column] = []
-    public_outputs = None
+    settled_outputs = None
     text_pieces = None
     if phi:
         swaps, pieces = phi_rules.check_query(tree, sources, phi.fakes)
         text_pieces = phi_rules.cut_pieces(tree, pieces)
         text_columns: frozenset[int] | None = frozenset()
-        public_outputs = _public_outputs(tree, sources)
+        settled_outputs = _settled_outputs(tree, sources)
     else:
         token_column = _token_column_finder(sources)
         _refuse_typed_filters(tree, token_column)
@@ -162,7 +162,7 @@ def rewrite(
         columns=columns,
         log_sql=log_sql,
         typed_tokens=typed_tokens,
-        public_outputs=public_outputs,
+        settled_outputs=settled_outputs,
         text_pieces=text_pieces,
     )
 
@@ -260,21 +260,28 @@ def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Ta
     return frozenset(found)
 
 
-def _public_outputs(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> tuple[str | None, ...] | None:
-    """For one plain SELECT, each select item's output name when it is a bare reference to a
-    column listed as public, on a table this SELECT reads directly; None for any other item.
+def _settled_outputs(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> tuple[str | None, ...] | None:
+    """For one plain SELECT, each output column's name when it is a bare reference to a column
+    whose PHI change the database already made, on a table this SELECT reads directly; None for
+    any other output.
 
-    The check follows the reference, not the output name, so ``notes AS state`` is not public
-    however the public column is named. An unqualified name counts only when every relation in
-    the FROM is a catalog table and each that has the name lists it as public. Anything else,
-    such as a star, a CTE, a subquery or a set operation, gives None for the whole query.
+    Every change but cleaning in this process is made in the database: a stand-in, a year, the
+    first 3 ZIP digits, an age, a number, or a column listed as public passed as stored. The
+    cleaner must leave those alone, since the finder can read a year such as 1951 as an age or a
+    ZIP3 as a code and change it again. A star over catalog tables stands for their columns as
+    PHI mode serves them, in FROM order. The check follows the reference, not the output name, so
+    ``notes AS state`` is still cleaned. An unqualified name counts only when every relation in
+    the FROM is a catalog table and each that has the name changes it in the database. Anything
+    else, such as a CTE, a subquery, a set operation, or a star with EXCLUDE or over a USING or
+    NATURAL join, gives None for the whole query, and then every output is cleaned.
     """
     if not isinstance(tree, exp.Select) or tree.args.get("kind"):
         return None
     catalog_tables = {id(node): table for node, table in sources}
     relations: dict[str, Table | None] = {}
     from_ = tree.args.get("from_")
-    for relation in [from_.this if from_ else None, *(join.this for join in tree.args.get("joins") or [])]:
+    joins = tree.args.get("joins") or []
+    for relation in [from_.this if from_ else None, *(join.this for join in joins)]:
         if relation is None:
             continue
         table = catalog_tables.get(id(relation)) if isinstance(relation, exp.Table) else None
@@ -285,28 +292,51 @@ def _public_outputs(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]
     outputs: list[str | None] = []
     for item in tree.expressions:
         inner = item.this if isinstance(item, exp.Alias) else item
-        if isinstance(inner, exp.Star) or (isinstance(inner, exp.Column) and isinstance(inner.this, exp.Star)):
-            return None  # one item, many output columns
-        outputs.append(item.alias_or_name if _reads_public(inner, relations, aliases) else None)
+        if isinstance(inner, exp.Star):
+            # A USING or NATURAL join merges columns of the same name, so the star's columns
+            # no longer line up with the tables'.
+            if any(inner.args.values()) or any(j.args.get("using") or j.args.get("method") for j in joins):
+                return None
+            tables = list(relations.values())
+        elif isinstance(inner, exp.Column) and isinstance(inner.this, exp.Star):
+            if any(inner.this.args.values()) or inner.args.get("db") is not None:
+                return None
+            tables = [relations.get(ascii_lower(inner.table))]
+        else:
+            outputs.append(item.alias_or_name if _reads_settled(inner, relations, aliases) else None)
+            continue
+        if not tables or any(table is None for table in tables):
+            return None
+        for table in tables:
+            outputs.extend(_served_outputs(table))
     return tuple(outputs)
 
 
-def _reads_public(item: exp.Expression, relations: dict[str, Table | None], aliases: set[str]) -> bool:
+def _served_outputs(table: Table) -> list[str | None]:
+    """A star's outputs for one table, as _token_subquery serves it: removed and withheld columns
+    are left out, and a table with none left answers one placeholder column."""
+    served = [c for c in table.columns if c.change not in phi_rules.HIDDEN]
+    if not served:
+        return [None]
+    return [None if c.change == phi_rules.CLEAN else c.name for c in served]
+
+
+def _reads_settled(item: exp.Expression, relations: dict[str, Table | None], aliases: set[str]) -> bool:
     if not isinstance(item, exp.Column) or item.args.get("db") is not None:
         return False
     name = ascii_lower(item.name)
 
-    def public_in(table: Table) -> bool | None:
-        # Names that differ only in case are two columns on a case-sensitive database; both must be public.
+    def settled_in(table: Table) -> bool | None:
+        # Names that differ only in case are two columns on a case-sensitive database; both must be settled.
         changes = [c.change for c in table.columns if ascii_lower(c.name) == name]
-        return all(change == phi_rules.PUBLIC for change in changes) if changes else None
+        return all(change != phi_rules.CLEAN for change in changes) if changes else None
 
     if item.table:
         table = relations.get(ascii_lower(item.table))
-        return table is not None and public_in(table) is True
+        return table is not None and settled_in(table) is True
     if name in aliases or not relations or any(table is None for table in relations.values()):
         return False
-    found = [public for table in relations.values() if (public := public_in(table)) is not None]
+    found = [settled for table in relations.values() if (settled := settled_in(table)) is not None]
     return bool(found) and all(found)
 
 

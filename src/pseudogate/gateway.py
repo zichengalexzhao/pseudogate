@@ -225,7 +225,7 @@ class Gateway:
                     # are marked read first, so no fake drawn for text equals a value among them.
                     entry.outcome = "withheld"
                     self.phi.fakes.note_tokens([*result.columns, *(cell for row in result.rows for cell in row)])
-                    result = self._clean(result, self.phi_cleaner, _phi_clean_positions(query.public_outputs, result.columns))
+                    result = self._clean(result, self.phi_cleaner, _phi_clean_positions(query.settled_outputs, result.columns))
                 columns, rows = self.phi.fakes.swap_rows(result.columns, result.rows)
                 result = replace(result, columns=columns, rows=rows)
                 if query.text_pieces is not None:
@@ -329,15 +329,15 @@ def token_type_error(columns: list[Column]) -> str:
     return f"The database rejected the query. {facts}"
 
 
-def _phi_clean_positions(public: tuple[str | None, ...] | None, columns: list[str]) -> frozenset[int] | None:
-    """The output positions PHI mode cleans: all but a public column passed through, and all of
-    them when the reply's columns do not line up with the select list by count and name, as when
-    one item expands into several columns."""
-    if public is None or len(public) != len(columns):
+def _phi_clean_positions(settled: tuple[str | None, ...] | None, columns: list[str]) -> frozenset[int] | None:
+    """The output positions PHI mode cleans: all but a column whose change the database made,
+    and all of them when the reply's columns do not line up with the traced outputs by count and
+    name, as when the database names two columns of a star alike."""
+    if settled is None or len(settled) != len(columns):
         return None
-    if any(name is not None and ascii_lower(name) != ascii_lower(column) for name, column in zip(public, columns)):
+    if any(name is not None and ascii_lower(name) != ascii_lower(column) for name, column in zip(settled, columns)):
         return None
-    return frozenset(i for i, name in enumerate(public) if name is None)
+    return frozenset(i for i, name in enumerate(settled) if name is None)
 
 
 def _cut_pieces(result: Result, pieces: tuple[phi_rules.Piece | None, ...]) -> Result:
