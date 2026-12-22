@@ -184,7 +184,9 @@ UNTYPED_LIST = (["a", "b,c", 'd"e'], '{a,"b,c","d\\"e"}')
 def test_a_bound_parameter_comes_back_as_postgres_returns_it(endpoint, value, binary):
     sent, returned = value
     with endpoint.connect() as conn:
-        assert conn.execute("SELECT %s AS v", [sent], binary=binary).fetchone() == (returned,)
+        (got,) = conn.execute("SELECT %s AS v", [sent], binary=binary).fetchone()
+    # The type too: 3.5 == Decimal("3.5") in Python, but a float sent must not come back as numeric.
+    assert (type(got), got) == (type(returned), returned)
 
 
 def test_parameters_reach_the_database_as_literals_checked_like_typed_sql(endpoint, gateway, sent_to_database):
