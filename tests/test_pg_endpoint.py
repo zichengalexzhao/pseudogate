@@ -340,6 +340,30 @@ def test_a_client_that_stalls_its_tls_handshake_is_dropped_at_the_deadline(gatew
         served.server.close()
 
 
+def test_serve_pg_says_why_it_could_not_start(demo_duckdb, monkeypatch, tmp_path, caplog):
+    # Review finding: a certificate that could not be read was reported as a port it could not listen on.
+    def started(server):
+        server.close()
+        raise AssertionError("serve-pg started serving")
+
+    monkeypatch.setattr(PgServer, "serve_forever", started)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "pseudogate-test-key-0123456789")
+    monkeypatch.setenv(PASSWORD_ENV, secrets.token_urlsafe(24))
+    missing = tmp_path / "missing.pem"
+    with pytest.raises(SystemExit) as stopped:
+        main(["serve-pg", "--duckdb", str(demo_duckdb), "--port", "0",
+              "--tls-cert", str(missing), "--tls-key", str(missing)])
+    assert stopped.value.code == 2
+    assert f"could not load the TLS certificate {missing} and key {missing}" in caplog.text
+    assert "could not listen" not in caplog.text
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        port = taken.getsockname()[1]
+        with pytest.raises(SystemExit) as stopped:
+            main(["serve-pg", "--duckdb", str(demo_duckdb), "--port", str(port)])
+    assert stopped.value.code == 2
+    assert f"could not listen on 127.0.0.1 port {port}" in caplog.text
+
+
 def _lan_address() -> str | None:
     """An address of this computer that is not loopback, when it has one."""
     try:

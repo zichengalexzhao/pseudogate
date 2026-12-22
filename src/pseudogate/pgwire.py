@@ -121,7 +121,11 @@ def _scram_attributes(text: str) -> dict[str, str]:
 def open_tls(cert: str, key: str) -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(cert, key)
+    try:
+        context.load_cert_chain(cert, key)
+    except (ssl.SSLError, OSError) as error:
+        reason = getattr(error, "reason", None) or error.strerror or error
+        raise ValueError(f"could not load the TLS certificate {cert} and key {key}: {reason}") from None
     return context
 
 
@@ -158,8 +162,11 @@ class PgServer:
             database=catalog.database or "pseudogate",
             version=f"PostgreSQL {SERVER_VERSION} (pseudogate)",
         )
-        info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]
-        self._socket = socket.create_server(info[4][:2], family=info[0])
+        try:
+            info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]
+            self._socket = socket.create_server(info[4][:2], family=info[0])
+        except OSError as error:
+            raise OSError(f"could not listen on {host} port {port}: {error.strerror or error}") from None
         self.host, self.port = self._socket.getsockname()[:2]
         self._lock = threading.Lock()
         self._connections: set[socket.socket] = set()

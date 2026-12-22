@@ -10,7 +10,6 @@ import logging
 import os
 import secrets
 import shutil
-import ssl
 import sys
 import tempfile
 from dataclasses import replace
@@ -880,16 +879,13 @@ def build_endpoint(args: argparse.Namespace) -> PgServer:
         return PgServer(gateway, password=password, host=args.host, port=args.port, tls=tls)
     except (OSError, ValueError):
         gateway.backend.close()
+        if gateway.audit:
+            gateway.audit.close()
         raise
 
 
 def run_serve_pg(args: argparse.Namespace) -> None:
-    try:
-        server = build_endpoint(args)
-    except ssl.SSLError as error:
-        raise ValueError(f"could not load the TLS certificate and key: {error.reason or error}") from None
-    except OSError as error:
-        raise OSError(f"could not listen on {args.host} port {args.port}: {error.strerror or error}") from None
+    server = build_endpoint(args)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
