@@ -64,6 +64,9 @@ class Result:
     # Each column's type as the database names it (a DuckDB type name, a Postgres type OID
     # or a BigQuery type); the Postgres endpoint describes columns with it.
     types: list | None = None
+    # Output positions PHI mode's cleaner rewrote, None for every position. It writes bytes,
+    # JSON, arrays and structs there as JSON text, so ``types`` no longer says what they hold.
+    cleaned: frozenset[int] | None = frozenset()
 
 
 def _missing_driver(extra: str, database: str) -> MissingExtra:

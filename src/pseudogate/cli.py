@@ -79,7 +79,7 @@ def _add_source_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-bytes", type=int, metavar="N", help="BigQuery bytes a query may scan (default 1000000000)")
 
 
-def _add_gateway_options(parser: argparse.ArgumentParser, *, phi: bool = True) -> None:
+def _add_gateway_options(parser: argparse.ArgumentParser) -> None:
     _add_source_options(parser)
     parser.add_argument(
         "--clean-free-text",
@@ -87,17 +87,14 @@ def _add_gateway_options(parser: argparse.ArgumentParser, *, phi: bool = True) -
         help="replace names, emails, phone numbers, addresses, card numbers, IP addresses and secrets "
         "inside text cells, JSON text included, with tokens (needs the presidio extra)",
     )
-    if phi:
-        parser.add_argument(
-            "--phi",
-            action="store_true",
-            help="PHI mode: give every column a Safe Harbor change inside the database (identifiers become made-up "
-            "stand-ins, dates become years, ZIP codes 3 digits, places and pictures are removed, text and JSON are "
-            "cleaned in this process with the phi extra and withheld without it); "
-            "the same as phi: safe_harbor in the config file",
-        )
-    else:
-        parser.set_defaults(phi=False)
+    parser.add_argument(
+        "--phi",
+        action="store_true",
+        help="PHI mode: give every column a Safe Harbor change inside the database (identifiers become made-up "
+        "stand-ins, dates become years, ZIP codes 3 digits, places and pictures are removed, text and JSON are "
+        "cleaned in this process with the phi extra and withheld without it); "
+        "the same as phi: safe_harbor in the config file",
+    )
     parser.add_argument(
         "--rescan",
         action="store_true",
@@ -150,9 +147,10 @@ def parse_serve_pg_args(argv: list[str]) -> argparse.Namespace:
         description="Serve the same read-only, tokenized queries to any Postgres client (psql, psycopg, "
         "JDBC, a BI tool): give the client this address instead of the database's. Clients sign in with "
         f"SCRAM-SHA-256 and the password in {PASSWORD_ENV} (at least {MIN_PASSWORD_CHARS} characters), "
-        "under any user name. PHI mode is not served here yet.",
+        "under any user name. In PHI mode, catalog queries list only the columns PHI mode serves, "
+        "typed as they come back.",
     )
-    _add_gateway_options(parser, phi=False)
+    _add_gateway_options(parser)
     parser.add_argument(
         "--host", default=DEFAULT_HOST, metavar="ADDRESS",
         help=f"address to listen on (default {DEFAULT_HOST}, this computer only)",
@@ -692,18 +690,8 @@ def _value_detector(settings: Settings, wanted: bool):
         return None
 
 
-def build_gateway(args: argparse.Namespace, *, phi_served: bool = True) -> Gateway:
-    """The gateway for the arguments. ``phi_served`` False refuses PHI mode, for serve-pg."""
+def build_gateway(args: argparse.Namespace) -> Gateway:
     settings, backend, catalog = _prepare(args)
-    if (args.phi or settings.phi) and not phi_served:
-        backend.close()
-        # serve-pg's catalog copy (pgcatalog.py) lists every catalog column with its database
-        # type, while PHI mode removes some columns and changes the type of others.
-        raise ValueError(
-            "serve-pg does not serve PHI mode yet: its catalog would list columns PHI mode removes "
-            "and types it changes. Serve PHI mode with pseudogate or pseudogate serve-http, or turn "
-            "phi off in the config for serve-pg"
-        )
     if args.phi or settings.phi:
         # A key of its own for every run, never PSEUDOGATE_TOKEN_KEY: with the key a server in
         # normal mode uses, an agent could match a stand-in column against a keyed token that
@@ -903,7 +891,7 @@ def build_endpoint(args: argparse.Namespace) -> PgServer:
     if bool(args.tls_cert) != bool(args.tls_key):
         raise ValueError("give --tls-cert and --tls-key together")
     tls = open_tls(args.tls_cert, args.tls_key) if args.tls_cert else None
-    gateway = build_gateway(args, phi_served=False)
+    gateway = build_gateway(args)
     try:
         return PgServer(gateway, password=password, host=args.host, port=args.port, tls=tls)
     except (OSError, ValueError):

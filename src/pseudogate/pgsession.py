@@ -28,6 +28,7 @@ from .audit import Entry
 from .backends import Result
 from .catalog import normalize
 from .gateway import Gateway, GatewayError
+from .phi import HIDDEN_COLUMN_HINT
 from .pgcatalog import CatalogCopy, CatalogError, catalog_query, parse_postgres, served_column_oid
 from .pgtypes import ARRAYS, SCALARS, TEXT, BadParameter, column_oid, parameter_literal, type_name
 from .rewrite import TABLE_FUNCTION_HINT, UNKNOWN_TABLE_HINT
@@ -57,6 +58,9 @@ REFUSAL_CODES = {
     "typed-filter": "42804",
     "still-checking": "55000",
     "byte-cap": "54000",
+    # The catalog copy does not list a column PHI mode removes or withholds, so naming one is
+    # answered as Postgres answers a column that does not exist.
+    "phi-hidden-column": "42703",
 }
 REFUSED = "42501"  # function and table-function refusals, and any reason added later
 
@@ -81,6 +85,7 @@ ENDPOINT_REFUSALS = {
 ENDPOINT_HINTS = {
     UNKNOWN_TABLE_HINT: "Run \\dt or read information_schema.tables to see the tables you can read.",
     TABLE_FUNCTION_HINT: "query the tables that \\dt lists.",
+    HIDDEN_COLUMN_HINT: "Run \\d+ with the table's name to see what each column comes back as.",
 }
 
 _TRANSACTION_WORDS = {"WORK", "TRANSACTION"}
@@ -495,10 +500,12 @@ class Session:
     def _rows(self, result: Result, dialect: str, fields) -> Outcome:
         types = result.types or [None] * len(result.columns)
         if fields is None:
-            fields = [
-                (name, column_oid(dialect, types[i], [row[i] for row in result.rows]))
-                for i, name in enumerate(result.columns)
-            ]
+            fields = []
+            for i, name in enumerate(result.columns):
+                oid = column_oid(dialect, types[i], [row[i] for row in result.rows])
+                if (result.cleaned is None or i in result.cleaned) and _cleaned_as_text(oid):
+                    oid = TEXT
+                fields.append((name, oid))
         outcome = Outcome(f"SELECT {len(result.rows)}", fields, result.rows)
         if result.truncated:
             outcome.notices.append(Notice(
@@ -684,6 +691,16 @@ class Session:
             raise PgError("26000", f'prepared statement "{name}" does not exist')
         del self.statements[name]
         return self._session(sql, Outcome("DEALLOCATE"))
+
+
+def _cleaned_as_text(oid: int) -> bool:
+    """Whether PHI mode's cleaner hands back text for a column of this type: it cleans strings and
+    writes bytes, JSON, arrays and structs as JSON text, and passes numbers, booleans, dates,
+    times and intervals as they are.
+
+    A Describe reads no rows, so the type alone has to say it, as the catalog copy does.
+    """
+    return oid in ARRAYS or SCALARS[oid].category not in ("N", "B", "D", "T")
 
 
 def _without_rows(sql: str, dialect: str) -> str:

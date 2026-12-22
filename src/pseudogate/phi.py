@@ -56,6 +56,9 @@ NOTICE_CLEAN = (
     "and in columns whose name and type do not show it; it alone does not make data de-identified "
     "under HIPAA; this is not legal advice"
 )
+# What every client is told about stand-ins: the MCP server's instructions and serve-pg's notice
+# on sign-in both read this one sentence, so the two cannot drift apart.
+STAND_IN_RULE = "Identifiers come back as made-up stand-ins: never contact, look up or act on them as real people."
 
 # What a column becomes in PHI mode.
 FAKE = "fake"
@@ -83,6 +86,9 @@ TIME_OF_DAY = "a time of day, which is part of a date"
 DATE_NUMBER = "a date stored as a number or text"
 DATE_INTERVAL = "an age or date stored as an interval, which can give away the date"
 TEXT = f"text or JSON, which needs the phi extra: {PHI_EXTRA}"
+
+# Where a refusal of a removed or withheld column points; the Postgres endpoint swaps it for its own.
+HIDDEN_COLUMN_HINT = "Call describe_table to see what each column comes back as."
 
 # Identifier kinds by name, checked in order. Terms match the end of a snake_case or camelCase
 # name, as detect.NAME_RULES do, so `emergency_contact_phone` is a phone.
@@ -609,8 +615,7 @@ def _refuse_hidden(tree: exp.Expression, sources: list) -> None:
         if column is not None:
             raise Refused(
                 "phi-hidden-column",
-                f"{column.name} is {describe(column, 0).replace(':', ' in PHI mode:', 1)}. "
-                "Call describe_table to see what each column comes back as.",
+                f"{column.name} is {describe(column, 0).replace(':', ' in PHI mode:', 1)}. {HIDDEN_COLUMN_HINT}",
             )
 
 

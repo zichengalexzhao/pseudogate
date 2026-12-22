@@ -24,8 +24,9 @@ from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
 from sqlglot.tokens import TokenType
 
+from . import phi as phi_rules
 from .backends import Result
-from .catalog import Catalog, Column, ascii_lower
+from .catalog import Catalog, Column, Table, ascii_lower
 from .pgcatalog_columns import COLUMNS
 from .pgtypes import ARRAYS, BUILTIN, SCALARS, TEXT, database_oid
 from .rewrite import _is_cte_reference
@@ -228,11 +229,14 @@ def _session_word(column: exp.Column) -> bool:
 class CatalogCopy:
     """The catalog relations, filled for the served tables, in an in-memory DuckDB database."""
 
-    def __init__(self, catalog: Catalog, *, dialect: str, database: str, version: str):
+    def __init__(
+        self, catalog: Catalog, *, dialect: str, database: str, version: str, phi: phi_rules.Mode | None = None
+    ):
         self.catalog = catalog
         self.dialect = dialect
         self.database = database
         self.version = version
+        self.phi = phi  # PHI mode: columns are listed as PHI mode serves them
         self._lock = threading.Lock()
         self._con = duckdb.connect(
             ":memory:",
@@ -260,8 +264,12 @@ class CatalogCopy:
         return list(self.catalog.search_schemas)
 
     def _shape_now(self):
-        return tuple(
-            (t.schema, t.name, tuple((c.name, c.type, c.kind, c.clean_text, c.description) for c in t.columns))
+        # Every field a row is made from, so the copy is filled again when the value scan
+        # changes a column, and when the birth-year cutoff PHI mode's descriptions name moves
+        # on the first of January.
+        cutoff = self.phi.cutoff() if self.phi else None
+        return cutoff, tuple(
+            (t.schema, t.name, tuple((c.name, c.type, c.kind, c.clean_text, c.change, c.why, c.description) for c in t.columns))
             for t in self.catalog.tables
         )
 
@@ -275,7 +283,7 @@ class CatalogCopy:
         for (schema, relation) in RELATIONS:
             con.execute(f'DELETE FROM {COPY_SCHEMAS[schema]}."{relation}"')
         con.execute("DELETE FROM pgcat.pseudogate_visible")
-        rows = _CatalogRows(self.catalog, self.dialect, self.database)
+        rows = _CatalogRows(self.catalog, self.dialect, self.database, shape[0])
         for (schema, relation), filled in rows.tables().items():
             columns = [name for name, _ in RELATIONS[(schema, relation)]]
             for row in filled:
@@ -671,9 +679,28 @@ def _type_rows():
         yield t.array, "_" + t.name, t.sql + "[]"
 
 
+# PHI mode's changes that come back as text: phi.column_sql writes birth years, ages and ZIP
+# codes as text, a stand-in replaces a keyed token, and the cleaner writes text, JSON and bytes
+# as text.
+_PHI_TEXT = {phi_rules.FAKE, phi_rules.BIRTH_YEAR, phi_rules.AGE, phi_rules.ZIP3, phi_rules.CLEAN}
+
+
 def served_column_oid(dialect: str, column: Column) -> int:
-    """The PostgreSQL type a served column is listed with: text for a personal one, whose values come back as tokens."""
-    return TEXT if column.kind else _pg_type_oid(dialect, column.type)
+    """The PostgreSQL type a served column is listed with: the type its values come back as.
+
+    A personal column's tokens are text, and so are most of PHI mode's changes; PHI mode's year
+    is the INT phi.column_sql casts it to, which BigQuery reads as INT64.
+    """
+    if column.change == phi_rules.YEAR:
+        return 20 if dialect == "bigquery" else 23
+    if column.kind or column.change in _PHI_TEXT:
+        return TEXT
+    return _pg_type_oid(dialect, column.type)
+
+
+def _served_columns(table: Table) -> list[Column]:
+    """The columns a query can read: in PHI mode, removed and withheld columns are left out."""
+    return [c for c in table.columns if c.change not in phi_rules.HIDDEN]
 
 
 def _pg_type_oid(dialect: str, column_type: str) -> int:
@@ -692,10 +719,11 @@ def _pg_type_oid(dialect: str, column_type: str) -> int:
 class _CatalogRows:
     """The rows of each catalog relation for the served tables."""
 
-    def __init__(self, catalog: Catalog, dialect: str, database: str):
+    def __init__(self, catalog: Catalog, dialect: str, database: str, cutoff: int | None = None):
         self.catalog = catalog
         self.dialect = dialect
         self.database = database
+        self.cutoff = cutoff  # PHI mode's birth-year cutoff; None when PHI mode is off
         self.visibility: list[tuple[int, str, bool]] = []
         self.namespaces = {name: oid for name, oid in _NAMESPACE_OIDS.items()}
         next_oid = _FIRST_OID
@@ -748,6 +776,7 @@ class _CatalogRows:
         for table in self.catalog.tables:
             oid = self.table_oids[id(table)]
             namespace = self.namespaces[table.schema]
+            columns = _served_columns(table)
             first = next((s for s in visible_schemas if any(t.schema == s and t.name == table.name for t in self.catalog.tables)), None)
             visible = first == table.schema and table.name not in seen
             if visible:
@@ -757,7 +786,7 @@ class _CatalogRows:
                 "oid": oid, "relname": table.name, "relnamespace": namespace, "reltype": 0, "reloftype": 0,
                 "relowner": OWNER_OID, "relam": 2, "relfilenode": 0, "reltablespace": 0, "relpages": 0,
                 "reltuples": -1.0, "relallvisible": 0, "reltoastrelid": 0, "relhasindex": False, "relisshared": False,
-                "relpersistence": "p", "relkind": "r", "relnatts": len(table.columns), "relchecks": 0,
+                "relpersistence": "p", "relkind": "r", "relnatts": len(columns), "relchecks": 0,
                 "relhasrules": False, "relhastriggers": False, "relhassubclass": False, "relrowsecurity": False,
                 "relforcerowsecurity": False, "relispopulated": True, "relreplident": "d", "relispartition": False,
                 "relrewrite": 0, "relfrozenxid": 0, "relminmxid": 0,
@@ -771,7 +800,7 @@ class _CatalogRows:
                                              "privilege_type": "SELECT", "is_grantable": "NO", "with_hierarchy": "YES"})
             if table.description:
                 pg("pg_description").append({"objoid": oid, "classoid": _PG_CLASS_OID, "objsubid": 0, "description": table.description})
-            for number, column in enumerate(table.columns, start=1):
+            for number, column in enumerate(columns, start=1):
                 type_oid = served_column_oid(self.dialect, column)
                 element = ARRAYS.get(type_oid)
                 scalar = SCALARS.get(element if element else type_oid)
@@ -785,7 +814,7 @@ class _CatalogRows:
                     "attinhcount": 0, "attstattarget": -1,
                     "attcollation": _DEFAULT_COLLATION if type_oid in _TEXT_LIKE else 0,
                 })
-                description = _column_description(column)
+                description = _column_description(column, self.cutoff)
                 if description:
                     pg("pg_description").append({"objoid": oid, "classoid": _PG_CLASS_OID, "objsubid": number,
                                                  "description": description})
@@ -824,9 +853,11 @@ def _numeric_facts(oid: int) -> dict:
     return {}
 
 
-def _column_description(column) -> str:
+def _column_description(column: Column, cutoff: int | None) -> str:
     """What \\d+ and col_description() show: how the column comes back, then its own description."""
-    if column.kind:
+    if cutoff is not None:
+        how = f"PHI mode: {phi_rules.describe(column, cutoff)}."
+    elif column.kind:
         how = f"Comes back as a token ({column.kind}_...)."
     elif column.clean_text:
         how = "Personal data inside this text comes back as tokens."
