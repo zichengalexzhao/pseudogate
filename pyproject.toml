@@ -22,10 +22,17 @@ dependencies = [
     "uvicorn>=0.31.1",
     "anyio>=4.9",
 ]
-keywords = ["mcp", "sql", "privacy", "pii", "duckdb", "postgres", "bigquery", "dbt"]
+keywords = [
+    "mcp", "mcp-server", "model-context-protocol", "ai-agents", "sql", "privacy", "pii",
+    "pseudonymization", "data-masking", "duckdb", "postgres", "bigquery", "dbt",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",

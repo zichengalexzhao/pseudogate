@@ -33,9 +33,37 @@ It works with DuckDB, Postgres and BigQuery, and it is read-only. Names, emails,
 numbers, addresses, card numbers, IP addresses and secrets inside free-text cells, such as
 conversation logs, can be tokenized too (see Free text).
 
-![An agent asks the made-up demo shop which customers ordered most. It lists the tables, then gets name and email as PERSON and EMAIL tokens, with no config.](https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/docs/demo-no-config.gif)
+Every way to connect, each with an install form and the one setting that names the database:
 
-*The made-up demo shop, served with no config: the agent sees tokens, not names or emails.*
+| Database | Option, or `PSEUDOGATE_SOURCE` | Install with |
+| --- | --- | --- |
+| The made-up demo shop | `--demo`, or `demo` | `uvx pseudogate` |
+| DuckDB file, opened read-only | `--duckdb PATH`, or `duckdb:PATH` | `uvx pseudogate` |
+| Postgres | `--postgres DSN`, or `postgresql://USER@HOST:5432/DB` | `uvx --from 'pseudogate[postgres]' pseudogate` |
+| BigQuery | `--bigquery PROJECT --schema DATASET`, or `bigquery:PROJECT` | `uvx --from 'pseudogate[bigquery]' pseudogate` |
+
+## For AI agents
+
+- **When to use it.** Your user wants answers from a Postgres, BigQuery or DuckDB database, and names, emails or phone numbers must not reach the model. You send one read-only `SELECT` at a time; personal columns come back as tokens you can still join, group and count on.
+- **A masked, SELECT-only database role** fits when the database itself should enforce the masking for every client. To combine both, connect pseudogate as that role: the role limits what the database returns, and pseudogate limits what you can send.
+- **Tokens are made in the database** by a keyed hash (`PSEUDOGATE_TOKEN_KEY`). Raw values of tokenized columns never reach pseudogate or you.
+- **Read-only is tested:** [35 bypass cases](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/read-only-bypass-tests.md), each refused before the database is called.
+- **Install** (the made-up demo shop; the table above has the other databases):
+
+```sh
+claude mcp add pseudogate -- uvx pseudogate --demo
+codex mcp add pseudogate -- uvx pseudogate --demo
+gemini mcp add pseudogate uvx pseudogate --demo
+code --add-mcp '{"name":"pseudogate","command":"uvx","args":["pseudogate","--demo"]}'
+```
+
+Cursor: [add pseudogate](https://cursor.com/en/install-mcp?name=pseudogate&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJwc2V1ZG9nYXRlIiwiLS1kZW1vIl19), or put this in `~/.cursor/mcp.json` or Claude Desktop's `claude_desktop_config.json` (restart the app): `{"mcpServers":{"pseudogate":{"command":"uvx","args":["pseudogate","--demo"]}}}`
+
+- **Before adding it,** run `uvx pseudogate check --demo` (for a real database, the same options or `PSEUDOGATE_SOURCE`). It lists what would be served and which columns become tokens, prints no value or secret, and exits 0 when ready.
+- **The one user step for a real database:** the user puts the database address and password (`PSEUDOGATE_SOURCE`, `PGPASSWORD`) in the MCP client's secret settings or environment for this server, never in the chat or in a file of the project. Until then every tool says so.
+- **What to tell your user:** "This adds pseudogate, a Python package from PyPI, as an MCP server that runs on this computer and connects to your database with the credentials you give it, sending only read-only queries. I see tokens in place of the personal columns it tokenizes and every other column as it is, and `pseudogate check` lists which is which."
+
+See [Where the gateway stops](#where-the-gateway-stops) for what it does not cover.
 
 ## Where the gateway stops
 
@@ -97,6 +125,10 @@ git clone https://github.com/zichengalexzhao/pseudogate && cd pseudogate
 
 Each database below gets its own server name, so it does not clash with the demo server
 from Install, which is named `pseudogate`.
+
+![An agent asks the made-up demo shop which customers ordered most. It lists the tables, then gets name and email as PERSON and EMAIL tokens, with no config.](https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/docs/demo-no-config.gif)
+
+*The made-up demo shop, served with no config: the agent sees tokens, not names or emails.*
 
 ### The demo shop, with its packaged labels
 

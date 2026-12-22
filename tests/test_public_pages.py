@@ -482,8 +482,8 @@ def test_llms_txt_links_every_readme_section_for_people_using_pseudogate():
 
 def test_planted_readme_section_missing_from_llms_txt_is_caught():
     llms = (SITE / "llms.txt").read_text(encoding="utf-8")
-    grown = readme() + "\n## For AI agents\n\nWhat an agent reads first.\n"
-    assert readme_sections_missing_from_llms_txt(grown, llms) == ["for-ai-agents"]
+    grown = readme() + "\n## A planted section\n\nNo link to it in llms.txt.\n"
+    assert readme_sections_missing_from_llms_txt(grown, llms) == ["a-planted-section"]
 
 
 def test_site_publishes_every_file_the_page_names(tmp_path):
