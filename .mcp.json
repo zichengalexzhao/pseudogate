@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pseudogate": {
+      "command": "uvx",
+      "args": ["pseudogate", "--demo"]
+    }
+  }
+}
