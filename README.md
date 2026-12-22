@@ -649,15 +649,12 @@ What the identity provider needs:
 - Its metadata and keys reachable from where the client runs: claude.ai and ChatGPT
   sign in from their own servers.
 
-On Microsoft Entra ID, pass the v2.0 issuer, `https://login.microsoftonline.com/<tenant ID>/v2.0`,
-as `--issuer`, and in the app registration:
-
-- set `requestedAccessTokenVersion` to `2` in its manifest. Otherwise Entra issues
-  version 1.0 tokens, whose issuer (`https://sts.windows.net/<tenant ID>/`) is not the
-  v2.0 one, and pseudogate refuses them all;
-- pass its application (client) ID as `--audience`, since a version 2.0 token names
-  that ID as its audience;
-- add the public URL as an Application ID URI.
+Microsoft Entra ID does not work with `serve-http` yet. MCP clients ask for the scope
+exactly as pseudogate names it. Entra reads a scope without its API's prefix, such as
+`pseudogate.read`, as a Microsoft Graph permission, so the token is for Graph and
+pseudogate refuses it. With the prefix, the token lists the scope without it, so
+pseudogate's scope check refuses it. Without `--scope`, clients ask only for sign-in
+scopes, which get no token for pseudogate.
 
 The provider decides who may sign in: assign the pseudogate application to the people
 who should use it, or require a scope only they can get.
