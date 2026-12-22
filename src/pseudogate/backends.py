@@ -475,6 +475,11 @@ class BigQueryBackend:
                     f"limit of {human_bytes(cap)}. Select fewer columns, filter on a partition or "
                     "date column, or query a smaller table.",
                 )
+            if max_rows == 0:  # columns only: the dry run has them, and a dry run is not billed
+                schema = dry.schema or []
+                columns = [f.name for f in schema]
+                types = [f.field_type + ("[]" if f.mode == "REPEATED" else "") for f in schema]
+                return Result(columns, [], truncated=False, bytes_scanned=0, types=types)
             job = self._client.query(
                 query.sql, job_config=self._job_config(key, query.uses_key, maximum_bytes_billed=cap)
             )

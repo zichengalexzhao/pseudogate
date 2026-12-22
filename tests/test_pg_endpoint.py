@@ -503,7 +503,7 @@ def test_every_statement_gets_one_audit_line_without_values(endpoint, audit_path
 # ---- the extended protocol, message by message ------------------------------------------
 
 
-def test_a_named_statement_is_described_and_its_portal_read_in_batches(endpoint):
+def test_a_named_statement_is_described_and_its_portal_read_in_batches(endpoint, gateway, sent_to_database):
     client = RawClient(endpoint.server.host, endpoint.server.port)
     client.startup("agent")
     client.scram("agent", endpoint.password)
@@ -521,6 +521,10 @@ def test_a_named_statement_is_described_and_its_portal_read_in_batches(endpoint)
     assert replies[1][1] == struct.pack("!hi", 1, 23)  # one parameter, an integer
     assert replies[-2][1] == b"SELECT 12\x00"  # customer 7's twelve orders
     client.close()
+    # Review finding: describing the statement ran it in full, which BigQuery bills; it reads no rows now.
+    described = "SELECT id FROM orders WHERE customer_id = NULL ORDER BY id LIMIT 0"
+    executed = "SELECT id FROM orders WHERE customer_id = 7 ORDER BY id"
+    assert sent_to_database == [rewrite(sql, gateway.catalog, max_rows=gateway.max_rows).sql for sql in (described, executed)]
 
 
 def test_several_statements_in_one_parse_are_refused_until_sync(endpoint, sent_to_database):

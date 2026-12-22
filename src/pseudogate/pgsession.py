@@ -322,13 +322,17 @@ class Session:
             node.replace(literals[number - 1].copy())
         return tree.sql(dialect=dialect)
 
-    def run(self, prepared: Prepared, sql: str) -> Outcome:
-        """Run one statement; the caller sends its outcome or its PgError."""
+    def run(self, prepared: Prepared, sql: str, *, max_rows: int | None = None) -> Outcome:
+        """Run one statement; the caller sends its outcome or its PgError.
+
+        ``max_rows`` 0 asks a query for its columns only, as a Describe does.
+        """
         if self.status == "E" and prepared.kind not in ("commit", "rollback", "rollback-to"):
             raise PgError("25P02", "current transaction is aborted, commands ignored until end of transaction block")
-        handler = getattr(self, "_" + prepared.kind.replace("-", "_"))
         try:
-            return handler(prepared, sql)
+            if prepared.kind == "query":
+                return self._query(prepared, sql, max_rows)
+            return getattr(self, "_" + prepared.kind.replace("-", "_"))(prepared, sql)
         except PgError:
             self.fail()
             raise
@@ -345,19 +349,20 @@ class Session:
         if prepared.kind != "query":
             return None
         if prepared.fields is None:
-            # The columns are known only by running it, so it runs once here with every parameter NULL.
+            # Only the database knows the columns: ask it with every parameter NULL and LIMIT 0,
+            # so it reads no rows (and BigQuery stops at its free dry run).
             sql = self.bind(prepared, [None] * len(prepared.param_oids), [0])
-            prepared.fields = self.run(prepared, sql).fields
+            prepared.fields = self.run(prepared, _without_rows(sql, self._dialect(prepared)), max_rows=0).fields
         return prepared.fields
 
     # ---- queries ------------------------------------------------------------------------
 
-    def _query(self, prepared: Prepared, sql: str) -> Outcome:
+    def _query(self, prepared: Prepared, sql: str, max_rows: int | None = None) -> Outcome:
         tree = catalog_query(sql) if prepared.catalog else None
         if tree is not None:
             return self._catalog(sql, tree)
         try:
-            result = self.gateway.query(sql, TOOL_QUERY, self.client)
+            result = self.gateway.query(sql, TOOL_QUERY, self.client, max_rows=max_rows)
         except GatewayError as error:
             raise _gateway_error(error) from None
         return self._rows(result, self.gateway.catalog.dialect, prepared.fields)
@@ -553,6 +558,18 @@ class Session:
             raise PgError("26000", f'prepared statement "{name}" does not exist')
         del self.statements[name]
         return self._session(sql, Outcome("DEALLOCATE"))
+
+
+def _without_rows(sql: str, dialect: str) -> str:
+    try:
+        statements = sqlglot.parse(sql, read=dialect)
+    except (ParseError, TokenError):
+        return sql
+    if len(statements) != 1 or not isinstance(statements[0], exp.Query):
+        return sql
+    tree = statements[0]
+    tree.set("limit", exp.Limit(expression=exp.Literal.number(0)))
+    return tree.sql(dialect=dialect)
 
 
 def _parameter_number(node: exp.Expression) -> int:

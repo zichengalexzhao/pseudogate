@@ -41,16 +41,19 @@ def labelled(tables: list[Table]) -> list[Table]:
 class DryRunOnly:
     """Stands in for the BigQuery client: records each job and answers dry runs only."""
 
-    def __init__(self, scanned: int, statement_type: str = "SELECT"):
+    def __init__(self, scanned: int, statement_type: str = "SELECT", schema: list | None = None):
         self.scanned = scanned
         self.statement_type = statement_type
+        self.schema = schema
         self.jobs = []
 
     def query(self, sql, job_config):
         self.jobs.append(job_config)
         if not job_config.dry_run:
             raise AssertionError("a query ran past the dry run")
-        return SimpleNamespace(statement_type=self.statement_type, total_bytes_processed=self.scanned)
+        return SimpleNamespace(
+            statement_type=self.statement_type, total_bytes_processed=self.scanned, schema=self.schema
+        )
 
 
 @pytest.fixture
@@ -130,6 +133,18 @@ def test_dry_run_that_is_not_a_select_is_refused(stand_in_gateway):
     client = DryRunOnly(scanned=10, statement_type="SCRIPT")
     with pytest.raises(GatewayError, match="read-only"):
         stand_in_gateway(client).run_query("SELECT id FROM orders")
+    assert [job.dry_run for job in client.jobs] == [True]
+
+
+def test_asking_for_the_columns_only_stops_at_the_dry_run(stand_in_gateway):
+    # Review of the Postgres endpoint: describing a prepared statement ran it in full, and
+    # BigQuery bills a query but not its dry run, which already knows the columns.
+    from google.cloud.bigquery import SchemaField
+
+    schema = [SchemaField("id", "INTEGER"), SchemaField("city", "STRING")]
+    client = DryRunOnly(scanned=10, schema=schema)
+    result = stand_in_gateway(client).query("SELECT id, city FROM customers", "postgres", max_rows=0)
+    assert (result.columns, result.types, result.rows) == (["id", "city"], ["INTEGER", "STRING"], [])
     assert [job.dry_run for job in client.jobs] == [True]
 
 

@@ -178,9 +178,12 @@ class Gateway:
             lines.append(f"Scanned {human_bytes(result.bytes_scanned)}.")
         return self._checked("\n".join(lines))
 
-    def query(self, sql: str, tool: str, client: str | None = None) -> Result:
-        """Run one query for a client that takes rows rather than text, such as the Postgres endpoint."""
-        result = self._run(sql, tool, client)
+    def query(self, sql: str, tool: str, client: str | None = None, *, max_rows: int | None = None) -> Result:
+        """Run one query for a client that takes rows rather than text, such as the Postgres endpoint.
+
+        ``max_rows`` 0 asks for the columns only: BigQuery then stops after its dry run.
+        """
+        result = self._run(sql, tool, client, max_rows=max_rows)
         pending = [*result.columns, *(value for row in result.rows for value in row)]
         while pending:
             value = pending.pop()
@@ -197,10 +200,12 @@ class Gateway:
         """Write the audit line for a statement answered without the database, such as a catalog query."""
         self._audit(entry)
 
-    def _run(self, sql: str, tool: str, client: str | None = None, user: dict | None = None) -> Result:
+    def _run(
+        self, sql: str, tool: str, client: str | None = None, user: dict | None = None, max_rows: int | None = None
+    ) -> Result:
         entry = Entry(tool, sql, client, user, phi=self.phi is not None)
         try:
-            result = self._query(entry)
+            result = self._query(entry, self.max_rows if max_rows is None else max_rows)
         except Exception:
             self._audit(entry)
             raise
@@ -220,7 +225,7 @@ class Gateway:
                 "Ask the person running pseudogate to check it."
             ) from None
 
-    def _query(self, entry: Entry) -> Result:
+    def _query(self, entry: Entry, max_rows: int) -> Result:
         sql, tool = entry.sql, entry.tool
         cleaner = self.cleaner
         try:
@@ -237,7 +242,7 @@ class Gateway:
             if cleaner is None and self.column_cleaner and query.text_columns != frozenset():
                 cleaner, only = self.column_cleaner, query.text_columns
             entry.query = query
-            result = self.backend.execute(query, self.key, self.max_rows)
+            result = self.backend.execute(query, self.key, max_rows)
             if self.phi:
                 entry.kinds = token_kinds(result.rows)
                 if self.phi_cleaner:
