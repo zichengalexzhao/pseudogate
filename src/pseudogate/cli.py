@@ -5,13 +5,15 @@ from __future__ import annotations
 import argparse
 import atexit
 import logging
+import os
 import shutil
 import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
 
-from . import __version__
+from . import __version__, credentials
+from .audit import AuditLog
 from .backends import DatabaseError
 from .config import Settings, load_settings, positive_int
 from .detect import NO_PERSONAL_WARNING, detect_columns
@@ -29,8 +31,18 @@ logger = logging.getLogger("pseudogate")
 def _add_source_options(parser: argparse.ArgumentParser) -> None:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--duckdb", metavar="PATH", help="DuckDB database file (opened read-only)")
-    source.add_argument("--postgres", metavar="DSN", help="Postgres connection string; keep passwords in PGPASSWORD or ~/.pgpass")
-    source.add_argument("--bigquery", metavar="PROJECT", help="BigQuery project; uses Application Default Credentials")
+    source.add_argument(
+        "--postgres",
+        metavar="DSN",
+        help="Postgres connection string; set the password in PGPASSWORD in pseudogate's user-level MCP entry, "
+        "not in the DSN or ~/.pgpass",
+    )
+    source.add_argument(
+        "--bigquery",
+        metavar="PROJECT",
+        help="BigQuery project; signs in with the key file GOOGLE_APPLICATION_CREDENTIALS names, "
+        "else with gcloud's application-default credentials",
+    )
     source.add_argument("--demo", action="store_true", help="serve the built-in demo shop of made-up people on DuckDB")
     parser.add_argument("--config", metavar="FILE", help="pseudogate.yaml with personal columns, schemas and limits")
     parser.add_argument("--dbt-manifest", metavar="FILE", help="dbt manifest.json for column labels and descriptions")
@@ -44,8 +56,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         prog="pseudogate",
         description="MCP server that gives AI agents read-only SQL access with personal data "
         "returned as stable tokens computed in the database. "
-        "Run `pseudogate suggest --help` for the label suggestion command "
-        "and `pseudogate flow --help` for the dbt check.",
+        "Run `pseudogate suggest --help` for the label suggestion command, "
+        "`pseudogate flow --help` for the dbt check "
+        "and `pseudogate check-env --help` for the credential check.",
     )
     _add_source_options(parser)
     parser.add_argument(
@@ -63,6 +76,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--detected-file",
         metavar="FILE",
         help=f"where to keep the columns found by value (default {SAVED_FILE} beside the config file, or in the current folder)",
+    )
+    parser.add_argument(
+        "--audit-log",
+        metavar="FILE",
+        help="append one JSON line per query to FILE: who asked, the SQL, the columns read and the row count, never a value",
     )
     parser.add_argument("--version", action="version", version=f"pseudogate {__version__}")
     return parser.parse_args(argv)
@@ -101,6 +119,55 @@ def parse_flow_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def parse_check_env_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="pseudogate check-env",
+        description="Look for the database credentials pseudogate uses where an agent can read them: this "
+        "shell's environment, .env files in the folder, ~/.pgpass, Google's credentials files and, for DuckDB, the "
+        "database file itself. Run it in the shell and folder the agent works in. Without a database option, every "
+        "database credential found counts. Prints where each one is, never its value. Exit code 1 means one was found.",
+    )
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--duckdb", metavar="PATH", help="the DuckDB file pseudogate serves")
+    source.add_argument("--postgres", metavar="DSN", help="the connection string pseudogate uses")
+    source.add_argument("--bigquery", metavar="PROJECT", help="the BigQuery project pseudogate serves")
+    parser.add_argument("--folder", default=".", metavar="DIR", help="the agent's working folder (default: the current folder)")
+    return parser.parse_args(argv)
+
+
+def _source(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    for name in ("duckdb", "postgres", "bigquery"):
+        if getattr(args, name, None):
+            return name, getattr(args, name)
+    return None, None
+
+
+def run_check_env(args: argparse.Namespace) -> tuple[str, int]:
+    """The check-env report and its exit code (1 when a credential was found)."""
+    folder = Path(args.folder)
+    if not folder.is_dir():
+        raise ValueError(f"--folder {args.folder} is not a folder")
+    source, target = _source(args)
+    found = credentials.check(source, target, os.environ, folder, Path.home(), agent_shell=True)
+    return credentials.report(found, folder.resolve(), source), int(bool(found))
+
+
+def _warn_about_credentials(args: argparse.Namespace) -> None:
+    """Warn when the agent's working folder or environment holds the credentials pseudogate uses.
+
+    An MCP client usually starts pseudogate in the agent's project folder, with its own
+    environment, so pseudogate looks there.
+    """
+    source, target = _source(args)
+    found = credentials.check(source, target, os.environ, Path.cwd(), Path.home(), agent_shell=False)
+    for finding in found:
+        logger.warning("%s: %s; an agent that reads it can reach the database without pseudogate", finding.where, finding.what)
+    if found:
+        logger.warning(
+            "run `pseudogate check-env` with the same database option in the agent's shell to check its environment too"
+        )
+
+
 def run_flow(args: argparse.Namespace) -> tuple[str, int]:
     """The text report and the exit code (1 when a personal column reaches an AI-facing table)."""
     from . import flow, flow_report
@@ -130,8 +197,14 @@ def run_flow(args: argparse.Namespace) -> tuple[str, int]:
     return flow_report.text(result, shown, diff=diff), int(failed)
 
 
-def _prepare(args: argparse.Namespace, *, demo_labels: bool = True, detect: bool = True) -> tuple[Settings, object, Catalog]:
-    """Settings, an open backend and its catalog with every label applied."""
+def _prepare(
+    args: argparse.Namespace, *, demo_labels: bool = True, detect: bool = True, serve: bool = True
+) -> tuple[Settings, object, Catalog]:
+    """Settings, an open backend and its catalog with every label applied.
+
+    ``serve`` is False for ``suggest``, which reads rows only to propose labels and returns
+    no value, so it may connect as any role.
+    """
     if args.demo:
         from .demo import DEMO_CONFIG, build_demo_duckdb
 
@@ -156,6 +229,12 @@ def _prepare(args: argparse.Namespace, *, demo_labels: bool = True, detect: bool
         from .backends import PostgresBackend
 
         backend = PostgresBackend(args.postgres)
+        if serve:
+            try:
+                backend.refuse_powerful_role()
+            except RuntimeError:
+                backend.close()
+                raise
     else:
         from .backends import BigQueryBackend, BigQuerySettings
 
@@ -231,6 +310,7 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         except (ValueError, OSError):
             backend.close()
             raise
+    _warn_about_credentials(args)
     personal = sum(len(t.personal) for t in catalog.tables)
     scan_pending = bool(scan and scan.waiting())
     _log_detected(catalog)
@@ -243,6 +323,15 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         backend.dialect,
         ", cleaning free text" if cleaner else "",
     )
+    audit_path = Path(args.audit_log) if args.audit_log else settings.audit_log
+    audit = None
+    if audit_path:
+        try:
+            audit = AuditLog(audit_path)
+        except OSError as error:
+            backend.close()
+            raise OSError(f"audit_log: could not open {audit_path}: {error.strerror}") from None
+        logger.info("writing one audit line per query to %s", audit_path)
     gateway = Gateway(
         backend,
         catalog,
@@ -252,6 +341,7 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         cleaner=cleaner,
         column_cleaner=column_cleaner,
         scan=scan,
+        audit=audit,
     )
     return gateway
 
@@ -274,7 +364,7 @@ def run_suggest(args: argparse.Namespace) -> str:
     """The suggestion text for the database the arguments name."""
     rows = positive_int(args.rows, "--rows")
     # Name rules are the proposals here, so they are not applied to the catalog first.
-    _, backend, catalog = _prepare(args, demo_labels=False, detect=False)
+    _, backend, catalog = _prepare(args, demo_labels=False, detect=False, serve=False)
     try:
         try:
             detector = Detector()
@@ -301,6 +391,14 @@ def main(argv: list[str] | None = None) -> None:
             logger.error("%s", error)
             raise SystemExit(2) from None
         return
+    if argv and argv[0] == "check-env":
+        try:
+            report, code = run_check_env(parse_check_env_args(argv[1:]))
+        except ValueError as error:
+            logger.error("%s", error)
+            raise SystemExit(2) from None
+        print(report)
+        raise SystemExit(code)
     if argv and argv[0] == "flow":
         from .flow import FlowError
 
@@ -323,3 +421,5 @@ def main(argv: list[str] | None = None) -> None:
         build_server(gateway).run("stdio")
     finally:
         gateway.backend.close()
+        if gateway.audit:
+            gateway.audit.close()

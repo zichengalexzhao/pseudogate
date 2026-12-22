@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
@@ -31,24 +31,30 @@ def build_server(gateway: Gateway) -> MCPServer:
         return _call(gateway.list_tables)
 
     @server.tool(annotations=READ_ONLY)
-    def describe_table(table: str) -> str:
+    def describe_table(table: str, ctx: Context) -> str:
         """Show a table's columns, types, descriptions and a few sample rows with personal columns tokenized.
 
         table: a name from list_tables, such as main.customers.
         """
-        return _call(gateway.describe_table, table)
+        return _call(gateway.describe_table, table, _client_name(ctx))
 
     @server.tool(annotations=READ_ONLY)
-    def run_query(sql: str) -> str:
+    def run_query(sql: str, ctx: Context) -> str:
         """Run one read-only SELECT query and return a short table.
 
         Personal columns come back as tokens. Results are cut at the row cap, with a note.
         A filter that compares a personal column with a typed value is refused; filter on a
         token from an earlier result instead.
         """
-        return _call(gateway.run_query, sql)
+        return _call(gateway.run_query, sql, _client_name(ctx))
 
     return server
+
+
+def _client_name(ctx: Context) -> str | None:
+    """The name the MCP client gave when it connected, such as claude-code, or None."""
+    params = ctx.session.client_params
+    return params.client_info.name if params else None
 
 
 def _call(method, *args) -> str:

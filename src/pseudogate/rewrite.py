@@ -10,13 +10,13 @@ functions, functions that read data by name, and tables outside the catalog.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
-from .catalog import Catalog, Table, ascii_lower, normalize
+from .catalog import Catalog, Column, Table, ascii_lower, normalize
 from .tokens import TOKEN_PATTERN, token_sql
 
 DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery"}
@@ -83,6 +83,7 @@ class Rewritten:
     # Output columns (by position) whose text may come from a column found to hold personal
     # data inside text; None when that cannot be traced, so every output column counts.
     text_columns: frozenset[int] | None = frozenset()
+    columns: list[tuple[Table, Column]] = field(default_factory=list)  # catalog columns the query reads
 
 
 def rewrite(
@@ -111,6 +112,7 @@ def rewrite(
 
     _refuse_typed_filters(tree, sources, dialect)
     text_columns = _text_output_columns(tree, sources)
+    columns = _read_columns(tree, sources)
 
     uses_key = False
     for node, table in sources:
@@ -126,7 +128,53 @@ def rewrite(
 
     _cap_rows(tree, max_rows + 1)
     unique = list({id(t): t for _, t in sources}.values())
-    return Rewritten(sql=tree.sql(dialect=dialect), tables=unique, uses_key=uses_key, text_columns=text_columns)
+    return Rewritten(
+        sql=tree.sql(dialect=dialect), tables=unique, uses_key=uses_key, text_columns=text_columns, columns=columns
+    )
+
+
+def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]]:
+    """The catalog columns a query reads, for the audit log.
+
+    A column counts when the query names it, and every column of a table counts when the
+    query reads the table whole: ``*``, ``t.*``, ``COLUMNS()``, a ``#2`` position, a natural
+    join or a whole-row reference such as ``to_json(t)``. Names are matched without following
+    scopes, so a name two tables share counts for both: the list errs toward more columns
+    than the query reads.
+    """
+    named: set[tuple[str, str]] = set()  # (qualifier, or "" when unqualified; column name)
+    whole: set[str] = set()  # qualifiers read whole; "" means every table
+    for node in tree.find_all(exp.Column):
+        qualifier = ascii_lower(node.table) if node.table else ""
+        if isinstance(node.this, exp.Star):
+            whole.add(qualifier)
+        else:
+            named.add((qualifier, ascii_lower(node.name)))
+    for join in tree.find_all(exp.Join):
+        for identifier in join.args.get("using") or []:
+            named.add(("", ascii_lower(identifier.name)))
+        if str(join.args.get("method") or "").upper() == "NATURAL":
+            whole.add("")
+    if any(not isinstance(star.parent, (exp.Count, exp.Column)) for star in tree.find_all(exp.Star)):
+        whole.add("")
+    # COLUMNS('e.*') and COLUMNS(lambda) pick columns by pattern, which is not traced.
+    if any(True for _ in tree.find_all(exp.Columns, exp.PositionalColumn)):
+        whole.add("")
+
+    chosen: dict[int, set[str]] = {}
+    for node, table in sources:
+        reference = ascii_lower(node.alias_or_name)
+        names = {ascii_lower(c.name) for c in table.columns}
+        picked = chosen.setdefault(id(table), set())
+        row_read = any(q == "" and n == reference and n not in names for q, n in named)
+        if whole & {"", reference} or row_read:
+            picked.update(names)
+        else:
+            picked.update(n for q, n in named if q in ("", reference) and n in names)
+    read: list[tuple[Table, Column]] = []
+    for table in {id(t): t for _, t in sources}.values():
+        read += [(table, c) for c in table.columns if ascii_lower(c.name) in chosen[id(table)]]
+    return read
 
 
 def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> frozenset[int] | None:

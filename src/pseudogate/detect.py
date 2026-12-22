@@ -86,7 +86,10 @@ def detect_columns(tables: list[Table], public: list[Label], mode: str, strict: 
     """
     for table in tables:
         for column in table.columns:
-            if column.kind or any(label.matches(table, column.name) for label in public):
+            if column.kind:
+                continue
+            if any(label.matches(table, column.name) for label in public):
+                column.labelled = "public"
                 continue
             # A true/false flag such as is_mobile holds no email, phone or name.
             named = mode != "off" and not is_boolean_type(column.type)

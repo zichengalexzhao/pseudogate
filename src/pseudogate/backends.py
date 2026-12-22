@@ -142,6 +142,42 @@ class PostgresBackend:
         self._conn.read_only = True
         self._lock = threading.Lock()
 
+    def refuse_powerful_role(self) -> None:
+        """Stop when the login role can read or write server files or run programs on the server.
+
+        A superuser can, and so can members of a superuser role or of the predefined roles that
+        grant those powers. The query checks refuse every such call, but a role without them
+        keeps a future gap in those checks from reaching the server's files.
+        """
+        with self._lock:
+            try:
+                with self._conn.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT current_user, r.rolname, r.rolsuper
+                        FROM pg_roles r
+                        WHERE pg_has_role(current_user, r.oid, 'MEMBER')
+                          AND (r.rolsuper OR r.rolname IN (
+                              'pg_execute_server_program', 'pg_read_server_files', 'pg_write_server_files'))
+                        ORDER BY r.rolname = current_user DESC, r.rolsuper DESC, r.rolname
+                        """
+                    )
+                    found = cursor.fetchall()
+            finally:
+                self._end_transaction()
+        if found:
+            login, role, superuser = found[0]
+            if superuser and role == login:
+                why = "it is a superuser"
+            elif superuser:
+                why = f"it is a member of the superuser role {role}"
+            else:
+                why = f"it is a member of {role}"
+            raise RuntimeError(
+                f"refusing to connect to Postgres as {login}: {why}, so it can read files or run programs "
+                "on the database server. Connect as a role that can only SELECT the tables you serve."
+            )
+
     def load_catalog(self, schemas: list[str]) -> Catalog:
         with self._lock:
             try:
@@ -250,15 +286,18 @@ class BigQueryBackend:
         for dataset in datasets:
             for item in self._client.list_tables(f"{project}.{dataset}"):
                 table = self._client.get_table(item.reference)
-                columns = [
-                    Column(
-                        name=f.name,
-                        type="ARRAY" if f.mode == "REPEATED" else f.field_type,
-                        kind=self._kind(f),
-                        description=f.description or "",
+                columns = []
+                for f in table.schema:
+                    kind = self._kind(f)
+                    columns.append(
+                        Column(
+                            name=f.name,
+                            type="ARRAY" if f.mode == "REPEATED" else f.field_type,
+                            kind=kind,
+                            description=f.description or "",
+                            labelled="policy_tag" if kind else "",
+                        )
                     )
-                    for f in table.schema
-                ]
                 tables.append(
                     Table(dataset, table.table_id, columns, table.description or "", database=project)
                 )

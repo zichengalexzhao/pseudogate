@@ -16,6 +16,7 @@ import pytest
 from conftest import (
     CUSTOMER_COUNT,
     ORDER_COUNT,
+    POSTGRES_DSN,
     SIGNUPS_FROM_CUSTOMERS,
     TEST_KEY,
     TOP_CUSTOMER,
@@ -280,7 +281,7 @@ def test_postgres_receives_and_records_no_key(backend_source, monkeypatch):
         pytest.skip("Postgres shows and keeps query text; DuckDB does not")
     import psycopg
 
-    dsn = backend_source[1]
+    dsn = POSTGRES_DSN  # a superuser watches and locks; the gateway connects as the reader role
     gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
     with psycopg.connect(dsn, autocommit=True) as watcher:
         schema = watcher.execute(
@@ -311,7 +312,7 @@ def test_lost_postgres_connection_reaches_the_agent_as_an_error(backend_source, 
     import psycopg
 
     gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
-    with psycopg.connect(backend_source[1], autocommit=True) as admin:
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as admin:
         admin.execute(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
             "WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'"

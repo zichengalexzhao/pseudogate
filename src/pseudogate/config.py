@@ -10,7 +10,7 @@ import yaml
 from .detect import DETECT_MODES
 from .tokens import check_kind
 
-KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict"}
+KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 
 
@@ -26,6 +26,7 @@ class Settings:
     public: list[str] = field(default_factory=list)
     detect: str | None = None  # None: values when Presidio is installed, else names
     strict: bool = False
+    audit_log: Path | None = None  # off unless set
     bigquery_datasets: list[str] = field(default_factory=list)
     bigquery_location: str | None = None
     bigquery_policy_tags: dict[str, str] = field(default_factory=dict)
@@ -48,6 +49,9 @@ def load_settings(path: str | Path | None) -> Settings:
             raise ValueError(f"unknown bigquery keys {sorted(unknown)}")
         policy_tags = _mapping(bigquery.get("policy_tags"), "bigquery.policy_tags")
         manifest = data.get("dbt_manifest")
+        audit_log = data.get("audit_log")
+        if audit_log is not None and not isinstance(audit_log, str):
+            raise ValueError("audit_log must be a file path")
         return Settings(
             personal={str(k): str(v) for k, v in _mapping(data.get("personal"), "personal").items()},
             schemas=_strings(data.get("schemas"), "schemas"),
@@ -59,6 +63,7 @@ def load_settings(path: str | Path | None) -> Settings:
             public=_strings(data.get("public"), "public"),
             detect=_detect(data.get("detect")),
             strict=_flag(data.get("strict", False), "strict"),
+            audit_log=(path.parent / audit_log) if audit_log else None,
             bigquery_datasets=_strings(bigquery.get("datasets"), "bigquery.datasets"),
             bigquery_location=bigquery.get("location"),
             bigquery_policy_tags={str(k): check_kind(v) for k, v in policy_tags.items()},
