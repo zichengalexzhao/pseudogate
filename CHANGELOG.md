@@ -50,6 +50,9 @@ All notable changes to pseudogate are listed here. The format follows
 - With no database set, the server over stdio starts and every tool answers that the user
   should set one in the server's settings, not in the chat.
 - The server reports its version and website.
+- The README has a For AI agents section under its opening table, with every way to connect
+  in a table beside it, and `AGENTS.md` tells agents working on this repository how to set
+  up and test. The package lists more keywords and classifiers.
 
 ### Changed
 
