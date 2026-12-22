@@ -30,6 +30,9 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Fixed
 
+- On Python 3.10, a query that returns a timestamp with time zone no longer fails with
+  "Required module 'pytz' failed to import". DuckDB 1.x, the newest DuckDB for Python
+  3.10, needs pytz for that type, so pseudogate now installs it there.
 - On Postgres, a connection the server closed, after a restart or a failover, is opened
   again: the query that finds it closed fails and the next one connects.
 
