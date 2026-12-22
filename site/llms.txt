@@ -34,4 +34,4 @@
 - [Changelog](https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/CHANGELOG.md): changes in each release
 - [Roadmap](https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/ROADMAP.md): goals, how each is checked and what comes next
 - [PyPI](https://pypi.org/project/pseudogate/): the package and its versions
-- [MCP registry entry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.zichengalexzhao/pseudogate): the server's registry record as JSON
+- [MCP registry entry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.zichengalexzhao/pseudogate&version=latest): the server's current registry record as JSON (older versions stay listed without version=latest)

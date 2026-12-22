@@ -208,8 +208,9 @@ entry under `mcpServers` in `~/.claude.json`. For Claude Desktop, add the entry 
 
 Both files hold the password and the key in plain text, so keep them private.
 
-Keep the password in `PGPASSWORD` or `~/.pgpass`, not in the DSN. The key is stored in the
-client's MCP configuration, so keep that file private.
+Keep the password in `PGPASSWORD`, not in the DSN or `~/.pgpass`, where psql and other tools
+find it by themselves. The key is stored in the client's MCP configuration, so keep that file
+private.
 
 ### BigQuery
 
@@ -260,6 +261,16 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 
 Each has a title and is marked read-only (`readOnlyHint`) and closed-world
 (`openWorldHint: false`, it reaches only your database) for the client.
+
+What the client loads before the first call, measured on a Postgres server with a token key
+set (a token is counted as 4 characters):
+
+- 3 tools, all read-only.
+- About 350 tokens of tool definitions: 1,409 characters of tool names, parameter names and
+  descriptions, without the schema's types and titles.
+- About 830 characters of server instructions.
+
+A test recomputes these from the server and fails when this list drifts from them.
 
 ## Postgres endpoint
 
