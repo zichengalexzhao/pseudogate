@@ -1,6 +1,6 @@
 """The files that publish pseudogate agree with each other.
 
-Intent: release pseudogate 0.1.0 on PyPI and list it in the MCP server
+Intent: release pseudogate on PyPI and list it in the MCP server
 registry. The registry accepts a version only when the PyPI package carries the
 `mcp-name` line of the same server name, so a mismatch found after the PyPI upload is
 public and cannot be undone. Expected values come from pyproject.toml, the one owner of
