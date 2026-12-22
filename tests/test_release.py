@@ -90,3 +90,41 @@ def test_no_file_in_the_repository_still_uses_the_old_name():
         if old in f.lower() or old in (ROOT / f).read_text(encoding="utf-8", errors="ignore").lower()
     ]
     assert hits == []
+
+
+CHANGELOG = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+
+
+def _load_extractor():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("changelog_notes", ROOT / "scripts" / "changelog_notes.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_changelog_has_a_dated_section_for_the_project_version():
+    # Intent: each version tag publishes a GitHub release page with its CHANGELOG notes,
+    # and the release workflow stops before any upload when the section is missing.
+    heading = rf"^## \[{re.escape(PROJECT['version'])}\] - \d{{4}}-\d{{2}}-\d{{2}}$"
+    assert re.search(heading, CHANGELOG, re.MULTILINE)
+
+
+def test_extractor_returns_exactly_the_0_2_0_section():
+    extractor = _load_extractor()
+    expected = CHANGELOG.split("## [0.2.0] - 2026-12-21\n", 1)[1].split("\n## [0.1.0]", 1)[0].strip() + "\n"
+    got = extractor.notes(CHANGELOG, "0.2.0")
+    assert got == expected
+    assert got.startswith("### Added\n\n- Personal columns are detected by name")
+    assert "[0.1.0]" not in got and "Read-only MCP gateway" not in got and "PHI mode" not in got
+
+
+def test_extractor_refuses_a_version_without_a_dated_section():
+    import pytest
+
+    extractor = _load_extractor()
+    with pytest.raises(ValueError):
+        extractor.notes(CHANGELOG, "9.9.9")
+    with pytest.raises(ValueError):
+        extractor.notes(CHANGELOG, "Unreleased")
