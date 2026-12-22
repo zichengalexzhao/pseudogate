@@ -112,7 +112,7 @@ or add the same `mcpServers` entry as Claude Desktop to `~/.cursor/mcp.json`.
 code --add-mcp '{"name":"pseudogate","command":"uvx","args":["pseudogate","--demo"]}'
 ```
 
-A [Glama deploy](https://glama.ai/mcp/servers/zichengalexzhao/pseudogate) serves the made-up demo shop only, does not take a database password, and needs a paid Glama plan.
+On [Glama](https://glama.ai/mcp/servers/zichengalexzhao/pseudogate), Try in Browser runs the made-up demo shop without a paid plan. A Glama deploy serves the same demo shop only, does not take a database password, and needs a paid Glama plan.
 
 ## Try it
 
