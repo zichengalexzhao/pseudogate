@@ -107,6 +107,15 @@ def _plate(rng: random.Random, wide: int) -> str:
     return f"{rng.randint(1, 9)}{_letters(rng, 3)}{rng.randint(0, 999):03d}" + _letters(rng, wide)
 
 
+_STREET_NAMES = ("Maple", "Oak", "Cedar", "Pine", "Elm", "Birch", "Willow", "Ash")
+_STREET_SUFFIXES = ("Street", "Avenue", "Road", "Lane", "Drive", "Court", "Place")
+
+
+def _street(rng: random.Random, wide: int) -> str:
+    # A street name from a fixed list, never from the address it stands for.
+    return f"{rng.randint(1, 9999)} {rng.choice(_STREET_NAMES)} {rng.choice(_STREET_SUFFIXES)}"
+
+
 def _udi(rng: random.Random, wide: int) -> str:
     # A GS1 device identifier with its serial number, as printed on implant labels.
     return f"(01){_digits(rng, 14)}(21){_letters(rng, 8 + wide, string.ascii_uppercase + string.digits)}"
@@ -142,6 +151,7 @@ SHAPES: dict[str, Callable[[random.Random, int], str]] = {
     "URL": _url,
     "IP": _ip,
     "ID": lambda rng, wide: _letters(rng, 1) + _digits(rng, 8 + wide),
+    "ADDRESS": _street,
     "KEY": _number(7),
     "UUID": lambda rng, wide: str(uuid.UUID(int=rng.getrandbits(128), version=4)),
 }
@@ -165,6 +175,12 @@ class Fakes:
         """The fake for a keyed token, drawn now when the token is new."""
         with self._lock:
             return self._fake(token)
+
+    def note(self, kind: str, value: str) -> None:
+        """Mark a value as already read, so a fake drawn later cannot equal it."""
+        digest = self._key.token(kind, value)[-TOKEN_HEX_DIGITS:]
+        with self._lock:
+            self._seen.add(digest)
 
     def for_value(self, kind: str, value: str) -> str:
         """The fake for a value found in text: the one the same value gets in a column of that kind."""

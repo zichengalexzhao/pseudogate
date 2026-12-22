@@ -516,6 +516,9 @@ with DuckDB's JSON functions; when `input` holds a list of messages, for example
 
 ## PHI mode
 
+PHI mode can miss PHI in text. It alone does not de-identify data under HIPAA. This is not
+legal advice. Use it under a business associate agreement or an expert's review.
+
 PHI mode gives every column one change from the HIPAA Safe Harbor method
 ([45 CFR 164.514(b)(2)](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-E/section-164.514)),
 made inside the database, so the raw value never leaves it. It is off unless you turn it on:
@@ -527,11 +530,10 @@ phi: safe_harbor             # or off, the default
 
 or pass `--phi`. `pseudogate --demo clinic` serves a made-up clinic in PHI mode.
 
-PHI mode removes what a column's type and name show. It can miss PHI in text, which it
-withholds for now, and in columns whose name and type do not show what they hold. It alone
-does not make data de-identified under HIPAA: Safe Harbor also asks that whoever releases the
-data has no actual knowledge that what is left could identify someone, which no tool can
-check. This is not legal advice. pseudogate logs this once at every start in PHI mode.
+PHI mode removes what a column's type and name show. It can miss PHI in a column whose name
+and type do not show what it holds. Safe Harbor also asks that whoever releases the data has
+no actual knowledge that what is left could identify someone, which no tool can check.
+pseudogate logs the limit once at every start in PHI mode.
 
 | Column | Comes back as |
 | --- | --- |
@@ -541,8 +543,11 @@ check. This is not legal advice. pseudogate logs this once at every start in PHI
 | an age | the age; over 89 becomes `90 or older` |
 | a ZIP code, text or number | its first 3 digits, or `000` where that 3-digit area had 20,000 people or fewer in the 2020 Census |
 | street, city, county, latitude and longitude names, `GEOGRAPHY` and `GEOMETRY` | removed |
-| photo and image names, binary types, time-of-day types | removed |
-| other text, JSON and arrays, dates kept as numbers or text, and ages or dates kept as intervals | withheld |
+| photo and image names, time-of-day types | removed |
+| other text, JSON, arrays and structs, when the phi extra is installed | cleaned in this process; the finder can miss some |
+| other binary types, when the phi extra is installed | LangGraph msgpack decoded and cleaned, other bytes removed |
+| binary types without the phi extra | removed |
+| other text, JSON and arrays, without the phi extra; dates kept as numbers or text; ages or dates kept as intervals | withheld |
 | numbers and booleans with other names | unchanged |
 | a column listed under `public:` | unchanged, with a startup warning |
 
@@ -619,9 +624,95 @@ area summed from the 2020 Census ZIP Code Tabulation Areas, as HHS's
 (question 3.1) describes. `scripts/build_phi_data.py` rebuilds it and the name lists from the
 Census Bureau's own files; each file names its source.
 
-Free-text cleaning has nothing to do in PHI mode, since text is withheld. Numbers whose names
-do not show a date, an age or an identifier come back unchanged, and a count of a few people
-can still point to one of them.
+### Text, JSON and checkpoint blobs
+
+Install the extra to clean text in this process. Without it, PHI mode withholds text and JSON
+columns, and the startup line and `pseudogate check` name the install:
+
+```sh
+pip install 'pseudogate[phi]'
+claude mcp add pseudogate-clinic -- pseudogate --demo clinic
+```
+
+Or let uvx bring it:
+
+```sh
+claude mcp add pseudogate-clinic -- uvx --from 'pseudogate[phi]' pseudogate --demo clinic
+```
+
+The finder is [OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1](https://huggingface.co/OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1)
+(Apache-2.0), pinned to revision `a2360d3f42526fc660ac3b2b2301e1c2d94eba61`, run on the CPU
+through transformers as a Presidio recognizer, plus Presidio's pattern recognizers, plus three
+rules: a word with 5 or more digits, or 3 or more digits and a letter, except a year or a unit;
+a date kept as its year; an age over 89 kept as `90 or older`. The first start downloads the
+model. Strings are sent to the model in batches.
+
+A reply holds made-up values an agent cannot tell from real ones. That makes an identifier the
+finder missed hard to spot. It is not a promise that none is missed.
+
+The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
+Nemotron-PII and on 200 made-up agent traces. PHI mode left 47 of 5,960 identifiers raw on the
+health records (0.8%) and 0 of 6,002 on the traces. Of the 47, 7 are years alone, which Safe
+Harbor and the date rule keep; 35 are labels in the test set that are not identifiers in the
+text, such as `Date of Service`, `Dr.` or a blank line; 5 are identifiers the finder missed. The
+bench fails when a change leaves more raw than that (`bench/phi/phi-ceiling.json`). Per kind,
+the share removed on the health records by free-text cleaning (`clean_free_text`), then by PHI
+mode:
+
+| Identifier | In a column | In text and JSON | Removed by free-text cleaning → by PHI mode |
+| --- | --- | --- | --- |
+| Names | stand-in | model | 89% → 99.5% |
+| Places smaller than a state | street, city and county removed; ZIP to 3 digits | model | 49% → 99% |
+| Dates other than the year, ages over 89 | year; age over 89 grouped | model; year kept | 1% → 97% |
+| Phone | stand-in | pattern, model | 99.5% → 100% |
+| Fax | stand-in | pattern, model | 100% → 100% |
+| Email | stand-in | pattern, model | 100% → 100% |
+| Social Security number | stand-in | model, code rule | 6% → 100% |
+| Medical record number | stand-in | model, code rule | 17% → 100% |
+| Health plan number | stand-in | model, code rule | 29% → 100% |
+| Account number | stand-in | model, code rule | 35% → 100% |
+| Certificate or license number | stand-in | model, code rule | 4% → 100% |
+| Vehicle identifier, plate | stand-in | model, code rule | 0% → 100% |
+| Device identifier, serial | stand-in | model, code rule | 0% → 100% |
+| Web address | stand-in | pattern, model | 15% → 100% |
+| IP address | stand-in | pattern, model | 100% → 100% |
+| Biometric identifier | binary removed | model, code rule | 44% → 100% |
+| Full-face photo | image and binary removed | base64 image removed | removed whole |
+| Any other unique number or code | stand-in | code rule | 15% → 100% |
+
+The health records had no IP addresses; the IP row is from the made-up traces. Vehicle and
+device had 4 and 15 cases. A bench counts an identifier as removed when any part of it changed,
+and it reads one kind of synthetic record, so real notes can leave more raw.
+
+What this does and does not do:
+
+- A column change follows the column's type and name. A column whose name hides what it holds can be missed.
+- Text and JSON are cleaned by a model that can miss identifiers. Each bench run reports the share left raw.
+- This cannot promise that no PHI is missed in text.
+
+JSON, JSONB, arrays and structs are walked the same way as free-text cleaning. A string that
+holds JSON is parsed again. A key named like an identifier column, such as `dob`, `mrn`, `ssn`,
+`patient_name` or `email`, gets that column's change for its whole value. The cell comes back as
+valid JSON. A byte cell whose row says `msgpack` (LangGraph `checkpoint_blobs` and
+`checkpoint_writes`) is decoded without importing the class named in the bytes, and comes back as
+cleaned JSON. Pickle and other unknown bytes are removed. Base64 images and audio are removed.
+
+The database holds the raw text, and the finder reads it only after the query runs, so SQL
+cannot compute on a text, JSON or binary column in PHI mode. The agent can select it, `GROUP
+BY`, `PARTITION BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`. Anything else, such as
+`LIKE`, `=`, a join on it, a function, a cast, sorting or JSON operators, is refused with what
+it can do instead, since a filter such as `notes LIKE '%Lovelace%'` would pick a person's rows
+by their raw text. Every output column is cleaned except a column listed under `public:`
+selected by its own name; text selected under a public column's name is still cleaned.
+
+Value detection uses this finder, when `detect` is not `off` or `names`, to mark a text column
+whose values are wholly one identifier kind as that kind. It then comes back as a stand-in, and
+a column wholly of street addresses or towns is removed. Value detection does not change a
+column that PHI mode already removes, groups or keeps to 3 ZIP digits.
+
+`clean_free_text` has nothing to do in PHI mode: text is cleaned here, or withheld when the extra
+is not installed. Numbers whose names do not show a date, an age or an identifier come back
+unchanged, and a count of a few people can still point to one of them.
 
 ## Suggesting labels
 
@@ -847,7 +938,9 @@ exits with 0 when ready, 1 when a line says `problem`, and 2 on a usage error. I
 save what value detection finds, so `pseudogate.detected.yaml` stays as the server wrote it.
 In PHI mode (`--phi`, `phi: safe_harbor` or `--demo clinic`), a `phi` line for each column
 says what it comes back as, and columns listed under `public:` are warnings; PHI mode draws
-its own key for each run, so the key line says `PSEUDOGATE_TOKEN_KEY` is not used.
+its own key for each run, so the key line says `PSEUDOGATE_TOKEN_KEY` is not used. The
+extras line says whether the phi extra is installed; with it, check loads the finder and
+runs value detection on text columns as the server would.
 
 When the server cannot open its database, it logs one line with the cause and the fix:
 

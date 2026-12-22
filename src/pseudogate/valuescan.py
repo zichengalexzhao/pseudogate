@@ -104,6 +104,7 @@ class ValueScan:
         rescan: bool = False,
         rows: int = SAMPLE_ROWS,
         save: bool = True,
+        on_kind=None,
     ):
         self._backend = backend
         self._catalog = catalog
@@ -112,6 +113,7 @@ class ValueScan:
         self._path = path
         self._rows = rows
         self._save = save  # False for `pseudogate check`, which must leave the saved file as the server wrote it
+        self._on_kind = on_kind
         self._lock = threading.Lock()
         self._pending: set[str] = set()
         self._failed: set[str] = set()
@@ -161,14 +163,15 @@ class ValueScan:
         if self._thread:
             self._thread.join(timeout)
 
-    @staticmethod
-    def _apply(table: Table, name: str, kind: str) -> None:
+    def _apply(self, table: Table, name: str, kind: str) -> None:
         column = next(c for c in table.columns if c.name == name)
         if kind == FREE_TEXT:
             column.clean_text = True
         else:
             column.kind = kind
         column.detected = HOW
+        if self._on_kind:
+            self._on_kind(column, kind)
 
     def _run(self) -> None:
         scanned = dict(self._saved.scanned)

@@ -1,0 +1,794 @@
+"""Clean text, JSON and checkpoint blobs in PHI mode, in this process, before a reply leaves.
+
+The finder is OpenMed's clinical token classifier, pinned and run on the CPU as a Presidio
+recognizer, plus Presidio's pattern recognizers. Our rules sit on top: a catch-all code
+rule, dates kept as their year, and ages over 89 shown as "90 or older". Each find is
+swapped for a fake from the run's shared table (fakes.py). Without the phi extra the
+columns stay withheld and the startup line names what to install.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import decimal
+import json
+import re
+import struct
+import threading
+from dataclasses import dataclass
+
+from .backends import Result
+from .fakes import SHAPES, Fakes
+from .freetext import MAX_CELL_CHARS, WALK_ON, WITHHELD, walk
+from .phi import (
+    AGE,
+    BIRTH_YEAR,
+    CLEAN,
+    FAKE,
+    OLDEST_AGE,
+    PLACE,
+    REMOVED,
+    YEAR,
+    ZIP3,
+    birth_cutoff,
+    json_key_change,
+    large_zip_areas,
+)
+from .tokens import TOKEN_IN_TEXT, TOKEN_PATTERN
+
+MODEL = "OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1"
+REVISION = "a2360d3f42526fc660ac3b2b2301e1c2d94eba61"
+# The classifier's context is 512 tokens. A window of 2,000 characters stays inside it, and
+# the next window starts 500 characters back so an identifier a cut splits is whole in one of them.
+WINDOW_CHARS = 2_000
+WINDOW_STEP = 1_500
+MODEL_BATCH = 16
+# LangGraph packs a message as msgpack extension type 5: module, class, fields, reader.
+# The fields are the message. The class is never imported.
+LANGCHAIN_EXT = 5
+
+# OpenMed label -> stand-in kind, or a rule kind. Labels that are not identifiers are left out.
+_LABEL_KIND = {
+    "first_name": "FIRST_NAME",
+    "last_name": "LAST_NAME",
+    "email": "EMAIL",
+    "phone_number": "PHONE",
+    "fax_number": "FAX",
+    "ssn": "SSN",
+    "medical_record_number": "MRN",
+    "health_plan_beneficiary_number": "PLAN",
+    "account_number": "ACCOUNT",
+    "credit_debit_card": "ACCOUNT",
+    "certificate_license_number": "LICENSE",
+    "license_plate": "PLATE",
+    "vehicle_identifier": "VIN",
+    "device_identifier": "DEVICE",
+    "mac_address": "DEVICE",
+    "url": "URL",
+    "ipv4": "IP",
+    "ipv6": "IP",
+    "street_address": "ADDRESS",
+    "city": "REMOVE",
+    "county": "REMOVE",
+    "coordinate": "REMOVE",
+    "postcode": "ZIP",
+    "date": "DATE",
+    "date_of_birth": "DATE",
+    "date_time": "DATE",
+    "age": "AGE",
+    "biometric_identifier": "ID",
+    "national_id": "ID",
+    "tax_id": "ID",
+    "employee_id": "ID",
+    "customer_id": "ID",
+    "unique_id": "ID",
+    "user_name": "ID",
+    "bank_routing_number": "ACCOUNT",
+    "swift_bic": "ACCOUNT",
+    "pin": "SECRET",
+    "password": "SECRET",
+    "api_key": "SECRET",
+    "http_cookie": "SECRET",
+    "cvv": "SECRET",
+}
+# Presidio pattern entity -> stand-in kind. Others are ignored so a foreign-id pattern cannot
+# replace a clinical word.
+_PATTERN_KIND = {
+    "EMAIL_ADDRESS": "EMAIL",
+    "PHONE_NUMBER": "PHONE",
+    "IP_ADDRESS": "IP",
+    "URL": "URL",
+    "CREDIT_CARD": "ACCOUNT",
+    "US_SSN": "SSN",
+    "MEDICAL_LICENSE": "LICENSE",
+    "US_DRIVER_LICENSE": "LICENSE",
+    "MAC_ADDRESS": "DEVICE",
+    "US_BANK_NUMBER": "ACCOUNT",
+    "DATE_TIME": "DATE",
+    "US_PASSPORT": "ID",
+    "US_ITIN": "ID",
+    "IBAN_CODE": "ACCOUNT",
+    "US_MBI": "PLAN",
+    "CRYPTO": "SECRET",
+}
+# Where spans overlap, the joined span takes the kind listed first: a removal or a date's year
+# wins, a code span loses to a specific kind the model or a pattern named, and an age loses to
+# everything, because an age of 89 or under is kept as it is and would keep the rest with it.
+_PRIORITY = {"REMOVE": 0, "DATE": 1, "ZIP": 2, "ID": 8, "AGE": 9}
+_RULE_KINDS = frozenset({"DATE", "AGE", "ZIP", "REMOVE"})
+_SPACE_BETWEEN = re.compile(r"[ \t]{1,3}")
+
+_WORD = re.compile(r"[A-Za-z0-9#_-]+")
+# A year alone is not an identifier. A dose, a time unit or an ordinal is not one either.
+_YEAR_WORD = re.compile(r"(19|20)\d\d")
+_UNIT = re.compile(
+    r"(?i)^\d+(mg|mcg|ml|l|g|kg|lb|lbs|cm|mm|mmhg|bpm|iu|units?|hrs?|min|mins|sec|y|yr|yrs|yo|st|nd|rd|th|k|m|am|pm)$"
+)
+_MONTH = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?"
+    r"|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+_DATES = (
+    re.compile(r"\b(?:19|20)\d\d-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b"),
+    re.compile(rf"\b{_MONTH}\.?\s+\d{{1,2}},?\s+(?:19|20)\d\d\b"),
+    re.compile(rf"\b\d{{1,2}}\s+{_MONTH}\.?\s+(?:19|20)\d\d\b"),
+    re.compile(r"\b\d{1,2}[/-]\d{1,2}[/-](?:19|20)\d\d\b"),
+)
+# "94 years old", "94-year-old", "94 y/o", "age 94", "aged: 94". The whole phrase is the span, so an
+# age over 89 becomes "90 or older" and the words around it do not repeat the age.
+_AGE = re.compile(
+    r"(?i)\b(?:age[d]?\s*[:=]?\s*)?(\d{2,3})\s*[- ]?\s*(?:years?\s*[- ]?\s*old|yrs?\s*old|y/?o)\b"
+    r"|\bage[d]?\s*[:=]?\s*(\d{2,3})\b"
+)
+_YEAR = re.compile(r"(?:19|20)\d\d")
+_MEDIA = re.compile(
+    r"data:(?:image|audio)/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+",
+    re.IGNORECASE,
+)
+_B64_WORD = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{80,}={0,2}(?![A-Za-z0-9+/])")
+_IMAGE = (b"\x89PNG", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")
+_AUDIO = (b"ID3", b"OggS", b"fLaC")
+
+
+@dataclass(frozen=True)
+class Span:
+    start: int
+    end: int
+    kind: str
+
+
+def available() -> bool:
+    """True when the phi extra's packages import."""
+    try:
+        import presidio_analyzer  # noqa: F401
+        import torch  # noqa: F401
+        import transformers  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def code_spans(text: str) -> list[Span]:
+    """A word with 5 or more digits, or 3 or more digits and a letter, except a year or a unit."""
+    found = []
+    for match in _WORD.finditer(text):
+        word = match.group()
+        digits = sum(c.isdigit() for c in word)
+        letters = sum(c.isalpha() for c in word)
+        if _YEAR_WORD.fullmatch(word) or _UNIT.match(word):
+            continue
+        if digits >= 5 or (digits >= 3 and letters >= 1):
+            found.append(Span(match.start(), match.end(), "ID"))
+    return found
+
+
+def date_spans(text: str) -> list[Span]:
+    """Dates the year rule keeps as their year. A year alone is not a date span."""
+    return [Span(m.start(), m.end(), "DATE") for pattern in _DATES for m in pattern.finditer(text)]
+
+
+def age_spans(text: str) -> list[Span]:
+    """Age phrases. The replacement keeps an age of 89 or under and groups the rest."""
+    return [Span(m.start(), m.end(), "AGE") for m in _AGE.finditer(text)]
+
+
+def year_of(value) -> str:
+    """The 4-digit year in a date, or "" when it has none."""
+    match = _YEAR.search(str(value))
+    return match.group() if match else ""
+
+
+def birth_year_text(value, cutoff: int) -> str:
+    year = year_of(value)
+    if not year:
+        return ""
+    if int(year) <= cutoff:
+        return f"{cutoff} or earlier"
+    return year
+
+
+def age_value(value):
+    """An age over 89 becomes '90 or older'; a younger age is left as it is."""
+    match = re.search(r"\d{2,3}", str(value))
+    if match and int(match.group()) > OLDEST_AGE:
+        return f"{OLDEST_AGE + 1} or older"
+    return value
+
+
+def zip3_text(value) -> str:
+    digits = "".join(c for c in str(value) if c.isdigit())
+    if len(digits) < 3:
+        return "000"
+    prefix = digits[:3]
+    return prefix if prefix in _large_areas() else "000"
+
+
+def _large_areas() -> frozenset[str]:
+    return frozenset(large_zip_areas())
+
+
+def _priority(kind: str) -> int:
+    return _PRIORITY.get(kind, 4)
+
+
+def _merge(spans: list[Span]) -> list[Span]:
+    """Overlapping spans joined into one, so no part of either is left raw. The joined span
+    takes the kind that ranks first in _PRIORITY."""
+    spans = sorted(spans, key=lambda s: (s.start, _priority(s.kind), -s.end))
+    kept: list[Span] = []
+    for span in spans:
+        if kept and span.start < kept[-1].end:
+            previous = kept[-1]
+            kind = span.kind if _priority(span.kind) < _priority(previous.kind) else previous.kind
+            kept[-1] = Span(previous.start, max(previous.end, span.end), kind)
+            continue
+        kept.append(span)
+    return kept
+
+
+def _join_names(text: str, spans: list[Span]) -> list[Span]:
+    """A first name and a last name next to each other become one PERSON span, so a full name in
+    text takes the fake that the same name gets in a name column."""
+    out: list[Span] = []
+    run: list[Span] = []
+
+    def flush():
+        kinds = {s.kind for s in run}
+        if len(run) > 1 and kinds == {"FIRST_NAME", "LAST_NAME"}:
+            out.append(Span(run[0].start, run[-1].end, "PERSON"))
+        else:
+            out.extend(run)
+        run.clear()
+
+    for span in spans:
+        if span.kind in ("FIRST_NAME", "LAST_NAME"):
+            if run and not _SPACE_BETWEEN.fullmatch(text[run[-1].end : span.start]):
+                flush()
+            run.append(span)
+            continue
+        flush()
+        out.append(span)
+    flush()
+    return out
+
+
+def spans_in(text: str, found: list[Span]) -> list[Span]:
+    """The finder's spans for a text with our rules added, ready to replace."""
+    spans = list(found) + code_spans(text) + date_spans(text) + age_spans(text)
+    return _join_names(text, _merge(spans))
+
+
+def _hits_token(text: str, span: Span) -> bool:
+    return any(span.start < end and start < span.end for start, end in (m.span() for m in TOKEN_IN_TEXT.finditer(text)))
+
+
+def _is_pickle(data: bytes) -> bool:
+    return data[:1] == b"\x80" or data[:2] in (b"}q", b"]q", b"(d", b"(l", b"(i")
+
+
+def _is_media_bytes(data: bytes) -> bool:
+    if data.startswith(_IMAGE) or data.startswith(_AUDIO):
+        return True
+    return len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] in (b"WAVE", b"WEBP", b"AVI ")
+
+
+def _strip_media(text: str) -> str:
+    def word(match: re.Match) -> str:
+        try:
+            raw = base64.b64decode(match.group(), validate=True)
+        except (ValueError, TypeError):
+            return match.group()
+        return "" if _is_media_bytes(raw) else match.group()
+
+    return _B64_WORD.sub(word, _MEDIA.sub("", text))
+
+
+def _plain(value):
+    """A decoded blob, struct, list or JSONB value as JSON values only.
+
+    A date or timestamp inside comes out as text, which the date rule then keeps as its year; a
+    time of day is removed, as in columns.
+    Bytes inside are read as UTF-8 text, or removed when they are pickle or not UTF-8, as a
+    picture or a sound never is.
+    """
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            key = _plain(key)
+            out[key if isinstance(key, str) else json.dumps(key, default=str)] = _plain(item)
+        return out
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_plain(item) for item in value]
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if isinstance(value, datetime.time):
+        return None
+    if isinstance(value, decimal.Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        data = bytes(value)
+        if _is_pickle(data):
+            return None
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return str(value)
+
+
+def _as_text(value) -> str:
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+class Cleaner:
+    """Replaces identifiers in text, JSON and msgpack with fakes from the shared table.
+
+    A result is read twice through freetext.walk: first to gather every distinct string, which
+    the finder reads in one batch, then to replace what it found.
+    """
+
+    def __init__(self, fakes: Fakes, finder=None, *, cutoff: int | None = None):
+        self.fakes = fakes
+        self.finder = finder
+        self.cutoff = birth_cutoff() if cutoff is None else cutoff
+
+    def clean_text(self, text: str) -> str:
+        return self.clean_value(text)
+
+    def clean_value(self, value):
+        cell = self._prepare(value, msgpack=False)
+        return self._finish(cell, self._found([cell]))
+
+    def clean(self, result: Result, only: frozenset[int] | None = None) -> Result:
+        """Clean every column, or only the columns at the positions in ``only``."""
+        rows = []
+        for row in result.rows:
+            # A row whose type cell says msgpack holds LangGraph checkpoint bytes. Other bytes,
+            # pickle included, are removed rather than decoded.
+            msgpack = any(isinstance(cell, str) and cell == "msgpack" for cell in row)
+            rows.append([self._prepare(cell, msgpack) if only is None or i in only else cell for i, cell in enumerate(row)])
+        found = self._found(cell for row in rows for i, cell in enumerate(row) if only is None or i in only)
+        cleaned = [
+            tuple(self._finish(cell, found) if only is None or i in only else cell for i, cell in enumerate(row))
+            for row in rows
+        ]
+        return Result(result.columns, cleaned, result.truncated, result.bytes_scanned)
+
+    def _prepare(self, cell, msgpack: bool):
+        """A cell as text or a plain value: bytes decoded or removed, containers written as JSON."""
+        if isinstance(cell, (bytes, bytearray, memoryview)):
+            data = bytes(cell)
+            if not msgpack or not data or _is_pickle(data):
+                return None
+            try:
+                cell = unpack_msgpack(data)
+            except ValueError:
+                return None
+        if isinstance(cell, (dict, list, tuple)):
+            cell = json.dumps(_plain(cell), ensure_ascii=False)
+        if isinstance(cell, str) and len(cell) > MAX_CELL_CHARS:
+            return WITHHELD
+        return cell
+
+    def _found(self, cells) -> dict[str, list[Span]]:
+        """The spans in every distinct string of these cells, the model read in one batch."""
+        texts: dict[str, None] = {}
+
+        def collect(text: str, secret: bool) -> str:
+            if secret:
+                self.fakes.note("SECRET", text)
+                return text
+            stripped = _strip_media(text)
+            if stripped.strip() and not TOKEN_PATTERN.fullmatch(stripped):
+                texts.setdefault(stripped)
+            return text
+
+        def keyed(key, value):
+            change = json_key_change(key) if isinstance(key, str) else None
+            if change is None:
+                return WALK_ON
+            if change[0] == FAKE and value is not None and not isinstance(value, bool):
+                self.fakes.note(change[1], _as_text(value))
+            return value
+
+        for cell in cells:
+            if cell is not WITHHELD:
+                walk(cell, collect, keyed)
+        unique = list(texts)
+        model = self.finder.find_batch(unique) if self.finder is not None and unique else [[] for _ in unique]
+        found = {text: spans_in(text, spans) for text, spans in zip(unique, model)}
+        # Every value read is marked before any fake is drawn, so no fake can equal one of them.
+        for text, spans in found.items():
+            for span in spans:
+                if span.kind not in _RULE_KINDS:
+                    self.fakes.note(span.kind, text[span.start : span.end])
+        return found
+
+    def _finish(self, cell, found: dict[str, list[Span]]):
+        if cell is WITHHELD:
+            return cell
+
+        def replace(text: str, secret: bool) -> str:
+            if secret:
+                return self.fakes.for_value("SECRET", text)
+            stripped = _strip_media(text)
+            if stripped != text and not stripped.strip():
+                return ""
+            if not stripped.strip() or TOKEN_PATTERN.fullmatch(stripped):
+                return stripped
+            spans = found.get(stripped)
+            if spans is None:
+                spans = spans_in(stripped, self.finder.find_batch([stripped])[0] if self.finder is not None else [])
+            return self._replace(stripped, spans)
+
+        def keyed(key, value):
+            change = json_key_change(key) if isinstance(key, str) else None
+            return WALK_ON if change is None else self._keyed(change, value)
+
+        return walk(cell, replace, keyed)
+
+    def _keyed(self, change: tuple[str, str | None], value):
+        """A JSON field named like an identifier column: its whole value gets that column's change."""
+        action, kind = change
+        if action == REMOVED:
+            return None
+        if value is None or isinstance(value, bool):
+            return value
+        if action == ZIP3:
+            return zip3_text(value)
+        if action == YEAR:
+            return year_of(value) or None
+        if action == BIRTH_YEAR:
+            return birth_year_text(value, self.cutoff) or None
+        if action == AGE:
+            return age_value(value)
+        return self.fakes.for_value(kind, _as_text(value))
+
+    def _replace(self, text: str, spans: list[Span]) -> str:
+        kept = [span for span in spans if not _hits_token(text, span)]
+        out, last = [], 0
+        for span in kept:
+            out.append(text[last : span.start])
+            out.append(self._replacement(text[span.start : span.end], span.kind))
+            last = span.end
+        out.append(text[last:])
+        return "".join(out)
+
+    def _replacement(self, text: str, kind: str) -> str:
+        if kind == "DATE":
+            return year_of(text)
+        if kind == "AGE":
+            return age_value(text)
+        if kind == "ZIP":
+            return zip3_text(text)
+        if kind == "REMOVE":
+            return ""
+        return self.fakes.for_value(kind, text)
+
+
+def unpack_msgpack(data: bytes):
+    """One msgpack value. Extension type 5 returns its fields and never imports the named class.
+
+    Any other extension, a truncated buffer or trailing bytes raises ValueError, and the
+    caller removes the blob.
+    """
+    reader = _Reader(data)
+    value = reader.unpack()
+    if reader.i != len(data):
+        raise ValueError("trailing bytes")
+    return value
+
+
+class _Reader:
+    def __init__(self, data: bytes):
+        self.data = data
+        self.i = 0
+
+    def unpack(self):
+        marker = self._byte()
+        if marker <= 0x7F:
+            return marker
+        if marker >= 0xE0:
+            return marker - 0x100
+        if 0xA0 <= marker <= 0xBF:
+            return self._str(marker & 0x1F)
+        if 0x90 <= marker <= 0x9F:
+            return [self.unpack() for _ in range(marker & 0x0F)]
+        if 0x80 <= marker <= 0x8F:
+            return self._map(marker & 0x0F)
+        if marker == 0xC0:
+            return None
+        if marker == 0xC2:
+            return False
+        if marker == 0xC3:
+            return True
+        if marker == 0xC4:
+            return self._raw(self._byte())
+        if marker == 0xC5:
+            return self._raw(self._uint(2))
+        if marker == 0xC6:
+            return self._raw(self._uint(4))
+        if marker == 0xC7:
+            return self._ext(self._byte())
+        if marker == 0xC8:
+            return self._ext(self._uint(2))
+        if marker == 0xC9:
+            return self._ext(self._uint(4))
+        if marker == 0xCA:
+            return struct.unpack(">f", self._raw(4))[0]
+        if marker == 0xCB:
+            return struct.unpack(">d", self._raw(8))[0]
+        if marker == 0xCC:
+            return self._byte()
+        if marker == 0xCD:
+            return self._uint(2)
+        if marker == 0xCE:
+            return self._uint(4)
+        if marker == 0xCF:
+            return self._uint(8)
+        if marker == 0xD0:
+            return struct.unpack(">b", self._raw(1))[0]
+        if marker == 0xD1:
+            return struct.unpack(">h", self._raw(2))[0]
+        if marker == 0xD2:
+            return struct.unpack(">i", self._raw(4))[0]
+        if marker == 0xD3:
+            return struct.unpack(">q", self._raw(8))[0]
+        if marker == 0xD4:
+            return self._ext(1)
+        if marker == 0xD5:
+            return self._ext(2)
+        if marker == 0xD6:
+            return self._ext(4)
+        if marker == 0xD7:
+            return self._ext(8)
+        if marker == 0xD8:
+            return self._ext(16)
+        if marker == 0xD9:
+            return self._str(self._byte())
+        if marker == 0xDA:
+            return self._str(self._uint(2))
+        if marker == 0xDB:
+            return self._str(self._uint(4))
+        if marker == 0xDC:
+            return [self.unpack() for _ in range(self._uint(2))]
+        if marker == 0xDD:
+            return [self.unpack() for _ in range(self._uint(4))]
+        if marker == 0xDE:
+            return self._map(self._uint(2))
+        if marker == 0xDF:
+            return self._map(self._uint(4))
+        raise ValueError(f"unknown marker {marker:#x}")
+
+    def _ext(self, size: int):
+        code = struct.unpack(">b", self._raw(1))[0]
+        payload = self._raw(size)
+        if code == LANGCHAIN_EXT:
+            inner = unpack_msgpack(payload)
+            # [module, class, fields, reader]. The fields are the message; the class is not imported.
+            if isinstance(inner, list) and len(inner) >= 3 and isinstance(inner[2], dict):
+                return inner[2]
+            return inner
+        if code == -1:
+            return _timestamp_year(payload)
+        raise ValueError(f"unknown extension {code}")
+
+    def _map(self, count: int) -> dict:
+        return {self.unpack(): self.unpack() for _ in range(count)}
+
+    def _str(self, size: int) -> str:
+        try:
+            return self._raw(size).decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError("bad string") from error
+
+    def _raw(self, size: int) -> bytes:
+        end = self.i + size
+        if end > len(self.data):
+            raise ValueError("truncated")
+        chunk = self.data[self.i : end]
+        self.i = end
+        return chunk
+
+    def _byte(self) -> int:
+        return self._raw(1)[0]
+
+    def _uint(self, size: int) -> int:
+        return int.from_bytes(self._raw(size), "big")
+
+
+def _timestamp_year(payload: bytes) -> str:
+    """A msgpack timestamp as its year. The time of day is not returned."""
+    if len(payload) == 4:
+        seconds = int.from_bytes(payload, "big")
+    elif len(payload) == 8:
+        seconds = int.from_bytes(payload, "big") & 0x3FFFFFFFF
+    elif len(payload) == 12:
+        seconds = struct.unpack(">q", payload[4:])[0]
+    else:
+        raise ValueError("bad timestamp")
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).strftime("%Y")
+
+
+class PhiFinder:
+    """OpenMed on the CPU, batched, plus Presidio's pattern recognizers."""
+
+    def __init__(self, pipe=None, recognizers=None, recognizer=None):
+        self._pipe = pipe
+        self._recognizers = recognizers
+        self._recognizer = recognizer
+        self._lock = threading.Lock()
+
+    def find_batch(self, texts: list[str]) -> list[list[Span]]:
+        """Spans for each text. The model is called in batches, not once per string."""
+        if not texts:
+            return []
+        pieces: list[str] = []
+        index: list[tuple[int, int]] = []
+        for i, text in enumerate(texts):
+            start = 0
+            while start < len(text):
+                pieces.append(text[start : start + WINDOW_CHARS])
+                index.append((i, start))
+                if start + WINDOW_CHARS >= len(text):
+                    break
+                start += WINDOW_STEP
+        found: list[list[Span]] = [[] for _ in texts]
+        if pieces and self._pipe is not None:
+            with self._lock:
+                tagged = self._pipe(pieces, batch_size=MODEL_BATCH)
+            if tagged and isinstance(tagged[0], dict):
+                tagged = [tagged]
+            for (i, offset), entities in zip(index, tagged):
+                for entity in entities:
+                    kind = _LABEL_KIND.get(str(entity.get("entity_group", "")).lower())
+                    if not kind:
+                        continue
+                    span = _whole_words(texts[i], offset + int(entity["start"]), offset + int(entity["end"]), kind)
+                    if span:
+                        found[i].append(span)
+        for i, text in enumerate(texts):
+            found[i].extend(self._pattern_spans(text))
+        return found
+
+    def _pattern_spans(self, text: str) -> list[Span]:
+        spans = []
+        for recognizer in self._recognizers or []:
+            try:
+                results = recognizer.analyze(text=text, entities=list(_PATTERN_KIND), nlp_artifacts=None)
+            except Exception as error:
+                raise RuntimeError(f"Presidio failed with {type(error).__name__}") from None
+            for result in results:
+                kind = _PATTERN_KIND.get(result.entity_type)
+                if kind:
+                    spans.append(Span(result.start, result.end, kind))
+        return spans
+
+
+def _whole_words(text: str, start: int, end: int, kind: str) -> Span | None:
+    """A model span widened to the whole words it touches, without the space before it.
+
+    The model labels word pieces, and can label one word in pieces with different labels
+    ("Sam", "mon", "s") or only part of it ("PTT" of a VIN). Replacing only the piece would
+    leave the rest of the word raw. The tokenizer counts the space before a word as part of
+    it; replacing that space would join the fake to the word before it.
+    """
+    while start < end and text[start].isspace():
+        start += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+    if start == end:
+        return None
+    while start > 0 and text[start - 1].isalnum() and text[start].isalnum():
+        start -= 1
+    while end < len(text) and text[end].isalnum() and text[end - 1].isalnum():
+        end += 1
+    return Span(start, end, kind)
+
+
+class AsDetector:
+    """The find() shape value detection already calls, backed by the PHI finder and our rules."""
+
+    def __init__(self, finder: PhiFinder):
+        self._finder = finder
+
+    def find(self, text: str) -> list[Span]:
+        return spans_in(text, self._finder.find_batch([text])[0])
+
+
+def apply_detected(column, kind: str) -> None:
+    """A cleaned text column whose sampled values are wholly one identifier kind becomes that
+    kind's stand-in, as a column named for it would; one wholly of street addresses or towns is
+    removed, as a column named for them is. Other columns keep the change their name and type
+    gave them: value detection never undoes a removal or a ZIP code's 3 digits."""
+    if column.change != CLEAN:
+        return
+    if kind in ("ADDRESS", "REMOVE"):
+        column.change, column.why = REMOVED, PLACE
+    elif kind in SHAPES or kind == "SECRET":
+        column.change, column.why, column.kind = FAKE, "", kind
+
+
+def load_finder() -> PhiFinder:
+    """The pinned model and Presidio's pattern recognizers. The model downloads on first use.
+
+    A model that cannot be loaded, as on a first start with no network, is a RuntimeError
+    whose message is the one line the server and `pseudogate check` print.
+    """
+    try:
+        recognizer = _openmed_recognizer()
+    except Exception as error:
+        detail = (str(error).strip().splitlines() or [""])[0]
+        raise RuntimeError(f"PHI mode could not load its text finder {MODEL}: {type(error).__name__}: {detail}") from error
+    return PhiFinder(pipe=recognizer.pipeline, recognizers=_pattern_recognizers(), recognizer=recognizer)
+
+
+def _pattern_recognizers():
+    from presidio_analyzer import PatternRecognizer, RecognizerRegistry
+    from presidio_analyzer.predefined_recognizers import PhoneRecognizer
+
+    registry = RecognizerRegistry()
+    registry.load_predefined_recognizers(languages=["en"])
+    found = [r for r in registry.recognizers if isinstance(r, PatternRecognizer)]
+    # Phone numbers are a local recognizer, not a pattern class, and still need no NLP engine.
+    found.append(PhoneRecognizer(supported_regions=["US"], supported_language="en"))
+    return found
+
+
+def _openmed_recognizer():
+    """OpenMed as a Presidio recognizer. analyze() reads one string; the finder batches."""
+    from presidio_analyzer import EntityRecognizer, RecognizerResult
+
+    class OpenMedRecognizer(EntityRecognizer):
+        def __init__(self):
+            self.pipeline = None
+            # EntityRecognizer.__init__ calls load(), so the pipeline exists once this returns.
+            super().__init__(
+                supported_entities=sorted(set(_LABEL_KIND.values())),
+                name="OpenMed",
+                supported_language="en",
+            )
+
+        def load(self) -> None:
+            from transformers import pipeline
+
+            self.pipeline = pipeline(
+                "token-classification",
+                model=MODEL,
+                revision=REVISION,
+                # "simple" labels every piece the model flags, so a word whose first piece it
+                # missed is still found; _whole_words widens each piece to its whole word.
+                aggregation_strategy="simple",
+                device=-1,
+            )
+
+        def analyze(self, text, entities, nlp_artifacts=None):
+            spans = PhiFinder(pipe=self.pipeline, recognizers=[]).find_batch([text])[0]
+            return [
+                RecognizerResult(entity_type=span.kind, start=span.start, end=span.end, score=0.85) for span in spans
+            ]
+
+    return OpenMedRecognizer()
+
+

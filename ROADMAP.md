@@ -17,7 +17,7 @@ as the work does. It holds no dates and makes no promise about when something sh
 
 | Goal | Check |
 | --- | --- |
-| Safe by design | `tests/test_bypass.py` runs the bypass set (see [docs/read-only-bypass-tests.md](docs/read-only-bypass-tests.md)) and the leak tests in `tests/test_gateway.py` and `tests/test_mcp_server.py` run in CI on every pull request and on `main`. The PHI bench is a fixed set of made-up PHI text; its result counts the share left raw. |
+| Safe by design | `tests/test_bypass.py` runs the bypass set (see [docs/read-only-bypass-tests.md](docs/read-only-bypass-tests.md)) and the leak tests in `tests/test_gateway.py` and `tests/test_mcp_server.py` run in CI on every pull request and on `main`. The PHI bench counts identifiers left raw on public synthetic health records and made-up traces; PHI mode may not leave more raw than `bench/phi/phi-ceiling.json` allows, and none on the traces. |
 | Works first try | Someone new to the project times the README from its first line to the first tokens, using the made-up demo shop. A daily run installs pseudogate into an agent's MCP client and lists the tables. |
 | Easy to find | Once a day, agents are given the five fixed prompts without being told the project's name. The check counts how many of the five lead them to pseudogate. |
 

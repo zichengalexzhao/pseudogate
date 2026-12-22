@@ -31,9 +31,11 @@ All notable changes to pseudogate are listed here. The format follows
   change inside the database. Identifiers come back as realistic made-up stand-ins drawn at
   random for the server run, dates as years, ZIP codes as 3 digits (or 000 for areas of
   20,000 people or fewer in the 2020 Census), ages over 89 and birth years 90 or more years
-  back grouped; places, pictures and binary data are removed and text is withheld. Anything
-  but `=`, `IN`, joins, grouping and counting on an identifier is refused. `--demo clinic`
-  serves a made-up clinic in PHI mode.
+  back grouped; places and pictures are removed. Text, JSON and checkpoint blobs are cleaned
+  in this process when `pseudogate[phi]` is installed, and withheld with the install command
+  otherwise. The finder can miss identifiers in text, and SQL can only select, group, count and
+  test cleaned text for NULL. Anything but `=`, `IN`, joins, grouping and counting on an
+  identifier is refused. `--demo clinic` serves a made-up clinic in PHI mode.
 - pseudogate has a mark: a yellow `p_` on a dark tile, kept in `docs/brand` with light
   and dark wordmarks, 512 and 400 px icons and a 1280×640 link-preview picture. The MCP
   registry entry names the icon, and the README opens with the wordmark and five badges.

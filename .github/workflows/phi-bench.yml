@@ -1,12 +1,15 @@
 name: phi-bench
 # The PHI accuracy bench (bench/phi): how many Safe Harbor identifiers the free-text cleaner
-# leaves raw, and whether that is more than the committed baseline. It downloads a public
-# test set and takes a few minutes, so it runs only when the finder code, the bench or the
-# model pins change, before each release (release.yml calls it), and by hand.
+# and PHI mode leave raw, and whether that is more than the committed baseline. It downloads
+# a public test set and takes a few minutes, so it runs only when the finder code, the bench
+# or the model pins change, before each release (release.yml calls it), and by hand.
 on:
   pull_request:
     paths:
       - src/pseudogate/freetext.py
+      - src/pseudogate/phitext.py
+      - src/pseudogate/phi.py
+      - src/pseudogate/fakes.py
       - src/pseudogate/chatnames.py
       - pyproject.toml
       - uv.lock
@@ -25,11 +28,19 @@ jobs:
       - run: uv sync
       - name: Run the bench against the committed baseline
         run: uv run python -m bench.phi --baseline bench/phi/baseline.json --out bench-results
+      - name: Install the phi extra and measure PHI mode
+        run: |
+          uv sync --extra phi
+          uv run python -m bench.phi --systems phi --baseline bench/phi/phi-ceiling.json --out bench-results-phi
       - name: Add the report to the job summary
         if: always() && hashFiles('bench-results/phi-bench.md') != ''
-        run: cat bench-results/phi-bench.md >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          cat bench-results/phi-bench.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f bench-results-phi/phi-bench.md ]; then cat bench-results-phi/phi-bench.md >> "$GITHUB_STEP_SUMMARY"; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always() && hashFiles('bench-results/phi-bench.json') != ''
         with:
           name: phi-bench
-          path: bench-results/
+          path: |
+            bench-results/
+            bench-results-phi/

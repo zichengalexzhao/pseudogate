@@ -83,6 +83,10 @@ class Rewritten:
     # Token columns stored as another type than text (a date, a number) that the query hands
     # to a function, cast, arithmetic or comparison, which would need that type.
     typed_tokens: list[Column] = field(default_factory=list)
+    # PHI mode: for each select item, its output name when it reads a column listed as public
+    # unchanged, else None. None when the select list cannot be traced. Every output column but
+    # those is cleaned.
+    public_outputs: tuple[str | None, ...] | None = None
 
 
 def rewrite(
@@ -112,9 +116,11 @@ def rewrite(
 
     swaps: list[tuple[exp.Literal, str]] = []
     typed_tokens: list[Column] = []
+    public_outputs = None
     if phi:
         swaps = phi_rules.check_query(tree, sources, phi.fakes)
         text_columns: frozenset[int] | None = frozenset()
+        public_outputs = _public_outputs(tree, sources)
     else:
         token_column = _token_column_finder(sources)
         _refuse_typed_filters(tree, token_column)
@@ -151,6 +157,7 @@ def rewrite(
         columns=columns,
         log_sql=log_sql,
         typed_tokens=typed_tokens,
+        public_outputs=public_outputs,
     )
 
 
@@ -239,6 +246,56 @@ def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Ta
                 if item.alias:
                     marked = marked | {ascii_lower(item.alias)}
     return frozenset(found)
+
+
+def _public_outputs(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> tuple[str | None, ...] | None:
+    """For one plain SELECT, each select item's output name when it is a bare reference to a
+    column listed as public, on a table this SELECT reads directly; None for any other item.
+
+    The check follows the reference, not the output name, so ``notes AS state`` is not public
+    however the public column is named. An unqualified name counts only when every relation in
+    the FROM is a catalog table and each that has the name lists it as public. Anything else,
+    such as a star, a CTE, a subquery or a set operation, gives None for the whole query.
+    """
+    if not isinstance(tree, exp.Select) or tree.args.get("kind"):
+        return None
+    catalog_tables = {id(node): table for node, table in sources}
+    relations: dict[str, Table | None] = {}
+    from_ = tree.args.get("from_")
+    for relation in [from_.this if from_ else None, *(join.this for join in tree.args.get("joins") or [])]:
+        if relation is None:
+            continue
+        table = catalog_tables.get(id(relation)) if isinstance(relation, exp.Table) else None
+        relations[ascii_lower(relation.alias_or_name)] = table
+    if tree.args.get("laterals"):
+        return None
+    aliases = {ascii_lower(item.alias) for item in tree.expressions if isinstance(item, exp.Alias)}
+    outputs: list[str | None] = []
+    for item in tree.expressions:
+        inner = item.this if isinstance(item, exp.Alias) else item
+        if isinstance(inner, exp.Star) or (isinstance(inner, exp.Column) and isinstance(inner.this, exp.Star)):
+            return None  # one item, many output columns
+        outputs.append(item.alias_or_name if _reads_public(inner, relations, aliases) else None)
+    return tuple(outputs)
+
+
+def _reads_public(item: exp.Expression, relations: dict[str, Table | None], aliases: set[str]) -> bool:
+    if not isinstance(item, exp.Column) or item.args.get("db") is not None:
+        return False
+    name = ascii_lower(item.name)
+
+    def public_in(table: Table) -> bool | None:
+        # Names that differ only in case are two columns on a case-sensitive database; both must be public.
+        changes = [c.change for c in table.columns if ascii_lower(c.name) == name]
+        return all(change == phi_rules.PUBLIC for change in changes) if changes else None
+
+    if item.table:
+        table = relations.get(ascii_lower(item.table))
+        return table is not None and public_in(table) is True
+    if name in aliases or not relations or any(table is None for table in relations.values()):
+        return False
+    found = [public for table in relations.values() if (public := public_in(table)) is not None]
+    return bool(found) and all(found)
 
 
 def _parse_one(sql: str, dialect: str) -> exp.Expression:

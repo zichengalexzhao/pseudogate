@@ -1,7 +1,7 @@
 # PHI accuracy bench
 
-The bench measures pseudogate's free-text cleaning against the 18 identifier kinds that the
-HIPAA Safe Harbor method lists in 45 CFR 164.514(b)(2)(i)(A)-(R). For each kind it reports:
+The bench measures free-text cleaning, and PHI mode when asked, against the 18 identifier
+kinds that the HIPAA Safe Harbor method lists in 45 CFR 164.514(b)(2)(i)(A)-(R). For each kind it reports:
 
 - how many identifiers the cleaning leaves raw in text and JSON, as a rate with a 95% Wilson
   interval;
@@ -20,15 +20,24 @@ The run prints a markdown report and writes it, with the same numbers as JSON, t
 and `$XDG_CACHE_HOME/pseudogate-bench` or `~/.cache/pseudogate-bench` elsewhere. Pass
 `--cache` to use another folder. A full run takes about two minutes on a laptop.
 
+PHI mode is a separate system, `phi`, and needs the phi extra. Its run loads a 44M-parameter
+model on the CPU, takes about two minutes more and needs about 6 GB of memory. Its ceiling is
+`bench/phi/phi-ceiling.json`:
+
+```sh
+uv sync --extra phi
+uv run python -m bench.phi --systems phi --baseline bench/phi/phi-ceiling.json
+```
+
 | Option | Default | What it does |
 | --- | --- | --- |
 | `--sets` | `nemotron traces` | the data sets to run |
-| `--systems` | `none pseudogate presidio-all` | the systems to measure |
+| `--systems` | `none pseudogate presidio-all` | the systems to measure; add `phi` to measure PHI mode (needs `pip install 'pseudogate[phi]'`) |
 | `--records` | 1000 | Nemotron-PII records to read |
 | `--traces` | 200 | made-up traces to generate |
 | `--seed` | 20261221 | the seed for the record sample and the traces |
 | `--out` | `bench-results` | the folder for the reports |
-| `--baseline FILE` | | exit 1 when pseudogate leaves more identifiers raw than `FILE` allows |
+| `--baseline FILE` | | exit 1 when a listed system leaves more identifiers raw than `FILE` allows |
 | `--write-baseline FILE` | | write this run's counts to `FILE` |
 
 ## The data
@@ -98,7 +107,8 @@ again, so a finder that removes every planted value leaves nothing behind.
 
 The bench writes both sets into a DuckDB file in a temporary folder and starts pseudogate's
 gateway on it with `clean_free_text: true` and `detect: off`, so free-text cleaning is the
-only thing that changes a value. It reads each table whole, in order, through the gateway's
+only thing that changes a value. The `phi` system starts a second gateway in PHI mode, also
+with `detect: off`, whose fakes are drawn from the seed so a run can be repeated. It reads each table whole, in order, through the gateway's
 query path, and scores each cell as the cleaner returns it. The reply the agent sees shows at
 most 200 characters per cell; the bench scores whole cells, because an agent can read the
 rest of a cell with `substr`.
@@ -125,33 +135,44 @@ The systems are:
 - `presidio-all`: a reference that runs Presidio with every recognizer pseudogate loads, keeps
   every entity at score 0.35 or more, walks JSON as pseudogate does, and replaces each span
   with `[X]`.
+- `phi`: PHI mode with the phi extra: the pinned OpenMed model, Presidio's pattern recognizers,
+  and the code, date and age rules, with each find replaced by a made-up value. It is measured
+  only when asked for.
 
 ## The baseline
 
 `bench/phi/baseline.json` holds how many identifiers pseudogate left raw on each set, with
 what the set was. `--baseline bench/phi/baseline.json` makes the run exit 1 when pseudogate
 leaves more raw than that, or when the set differs from the baseline's.
+`bench/phi/phi-ceiling.json` does the same for the `phi` system: no more raw than its counts
+on the Nemotron-PII records, and none on the made-up traces.
 
-The `phi-bench` workflow runs the bench against the baseline on pull requests that change the
-finder code (`src/pseudogate/freetext.py`, `src/pseudogate/chatnames.py`), the bench,
-`pyproject.toml` or `uv.lock`, where the model is pinned. The release workflow runs it before
+The `phi-bench` workflow runs the bench against the baseline, and the `phi` system against its
+ceiling, on pull requests that change the finder code (`src/pseudogate/freetext.py`,
+`src/pseudogate/chatnames.py`, `src/pseudogate/phitext.py`, `src/pseudogate/phi.py`,
+`src/pseudogate/fakes.py`), the bench, `pyproject.toml` or `uv.lock`, where the models are pinned. The release workflow runs it before
 it builds, so a release may not leave more identifiers raw. It can also be run by hand from
 the Actions tab. Each run keeps the reports as an artifact and adds the markdown to the job
 summary.
 
 When a change leaves fewer identifiers raw, the run says so. Write the new counts with
-`--write-baseline bench/phi/baseline.json` in the same change, so later changes keep the gain.
+`--write-baseline bench/phi/baseline.json`, or `--systems phi --write-baseline
+bench/phi/phi-ceiling.json` for PHI mode, in the same change, so later changes keep the gain.
 A change to the set, such as a new generator template, also needs a new baseline in the same
 change. A new finder module needs adding to the workflow's paths.
 
 ## What the numbers do not say
 
-- The bench measures free-text cleaning, which runs outside PHI mode. PHI mode withholds
-  text and JSON cells, so it leaves none of this text to measure.
-- A leak is a plain text match, so the rate is an upper bound: an identifier counts as left
-  raw when its text appears anywhere in its record's reply, even inside other text. Short
-  values, such as a first name that is also a common word, can count as left raw when a finder
-  did remove the labeled span.
+- The `pseudogate` system is free-text cleaning, which runs outside PHI mode. The `phi`
+  system is PHI mode's text cleaning with the phi extra; without the extra, PHI mode withholds
+  text and JSON cells.
+- A leak is a plain text match, so in one way the rate is an upper bound: an identifier counts
+  as left raw when its text appears anywhere in its record's reply, even inside other text.
+  Short values, such as a first name that is also a common word, can count as left raw when a
+  finder did remove the labeled span. A made-up value can also share a word with the value it
+  replaced, such as a common first name, which then counts as left raw.
+- In another way the rate is a lower bound: an identifier counts as removed when any part of
+  it is changed, so a street address whose house number alone was replaced counts as removed.
 - Nemotron-PII's labels come from the same process that made the text. A missed label is not
   counted, and seven `date` labels are years alone, which Safe Harbor lets a data set keep;
   the bench counts them as kind C.

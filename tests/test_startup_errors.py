@@ -169,15 +169,31 @@ def test_a_missing_postgres_extra_keeps_presidio_in_the_install(scratch_env, tmp
 
 
 def test_a_missing_postgres_extra_in_phi_mode_names_only_postgres(scratch_env, tmp_path):
-    # PHI mode never loads presidio, so the fix leaves out presidio and its model even with
-    # presidio installed and free-text cleaning asked for.
+    # PHI mode loads presidio only as part of the phi extra, so without that extra the fix leaves
+    # out presidio and its model even with presidio installed and free-text cleaning asked for.
     session = serve(
         scratch_env, "--postgres", "postgresql://reader@127.0.0.1:1/shop", "--phi", "--clean-free-text",
-        cwd=tmp_path, blocked=("psycopg",),
+        cwd=tmp_path, blocked=("psycopg", "transformers"),
     )
     assert one_line(session) == (
         "connecting to Postgres needs the postgres extra: start pseudogate with uvx --from 'pseudogate[postgres]' "
         "pseudogate, or pip install 'pseudogate[postgres]'"
+    )
+
+
+def test_a_missing_postgres_extra_in_phi_mode_keeps_the_phi_extra_in_the_fix(monkeypatch):
+    # A missing extra's fix names every extra the server uses, so following it does not drop
+    # the phi extra that cleans text in PHI mode.
+    from pseudogate.cli import parse_args, startup_failure
+    from pseudogate.extras import MissingExtra
+    from pseudogate.source import from_args
+
+    monkeypatch.setattr("pseudogate.phitext.available", lambda: True)
+    args = parse_args(["--postgres", "postgresql://reader@127.0.0.1:1/shop", "--phi"])
+    error = MissingExtra("postgres", "connecting to Postgres needs the postgres extra")
+    assert startup_failure(error, from_args(args, {}), args) == (
+        "connecting to Postgres needs the postgres extra: start pseudogate with uvx --from 'pseudogate[phi,postgres]' "
+        "pseudogate, or pip install 'pseudogate[phi,postgres]'"
     )
 
 

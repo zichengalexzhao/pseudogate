@@ -42,7 +42,9 @@ projects.
   bench, which fails when more identifiers are left raw than `bench/phi/baseline.json`
   allows. When fewer are, write the new counts with
   `uv run python -m bench.phi --write-baseline bench/phi/baseline.json` in the same pull
-  request. See [bench/README.md](bench/README.md).
+  request. A change to PHI mode's text finding also runs `--systems phi` against
+  `bench/phi/phi-ceiling.json`, which needs `uv sync --extra phi`; write its new counts with
+  `--systems phi --write-baseline bench/phi/phi-ceiling.json`. See [bench/README.md](bench/README.md).
 
 ## Design rules
 
