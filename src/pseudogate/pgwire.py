@@ -161,6 +161,7 @@ class PgServer:
             dialect=catalog.dialect,
             database=catalog.database or "pseudogate",
             version=f"PostgreSQL {SERVER_VERSION} (pseudogate)",
+            phi=gateway.phi,
         )
         try:
             info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]

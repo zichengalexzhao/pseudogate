@@ -10,6 +10,7 @@ columns stay withheld and the startup line names what to install.
 from __future__ import annotations
 
 import base64
+import dataclasses
 import datetime
 import decimal
 import json
@@ -410,7 +411,7 @@ class Cleaner:
             tuple(self._finish(cell, found) if only is None or i in only else cell for i, cell in enumerate(row))
             for row in rows
         ]
-        return Result(result.columns, cleaned, result.truncated, result.bytes_scanned)
+        return dataclasses.replace(result, rows=cleaned, cleaned=only)
 
     def _prepare(self, cell, msgpack: bool):
         """A cell as text or a plain value: bytes decoded or removed, containers written as JSON."""

@@ -84,6 +84,9 @@ DATE_NUMBER = "a date stored as a number or text"
 DATE_INTERVAL = "an age or date stored as an interval, which can give away the date"
 TEXT = f"text or JSON, which needs the phi extra: {PHI_EXTRA}"
 
+# Where a refusal of a removed or withheld column points; the Postgres endpoint swaps it for its own.
+HIDDEN_COLUMN_HINT = "Call describe_table to see what each column comes back as."
+
 # Identifier kinds by name, checked in order. Terms match the end of a snake_case or camelCase
 # name, as detect.NAME_RULES do, so `emergency_contact_phone` is a phone.
 IDENTIFIER_RULES: list[tuple[str, tuple[str, ...]]] = [
@@ -609,8 +612,7 @@ def _refuse_hidden(tree: exp.Expression, sources: list) -> None:
         if column is not None:
             raise Refused(
                 "phi-hidden-column",
-                f"{column.name} is {describe(column, 0).replace(':', ' in PHI mode:', 1)}. "
-                "Call describe_table to see what each column comes back as.",
+                f"{column.name} is {describe(column, 0).replace(':', ' in PHI mode:', 1)}. {HIDDEN_COLUMN_HINT}",
             )
 
 
