@@ -906,7 +906,8 @@ Optional suites:
   `DateStyle`, add `dblink` when the server has it, and create the roles
   `pseudogate_reader`, which the gateway signs in as, and `pseudogate_program_runner`,
   with a password made for the run, dropping them when they end; with the
-  `pg_stat_statements` extension installed they also read query history. PHI mode's tests
+  `pg_stat_statements` extension installed in a schema of its own (CI uses `monitor`) they also
+  read query history; in the default schema it would be sampled by the `suggest` tests. PHI mode's tests
   load the demo clinic into a `clinic` schema there and drop it when they end. CI
   runs them against a Postgres on the runner.
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox

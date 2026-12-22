@@ -24,7 +24,9 @@ jobs:
           sudo systemctl restart postgresql.service
           sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres'"
           sudo -u postgres createdb pseudogate_test
-          sudo -u postgres psql -d pseudogate_test -c "CREATE EXTENSION pg_stat_statements"
+          # Query history goes in a schema of its own: the suggest test samples every table in
+          # the default schema, and the history holds whatever SQL earlier tests sent.
+          sudo -u postgres psql -d pseudogate_test -c "CREATE SCHEMA monitor" -c "CREATE EXTENSION pg_stat_statements SCHEMA monitor"
       - run: uv run pytest
         env:
           PSEUDOGATE_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/pseudogate_test

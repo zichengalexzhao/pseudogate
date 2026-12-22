@@ -5,8 +5,8 @@ superuser of its server; the fixture drops and recreates the demo tables in its 
 schema (and the demo clinic in a schema named clinic, for PHI mode), sets the database's DateStyle to a non-ISO one, adds the dblink extension when
 the server has it, and creates the roles below, which it drops when the tests end. The
 gateway refuses a superuser, so it connects as pseudogate_reader, which can only SELECT
-the demo tables, as a deployment would. With the pg_stat_statements extension installed there, a test also reads query
-history.
+the demo tables, as a deployment would. With the pg_stat_statements extension installed there in a schema other than the default one,
+a test also reads query history; in the default schema the suggest tests would sample it.
 """
 
 from __future__ import annotations
