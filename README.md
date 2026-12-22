@@ -654,7 +654,7 @@ The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/RE
 Nemotron-PII and on 200 made-up agent traces. PHI mode left 47 of 5,960 identifiers raw on the
 health records (0.8%) and 0 of 6,002 on the traces. Of the 47, 7 are years alone, which Safe
 Harbor and the date rule keep; 35 are labels in the test set that are not identifiers in the
-text, such as `Date of Service`, `Dr.` or a blank line; 5 are identifiers the finder missed. The
+text, such as `Date of Service`, `Dr.` or a blank string; 5 are identifiers the finder missed. The
 bench fails when a change leaves more raw than that (`bench/phi/phi-ceiling.json`). Per kind,
 the share removed on the health records by free-text cleaning (`clean_free_text`), then by PHI
 mode:

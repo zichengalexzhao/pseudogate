@@ -147,6 +147,12 @@ leaves more raw than that, or when the set differs from the baseline's.
 `bench/phi/phi-ceiling.json` does the same for the `phi` system: no more raw than its counts
 on the Nemotron-PII records, and none on the made-up traces.
 
+The `phi` system leaves 47 of 5,960 identifiers raw on the Nemotron-PII records and 0 of 6,002
+on the made-up traces. Of the 47, 7 are `date` labels that are years alone, which PHI mode
+keeps as Safe Harbor allows and the bench counts as raw; 35 are labels that are not
+identifiers in the text, such as `Date of Service`, `Dr.`, `[Insert Date]` and six blank
+strings; 5 are identifiers the finder missed: two surnames, `New York` and two place names.
+
 The `phi-bench` workflow runs the bench against the baseline, and the `phi` system against its
 ceiling, on pull requests that change the finder code (`src/pseudogate/freetext.py`,
 `src/pseudogate/chatnames.py`, `src/pseudogate/phitext.py`, `src/pseudogate/phi.py`,
