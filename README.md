@@ -136,11 +136,13 @@ client's MCP configuration, so keep that file private.
 
 ### BigQuery
 
-BigQuery reads Application Default Credentials. Sign in once, then create a dataset and
-load the demo tables from the CSV files in [`examples/bigquery_demo`](https://github.com/zichengalexzhao/pseudogate/tree/main/examples/bigquery_demo):
+BigQuery reads Application Default Credentials, and `bq` uses gcloud's active account. Sign in
+once with `gcloud auth login --update-adc`, which signs in both: it makes the account active
+for `bq` and writes the Application Default Credentials file pseudogate reads. Then create a
+dataset and load the demo tables from the CSV files in [`examples/bigquery_demo`](https://github.com/zichengalexzhao/pseudogate/tree/main/examples/bigquery_demo):
 
 ```sh
-gcloud auth application-default login
+gcloud auth login --update-adc
 bq mk --dataset YOUR_PROJECT:shop
 cd examples/bigquery_demo
 for t in customers orders support_notes newsletter_signups; do
