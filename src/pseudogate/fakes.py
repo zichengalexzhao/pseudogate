@@ -208,17 +208,25 @@ class Fakes:
         this reply can equal a value elsewhere in it.
         """
         with self._lock:
-            pending = list(columns) + [cell for row in rows for cell in row]
-            while pending:
-                cell = pending.pop()
-                if isinstance(cell, str):
-                    self._seen.update(m.group(0)[-TOKEN_HEX_DIGITS:] for m in TOKEN_IN_TEXT.finditer(cell))
-                elif isinstance(cell, (list, tuple)):
-                    pending.extend(cell)
-                elif isinstance(cell, dict):
-                    pending.extend(cell.keys())
-                    pending.extend(cell.values())
+            self._note_tokens(list(columns) + [cell for row in rows for cell in row])
             return [self._swap(c) for c in columns], [tuple(self._swap(cell) for cell in row) for row in rows]
+
+    def note_tokens(self, cells: list) -> None:
+        """Mark every keyed token in these cells, nested ones included, as read, so a fake drawn
+        before they are swapped cannot equal the value behind one of them."""
+        with self._lock:
+            self._note_tokens(list(cells))
+
+    def _note_tokens(self, pending: list) -> None:
+        while pending:
+            cell = pending.pop()
+            if isinstance(cell, str):
+                self._seen.update(m.group(0)[-TOKEN_HEX_DIGITS:] for m in TOKEN_IN_TEXT.finditer(cell))
+            elif isinstance(cell, (list, tuple)):
+                pending.extend(cell)
+            elif isinstance(cell, dict):
+                pending.extend(cell.keys())
+                pending.extend(cell.values())
 
     def _swap(self, value):
         if isinstance(value, str):

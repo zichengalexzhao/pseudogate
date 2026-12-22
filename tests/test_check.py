@@ -242,7 +242,7 @@ def test_phi_mode_with_the_phi_extra_says_text_is_cleaned_and_detects_by_values(
         ["ok", "extras: the phi extra is installed, so PHI mode cleans text and JSON in this process"],
         ["ok", "phi: main.records.body: made-up ID stand-in, not the real value, detected by its values"],
         ["ok", "phi: main.records.note: cleaned after the query by a finder that can miss identifiers; select, group by, "
-         "count or test for NULL only"],
+         "count, test for NULL, or read a piece with substr in the outermost select list"],
     ):
         assert expected in lines
     assert not saved.exists()

@@ -65,7 +65,8 @@ real number) and compare with = or IN to a stand-in you were shown. Nothing else
 on those columns. Dates come back as years, ZIP codes as 3 digits, and place and picture
 columns are removed. Text and JSON are cleaned in this process by a finder that can miss
 identifiers when the phi extra is installed, and withheld otherwise; you can select, group
-by, count and test them for NULL, nothing else. A reply holds made-up values, not real ones.
+by, count and test them for NULL, and read a long cell in pieces with substr(column, 198,
+200) in the outermost select list, nothing else. A reply holds made-up values, not real ones.
 Start with list_tables, then describe_table, then run_query.
 """
 
@@ -122,7 +123,9 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
             "not real values. " + DESCRIBE_TABLE_ROUTES,
             "run_query": f"{query} PHI mode is on: identifier columns come back as made-up stand-ins and can only "
             "be selected, compared with = or IN, joined, grouped and counted; text and JSON columns can only be "
-            "selected, grouped, counted and tested for NULL; dates come back as years. "
+            "selected, grouped, counted and tested for NULL, and a cell longer than 200 characters shows its first "
+            "197: read on with substr(column, 198, 200) as an item of the outermost select list, which PHI mode "
+            "cuts from the cleaned text; dates come back as years. "
             f"{REFUSALS} Table names come from list_tables, and column names and what each comes back as from "
             "describe_table.",
         }

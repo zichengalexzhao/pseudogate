@@ -87,6 +87,9 @@ class Rewritten:
     # unchanged, else None. None when the select list cannot be traced. Every output column but
     # those is cleaned.
     public_outputs: tuple[str | None, ...] | None = None
+    # PHI mode: for each output position, the piece of cleaned text to cut from its whole cell,
+    # or None; None for the whole tuple when the query reads no piece.
+    text_pieces: tuple[phi_rules.Piece | None, ...] | None = None
 
 
 def rewrite(
@@ -117,8 +120,10 @@ def rewrite(
     swaps: list[tuple[exp.Literal, str]] = []
     typed_tokens: list[Column] = []
     public_outputs = None
+    text_pieces = None
     if phi:
-        swaps = phi_rules.check_query(tree, sources, phi.fakes)
+        swaps, pieces = phi_rules.check_query(tree, sources, phi.fakes)
+        text_pieces = phi_rules.cut_pieces(tree, pieces)
         text_columns: frozenset[int] | None = frozenset()
         public_outputs = _public_outputs(tree, sources)
     else:
@@ -158,26 +163,32 @@ def rewrite(
         log_sql=log_sql,
         typed_tokens=typed_tokens,
         public_outputs=public_outputs,
+        text_pieces=text_pieces,
     )
 
 
 def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]]:
     """The catalog columns a query reads, for the audit log.
 
-    A column counts when the query names it, and every column of a table counts when the
-    query reads the table whole: ``*``, ``t.*``, ``COLUMNS()``, a ``#2`` position, a natural
-    join or a whole-row reference such as ``to_json(t)``. Names are matched without following
-    scopes, so a name two tables share counts for both: the list errs toward more columns
-    than the query reads.
+    A column counts when the query names it or a field of it, as in ``intake.name``, and every
+    column of a table counts when the query reads the table whole: ``*``, ``t.*``,
+    ``COLUMNS()``, a ``#2`` position, a natural join or a whole-row reference such as
+    ``to_json(t)``. Names are matched without following scopes, so a name two tables share
+    counts for both: the list errs toward more columns than the query reads.
     """
     named: set[tuple[str, str]] = set()  # (qualifier, or "" when unqualified; column name)
     whole: set[str] = set()  # qualifiers read whole; "" means every table
+    # Each qualifier that may be a column whose field is read, as intake in intake.name or
+    # p.intake.name, which sqlglot reads as a column named name: (its qualifier or ""; its name).
+    fields: set[tuple[str, str]] = set()
     for node in tree.find_all(exp.Column):
         qualifier = ascii_lower(node.table) if node.table else ""
         if isinstance(node.this, exp.Star):
             whole.add(qualifier)
         else:
             named.add((qualifier, ascii_lower(node.name)))
+        parts = [ascii_lower(part) for part in (node.table, node.db, node.catalog)]
+        fields |= {(outer, name) for name, outer in zip(parts, parts[1:] + [""]) if name}
     for join in tree.find_all(exp.Join):
         for identifier in join.args.get("using") or []:
             named.add(("", ascii_lower(identifier.name)))
@@ -199,6 +210,7 @@ def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) 
             picked.update(names)
         else:
             picked.update(n for q, n in named if q in ("", reference) and n in names)
+            picked.update(n for q, n in fields if (q == reference or (q == "" and n != reference)) and n in names)
     read: list[tuple[Table, Column]] = []
     for table in {id(t): t for _, t in sources}.values():
         read += [(table, c) for c in table.columns if ascii_lower(c.name) in chosen[id(table)]]

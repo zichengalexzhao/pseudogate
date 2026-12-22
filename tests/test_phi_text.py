@@ -35,7 +35,7 @@ from pseudogate.demo import CLINIC_CONFIG, build_demo_duckdb
 from pseudogate.fakes import Fakes
 from pseudogate.gateway import GatewayError
 from pseudogate.phi import CLEAN, FAKE, REMOVED, ZIP3
-from pseudogate.phitext import WINDOW_CHARS, WINDOW_STEP, Cleaner, PhiFinder, Span, birth_year_text, unpack_msgpack
+from pseudogate.phitext import WINDOW_CHARS, WINDOW_STEP, Cleaner, PhiFinder, Span, unpack_msgpack
 from pseudogate.tokens import TokenKey
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -118,7 +118,8 @@ def test_a_fake_is_not_computed_from_the_value():
 
 
 def test_json_keys_get_the_column_change_and_stay_valid_json():
-    made = cleaner()
+    # A fixed cutoff, as if run in 2026: birth years 1936 and earlier are grouped.
+    made = Cleaner(fakes(), cutoff=1936)
     raw = json.dumps(
         {
             "patient_name": "Ada Lovelace",
@@ -126,6 +127,7 @@ def test_json_keys_get_the_column_change_and_stay_valid_json():
             "ssn": "123-45-6789",
             "email": "ada@hospital.test",
             "dob": "1984-03-12",
+            "birth_date": "1931-05-09",
             "note": "seen on March 12, 2019",
             "extra": json.dumps({"ssn": "999-88-7777"}),
         }
@@ -135,9 +137,59 @@ def test_json_keys_get_the_column_change_and_stay_valid_json():
     assert parsed["mrn"] == made.fakes.for_token(KEY.token("MRN", "84729103"))
     assert parsed["ssn"] == made.fakes.for_token(KEY.token("SSN", "123-45-6789"))
     assert parsed["email"].endswith("@example.com")
-    assert parsed["dob"] == birth_year_text("1984-03-12", made.cutoff)
+    assert parsed["dob"] == "1984"
+    assert parsed["birth_date"] == "1936 or earlier"
     assert parsed["note"] == "seen on 2019"
     assert json.loads(parsed["extra"])["ssn"] == made.fakes.for_token(KEY.token("SSN", "999-88-7777"))
+
+
+def test_json_keys_go_through_the_finder_and_rules_and_no_entry_is_lost():
+    # Asked in review and answered: keys go through the same finder and rules as values, since
+    # a patient ID or a name can be a key.
+    made = cleaner(Marks(Ruiz="LAST_NAME"))
+    raw = json.dumps(
+        {
+            "PT-001234": {"status": "active"},
+            "MRN84729103": "seen",
+            "Ruiz": "family",
+            "2019-03-12": "first visit",
+            "2019-05-01": "second visit",
+            "status": "plain",
+        }
+    )
+    parsed = json.loads(made.clean_text(raw))
+    patient = made.fakes.for_token(KEY.token("ID", "PT-001234"))
+    record = made.fakes.for_token(KEY.token("ID", "MRN84729103"))
+    family = made.fakes.for_token(KEY.token("LAST_NAME", "Ruiz"))
+    assert parsed == {
+        patient: {"status": "active"},
+        record: "seen",
+        family: "family",
+        "2019": "first visit",
+        "2019 (2)": "second visit",
+        "status": "plain",
+    }
+
+
+def test_an_age_key_groups_a_number_and_cleans_any_other_value():
+    # Review of this change found an age key returned words beside a young age raw.
+    made = cleaner(Marks(**{"Mary Jones": "PERSON"}))
+    cell = {
+        "age": 95,
+        "patient_age": "93",
+        "child_age": 45,
+        "age_note": "45, daughter Mary Jones",
+        "age_detail": {"told_by": "Mary Jones"},
+    }
+    parsed = json.loads(made.clean_value(json.dumps(cell)))
+    stand_in = made.fakes.for_token(KEY.token("PERSON", "Mary Jones"))
+    assert parsed == {
+        "age": "90 or older",
+        "patient_age": "90 or older",
+        "child_age": 45,
+        "age_note": f"45, daughter {stand_in}",
+        "age_detail": {"told_by": stand_in},
+    }
 
 
 def test_a_struct_cell_comes_back_as_json_with_dates_as_years_and_pictures_and_pickle_removed():
@@ -203,7 +255,8 @@ def test_strings_are_batched_into_one_finder_call():
     finder = Marks()
     cells = ("one", json.dumps({"note": "two"}), "three", "one")
     Cleaner(fakes(), finder).clean(Result(["a", "b", "c", "d"], [cells], False))
-    assert finder.calls == [["one", "two", "three"]]
+    # The JSON key goes in the same batch as the values.
+    assert finder.calls == [["one", "note", "two", "three"]]
 
 
 def test_model_windows_are_one_call_and_spans_land_in_place():
@@ -302,6 +355,30 @@ def test_value_detection_marks_a_text_column(tmp_path, monkeypatch):
     assert not any(value in text for value in ("84729103", "10293847", "56473829", "91827364"))
 
 
+def test_value_detection_reads_each_columns_samples_in_one_finder_call(tmp_path, monkeypatch):
+    # The goal asks to batch strings into model calls; review found value detection made one
+    # call per sampled value.
+    db = tmp_path / "ids.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE records (body VARCHAR, note VARCHAR)")
+        con.executemany(
+            "INSERT INTO records VALUES (?, ?)",
+            [("84729103", "Walks with a cane"), ("10293847", "Uses a hearing aid"), ("56473829", "Lives alone")],
+        )
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "values"\n')
+    finder = Marks()
+    gateway = _phi_gateway(db, config, finder, tmp_path / "detected.yaml", monkeypatch)
+    try:
+        gateway.scan.join()
+    finally:
+        gateway.backend.close()
+    assert sorted(sorted(call) for call in finder.calls) == [
+        ["10293847", "56473829", "84729103"],
+        ["Lives alone", "Uses a hearing aid", "Walks with a cane"],
+    ]
+
+
 # --- through the gateway -------------------------------------------------------------------
 
 
@@ -337,6 +414,27 @@ def test_gateway_cleans_text_before_the_reply(notes_db, tmp_path, monkeypatch):
     assert "84729103" not in rows[0][0]
     # A column listed as public comes back as stored, though the code rule would match it.
     assert rows[0][1] == "AB12345"
+
+
+def test_a_fake_in_text_never_equals_a_value_whose_token_is_in_the_same_reply(tmp_path, monkeypatch):
+    # Review of this change found the cleaner drew fakes for text before the reply's keyed
+    # tokens were marked read. The same draw gives `drawn` again, and `drawn` is a real name here.
+    drawn = Fakes(KEY, random.Random(5)).for_value("PERSON", "Zebadiah Quux")
+    db = tmp_path / "people.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE people (full_name VARCHAR, note VARCHAR)")
+        con.execute("INSERT INTO people VALUES (?, 'Seen Zebadiah Quux')", [drawn])
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\n')
+    monkeypatch.setattr("pseudogate.cli.Fakes", lambda key: Fakes(key, random.Random(5)))
+    gateway = _phi_gateway(db, config, Marks(**{"Zebadiah Quux": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    try:
+        rows = table_rows(gateway.run_query("SELECT full_name, note FROM people"))
+    finally:
+        gateway.backend.close()
+    assert rows[0][1].startswith("Seen ")
+    assert drawn not in rows[0][1]
+    assert "Zebadiah Quux" not in rows[0][1]
 
 
 def test_naming_text_like_a_public_column_does_not_skip_cleaning(notes_db, tmp_path, monkeypatch):
@@ -399,6 +497,152 @@ ALLOWED_ON_TEXT = [
 @pytest.mark.parametrize("sql", ALLOWED_ON_TEXT)
 def test_selecting_grouping_and_counting_text_run(clinic_with_extra, sql):
     assert table_rows(clinic_with_extra.run_query(sql))
+
+
+@pytest.fixture
+def intake_gateway(tmp_path, monkeypatch):
+    db = tmp_path / "intake.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE visits (id INTEGER, intake STRUCT(name VARCHAR, reason VARCHAR))")
+        con.execute("INSERT INTO visits VALUES (1, {'name': 'Zebadiah Quux', 'reason': 'Walks with a cane'})")
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\n')
+    gateway = _phi_gateway(db, config, Marks(**{"Zebadiah Quux": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    yield gateway
+    gateway.backend.close()
+
+
+# Review of this change found that sqlglot reads intake.name as a column named name qualified
+# by intake, so a struct field escaped the checks on cleaned text and was read raw in SQL.
+REFUSED_ON_STRUCT = [
+    "SELECT count(*) FROM visits WHERE intake.name LIKE 'Z%'",
+    "SELECT substr(intake.name, 1, 3) FROM visits",
+    "SELECT visits.intake.name FROM visits",
+    "SELECT v.intake.reason FROM visits v",
+    "SELECT intake.* FROM visits",
+    "SELECT i.name FROM (SELECT intake AS i FROM visits) s",
+]
+
+
+@pytest.mark.parametrize("sql", REFUSED_ON_STRUCT)
+def test_reading_a_field_of_a_cleaned_struct_is_refused(intake_gateway, sql):
+    with pytest.raises(GatewayError) as refused:
+        intake_gateway.run_query(sql)
+    assert refused.value.reason == "phi-text"
+
+
+def test_a_cleaned_struct_selected_whole_comes_back_cleaned(intake_gateway):
+    rows = table_rows(intake_gateway.run_query("SELECT v.intake FROM visits v"))
+    stand_in = intake_gateway.phi.fakes.for_token(intake_gateway.key.token("PERSON", "Zebadiah Quux"))
+    assert json.loads(rows[0][0]) == {"name": stand_in, "reason": "Walks with a cane"}
+
+
+LONG_NOTE = "Walks with a cane. " * 20 + "Seen by Zebadiah Quux, MRN 84729103. " + "Lives alone. " * 10
+
+
+@pytest.fixture
+def long_note_gateway(tmp_path, monkeypatch):
+    db = tmp_path / "long.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE notes (id INTEGER, body VARCHAR)")
+        con.execute("INSERT INTO notes VALUES (1, ?)", [LONG_NOTE])
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\n')
+    gateway = _phi_gateway(db, config, Marks(**{"Zebadiah Quux": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    yield gateway
+    gateway.backend.close()
+
+
+def test_a_long_cell_is_read_in_pieces_cut_from_the_cleaned_text(long_note_gateway):
+    # Asked in review and answered: an agent can read a cleaned cell past the 200 characters a
+    # reply shows, in pieces cut from the cleaned text after the query runs.
+    gateway = long_note_gateway
+    reply = gateway.run_query("SELECT substr(body, 381, 60) AS piece, substr(body, 1, 5) FROM notes")
+    person = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Zebadiah Quux"))
+    record = gateway.phi.fakes.for_token(gateway.key.token("ID", "84729103"))
+    cleaned = LONG_NOTE.replace("Zebadiah Quux", person).replace("84729103", record)
+    assert "| piece | substr(body, 1, 5) |" in reply
+    assert table_rows(reply) == [[cleaned[380:440], "Walks"]]
+    assert "Zebadiah" not in reply and "84729103" not in reply
+
+
+def test_the_rest_of_a_cell_and_a_group_by_the_whole_column_run(long_note_gateway):
+    gateway = long_note_gateway
+    gateway.run_query("SELECT body FROM notes")
+    person = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Zebadiah Quux"))
+    record = gateway.phi.fakes.for_token(gateway.key.token("ID", "84729103"))
+    cleaned = LONG_NOTE.replace("Zebadiah Quux", person).replace("84729103", record)
+    start = len(cleaned) - 64
+    rows = table_rows(gateway.run_query(f"SELECT substr(body, {start}) AS rest, count(*) AS n FROM notes GROUP BY body"))
+    assert rows == [[cleaned[start - 1 :].strip(), "1"]]
+
+
+REFUSED_PIECES = [
+    ("SELECT id FROM notes WHERE substr(body, 1, 5) = 'Walks'", "phi-text"),
+    ("SELECT p FROM (SELECT substr(body, 1, 5) AS p FROM notes) s", "phi-text"),
+    ("SELECT substr(body, 0, 5) FROM notes", "phi-text"),
+    ("SELECT substr(body, -5, 5) FROM notes", "phi-text"),
+    ("SELECT substr(body, 2 - 1, 5) FROM notes", "phi-text"),
+    ("SELECT DISTINCT substr(body, 1, 5) FROM notes", "phi-text"),
+    ("SELECT substr(body, 1, 5) FROM notes GROUP BY 1", "phi-text"),
+    ("SELECT substr(body, 1, 5) AS p FROM notes ORDER BY p", "phi-text"),
+    ("SELECT substr(body, 1, 5) FROM notes ORDER BY 1", "phi-order"),
+]
+
+
+@pytest.mark.parametrize(("sql", "reason"), REFUSED_PIECES)
+def test_a_piece_that_cannot_be_cut_after_the_query_is_refused(long_note_gateway, sql, reason):
+    with pytest.raises(GatewayError) as refused:
+        long_note_gateway.run_query(sql)
+    assert refused.value.reason == reason
+
+
+def test_a_piece_beside_a_star_is_refused_before_the_query_runs(long_note_gateway, monkeypatch):
+    # With *, the reply's columns no longer line up with the select list the piece was found in.
+    sent = []
+    monkeypatch.setattr(long_note_gateway.backend, "execute", lambda *args: sent.append(args))
+    with pytest.raises(GatewayError) as refused:
+        long_note_gateway.run_query("SELECT *, substr(body, 1, 5) FROM notes")
+    assert refused.value.reason == "phi-text"
+    assert sent == []
+
+
+def test_a_piece_the_reply_does_not_line_up_with_is_refused(tmp_path, monkeypatch):
+    # unnest of a struct returns one column per field, so the reply's columns pass the pieces.
+    db = tmp_path / "long.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE notes (body VARCHAR, counts STRUCT(visits INTEGER, calls INTEGER))")
+        con.execute("INSERT INTO notes VALUES (?, {'visits': 2, 'calls': 3})", [LONG_NOTE])
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\npublic:\n  - notes.counts\n')
+    gateway = _phi_gateway(db, config, Marks(), tmp_path / "none.yaml", monkeypatch)
+    try:
+        with pytest.raises(GatewayError) as refused:
+            gateway.run_query("SELECT unnest(counts), substr(body, 1, 5) FROM notes")
+    finally:
+        gateway.backend.close()
+    assert refused.value.reason == "phi-text"
+
+
+@pytest.fixture
+def intake_tables_gateway(tmp_path, monkeypatch):
+    db = tmp_path / "intake.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE visits (id INTEGER, intake STRUCT(name VARCHAR, reason VARCHAR))")
+        con.execute("INSERT INTO visits VALUES (1, {'name': 'Zebadiah Quux', 'reason': 'Walks with a cane'})")
+        con.execute("CREATE TABLE intake (visit_id INTEGER, reason VARCHAR)")
+        con.execute("INSERT INTO intake VALUES (1, 'Walks with a cane')")
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\n')
+    gateway = _phi_gateway(db, config, Marks(), tmp_path / "none.yaml", monkeypatch)
+    yield gateway
+    gateway.backend.close()
+
+
+def test_a_table_named_like_a_cleaned_column_is_still_read_as_a_table(intake_tables_gateway):
+    # intake is a table here and a struct column of visits: intake.reason names the table's column.
+    reply = intake_tables_gateway.run_query("SELECT intake.reason FROM intake JOIN visits ON intake.visit_id = visits.id")
+    assert table_rows(reply) == [["Walks with a cane"]]
 
 
 def test_without_the_extra_text_is_withheld_and_the_reply_names_the_install(notes_db, tmp_path, monkeypatch):

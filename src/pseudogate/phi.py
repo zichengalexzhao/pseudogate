@@ -1,8 +1,10 @@
-"""PHI mode: a Safe Harbor change for every column, made inside the database.
+"""PHI mode: a Safe Harbor change for every column, made inside the database where it can be.
 
 With ``phi: safe_harbor`` (or ``--phi``) each column gets one change, decided once at startup
 from its type, its name and its labels, and written into the subquery that replaces each
-table in the agent's SQL (rewrite.py). Only changed values ever leave the database:
+table in the agent's SQL (rewrite.py). Only changed values leave the database, except text,
+JSON and binary columns, which no database can clean: this process reads them raw and cleans
+them before any reply (phitext.py), and SQL cannot compute on them meanwhile:
 
 - identifiers become made-up stand-ins (fakes.py); the database computes their keyed token
   so joins and counts still work, and the gateway swaps each token for its fake;
@@ -257,10 +259,13 @@ def _change_for_label(column: Column) -> tuple[str, str, str | None]:
 
 
 def json_key_change(name: str) -> tuple[str, str | None] | None:
-    """What a JSON key named like a column becomes, or None to clean the value by span.
+    """What a JSON key named like an identifier column does to its value, or None to clean the
+    value by span like any other text.
 
-    A key and a column of the same name change the same way. The action is fake, zip3,
-    removed, birth_year, year or age.
+    The key's words decide as a column's name does, but a key has no type: a dob key keeps the
+    year of its date, where a text column named dob is withheld. The action is fake, zip3,
+    removed, birth_year, year or age; the cleaner gives age only to a number and cleans any
+    other value of an age key by span.
     """
     words = name_words(name)
     if not words:
@@ -379,7 +384,7 @@ def birth_cutoff(today: datetime.date | None = None) -> int:
 def describe(column: Column, cutoff: int) -> str:
     """What the agent receives for a column, in words."""
     if column.change == CLEAN:
-        uses = "select, group by, count or test for NULL only"
+        uses = "select, group by, count, test for NULL, or read a piece with substr in the outermost select list"
         if column.why == "bytes":
             return f"decoded as cleaned JSON when the row says msgpack, other bytes removed; {uses}"
         return f"cleaned after the query by a finder that can miss identifiers; {uses}"
@@ -503,32 +508,52 @@ ALLOWED_USES = (
 # the same name rules as a stand-in column, under this kind.
 TEXT_KIND = "TEXT"
 TEXT_USES = (
-    "It can be selected, grouped by, counted and checked for NULL; nothing else is run on it, "
+    "It can be selected, grouped by, counted and checked for NULL, and substr(column, start, length) "
+    "as an item of the outermost select list reads a piece of its cleaned text; nothing else is run on it, "
     "because a filter, sort, join or function would read the text before it is cleaned."
 )
+# substr(text column, start, length) as an item of the outermost select list is a piece: the
+# database returns the whole cell and this process cuts the piece from the cleaned text, so a
+# long cell can be read past what one reply shows. Its alias holds this kind, which permits
+# nothing but being selected: anything else would run on the whole raw cell.
+PIECE_KIND = "PIECE"
 
 
-def check_query(tree: exp.Expression, sources: list, fakes: Fakes) -> list[tuple[exp.Literal, str]]:
-    """Refuse what PHI mode does not run, and find the stand-ins the agent's SQL names.
+@dataclass(frozen=True)
+class Piece:
+    """A piece of a cleaned text cell: the reply column ``name``, cut from 1-based ``start``."""
+
+    name: str
+    start: int
+    length: int | None
+
+
+def check_query(
+    tree: exp.Expression, sources: list, fakes: Fakes
+) -> tuple[list[tuple[exp.Literal, str]], list[exp.Substring]]:
+    """Refuse what PHI mode does not run, and find the stand-ins and text pieces the agent's SQL names.
 
     ``sources`` pairs each table reference in the SQL with its catalog table. Returns each
     literal that names a stand-in with the keyed token it stands for: the caller writes the
-    token into the SQL the database runs and keeps the stand-in in the SQL it logs.
+    token into the SQL the database runs and keeps the stand-in in the SQL it logs. Also
+    returns each substr that reads a piece of a cleaned text column, for cut_pieces.
     """
     _refuse_shapes(tree)
     _refuse_hidden(tree, sources)
     names = _identifier_names(tree, sources)
     if not names:
-        return []
+        return [], []
     _refuse_row_reads(tree, sources, names)
     _refuse_text_joins(tree, names)
+    _refuse_text_fields(tree, sources, names)
     swaps: dict[int, tuple[exp.Literal, str]] = {}
+    pieces: list[exp.Substring] = []
     for column in tree.find_all(exp.Column):
         if not isinstance(column.this, exp.Star) and ascii_lower(column.name) in names:
-            _check_use(column, names, fakes, swaps)
+            _check_use(column, names, fakes, swaps, pieces)
     _check_query_readers(tree, names)
     _check_orders(tree, names)
-    return list(swaps.values())
+    return list(swaps.values()), pieces
 
 
 def _refuse_shapes(tree: exp.Expression) -> None:
@@ -673,6 +698,8 @@ def _carries(node: exp.Expression, names: dict[str, set[str]], every: set[str]) 
         return set(every)
     if isinstance(node, exp.Subquery):
         return _query_kinds(node.this, names, every)
+    if isinstance(node, exp.Substring) and TEXT_KIND in _carries(node.this, names, every):
+        return {PIECE_KIND}
     return set()
 
 
@@ -747,11 +774,66 @@ def _refuse_text_joins(tree: exp.Expression, names: dict[str, set[str]]) -> None
                 _refuse_text(identifier.name)
 
 
+def _refuse_text_fields(tree: exp.Expression, sources: list, names: dict[str, set[str]]) -> None:
+    """Refuse reading a field of a cleaned text column, as in intake.name, v.intake.name or intake.*.
+
+    sqlglot reads intake.name as a column named name qualified by intake, so the checks on a
+    column's own name never see intake there, and the database would read the field from the
+    raw value. A qualifier counts as a relation, not a column, only when a relation in scope has
+    that name and the next part among its columns, as the database resolves it.
+    """
+    text = {name for name, kinds in names.items() if TEXT_KIND in kinds}
+    if not text:
+        return
+    relations = _relation_columns(tree, sources)
+    for column in tree.find_all(exp.Column):
+        parts = [column.name, column.table, column.db, column.catalog]
+        for inner, qualifier in zip(parts, parts[1:]):
+            if not qualifier:
+                break
+            known = relations.get(ascii_lower(qualifier))
+            if ascii_lower(qualifier) in text and not (known is not None and (inner == "*" or ascii_lower(inner) in known)):
+                raise Refused(
+                    "phi-text",
+                    f"{qualifier} is text or JSON that PHI mode cleans after the query runs, so SQL cannot read "
+                    f"its fields. Select {qualifier} whole; it comes back as cleaned JSON.",
+                )
+
+
+def _relation_columns(tree: exp.Expression, sources: list) -> dict[str, set[str]]:
+    """Each relation name in the SQL with the column names it offers: a catalog table's columns,
+    or the output names of a subquery or CTE, where * offers every catalog column and alias."""
+    every = {ascii_lower(c.name) for _, table in sources for c in table.columns}
+    every |= {ascii_lower(alias.alias) for alias in tree.find_all(exp.Alias)}
+    relations: dict[str, set[str]] = {}
+    for node, table in sources:
+        relations.setdefault(ascii_lower(node.alias_or_name), set()).update(ascii_lower(c.name) for c in table.columns)
+    ctes: dict[str, set[str]] = {}
+    for alias in tree.find_all(exp.TableAlias):
+        parent = alias.parent
+        if not alias.name or not isinstance(parent, (exp.Subquery, exp.CTE)):
+            continue
+        offered: set[str] = set()
+        for part in _parts(parent.this):
+            for item in part.expressions if isinstance(part, exp.Select) else []:
+                star = isinstance(_item(item), exp.Star) or (isinstance(item, exp.Column) and isinstance(item.this, exp.Star))
+                offered |= every if star else {ascii_lower(_output_name(item))}
+        relations.setdefault(ascii_lower(alias.name), set()).update(offered)
+        if isinstance(parent, exp.CTE):
+            ctes[ascii_lower(alias.name)] = offered
+    # FROM x AS y, where x is a CTE: y offers x's columns.
+    for table in tree.find_all(exp.Table):
+        offered = ctes.get(ascii_lower(table.name))
+        if offered is not None and table.alias:
+            relations.setdefault(ascii_lower(table.alias), set()).update(offered)
+    return relations
+
+
 def _refuse_text(name: str) -> None:
     raise Refused("phi-text", f"{name} is text or JSON that PHI mode cleans after the query runs. {TEXT_USES}")
 
 
-def _check_use(column: exp.Column, names: dict[str, set[str]], fakes: Fakes, swaps: dict) -> None:
+def _check_use(column: exp.Column, names: dict[str, set[str]], fakes: Fakes, swaps: dict, pieces: list) -> None:
     child, node = column, column.parent
     while isinstance(node, exp.Paren):
         child, node = node, node.parent
@@ -760,8 +842,8 @@ def _check_use(column: exp.Column, names: dict[str, set[str]], fakes: Fakes, swa
     if isinstance(node, exp.Alias) and isinstance(node.parent, (exp.Select, exp.Star)):
         return
     kinds = names[ascii_lower(column.name)]
-    if TEXT_KIND in kinds:
-        _check_text_use(column, child, node)
+    if TEXT_KIND in kinds or PIECE_KIND in kinds:
+        _check_text_use(column, child, node, kinds, pieces)
         return
     if isinstance(node, EQUALITY):
         _check_other(node.expression if child is node.this else node.this, column, kinds, fakes, swaps)
@@ -793,9 +875,18 @@ def _check_use(column: exp.Column, names: dict[str, set[str]], fakes: Fakes, swa
     _refuse_use(column)
 
 
-def _check_text_use(column: exp.Column, child: exp.Expression, node: exp.Expression) -> None:
+def _check_text_use(column: exp.Column, child: exp.Expression, node: exp.Expression, kinds: set[str], pieces: list) -> None:
     """Uses of a cleaned text column that read nothing of its text: IS NULL, COUNT, GROUP BY,
-    DISTINCT and PARTITION BY."""
+    DISTINCT and PARTITION BY; and a piece, which is cut from the cleaned text after the query."""
+    if isinstance(node, exp.Substring) and child is node.this and TEXT_KIND in kinds:
+        _check_piece(column, node)
+        pieces.append(node)
+        return
+    if PIECE_KIND in kinds:
+        raise Refused(
+            "phi-text",
+            f"{column.name} is a piece of text or JSON that PHI mode cuts after the query runs, so it can only be selected.",
+        )
     if isinstance(node, exp.Is) and child is node.this and isinstance(node.expression, exp.Null):
         return
     if isinstance(node, exp.Count) and child is node.this:
@@ -815,6 +906,80 @@ def _check_text_use(column: exp.Column, child: exp.Expression, node: exp.Express
             "Sort by another column.",
         )
     _refuse_text(column.name)
+
+
+def _check_piece(column: exp.Column, node: exp.Substring) -> None:
+    """Refuse a substr on cleaned text that cannot be cut after the query runs."""
+    name = column.sql()
+    item = node.parent if isinstance(node.parent, exp.Alias) else node
+    select = item.parent
+    if not (isinstance(select, exp.Select) and select.parent is None and any(item is e for e in select.expressions)):
+        raise Refused(
+            "phi-text",
+            f"{name} is text or JSON that PHI mode cleans after the query runs, so substr on it runs only as an "
+            f"item of the outermost select list, as in SELECT substr({name}, 198, 200) FROM ...; "
+            "PHI mode then cuts that piece from the cleaned text.",
+        )
+    if _piece_bounds(node) is None:
+        raise Refused(
+            "phi-text",
+            f"Read a piece of {name} with whole numbers: substr({name}, start, length), with start counting from 1.",
+        )
+    group = select.args.get("group")
+    grouped_by_place = group is not None and (
+        group.args.get("all") or any(isinstance(g, exp.Literal) and not g.is_string for g in group.expressions)
+    )
+    if select.args.get("distinct") or grouped_by_place:
+        raise Refused(
+            "phi-text",
+            f"A piece of {name} is cut after the query runs, so it cannot be used with DISTINCT, GROUP BY ALL "
+            f"or GROUP BY a position; group by {name} itself.",
+        )
+    if any(isinstance(_item(e), exp.Star) or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star)) for e in select.expressions):
+        raise Refused("phi-text", f"Name each column beside a piece of {name}; * is not run with substr on text.")
+
+
+def _piece_bounds(node: exp.Substring) -> tuple[int, int | None] | None:
+    start, length = node.args.get("start"), node.args.get("length")
+
+    def whole(value) -> int | None:
+        if isinstance(value, exp.Literal) and not value.is_string and value.this.isdigit():
+            return int(value.this)
+        return None
+
+    first = whole(start)
+    count = whole(length) if length is not None else None
+    if first is None or first < 1 or (length is not None and count is None):
+        return None
+    return first, count
+
+
+def cut_pieces(tree: exp.Expression, pieces: list[exp.Substring]) -> tuple[Piece | None, ...] | None:
+    """Replace each piece with its whole column in the SQL the database runs, and return the
+    piece to cut at each output position, or None when the query reads no piece.
+
+    check_query has made sure every piece is an item of the outermost select list, which has no
+    star, so the reply's columns line up with its items.
+    """
+    if not pieces:
+        return None
+    chosen = {id(node) for node in pieces}
+    cut: list[Piece | None] = []
+    for item in tree.expressions:
+        node = item.this if isinstance(item, exp.Alias) else item
+        if id(node) not in chosen:
+            cut.append(None)
+            continue
+        start, length = _piece_bounds(node)
+        column = _unwrap(node.this)
+        if isinstance(item, exp.Alias):
+            name = item.alias
+            node.replace(column.copy())
+        else:
+            name = f"substr({column.sql()}, {start}" + (f", {length})" if length is not None else ")")
+            node.replace(exp.alias_(column.copy(), name, quoted=True))
+        cut.append(Piece(name, start, length))
+    return tuple(cut)
 
 
 def _refuse_use(column: exp.Column) -> None:
@@ -894,7 +1059,8 @@ def _check_orders(tree: exp.Expression, names: dict[str, set[str]]) -> None:
                     items = part.expressions if isinstance(part, exp.Select) else []
                     kinds = _carries(_item(items[position]), names, every) if 0 <= position < len(items) else set()
                     if kinds:
-                        held = "text or JSON that is cleaned after the query runs" if TEXT_KIND in kinds else "made-up stand-ins"
+                        text = TEXT_KIND in kinds or PIECE_KIND in kinds
+                        held = "text or JSON that is cleaned after the query runs" if text else "made-up stand-ins"
                         raise Refused("phi-order", f"Output column {key.this} holds {held}, so it cannot be sorted.")
                     if any(isinstance(_item(i), exp.Star) or (isinstance(i, exp.Column) and isinstance(i.this, exp.Star)) for i in items):
                         raise Refused("phi-order", "ORDER BY a position is not run with * in PHI mode; sort by a named column.")

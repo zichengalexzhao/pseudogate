@@ -111,7 +111,7 @@ only thing that changes a value. The `phi` system starts a second gateway in PHI
 with `detect: off`, whose fakes are drawn from the seed so a run can be repeated. It reads each table whole, in order, through the gateway's
 query path, and scores each cell as the cleaner returns it. The reply the agent sees shows at
 most 200 characters per cell; the bench scores whole cells, because an agent can read the
-rest of a cell with `substr`.
+rest of a cell with `substr`, which in PHI mode cuts a piece from the cleaned cell.
 
 - **Left raw.** An identifier leaks when its exact text, or its JSON-escaped form, is still in
   any cell of the reply for its record or trace. The escaped forms cover JSON inside JSON, such

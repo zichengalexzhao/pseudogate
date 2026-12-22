@@ -14,6 +14,7 @@ from .backends import DatabaseError, Result, human_bytes
 from .catalog import Catalog, Column, ascii_lower
 from .config import DEFAULT_MAX_ROWS
 from .fakes import has_token
+from .freetext import WITHHELD as TEXT_WITHHELD
 from .refusal import Refused
 from .rewrite import DIALECT_NAMES, rewrite
 from .tokens import RANDOM_KEY_NOTE, TokenKey
@@ -128,7 +129,8 @@ class Gateway:
             "Dates come back as years, ZIP codes as 3 digits, and some columns are removed or withheld. "
             + (
                 "Text and JSON are cleaned in this process after the query runs, by a finder that can miss "
-                "identifiers; SQL can select, group, count and test them for NULL, nothing else."
+                "identifiers; SQL can select, group, count and test them for NULL, and read a long cell in "
+                "pieces with substr in the outermost select list, nothing else."
                 if self.phi_cleaner
                 else f"Text and JSON are withheld; to clean them, {phi_rules.PHI_EXTRA}."
             )
@@ -219,11 +221,15 @@ class Gateway:
                 entry.kinds = token_kinds(result.rows)
                 if self.phi_cleaner:
                     # Clean before the swap, and leave keyed tokens alone, so a value found in
-                    # text takes the same fake the column of that kind gets.
+                    # text takes the same fake the column of that kind gets. The reply's tokens
+                    # are marked read first, so no fake drawn for text equals a value among them.
                     entry.outcome = "withheld"
+                    self.phi.fakes.note_tokens([*result.columns, *(cell for row in result.rows for cell in row)])
                     result = self._clean(result, self.phi_cleaner, _phi_clean_positions(query.public_outputs, result.columns))
                 columns, rows = self.phi.fakes.swap_rows(result.columns, result.rows)
                 result = replace(result, columns=columns, rows=rows)
+                if query.text_pieces is not None:
+                    result = _cut_pieces(result, query.text_pieces)
             elif cleaner:
                 entry.outcome = "withheld"  # until cleaning succeeds
                 result = self._clean(result, cleaner, only)
@@ -241,6 +247,7 @@ class Gateway:
             if self.phi:
                 # The database can quote the SQL it ran, which holds keyed tokens, or a text cell.
                 if self.phi_cleaner:
+                    self.phi.fakes.note_tokens([message])
                     try:
                         message = self.phi_cleaner.clean_text(message)
                     except Exception:
@@ -331,6 +338,28 @@ def _phi_clean_positions(public: tuple[str | None, ...] | None, columns: list[st
     if any(name is not None and ascii_lower(name) != ascii_lower(column) for name, column in zip(public, columns)):
         return None
     return frozenset(i for i, name in enumerate(public) if name is None)
+
+
+def _cut_pieces(result: Result, pieces: tuple[phi_rules.Piece | None, ...]) -> Result:
+    """Each piece of cleaned text cut from its whole cell, as substr(column, start, length) would."""
+    if len(pieces) != len(result.columns) or any(
+        piece is not None and ascii_lower(piece.name) != ascii_lower(column) for piece, column in zip(pieces, result.columns)
+    ):
+        raise Refused(
+            "phi-text",
+            "PHI mode could not line up each substr on text with a column of the reply; select each piece "
+            "as its own column, without table functions that return several columns.",
+        )
+    rows = [tuple(cell if piece is None else _piece(cell, piece) for cell, piece in zip(row, pieces)) for row in result.rows]
+    return replace(result, rows=rows)
+
+
+def _piece(cell, piece: phi_rules.Piece):
+    # A cell too long to clean keeps its notice whole rather than a cut of it.
+    if not isinstance(cell, str) or cell == TEXT_WITHHELD:
+        return cell
+    begin = piece.start - 1
+    return cell[begin:] if piece.length is None else cell[begin : begin + piece.length]
 
 
 def _listed(column) -> str:

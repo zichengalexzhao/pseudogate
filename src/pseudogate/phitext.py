@@ -142,6 +142,7 @@ _AGE = re.compile(
     r"|\bage[d]?\s*[:=]?\s*(\d{2,3})\b"
 )
 _YEAR = re.compile(r"(?:19|20)\d\d")
+_NUMBER_TEXT = re.compile(r"\s*\d+(?:\.\d+)?\s*")
 _MEDIA = re.compile(
     r"data:(?:image|audio)/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+",
     re.IGNORECASE,
@@ -337,6 +338,24 @@ def _plain(value):
     return str(value)
 
 
+def _key_change(key, value) -> tuple[str, str | None] | None:
+    """The change a JSON key gives its value, or None to clean the value by span.
+
+    The age rule only groups a number, so any other value of an age key, such as
+    "45, daughter Mary Jones" or a nested object, is cleaned like other text.
+    """
+    change = json_key_change(key) if isinstance(key, str) else None
+    if change is not None and change[0] == AGE and not _is_number(value):
+        return None
+    return change
+
+
+def _is_number(value) -> bool:
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, (int, float)) or (isinstance(value, str) and _NUMBER_TEXT.fullmatch(value) is not None)
+
+
 def _as_text(value) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
@@ -344,8 +363,8 @@ def _as_text(value) -> str:
 class Cleaner:
     """Replaces identifiers in text, JSON and msgpack with fakes from the shared table.
 
-    A result is read twice through freetext.walk: first to gather every distinct string, which
-    the finder reads in one batch, then to replace what it found.
+    A result is read twice through freetext.walk: first to gather every distinct string, JSON
+    keys included, which the finder reads in one batch, then to replace what it found.
     """
 
     def __init__(self, fakes: Fakes, finder=None, *, cutoff: int | None = None):
@@ -405,7 +424,7 @@ class Cleaner:
             return text
 
         def keyed(key, value):
-            change = json_key_change(key) if isinstance(key, str) else None
+            change = _key_change(key, value)
             if change is None:
                 return WALK_ON
             if change[0] == FAKE and value is not None and not isinstance(value, bool):
@@ -414,7 +433,7 @@ class Cleaner:
 
         for cell in cells:
             if cell is not WITHHELD:
-                walk(cell, collect, keyed)
+                walk(cell, collect, keyed, every_key=True)
         unique = list(texts)
         model = self.finder.find_batch(unique) if self.finder is not None and unique else [[] for _ in unique]
         found = {text: spans_in(text, spans) for text, spans in zip(unique, model)}
@@ -443,10 +462,10 @@ class Cleaner:
             return self._replace(stripped, spans)
 
         def keyed(key, value):
-            change = json_key_change(key) if isinstance(key, str) else None
+            change = _key_change(key, value)
             return WALK_ON if change is None else self._keyed(change, value)
 
-        return walk(cell, replace, keyed)
+        return walk(cell, replace, keyed, every_key=True)
 
     def _keyed(self, change: tuple[str, str | None], value):
         """A JSON field named like an identifier column: its whole value gets that column's change."""
@@ -708,13 +727,14 @@ def _whole_words(text: str, start: int, end: int, kind: str) -> Span | None:
 
 
 class AsDetector:
-    """The find() shape value detection already calls, backed by the PHI finder and our rules."""
+    """The find_all() shape value detection calls, backed by the PHI finder and our rules."""
 
     def __init__(self, finder: PhiFinder):
         self._finder = finder
 
-    def find(self, text: str) -> list[Span]:
-        return spans_in(text, self._finder.find_batch([text])[0])
+    def find_all(self, texts: list[str]) -> list[list[Span]]:
+        """The spans in each of a column's sampled values, read by the model in one batch."""
+        return [spans_in(text, spans) for text, spans in zip(texts, self._finder.find_batch(texts))]
 
 
 def apply_detected(column, kind: str) -> None:

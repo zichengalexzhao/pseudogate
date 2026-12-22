@@ -520,8 +520,11 @@ PHI mode can miss PHI in text. It alone does not de-identify data under HIPAA. T
 legal advice. Use it under a business associate agreement or an expert's review.
 
 PHI mode gives every column one change from the HIPAA Safe Harbor method
-([45 CFR 164.514(b)(2)](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-E/section-164.514)),
-made inside the database, so the raw value never leaves it. It is off unless you turn it on:
+([45 CFR 164.514(b)(2)](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-E/section-164.514)).
+A column's change is made inside the database, so its raw value never leaves it, except for
+text, JSON and binary columns: with the phi extra, pseudogate reads those raw and cleans them
+in its own process before any reply, and without it they are withheld. It is off unless you
+turn it on:
 
 ```yaml
 # pseudogate.yaml
@@ -644,8 +647,16 @@ The finder is [OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1](https://huggingfa
 (Apache-2.0), pinned to revision `a2360d3f42526fc660ac3b2b2301e1c2d94eba61`, run on the CPU
 through transformers as a Presidio recognizer, plus Presidio's pattern recognizers, plus three
 rules: a word with 5 or more digits, or 3 or more digits and a letter, except a year or a unit;
-a date kept as its year; an age over 89 kept as `90 or older`. The first start downloads the
-model. Strings are sent to the model in batches.
+a date kept as its year; an age over 89 kept as `90 or older`. Strings are sent to the model in
+batches.
+
+The server loads the model before it answers its MCP client: about 2 seconds on a laptop once
+the model is on disk. The first start also downloads it, about 580 MB, which can take longer
+than a client waits for a server to start. Run `pseudogate check --phi` with the same flags
+once first: it loads the model the same way, so the download happens there. On Linux, pip and
+uvx install PyTorch built for CUDA, several GB more; for the CPU build, run
+`pip install torch --index-url https://download.pytorch.org/whl/cpu` before
+`pip install 'pseudogate[phi]'`.
 
 A reply holds made-up values an agent cannot tell from real ones. That makes an identifier the
 finder missed hard to spot. It is not a promise that none is missed.
@@ -692,18 +703,27 @@ What this does and does not do:
 
 JSON, JSONB, arrays and structs are walked the same way as free-text cleaning. A string that
 holds JSON is parsed again. A key named like an identifier column, such as `dob`, `mrn`, `ssn`,
-`patient_name` or `email`, gets that column's change for its whole value. The cell comes back as
-valid JSON. A byte cell whose row says `msgpack` (LangGraph `checkpoint_blobs` and
-`checkpoint_writes`) is decoded without importing the class named in the bytes, and comes back as
-cleaned JSON. Pickle and other unknown bytes are removed. Base64 images and audio are removed.
+`patient_name` or `email`, gets that column's change for its whole value; a key named like an
+age groups a number and cleans any other value as text. Every key also goes through the finder
+and the rules, since a patient ID or a name can be a key, so some ordinary keys, such as
+`item_001`, come back changed. A key that cleans to the same text as another is numbered, as in
+`2019 (2)`, so no entry is lost. The cell comes back as valid JSON. A byte cell whose row says
+`msgpack` (LangGraph `checkpoint_blobs` and `checkpoint_writes`) is decoded without importing
+the class named in the bytes, and comes back as cleaned JSON. Pickle and other unknown bytes are
+removed. Base64 images and audio are removed.
 
 The database holds the raw text, and the finder reads it only after the query runs, so SQL
-cannot compute on a text, JSON or binary column in PHI mode. The agent can select it, `GROUP
-BY`, `PARTITION BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`. Anything else, such as
-`LIKE`, `=`, a join on it, a function, a cast, sorting or JSON operators, is refused with what
-it can do instead, since a filter such as `notes LIKE '%Lovelace%'` would pick a person's rows
-by their raw text. Every output column is cleaned except a column listed under `public:`
-selected by its own name; text selected under a public column's name is still cleaned.
+cannot compute on a text, JSON or binary column in PHI mode. The agent can select it,
+`GROUP BY`, `PARTITION BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`. Anything else, such
+as `LIKE`, `=`, a join on it, a function, a cast, sorting, JSON operators or a struct field such
+as `intake.name`, is refused with what it can do instead, since a filter such as
+`notes LIKE '%Lovelace%'` would pick a person's rows by their raw text. A reply shows the first
+200 characters of a cell (197 and `...` when it is longer), so the agent reads a long cell in
+pieces: `substr(notes, 198, 200)`, as an item of the outermost select list, has the database
+return the whole cell, and pseudogate cuts that piece from the cleaned text. Positions count the
+cleaned text, whose stand-ins differ in length from the values they replace. Every output column
+is cleaned except a column listed under `public:` selected by its own name; text selected under
+a public column's name is still cleaned.
 
 Value detection uses this finder, when `detect` is not `off` or `names`, to mark a text column
 whose values are wholly one identifier kind as that kind. It then comes back as a stand-in, and

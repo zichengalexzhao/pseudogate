@@ -82,6 +82,9 @@ class Detector:
             kept.append(span)
         return kept
 
+    def find_all(self, texts: list[str]) -> list[list[Span]]:
+        return [self.find(text) for text in texts]
+
 
 def _load_analyzer():
     try:
@@ -321,22 +324,35 @@ def _text_size(value) -> int:
 WALK_ON = object()
 
 
-def walk(value, clean, keyed=None):
+def walk(value, clean, keyed=None, *, every_key: bool = False):
     """``value`` with each string in it passed through ``clean(text, secret)``.
 
     Lists, tuples and dicts are walked, and a string that holds a JSON object or array is
     parsed and walked too, such as a tool call's arguments. Inside JSON a key that looks like
-    a field name is kept and any other key, such as a person's name used as a key, is cleaned.
-    A secret field's whole string value is cleaned as a secret. ``keyed(key, value)``, when
-    given, sees each field first and returns its value, or WALK_ON.
+    a field name is kept and any other key, such as a person's name used as a key, is cleaned;
+    with ``every_key`` every key is cleaned, as an ID shaped like a field name can be a key. A
+    key that cleans to the same text as another is numbered rather than dropped. A secret
+    field's whole string value is cleaned as a secret. ``keyed(key, value)``, when given, sees
+    each field first, by its stored key, and returns its value, or WALK_ON.
     """
-    return _Walk(clean, keyed).cell(value)
+    return _Walk(clean, keyed, every_key).cell(value)
+
+
+def _entries(pairs) -> dict:
+    out: dict = {}
+    for key, value in pairs:
+        unique, number = key, 2
+        while unique in out:
+            unique, number = f"{key} ({number})", number + 1
+        out[unique] = value
+    return out
 
 
 class _Walk:
-    def __init__(self, clean, keyed):
+    def __init__(self, clean, keyed, every_key: bool = False):
         self.clean = clean
         self.keyed = keyed
+        self.every_key = every_key
 
     def cell(self, value):
         if isinstance(value, str):
@@ -344,7 +360,7 @@ class _Walk:
         if isinstance(value, (list, tuple)):
             return type(value)(self.cell(v) for v in value)
         if isinstance(value, dict):
-            return {self.cell(k): self.field(k, v, self.cell) for k, v in value.items()}
+            return _entries((self.cell(k), self.field(k, v, self.cell)) for k, v in value.items())
         return value
 
     def text(self, text: str) -> str:
@@ -361,10 +377,10 @@ class _Walk:
         if isinstance(value, list):
             return [self.parsed(v) for v in value]
         if isinstance(value, dict):
-            return {
-                (k if _FIELD_NAME.fullmatch(k) else self.clean(k, False)): self.field(k, v, self.parsed)
+            return _entries(
+                (k if not self.every_key and _FIELD_NAME.fullmatch(k) else self.clean(k, False), self.field(k, v, self.parsed))
                 for k, v in value.items()
-            }
+            )
         return value
 
     def field(self, key, value, walk_value):
