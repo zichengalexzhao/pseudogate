@@ -58,6 +58,24 @@ REFUSAL_CODES = {
 }
 REFUSED = "42501"  # function and table-function refusals, and any reason added later
 
+# The reason the audit line of a statement the endpoint refuses itself gives, by SQLSTATE.
+ENDPOINT_REFUSALS = {
+    "25P02": "failed-transaction",
+    "25P01": "transaction",
+    "25001": "transaction",
+    "3B001": "transaction",
+    "22023": "setting",
+    "42704": "setting",
+    "08P01": "parameter",
+    "22P02": "parameter",
+    "42P02": "parameter",
+    "26000": "statement-name",
+    "42P05": "statement-name",
+    "42P03": "statement-name",
+    "34000": "statement-name",
+    "42601": "parse",
+}
+
 ENDPOINT_HINTS = {
     UNKNOWN_TABLE_HINT: "Run \\dt or read information_schema.tables to see the tables you can read.",
     TABLE_FUNCTION_HINT: "query the tables that \\dt lists.",
@@ -70,12 +88,15 @@ _ISOLATION_LEVELS = (("SERIALIZABLE",), ("REPEATABLE", "READ"), ("READ", "COMMIT
 class PgError(Exception):
     """An error to send the client as an ErrorResponse."""
 
-    def __init__(self, code: str, message: str, *, severity: str = "ERROR", hint: str | None = None):
+    def __init__(
+        self, code: str, message: str, *, severity: str = "ERROR", hint: str | None = None, reason: str | None = None
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
         self.severity = severity
         self.hint = hint
+        self.reason = reason or ENDPOINT_REFUSALS.get(code, "unsupported")  # for the audit line
 
 
 @dataclass
@@ -224,6 +245,9 @@ class Session:
         self.savepoints: list[str] = []
         self.statements: dict[str, Prepared] = {}
         self.portals: dict[str, Portal] = {}
+        # The statement being handled until its audit line is written; refused() writes one
+        # for a statement refused before the gateway or a session statement wrote its own.
+        self.in_hand: str | None = None
         self.settings = {
             "application_name": application_name,
             "client_encoding": "UTF8",
@@ -267,11 +291,12 @@ class Session:
     # ---- statements ---------------------------------------------------------------------
 
     def prepare(self, sql: str, param_oids: list[int] | None = None, *, extended: bool = False) -> Prepared:
+        self.in_hand = sql
         kind, words = classify(sql)
         if extended and self.status == "E" and kind not in ("commit", "rollback", "rollback-to"):
             raise PgError("25P02", "current transaction is aborted, commands ignored until end of transaction block")
         if extended and kind != "empty" and len(split_statements(sql)) > 1:
-            raise PgError("42601", "cannot insert multiple commands into a prepared statement")
+            raise PgError("42601", "cannot insert multiple commands into a prepared statement", reason="statements")
         prepared = Prepared(sql, kind, words, list(param_oids or []))
         if kind == "query":
             prepared.catalog = catalog_query(sql) is not None
@@ -297,6 +322,7 @@ class Session:
 
     def bind(self, prepared: Prepared, values: list[bytes | None], formats: list[int]) -> str:
         """The statement's SQL with each bound parameter written in as a literal."""
+        self.in_hand = prepared.sql
         if len(values) != len(prepared.param_oids):
             raise PgError(
                 "08P01",
@@ -327,6 +353,7 @@ class Session:
 
         ``max_rows`` 0 asks a query for its columns only, as a Describe does.
         """
+        self.in_hand = sql
         if self.status == "E" and prepared.kind not in ("commit", "rollback", "rollback-to"):
             raise PgError("25P02", "current transaction is aborted, commands ignored until end of transaction block")
         try:
@@ -355,6 +382,15 @@ class Session:
             prepared.fields = self.run(prepared, _without_rows(sql, self._dialect(prepared)), max_rows=0).fields
         return prepared.fields
 
+    def refused(self, error: PgError) -> None:
+        """Write the audit line of a statement refused before any line was written for it."""
+        if self.in_hand is None:
+            return
+        try:
+            self._session(self.in_hand, Outcome(), refused=error.reason)
+        except PgError:
+            pass  # the gateway logged that it could not write the line; the client still gets the refusal
+
     # ---- queries ------------------------------------------------------------------------
 
     def _query(self, prepared: Prepared, sql: str, max_rows: int | None = None) -> Outcome:
@@ -365,6 +401,8 @@ class Session:
             result = self.gateway.query(sql, TOOL_QUERY, self.client, max_rows=max_rows)
         except GatewayError as error:
             raise _gateway_error(error) from None
+        finally:
+            self.in_hand = None  # the gateway writes the line, whatever the outcome
         return self._rows(result, self.gateway.catalog.dialect, prepared.fields)
 
     def _catalog(self, sql: str, tree) -> Outcome:
@@ -394,6 +432,7 @@ class Session:
         return outcome
 
     def _record(self, entry: Entry) -> None:
+        self.in_hand = None
         try:
             self.gateway.record(entry)
         except GatewayError as error:

@@ -1157,9 +1157,9 @@ off unless set. A line holds:
 | `time` | when the query arrived, in UTC |
 | `client` | the name the MCP client gave when it connected, such as `claude-code`; for a Postgres client, its `application_name`, else its user name |
 | `user` | over HTTP, who signed in: the token's `subject`, a `name` (the first of its `email`, `preferred_username`, `upn` or `name` claims) and the OAuth `client_id`; null over stdio and for a Postgres client |
-| `tool` | `run_query` or `describe_table`; for a Postgres client, `postgres` for a query, `postgres-catalog` for one answered from the catalog copy, and `postgres-session` for `BEGIN`, `SET`, `SHOW` and the like |
+| `tool` | `run_query` or `describe_table`; for a Postgres client, `postgres` for a query, `postgres-catalog` for one answered from the catalog copy, and `postgres-session` for `BEGIN`, `SET`, `SHOW` and the like, and for a statement the endpoint refuses itself, such as several statements in one prepared statement |
 | `outcome` | `ok`; `refused` by pseudogate before the database; `error` from the database; or `withheld` when free-text cleaning failed |
-| `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter` |
+| `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter`; for a statement `serve-pg` refuses itself, why, such as `statements`, `setting`, `transaction`, `failed-transaction` or `function-call` |
 | `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in |
 | `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
 | `tables` | the tables it read |

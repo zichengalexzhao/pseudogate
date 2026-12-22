@@ -500,6 +500,46 @@ def test_every_statement_gets_one_audit_line_without_values(endpoint, audit_path
     assert not [value for value in raw_personal_values if value in text]
 
 
+def test_a_statement_the_endpoint_refuses_itself_gets_an_audit_line(endpoint, audit_path, sent_to_database):
+    # Review finding: these refusals reached the client but wrote no audit line.
+    client = RawClient(endpoint.server.host, endpoint.server.port)
+    client.startup("agent")
+    client.scram("agent", endpoint.password)
+    client.until(b"Z")
+    client.send(b"P", b"\x00SELECT 1; DELETE FROM orders\x00" + struct.pack("!h", 0))
+    client.send(b"S")
+    statements = [
+        "SET client_encoding TO 'LATIN1'",
+        "SHOW wal_level",
+        "BEGIN",
+        "SELECT * FROM salaries",
+        "SELECT count(*) FROM orders",
+        "ROLLBACK",
+    ]
+    for sql in statements:
+        client.until(b"Z")
+        client.send(b"Q", sql.encode() + b"\x00")
+    client.until(b"Z")
+    # lo_open (oid 952), as libpq's large-object calls send it: two int4 arguments in binary.
+    arguments = struct.pack("!ii", 4, 16385) + struct.pack("!ii", 4, 0x40000)  # the object's oid, INV_READ
+    client.send(b"F", struct.pack("!ihhh", 952, 1, 1, 2) + arguments + struct.pack("!h", 1))
+    replies = client.until(b"Z")
+    client.close()
+    assert [kind for kind, _ in replies] == [b"E", b"Z"]
+    lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert [(line["tool"], line["outcome"], line["reason"], line["sql"]) for line in lines] == [
+        ("postgres-session", "refused", "statements", "SELECT 1; DELETE FROM orders"),
+        ("postgres-session", "refused", "setting", "SET client_encoding TO 'LATIN1'"),
+        ("postgres-session", "refused", "setting", "SHOW wal_level"),
+        ("postgres-session", "ok", None, "BEGIN"),
+        ("postgres", "refused", "unknown-table", "SELECT * FROM salaries"),
+        ("postgres-session", "refused", "failed-transaction", "SELECT count(*) FROM orders"),
+        ("postgres-session", "ok", None, "ROLLBACK"),
+        ("postgres-session", "refused", "function-call", "-- function call message for the function with oid 952"),
+    ]
+    assert sent_to_database == []
+
+
 # ---- the extended protocol, message by message ------------------------------------------
 
 

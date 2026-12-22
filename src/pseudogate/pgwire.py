@@ -494,6 +494,7 @@ class Connection:
                 continue
             if self.skipping and kind in b"PBDECd":
                 continue
+            self.session.in_hand = None
             try:
                 handler = {
                     b"Q": self._query, b"P": self._parse, b"B": self._bind, b"D": self._describe,
@@ -506,6 +507,7 @@ class Connection:
                 self.fatal("08P01", str(error))
             except PgError as error:
                 self.session.fail()
+                self.session.refused(error)
                 self._error(error)
                 if kind in b"QF":
                     self._ready()
@@ -532,13 +534,17 @@ class Connection:
         self._ready()
 
     def _function_call(self, reader: _Reader) -> None:
-        raise PgError("0A000", "pseudogate does not accept function calls; send them as SELECT statements")
+        self.session.in_hand = f"-- function call message for the function with oid {reader.int32()}"
+        raise PgError(
+            "0A000", "pseudogate does not accept function calls; send them as SELECT statements", reason="function-call"
+        )
 
     def _parse(self, reader: _Reader) -> None:
         name = reader.cstring()
         sql = reader.cstring()
         count = reader.int16()
         oids = [reader.int32() for _ in range(count)]
+        self.session.in_hand = sql
         if name and name in self.session.statements:
             raise PgError("42P05", f'prepared statement "{name}" already exists')
         self.session.statements[name] = self.session.prepare(sql, oids, extended=True)
@@ -556,6 +562,7 @@ class Connection:
         prepared = self.session.statements.get(statement_name)
         if prepared is None:
             raise PgError("26000", f'prepared statement "{statement_name}" does not exist')
+        self.session.in_hand = prepared.sql
         if portal_name and portal_name in self.session.portals:
             raise PgError("42P03", f'cursor "{portal_name}" already exists')
         if len(param_formats) > 1 and len(param_formats) != len(values):
