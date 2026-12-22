@@ -132,7 +132,8 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--edge);
   each token with a keyed hash, so raw names, emails and phone numbers never leave it, and
   the agent can still join, group and count on them.</p>
   <p>It speaks <a href="https://modelcontextprotocol.io">MCP</a>, so any MCP client can use
-  it, and it serves DuckDB, Postgres and BigQuery.</p>
+  it. With <code>pseudogate serve-pg</code> it also speaks the Postgres protocol, so psql,
+  psycopg and other Postgres clients can too. It serves DuckDB, Postgres and BigQuery.</p>
   <p class="muted">It protects only what passes through it: an agent that holds its own
   database credentials can go around it. The README says
   <a href="https://github.com/zichengalexzhao/pseudogate#where-the-gateway-stops">how to make
