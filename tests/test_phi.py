@@ -22,12 +22,12 @@ from urllib.parse import urlparse
 
 import duckdb
 import pytest
-from conftest import CLINIC_SCHEMA, TEST_KEY, table_rows
+from conftest import CLINIC_SCHEMA, DETECTED_FILE, TEST_KEY, table_rows
 
 from pseudogate import phi
 from pseudogate.catalog import Column, Table
 from pseudogate.cli import build_gateway, parse_args
-from pseudogate.demo import CLINIC_CONFIG, build_demo_duckdb
+from pseudogate.demo import CLINIC_CONFIG
 from pseudogate.fakes import Fakes, names
 from pseudogate.gateway import GatewayError
 from pseudogate.tokens import TokenKey
@@ -74,27 +74,18 @@ SMALL_ZIP_AREAS_2020 = {
 LOOSE_TOKEN = re.compile(r"[A-Z][A-Z0-9_]*_[0-9a-fA-F]{16}")
 
 
-@pytest.fixture(scope="session")
-def clinic_duckdb(tmp_path_factory):
-    return build_demo_duckdb(tmp_path_factory.mktemp("clinic") / "clinic.duckdb", "clinic")
-
-
-@pytest.fixture(params=["duckdb", "postgres"])
-def clinic_source(request, clinic_duckdb):
-    if request.param == "duckdb":
-        return "duckdb", str(clinic_duckdb)
-    return "postgres", request.getfixturevalue("postgres_clinic")
-
-
-def open_clinic(backend: str, source: str, *extra: str, monkeypatch, config=CLINIC_CONFIG):
+def open_clinic(backend: str, source: str, *extra: str, monkeypatch, config=CLINIC_CONFIG, finder=None):
+    """A gateway on the demo clinic, without the phi extra unless ``finder`` stands in for its model."""
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
-    # These tests cover PHI mode without the phi extra. Text stays withheld either way.
-    monkeypatch.setattr("pseudogate.phitext.available", lambda: False)
+    monkeypatch.setattr("pseudogate.phitext.available", lambda: finder is not None)
+    monkeypatch.setattr("pseudogate.phitext.load_finder", lambda: finder)
     args = [f"--{backend}", source, *extra]
     if config:
         args += ["--config", str(config)]
     if backend == "postgres":
         args += ["--schema", CLINIC_SCHEMA]
+    if finder is not None:
+        args += ["--detected-file", str(DETECTED_FILE[0])]  # the value scan saves what it found
     gateway = build_gateway(parse_args(args))
     if gateway.phi:
         gateway.phi.today = lambda: TODAY

@@ -108,6 +108,18 @@ CLINIC_SCHEMA = "clinic"
 
 
 @pytest.fixture(scope="session")
+def clinic_duckdb(tmp_path_factory) -> Path:
+    return build_demo_duckdb(tmp_path_factory.mktemp("clinic") / "clinic.duckdb", "clinic")
+
+
+@pytest.fixture(params=["duckdb", "postgres"])
+def clinic_source(request, clinic_duckdb):
+    if request.param == "duckdb":
+        return "duckdb", str(clinic_duckdb)
+    return "postgres", request.getfixturevalue("postgres_clinic")
+
+
+@pytest.fixture(scope="session")
 def postgres_clinic(postgres_demo):
     """The demo clinic in its own schema of the test database, readable by the reader role."""
     import psycopg

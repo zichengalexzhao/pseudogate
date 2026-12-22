@@ -24,10 +24,12 @@ import shutil
 import socket
 import struct
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import duckdb
 import psycopg
 import pytest
 from conftest import (
@@ -40,7 +42,10 @@ from conftest import (
     table_rows,
 )
 from psycopg.conninfo import make_conninfo
+from test_phi import open_clinic
+from test_phi_text import Marks
 
+from bench.phi.traces import packb, packed_message
 from pseudogate import pgwire
 from pseudogate.cli import build_endpoint, endpoint_password, main, parse_serve_pg_args
 from pseudogate.pgwire import PASSWORD_ENV, PgServer, open_tls
@@ -96,9 +101,8 @@ def endpoint(gateway):
     served.server.close()
 
 
-@pytest.fixture
-def sent_to_database(gateway, monkeypatch) -> list[str]:
-    """The SQL of every query the gateway sends to the database."""
+def watch_database(gateway, monkeypatch) -> list[str]:
+    """The SQL of every query the gateway sends to the database from now on."""
     sent = []
     execute = gateway.backend.execute
 
@@ -108,6 +112,11 @@ def sent_to_database(gateway, monkeypatch) -> list[str]:
 
     monkeypatch.setattr(gateway.backend, "execute", watched)
     return sent
+
+
+@pytest.fixture
+def sent_to_database(gateway, monkeypatch) -> list[str]:
+    return watch_database(gateway, monkeypatch)
 
 
 # ---- tokens ------------------------------------------------------------------------------
@@ -405,18 +414,21 @@ def test_serve_pg_reads_the_database_from_pseudogate_source(demo_duckdb, monkeyp
     assert served == [SERVED]
 
 
-def test_serve_pg_refuses_to_start_in_phi_mode(monkeypatch, caplog):
-    # Intent: PHI mode came after serve-pg, whose catalog copy lists every column with its
-    # database type; PHI mode removes columns and changes types, so serve-pg refuses it until
-    # the copy follows PHI mode. The clinic demo turns PHI mode on through its config file.
-    monkeypatch.setattr(PgServer, "serve_forever", lambda server: pytest.fail("serve-pg started serving"))
+def test_serve_pg_serves_phi_mode(monkeypatch):
+    # Intent: serve-pg serves PHI mode, which it refused to start in until its catalog copy
+    # followed PHI mode. The clinic demo turns PHI mode on through its config file.
+    served = []
+
+    def started(server):
+        served.append((server.gateway.phi is not None, server.copy.phi is server.gateway.phi))
+        server.close()
+
+    monkeypatch.setattr(PgServer, "serve_forever", started)
+    monkeypatch.setattr("pseudogate.phitext.available", lambda: False)
     monkeypatch.setenv(PASSWORD_ENV, secrets.token_urlsafe(24))
-    with pytest.raises(SystemExit) as stopped:
-        main(["serve-pg", "--demo", "clinic", "--port", "0"])
-    assert stopped.value.code == 2
-    assert "serve-pg does not serve PHI mode yet" in caplog.text
-    with pytest.raises(SystemExit):
-        parse_serve_pg_args(["--demo", "--phi"])
+    main(["serve-pg", "--demo", "clinic", "--port", "0"])
+    main(["serve-pg", "--demo", "--phi", "--port", "0"])
+    assert served == [(True, True), (True, True)]
 
 
 def _lan_address() -> str | None:
@@ -704,6 +716,246 @@ def test_with_a_certificate_clients_must_use_tls(gateway, certificate):
             served.connect(sslmode="disable")
     finally:
         served.server.close()
+
+
+# ---- PHI mode ----------------------------------------------------------------------------
+# Intent: serve-pg serves PHI mode with a catalog copy that follows it: removed and withheld
+# columns are not listed, and each changed column is listed with the type its values come back
+# as, so psql's \d, pgjdbc and Metabase describe what a query returns.
+
+# The demo clinic's patients as PHI mode serves them without the phi extra, read from the rules
+# in test_phi.py: stand-ins, birth-year groups, age groups and 3-digit ZIP codes are text, years
+# are integers, and a yes or no or a public code keeps its type. sex, street_address, city,
+# county, photo, intake and notes never come back.
+PATIENTS_AS_SERVED = [
+    ("id", "text"), ("mrn", "text"), ("first_name", "text"), ("last_name", "text"), ("full_name", "text"),
+    ("ssn", "text"), ("drivers_license", "text"), ("birth_date", "text"), ("age", "text"), ("state", "VARCHAR"),
+    ("zip", "text"), ("email", "text"), ("phone", "text"), ("fax", "text"), ("primary_provider_id", "text"),
+    ("deceased", "boolean"), ("death_date", "integer"),
+]
+# How each backend's catalog names the clinic's VARCHAR: DuckDB's VARCHAR has no length, as text.
+VARCHAR = {"duckdb": "text", "postgres": "character varying"}
+
+
+@pytest.fixture
+def clinic_endpoint(clinic_source, monkeypatch):
+    gateway = open_clinic(*clinic_source, monkeypatch=monkeypatch)
+    served = serve(gateway)
+    yield served, clinic_source[0], gateway
+    served.server.close()
+    gateway.backend.close()
+
+
+def listed_columns(conn, table: str) -> list[tuple[str, str]]:
+    return conn.execute(
+        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
+        "JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = %s AND a.attnum > 0 ORDER BY a.attnum",
+        [table],
+    ).fetchall()
+
+
+def described_types(endpoint: Endpoint, sql: str) -> list[tuple[str, int]]:
+    """(name, type oid) of each column a Describe of the prepared statement announces, before any row is read."""
+    client = RawClient(endpoint.server.host, endpoint.server.port)
+    try:
+        client.startup("agent")
+        client.scram("agent", endpoint.password)
+        client.until(b"Z")
+        client.send(b"P", b"\x00" + sql.encode() + b"\x00" + struct.pack("!h", 0))
+        client.send(b"D", b"S\x00")
+        client.send(b"S")
+        replies = dict(client.until(b"Z"))
+    finally:
+        client.close()
+    body = replies[b"T"]
+    fields, at = [], 2
+    for _ in range(struct.unpack("!h", body[:2])[0]):
+        end = body.index(b"\x00", at)
+        name = body[at:end].decode()
+        oid = struct.unpack("!i", body[end + 7:end + 11])[0]  # after the table oid and column number
+        fields.append((name, oid))
+        at = end + 19
+    return fields
+
+
+def test_phi_catalog_lists_only_the_served_columns_typed_as_they_come_back(clinic_endpoint, monkeypatch):
+    served, backend, gateway = clinic_endpoint
+    sent_to_database = watch_database(gateway, monkeypatch)
+    expected = [(name, VARCHAR[backend] if kind == "VARCHAR" else kind) for name, kind in PATIENTS_AS_SERVED]
+    with served.connect() as conn:
+        columns = listed_columns(conn, "patients")
+        named = conn.execute(
+            "SELECT column_name, data_type FROM information_schema.columns "
+            "WHERE table_name = 'patients' ORDER BY ordinal_position"
+        ).fetchall()
+        (count,) = conn.execute("SELECT relnatts FROM pg_class WHERE relname = 'patients'").fetchone()
+    assert columns == expected
+    assert named == expected
+    assert count == len(expected)
+    assert sent_to_database == []
+
+
+CLINIC_TABLES = ["providers", "patients", "visits", "coverage", "devices", "portal_logins", "transport"]
+
+
+@pytest.mark.parametrize("extra", [False, True], ids=["without-phi-extra", "with-phi-extra"])
+def test_each_phi_column_comes_back_as_the_type_the_catalog_lists(clinic_source, monkeypatch, extra):
+    # With the extra, the cleaner rewrites every row; it has to keep the database's types, or a
+    # year is announced as bigint while the catalog lists integer.
+    gateway = open_clinic(*clinic_source, monkeypatch=monkeypatch, finder=Marks() if extra else None)
+    if gateway.scan:
+        gateway.scan.join()
+    served = serve(gateway)
+    try:
+        with served.connect() as conn:
+            for table in CLINIC_TABLES:
+                sql = f"SELECT * FROM {table}"
+                listed = conn.execute(
+                    "SELECT a.attname, a.atttypid FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+                    "WHERE c.relname = %s AND a.attnum > 0 ORDER BY a.attnum",
+                    [table],
+                ).fetchall()
+                read = [(column.name, column.type_code) for column in conn.execute(sql).description]
+                assert (table, read) == (table, listed)
+                assert (table, described_types(served, sql)) == (table, listed)
+    finally:
+        served.server.close()
+        gateway.backend.close()
+
+
+def test_phi_values_come_back_through_the_endpoint_as_run_query_returns_them(clinic_endpoint):
+    served, _, gateway = clinic_endpoint
+    sql = "SELECT id, full_name, birth_date, age, zip, deceased, death_date FROM patients"
+    expected = sorted(table_rows(gateway.run_query(sql)))
+    with served.connect() as conn:
+        for binary in (False, True):
+            rows = conn.cursor(binary=binary).execute(sql).fetchall()
+            assert sorted([["NULL" if v is None else str(v) for v in row] for row in rows]) == expected
+        stand_in, age = expected[0][1], expected[0][3]
+        assert conn.execute("SELECT age FROM patients WHERE full_name = %s", [stand_in]).fetchall() == [(age,)]
+
+
+def test_phi_column_descriptions_say_what_each_column_comes_back_as(clinic_endpoint):
+    served, _, gateway = clinic_endpoint
+    comes_back_as = {row[0]: row[2] for row in table_rows(gateway.describe_table("patients").split("\n\n")[0])}
+    with served.connect() as conn:
+        described = conn.execute(
+            "SELECT a.attname, col_description(c.oid, a.attnum) FROM pg_attribute a "
+            "JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'patients' AND a.attnum > 0"
+        ).fetchall()
+    assert dict(described) == {name: f"PHI mode: {comes_back_as[name]}." for name, _ in PATIENTS_AS_SERVED}
+    assert "1936" in dict(described)["birth_date"]  # the birth-year cutoff on the test clock
+
+
+def test_a_column_phi_mode_hides_is_refused_as_a_missing_column_pointing_at_d_plus(clinic_endpoint, monkeypatch):
+    served, _, gateway = clinic_endpoint
+    sent_to_database = watch_database(gateway, monkeypatch)
+    with served.connect() as conn, pytest.raises(psycopg.errors.UndefinedColumn) as refused:
+        conn.execute("SELECT street_address FROM patients")
+    message = refused.value.diag.message_primary
+    assert message.startswith("street_address is removed in PHI mode")
+    assert "Run \\d+ with the table's name" in message
+    assert "describe_table" not in message
+    assert sent_to_database == []
+
+
+@pytest.fixture
+def clinic_cleaned(clinic_source, monkeypatch):
+    """The clinic served in PHI mode with the phi extra, its model replaced by a stand-in that marks one name."""
+    gateway = open_clinic(*clinic_source, monkeypatch=monkeypatch, finder=Marks(Tybalt="PERSON"))
+    if gateway.scan:
+        gateway.scan.join()
+    served = serve(gateway)
+    yield served, gateway
+    served.server.close()
+    gateway.backend.close()
+
+
+def test_with_the_phi_extra_cleaned_text_and_json_are_listed_and_described_as_text(clinic_cleaned):
+    served, gateway = clinic_cleaned
+    sql = "SELECT sex, intake, notes FROM patients"
+    nephew = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Tybalt"))
+    with served.connect() as conn:
+        listed = [column for column in listed_columns(conn, "patients") if column[0] in ("sex", "intake", "notes")]
+        notes = {row[2] for row in conn.cursor(binary=True).execute(sql).fetchall()}
+    assert listed == [("sex", "text"), ("intake", "text"), ("notes", "text")]
+    assert described_types(served, sql) == [("sex", 25), ("intake", 25), ("notes", 25)]
+    assert f"Lives with nephew {nephew}; prefers morning calls" in notes
+
+
+@pytest.fixture
+def checkpoints(tmp_path, monkeypatch):
+    """A LangGraph-style checkpoint table on DuckDB, served in PHI mode with the phi extra."""
+    db = tmp_path / "checkpoints.duckdb"
+    blob = packb([packed_message({"type": "human", "content": "Seen by Zebadiah Quux"})])
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE checkpoints (thread_id VARCHAR, type VARCHAR, checkpoint BLOB, metadata JSON)")
+        con.execute(
+            "INSERT INTO checkpoints VALUES ('thread-1', 'msgpack', ?, ?)",
+            [blob, json.dumps({"writer": "Zebadiah Quux"})],
+        )
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\n')
+    gateway = open_clinic("duckdb", str(db), "--phi", monkeypatch=monkeypatch, config=config,
+                          finder=Marks(**{"Zebadiah Quux": "PERSON"}))
+    served = serve(gateway)
+    yield served, gateway
+    served.server.close()
+    gateway.backend.close()
+
+
+def test_a_cleaned_checkpoint_blob_and_json_are_listed_and_read_as_text(checkpoints):
+    # Before, a Describe announced the blob as bytea, then its cleaned JSON text was sent as one.
+    served, gateway = checkpoints
+    sql = "SELECT type, checkpoint, metadata FROM checkpoints"  # a row whose type says msgpack is decoded
+    writer = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Zebadiah Quux"))
+    with served.connect() as conn:
+        listed = listed_columns(conn, "checkpoints")
+        cursor = conn.cursor(binary=True)
+        cursor.execute(sql, prepare=True)
+        _, checkpoint, metadata = cursor.fetchone()
+    assert listed == [("thread_id", "text"), ("type", "text"), ("checkpoint", "text"), ("metadata", "text")]
+    assert described_types(served, sql) == [("type", 25), ("checkpoint", 25), ("metadata", 25)]
+    assert json.loads(checkpoint)[0]["content"] == f"Seen by {writer}"
+    assert json.loads(metadata) == {"writer": writer}
+
+
+class HeldFinder(Marks):
+    """Marks each listed word, once the test lets it answer."""
+
+    def __init__(self, **kinds: str):
+        super().__init__(**kinds)
+        self.go = threading.Event()
+
+    def find_batch(self, texts):
+        assert self.go.wait(10), "the test never let the finder answer"
+        return super().find_batch(texts)
+
+
+def test_the_catalog_follows_a_column_the_value_scan_removes(tmp_path, monkeypatch):
+    # PHI mode's value scan runs after start, so the copy is refilled when it removes a column.
+    db = tmp_path / "intake.duckdb"
+    places = ["4410 Larkspur Hollow Rd", "88 Kestrevar Lane", "12 Gwendraith Court"]
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE intake (visit INTEGER, remark VARCHAR)")
+        con.executemany("INSERT INTO intake VALUES (?, ?)", [(n, place) for n, place in enumerate(places)])
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "values"\n')
+    finder = HeldFinder(**{place: "ADDRESS" for place in places})
+    gateway = open_clinic("duckdb", str(db), "--phi", monkeypatch=monkeypatch, config=config, finder=finder)
+    served = serve(gateway)
+    try:
+        with served.connect() as conn:
+            scanning = listed_columns(conn, "intake")
+            finder.go.set()
+            gateway.scan.join()
+            scanned = listed_columns(conn, "intake")
+    finally:
+        finder.go.set()
+        served.server.close()
+        gateway.backend.close()
+    assert scanning == [("visit", "integer"), ("remark", "text")]
+    assert scanned == [("visit", "integer")]
 
 
 # ---- pgjdbc and Metabase -----------------------------------------------------------------

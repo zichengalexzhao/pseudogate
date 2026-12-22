@@ -264,8 +264,9 @@ class CatalogCopy:
         return list(self.catalog.search_schemas)
 
     def _shape_now(self):
-        # PHI mode's value scan can make a cleaned column a stand-in or remove it, and its
-        # descriptions name the birth-year cutoff, which moves on the first of January.
+        # Every field a row is made from, so the copy is filled again when the value scan
+        # changes a column, and when the birth-year cutoff PHI mode's descriptions name moves
+        # on the first of January.
         cutoff = self.phi.cutoff() if self.phi else None
         return cutoff, tuple(
             (t.schema, t.name, tuple((c.name, c.type, c.kind, c.clean_text, c.change, c.why, c.description) for c in t.columns))
