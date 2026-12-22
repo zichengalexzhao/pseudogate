@@ -169,6 +169,9 @@ claude mcp add pseudogate-duckdb -- uvx pseudogate --duckdb PATH
 The file opens read-only, and the same token rules apply.
 
 Any MCP client works the same way: run `pseudogate` over stdio with the options below.
+For clients that reach a server by URL, such as claude.ai and ChatGPT, run
+`pseudogate serve-http` on your own server with sign-in through your identity provider
+(see Serving over HTTP).
 
 ## Tools
 
@@ -178,7 +181,8 @@ Any MCP client works the same way: run `pseudogate` over stdio with the options 
 | `describe_table` | Columns, types, descriptions and three sample rows, already tokenized |
 | `run_query` | One read-only `SELECT`, returned as a short table, cut at the row cap with a note |
 
-All three are marked read-only for the client.
+Each has a title and is marked read-only (`readOnlyHint`) and closed-world
+(`openWorldHint: false`, it reaches only your database) for the client.
 
 ## What the agent can and cannot do
 
@@ -570,6 +574,8 @@ pseudogate (--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo)
         [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
         [--max-rows N] [--max-bytes N] [--clean-free-text] [--rescan] [--detected-file FILE]
         [--audit-log FILE]
+pseudogate serve-http <same options> --issuer URL --public-url URL
+        [--audience VALUE] [--scope NAME]... [--host ADDRESS] [--port N]
 pseudogate suggest <same source options> [--rows N]
 pseudogate check-env [--duckdb PATH | --postgres DSN | --bigquery PROJECT] [--folder DIR]
 pseudogate flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-tag TAG]...
@@ -588,6 +594,90 @@ which sits in the agent's folder:
   agent's folder. Without it pseudogate signs in with gcloud's application-default
   credentials, which any Google tool the agent runs can use too, and it warns about
   them at every start.
+
+## Serving over HTTP
+
+`pseudogate serve-http` serves the same three tools over MCP Streamable HTTP at `/mcp`,
+for MCP clients that reach a server by URL: claude.ai custom connectors, ChatGPT
+developer mode and Claude Code among them. Your team runs it on its own server; there is
+no hosted pseudogate.
+
+Every request needs an OAuth access token from your own identity provider. pseudogate has
+no API key and no open mode. It checks each token's signature against the keys your
+provider publishes, and its issuer, audience, expiry and scopes, and answers a request
+without a valid token with `401` and a pointer to where to sign in. The provider signs
+people in, and the MCP client registers itself there by dynamic client registration or a
+Client ID Metadata Document, so nobody hands out keys or client secrets.
+
+```sh
+pseudogate serve-http --postgres "host=db.internal dbname=shop user=pseudogate_reader" \
+    --issuer https://login.example.com \
+    --public-url https://pseudogate.example.com/mcp \
+    --scope pseudogate.read --audit-log /var/log/pseudogate/audit.jsonl
+```
+
+- `--issuer`: your provider's issuer URL, exactly as its
+  `/.well-known/openid-configuration` or `/.well-known/oauth-authorization-server`
+  document gives it. pseudogate reads that document and the provider's keys at startup,
+  and stops when it cannot.
+- `--public-url`: the address people enter in their client, `https` and ending in `/mcp`
+  at the root of its host name. pseudogate's protected resource metadata, at
+  `/.well-known/oauth-protected-resource/mcp`, tells clients to sign in for this address.
+- `--audience`: the `aud` a token must carry, when your provider puts something other
+  than the public URL there, such as an API identifier.
+- `--scope`: a scope every token must carry; a token without it gets `403`. Repeat for more.
+- `--host` and `--port`: where it listens, `127.0.0.1:8000` by default. It speaks plain
+  HTTP, so a reverse proxy in front terminates TLS.
+
+On Postgres it keeps one connection open while it runs. When the server closes it, after
+a restart or a failover, the query that finds it closed fails and the next one connects
+again with the same settings.
+
+What the identity provider needs:
+
+- JWT access tokens signed with a public-key algorithm (RS256, ES256 and the like) that
+  carry `iss`, `sub`, `aud` and `exp`, with the public URL as the audience (the `resource`
+  parameter clients send) or the value given as `--audience`.
+- The authorization code flow with PKCE `S256`.
+- A `registration_endpoint` for dynamic client registration, or support for Client ID
+  Metadata Documents (`client_id_metadata_document_supported`, with `none` among
+  `token_endpoint_auth_methods_supported`). Without either, create a client in the
+  provider and enter its ID when you add the server in the client.
+- These redirect URIs: `https://claude.ai/api/mcp/auth_callback` for claude.ai, the one
+  ChatGPT shows when you add the server, and `http://localhost/callback` and
+  `http://127.0.0.1/callback` on any port for Claude Code.
+- Its metadata and keys reachable from where the client runs: claude.ai and ChatGPT
+  sign in from their own servers.
+
+Microsoft Entra ID does not work with `serve-http` yet. MCP clients ask for the scope
+exactly as pseudogate names it. Entra reads a scope without its API's prefix, such as
+`pseudogate.read`, as a Microsoft Graph permission, so the token is for Graph and
+pseudogate refuses it. With the prefix, the token lists the scope without it, so
+pseudogate's scope check refuses it. Without `--scope`, clients ask only for sign-in
+scopes, which get no token for pseudogate.
+
+The provider decides who may sign in: assign the pseudogate application to the people
+who should use it, or require a scope only they can get.
+
+In claude.ai, add the public URL under Customize, Connectors, Add custom connector; on a
+Team or Enterprise plan an Owner adds it under Organization settings, Connectors. In
+ChatGPT, turn on developer mode and add it as a custom MCP server with OAuth. Each
+person signs in once, and the audit log names them on every query.
+
+### Behind a reverse proxy
+
+[Caddy](https://caddyserver.com) gets a certificate for the host name and passes
+requests on:
+
+```
+pseudogate.example.com {
+	reverse_proxy 127.0.0.1:8000
+}
+```
+
+pseudogate checks the `Host` header the proxy passes on: it answers only requests for the
+public URL's host name, `127.0.0.1` or `localhost`, and refuses any other with `421`. Another
+proxy works the same way when it passes the `Host` header on.
 
 ## Read-only and limits
 
@@ -616,6 +706,7 @@ each `describe_table`. It is off unless set. A line holds:
 | --- | --- |
 | `time` | when the query arrived, in UTC |
 | `client` | the name the MCP client gave when it connected, such as `claude-code` |
+| `user` | over HTTP, who signed in: the token's `subject`, a `name` (the first of its `email`, `preferred_username`, `upn` or `name` claims) and the OAuth `client_id`; null over stdio |
 | `tool` | `run_query` or `describe_table` |
 | `outcome` | `ok`; `refused` by pseudogate before the database; `error` from the database; or `withheld` when free-text cleaning failed |
 | `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter` |
@@ -699,7 +790,10 @@ uv run pytest
 ```
 
 The tests use the demo shop (free-text tests need the spaCy model `en_core_web_lg`, which `uv sync` installs) in `src/pseudogate/demo/shop.sql`, where every person is
-made up. Optional suites:
+made up. The `serve-http` tests start `pseudogate serve-http` and a scratch identity
+provider, `tests/scratch_idp.py`, with one made-up user and a key made for the run, on
+loopback ports; `python tests/scratch_idp.py --port 9000` runs that provider alone.
+Optional suites:
 
 - Postgres: set `PSEUDOGATE_TEST_POSTGRES_DSN` to a throwaway database and a superuser
   of its server. The tests drop and recreate the demo tables there, change its

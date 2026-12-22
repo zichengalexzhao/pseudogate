@@ -31,7 +31,7 @@ TOP_CUSTOMERS_SQL = (
 TYPED_FILTER_SQL = "SELECT id FROM customers WHERE email = 'a@b.com'"
 REJECTED_SQL = "SELECT CAST(city AS INTEGER) FROM customers"  # the database's error quotes a city
 FIELDS = [
-    "time", "client", "tool", "outcome", "reason", "sql", "rewritten_sql", "tables", "columns",
+    "time", "client", "user", "tool", "outcome", "reason", "sql", "rewritten_sql", "tables", "columns",
     "token_kinds", "rows", "truncated", "ms",
 ]
 SCHEMA = {"duckdb": "main", "postgres": "public"}
@@ -89,6 +89,7 @@ def test_each_query_writes_one_line(audited, backend_source):
     top, described, typed, write, rejected = lines(log)  # list_tables reads no rows and writes no line
     assert all(list(line) == FIELDS for line in (top, described, typed, write, rejected))
     assert {line["client"] for line in (top, described, typed, write, rejected)} == {None}
+    assert [line["user"] for line in (top, described, typed, write, rejected)] == [None] * 5  # set only over HTTP
 
     assert datetime.datetime.fromisoformat(top["time"].replace("Z", "+00:00")).tzinfo is not None
     assert top["tool"] == "run_query"

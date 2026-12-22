@@ -1,8 +1,9 @@
 """The audit log: one JSON line for each query an agent sends.
 
-A line says who asked, what they sent, what pseudogate sent to the database, which tables
-and columns that reads, and how many rows came back. It never holds a value the database
-returned, nor the text of a database error, which can quote a cell.
+A line says who asked (the MCP client and, over HTTP, the person signed in), what they
+sent, what pseudogate sent to the database, which tables and columns that reads, and how
+many rows came back. It never holds a value the database returned, nor the text of a
+database error, which can quote a cell.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ class Entry:
     tool: str
     sql: str
     client: str | None = None
+    user: dict | None = None  # who signed in over HTTP: subject, name and client_id; None over stdio
     outcome: str = "error"  # ok, refused (before the database), error (by the database) or withheld
     reason: str | None = None  # why pseudogate refused it
     query: Rewritten | None = None  # set once the query is sent to the database
@@ -40,6 +42,7 @@ class Entry:
         return {
             "time": self.at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "client": self.client,
+            "user": self.user,
             "tool": self.tool,
             "outcome": self.outcome,
             "reason": self.reason,

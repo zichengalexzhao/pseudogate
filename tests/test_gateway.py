@@ -306,7 +306,12 @@ def test_postgres_receives_and_records_no_key(backend_source, monkeypatch):
     assert not any(gateway.key.appears_in(text) for text in [waiting, *statements])
 
 
-def test_lost_postgres_connection_reaches_the_agent_as_an_error(backend_source, monkeypatch):
+def test_lost_postgres_connection_reaches_the_agent_as_an_error_and_the_next_query_reconnects(
+    backend_source, monkeypatch
+):
+    """`serve-http` keeps one gateway for as long as it runs, so after a database restart,
+    a failover or a proxy dropping idle connections it must not fail every query until
+    someone restarts it."""
     if backend_source[0] != "postgres":
         pytest.skip("a Postgres server can drop its connections")
     import psycopg
@@ -317,9 +322,9 @@ def test_lost_postgres_connection_reaches_the_agent_as_an_error(backend_source, 
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
             "WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'"
         )
-    for _ in range(2):
-        with pytest.raises(GatewayError, match="The database rejected the query"):
-            gateway.run_query("SELECT count(*) FROM orders")
+    with pytest.raises(GatewayError, match="The database rejected the query"):
+        gateway.run_query("SELECT count(*) FROM orders")
+    assert table_rows(gateway.run_query(TOP_CUSTOMERS_SQL))[0][0] == TOP_EMAIL_TOKEN
     gateway.backend.close()
 
 

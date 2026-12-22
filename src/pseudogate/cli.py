@@ -1,4 +1,4 @@
-"""Command line: start the MCP server over stdio."""
+"""Command line: start the MCP server over stdio or HTTP, and the helper commands."""
 
 from __future__ import annotations
 
@@ -52,15 +52,7 @@ def _add_source_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-bytes", type=int, metavar="N", help="BigQuery bytes a query may scan (default 1000000000)")
 
 
-def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog="pseudogate",
-        description="MCP server that gives AI agents read-only SQL access with personal data "
-        "returned as stable tokens computed in the database. "
-        "Run `pseudogate suggest --help` for the label suggestion command, "
-        "`pseudogate flow --help` for the dbt check "
-        "and `pseudogate check-env --help` for the credential check.",
-    )
+def _add_gateway_options(parser: argparse.ArgumentParser) -> None:
     _add_source_options(parser)
     parser.add_argument(
         "--clean-free-text",
@@ -83,7 +75,51 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         metavar="FILE",
         help="append one JSON line per query to FILE: who asked, the SQL, the columns read and the row count, never a value",
     )
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="pseudogate",
+        description="MCP server that gives AI agents read-only SQL access with personal data "
+        "returned as stable tokens computed in the database. "
+        "Run `pseudogate serve-http --help` to serve it over HTTP with sign-in, "
+        "`pseudogate suggest --help` for the label suggestion command, "
+        "`pseudogate flow --help` for the dbt check "
+        "and `pseudogate check-env --help` for the credential check.",
+    )
+    _add_gateway_options(parser)
     parser.add_argument("--version", action="version", version=f"pseudogate {__version__}")
+    return parser.parse_args(argv)
+
+
+def parse_serve_http_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="pseudogate serve-http",
+        description="Serve the same read-only tools over MCP Streamable HTTP at /mcp, for clients that reach "
+        "a server by URL, such as claude.ai custom connectors and ChatGPT developer mode. Every request needs "
+        "an access token from your own identity provider; there is no API key and no unauthenticated mode. "
+        "It listens without TLS, on 127.0.0.1 unless told otherwise: put a reverse proxy that terminates TLS "
+        "in front of it.",
+    )
+    _add_gateway_options(parser)
+    parser.add_argument(
+        "--issuer", required=True, metavar="URL",
+        help="your identity provider's issuer URL, exactly as its discovery document gives it",
+    )
+    parser.add_argument(
+        "--public-url", required=True, metavar="URL",
+        help="the address people enter in their MCP client, ending in /mcp, such as https://pseudogate.example.com/mcp",
+    )
+    parser.add_argument(
+        "--audience", metavar="VALUE",
+        help="the audience (aud) an access token must name (default: the public URL)",
+    )
+    parser.add_argument(
+        "--scope", action="append", default=[], metavar="NAME",
+        help="a scope every access token must carry; repeat for more",
+    )
+    parser.add_argument("--host", default="127.0.0.1", metavar="ADDRESS", help="address to listen on (default 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8000, metavar="N", help="port to listen on (default 8000)")
     return parser.parse_args(argv)
 
 
@@ -404,10 +440,54 @@ def run_suggest(args: argparse.Namespace) -> str:
         backend.close()
 
 
+def prepare_sign_in(args: argparse.Namespace):
+    """The token checker for serve-http, after reading the identity provider's metadata and keys."""
+    from urllib.parse import urlsplit
+
+    from .oauth import Keys, SignIn, SignInError, TokenChecker, check_url, discover
+    from .server import MCP_PATH
+
+    if not 0 < args.port < 65536:
+        raise SignInError("--port must be between 1 and 65535")
+    check_url(args.public_url, "--public-url")
+    if urlsplit(args.public_url).path != MCP_PATH:
+        raise SignInError(
+            f"--public-url must end in {MCP_PATH} at the root of its host, such as https://pseudogate.example.com{MCP_PATH}"
+        )
+    metadata = discover(args.issuer)
+    sign_in = SignIn(
+        issuer=args.issuer,
+        public_url=args.public_url,
+        audience=args.audience or args.public_url,
+        scopes=tuple(args.scope),
+    )
+    return TokenChecker(sign_in, Keys(metadata["jwks_uri"]))
+
+
+def serve_http(gateway: Gateway, checker, host: str, port: int) -> None:
+    import uvicorn
+
+    from .oauth import is_loopback
+    from .server import http_app
+
+    app = http_app(gateway, checker, host)
+    sign_in = checker.sign_in
+    logger.info("serving MCP at %s through http://%s:%d; sign-in through %s", sign_in.public_url, host, port, sign_in.issuer)
+    if not is_loopback(host):
+        logger.warning("listening on %s without TLS; let only a reverse proxy that terminates TLS reach this port", host)
+    uvicorn.run(app, host=host, port=port, log_config=None, access_log=False, server_header=False)
+
+
+def _close(gateway: Gateway) -> None:
+    gateway.backend.close()
+    if gateway.audit:
+        gateway.audit.close()
+
+
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="pseudogate: %(message)s")
     # Library loggers can echo SQL or tool messages; pseudogate logs only what it chooses.
-    for name in ("sqlglot", "mcp", "httpx", "google"):
+    for name in ("sqlglot", "mcp", "httpx", "google", "uvicorn"):
         logging.getLogger(name).setLevel(logging.WARNING)
     # Presidio warns about every language-specific recognizer it skips.
     logging.getLogger("presidio-analyzer").setLevel(logging.ERROR)
@@ -437,6 +517,22 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(2) from None
         print(report)
         raise SystemExit(code)
+    if argv and argv[0] == "serve-http":
+        from .oauth import SignInError
+
+        args = parse_serve_http_args(argv[1:])
+        try:
+            # The identity provider is read first, so a wrong --issuer fails before the database opens.
+            checker = prepare_sign_in(args)
+            gateway = build_gateway(args)
+        except (ValueError, RuntimeError, OSError, SignInError) as error:
+            logger.error("%s", error)
+            raise SystemExit(2) from None
+        try:
+            serve_http(gateway, checker, args.host, args.port)
+        finally:
+            _close(gateway)
+        return
     args = parse_args(argv)
     try:
         gateway = build_gateway(args)
@@ -448,6 +544,4 @@ def main(argv: list[str] | None = None) -> None:
     try:
         build_server(gateway).run("stdio")
     finally:
-        gateway.backend.close()
-        if gateway.audit:
-            gateway.audit.close()
+        _close(gateway)

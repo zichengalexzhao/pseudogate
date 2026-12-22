@@ -5,6 +5,24 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `pseudogate serve-http` serves the three tools over MCP Streamable HTTP at `/mcp`, for
+  clients that reach a server by URL, such as claude.ai custom connectors and ChatGPT
+  developer mode. Every request needs an OAuth access token from your own identity
+  provider, where clients register by dynamic client registration or a Client ID Metadata
+  Document; there are no API keys. It listens on `127.0.0.1:8000` by default and leaves
+  TLS to a reverse proxy, with a Caddy example in the README. Microsoft Entra ID does not
+  work with it yet.
+- The audit log's `user` field names who signed in over HTTP; it is null over stdio.
+- Each tool has a title and is marked closed-world (`openWorldHint: false`) as well as
+  read-only.
+
+### Fixed
+
+- On Postgres, a connection the server closed, after a restart or a failover, is opened
+  again: the query that finds it closed fails and the next one connects.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

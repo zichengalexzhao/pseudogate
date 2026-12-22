@@ -15,6 +15,11 @@ before the database is called; the test watches the database connection and fail
 the query reaches it. So if the check that refuses a case is removed, the case fails,
 even where the database would have refused the query too.
 
+[`tests/test_http.py`](../tests/test_http.py) sends every case again as a signed-in
+client of `pseudogate serve-http`, over HTTP, on both databases. There each case must come
+back as a tool error, and its audit log line must say `refused`, with the same reason and
+no SQL sent to the database.
+
 The answer columns name the check that refused the query:
 
 | Reason | What pseudogate refused |
