@@ -2,9 +2,10 @@
 
 The finder is OpenMed's clinical token classifier, pinned and run on the CPU as a Presidio
 recognizer, plus Presidio's pattern recognizers. Our rules sit on top: a catch-all code
-rule, dates kept as their year, and ages over 89 shown as "90 or older". Each find is
-swapped for a fake from the run's shared table (fakes.py). Without the phi extra the
-columns stay withheld and the startup line names what to install.
+rule, dates kept as their year, ages over 89 shown as "90 or older", and a text that is one
+letter alone kept as it is. Each find is swapped for a fake from the run's shared table
+(fakes.py). Without the phi extra the columns stay withheld and the startup line names what
+to install.
 """
 
 from __future__ import annotations
@@ -278,7 +279,16 @@ def _join_names(text: str, spans: list[Span]) -> list[Span]:
 
 
 def spans_in(text: str, found: list[Span]) -> list[Span]:
-    """The finder's spans for a text with our rules added, ready to replace."""
+    """The finder's spans for a text with our rules added, ready to replace.
+
+    A text that is one letter alone, such as a sex code F or M or a flag Y or N, has none: the
+    model reads any lone letter as a first name or an ID, and a letter alone names no one. A
+    column of such codes would otherwise come back as made-up names. A letter inside longer
+    text, such as the J of "J. Smith", keeps what the finder found.
+    """
+    letter = text.strip()
+    if len(letter) == 1 and letter.isalpha():
+        return []
     spans = list(found) + code_spans(text) + date_spans(text) + age_spans(text)
     return _join_names(text, _merge(spans))
 

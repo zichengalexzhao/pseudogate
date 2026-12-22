@@ -117,8 +117,12 @@ IDENTIFIER_RULES: list[tuple[str, tuple[str, ...]]] = [
         "dea_number", "certificate", "certificate_number", "cert_number",
     )),
     ("ID", ("national_id", "nationalid", "passport", "passport_number", "tax_id", "taxid", "ein", "itin")),
-    ("FIRST_NAME", ("first_name", "firstname", "given_name", "givenname", "fname", "middle_name", "nickname")),
-    ("LAST_NAME", ("last_name", "lastname", "surname", "family_name", "familyname", "lname", "maiden_name")),
+    # Initials are named here because the text cleaner keeps a cell of one letter as it is.
+    ("FIRST_NAME", (
+        "first_name", "firstname", "given_name", "givenname", "fname", "middle_name", "nickname",
+        "first_initial", "middle_initial",
+    )),
+    ("LAST_NAME", ("last_name", "lastname", "surname", "family_name", "familyname", "lname", "maiden_name", "last_initial")),
     ("PERSON", (
         "full_name", "fullname", "patient_name", "provider_name", "doctor_name", "physician_name",
         "nurse_name", "contact_name", "guardian_name", "caregiver_name", "member_name", "subscriber_name",

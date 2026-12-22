@@ -2,12 +2,13 @@
 
 Intent: PHI mode with the phi extra installed finds Safe Harbor identifiers in text and JSON
 cells with a pinned model, Presidio's pattern recognizers and our rules (a code rule, dates kept
-as their year, ages over 89 as "90 or older"), and swaps each for a fake from the table columns
-use, so one real value gets one fake for the run. JSON keys named like identifier columns get
-that column's change. LangGraph msgpack checkpoint blobs are decoded without importing classes;
-pickle, unknown bytes and base64 pictures and sounds are removed. SQL may not compute on a text
-column, because the database holds its raw text. Without the extra, text stays withheld and the
-reply says what to install. Each rule's test fails with that rule off.
+as their year, ages over 89 as "90 or older", a cell of one letter kept as it is), and swaps each
+for a fake from the table columns use, so one real value gets one fake for the run. JSON keys
+named like identifier columns get that column's change. LangGraph msgpack checkpoint blobs are
+decoded without importing classes; pickle, unknown bytes and base64 pictures and sounds are
+removed. SQL may not compute on a text column, because the database holds its raw text. Without
+the extra, text stays withheld and the reply says what to install. Each rule's test fails with
+that rule off.
 
 The model is not loaded here: stub finders stand in for it, and the rules run themselves.
 """
@@ -37,6 +38,7 @@ from pseudogate.gateway import GatewayError
 from pseudogate.phi import birth_cutoff, CLEAN, FAKE, REMOVED, ZIP3
 from pseudogate.phitext import WINDOW_CHARS, WINDOW_STEP, Cleaner, PhiFinder, Span, unpack_msgpack
 from pseudogate.tokens import TokenKey
+from pseudogate.valuescan import read_saved
 
 ROOT = Path(__file__).resolve().parent.parent
 KEY = TokenKey(TEST_KEY.encode())
@@ -90,6 +92,29 @@ def test_dates_are_kept_as_their_year():
 def test_ages_over_89_become_90_or_older():
     text = cleaner().clean_text("Patient is 94 years old (age 93). Neighbour is 40 years old, aged 45.")
     assert text == "Patient is 90 or older (90 or older). Neighbour is 40 years old, aged 45."
+
+
+class LoneLetters:
+    """The pinned model as seen live: any text that is one letter alone is a first name."""
+
+    def find_batch(self, texts):
+        found = []
+        for text in texts:
+            at = len(text) - len(text.lstrip())
+            found.append([Span(at, at + 1, "FIRST_NAME")] if len(text.strip()) == 1 else [])
+        return found
+
+
+def test_a_cell_of_one_letter_stays_as_it_is():
+    clean = cleaner(LoneLetters())
+    assert [clean.clean_text(text) for text in ("F", "m", " Y ", "Ж")] == ["F", "m", " Y ", "Ж"]
+    assert json.loads(clean.clean_value({"sex": "F", "smoker": "N"})) == {"sex": "F", "smoker": "N"}
+
+
+def test_a_letter_inside_longer_text_is_still_replaced():
+    shared = fakes()
+    text = Cleaner(shared, Marks(J="FIRST_NAME")).clean_text("Seen with J. Smith")
+    assert text == f"Seen with {shared.for_token(KEY.token('FIRST_NAME', 'J'))}. Smith"
 
 
 # --- fakes shared with columns -------------------------------------------------------------
@@ -400,6 +425,26 @@ def test_value_detection_reads_a_column_without_its_base64_media(tmp_path, monke
         gateway.backend.close()
     assert "made-up SECRET stand-in" not in listed
     assert sorted(rows) == [["Photo of the rash:"], ["Walks with a cane"]]
+
+
+def test_value_detection_leaves_a_column_of_one_letter_codes_as_cleaned_text(tmp_path, monkeypatch):
+    # Live, the model read the demo clinic's sex codes F and M as first names: value detection
+    # made the column a FIRST_NAME stand-in, and grouping by sex gave made-up first names.
+    db = build_demo_duckdb(tmp_path / "clinic.duckdb", "clinic")
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(CLINIC_CONFIG.read_text() + 'detect: "values"\n')
+    detected = tmp_path / "detected.yaml"
+    gateway = _phi_gateway(db, config, LoneLetters(), detected, monkeypatch)
+    try:
+        gateway.scan.join()
+        listed = gateway.describe_table("patients")
+        rows = table_rows(gateway.run_query("SELECT sex, count(*) AS n FROM patients GROUP BY sex"))
+    finally:
+        gateway.backend.close()
+    assert "| sex | VARCHAR | cleaned after the query" in listed
+    assert "main.patients" in read_saved(detected).scanned
+    assert ("main.patients", "sex") not in read_saved(detected).detected
+    assert sorted(rows) == [["F", "5"], ["M", "3"]]
 
 
 def test_value_detection_reads_each_columns_samples_in_one_finder_call(tmp_path, monkeypatch):
