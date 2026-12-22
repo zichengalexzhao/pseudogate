@@ -9,6 +9,7 @@
 [![Supported Python versions](https://img.shields.io/pypi/pyversions/pseudogate)](https://pypi.org/project/pseudogate/)
 [![CI status](https://github.com/zichengalexzhao/pseudogate/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zichengalexzhao/pseudogate/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/pypi/l/pseudogate)](https://github.com/zichengalexzhao/pseudogate/blob/main/LICENSE)
+[![pseudogate on Glama](https://glama.ai/mcp/servers/zichengalexzhao/pseudogate/badges/score.svg)](https://glama.ai/mcp/servers/zichengalexzhao/pseudogate)
 
 **Agent data gateway.**
 
