@@ -649,9 +649,18 @@ What the identity provider needs:
 - Its metadata and keys reachable from where the client runs: claude.ai and ChatGPT
   sign in from their own servers.
 
-On Microsoft Entra ID, also add the public URL as an Application ID URI of the app
-registration. The provider decides who may sign in: assign the pseudogate application
-to the people who should use it, or require a scope only they can get.
+On Microsoft Entra ID, pass the v2.0 issuer, `https://login.microsoftonline.com/<tenant ID>/v2.0`,
+as `--issuer`, and in the app registration:
+
+- set `requestedAccessTokenVersion` to `2` in its manifest. Otherwise Entra issues
+  version 1.0 tokens, whose issuer (`https://sts.windows.net/<tenant ID>/`) is not the
+  v2.0 one, and pseudogate refuses them all;
+- pass its application (client) ID as `--audience`, since a version 2.0 token names
+  that ID as its audience;
+- add the public URL as an Application ID URI.
+
+The provider decides who may sign in: assign the pseudogate application to the people
+who should use it, or require a scope only they can get.
 
 In claude.ai, add the public URL under Customize, Connectors, Add custom connector; on a
 Team or Enterprise plan an Owner adds it under Organization settings, Connectors. In
