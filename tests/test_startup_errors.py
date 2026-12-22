@@ -118,3 +118,16 @@ def test_a_missing_postgres_extra_keeps_presidio_in_the_install(scratch_env, tmp
         f"'pseudogate[postgres,presidio]' --with 'en-core-web-lg @ {NLP_MODEL_URL}' pseudogate, or pip install "
         "'pseudogate[postgres,presidio]' and python -m spacy download en_core_web_lg"
     )
+
+
+def test_a_missing_postgres_extra_in_phi_mode_names_only_postgres(scratch_env, tmp_path):
+    # PHI mode never loads presidio, so the fix leaves out presidio and its model even with
+    # presidio installed and free-text cleaning asked for.
+    code, lines = start(
+        scratch_env, "--postgres", "postgresql://reader@127.0.0.1:1/shop", "--phi", "--clean-free-text",
+        cwd=tmp_path, blocked=("psycopg",),
+    )
+    assert one_line(code, lines) == (
+        "connecting to Postgres needs the postgres extra: start pseudogate with uvx --from 'pseudogate[postgres]' "
+        "pseudogate, or pip install 'pseudogate[postgres]'"
+    )

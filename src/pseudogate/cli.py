@@ -245,13 +245,17 @@ def startup_failure(error: BaseException, source: Source, args: argparse.Namespa
 
 
 def _extras_in_use(args: argparse.Namespace) -> set[str]:
-    """The extras this command uses: its database's, and presidio when it is asked for or installed.
+    """The extras this command uses: its database's, and presidio when it is asked for or installed,
+    except in PHI mode, which never loads presidio.
 
     A missing extra's fix names them all; naming one alone would drop another, such as
     presidio for a server that checks values without being asked to.
     """
     extras = {kind for kind in ("postgres", "bigquery") if getattr(args, kind, None) is not None}
-    settings = _readable_settings(args) or Settings()
+    readable = _readable_settings(args)
+    if _phi_mode(args, readable):
+        return extras
+    settings = readable or Settings()
     asked = getattr(args, "clean_free_text", False) or settings.clean_free_text or settings.detect == "values"
     if asked or importlib.util.find_spec("presidio_analyzer") is not None:
         extras.add("presidio")
