@@ -28,8 +28,9 @@ All notable changes to pseudogate are listed here. The format follows
   clients in with SCRAM-SHA-256 and the password in `PSEUDOGATE_PG_PASSWORD`, takes TLS
   with `--tls-cert` and `--tls-key`, and answers catalog queries such as psql's `\dt`
   from a copy that shows only the served tables. Its statements go to the audit log too,
-  with a null `user`. It was tried with psql, psycopg, pgjdbc and Metabase. It does not
-  serve PHI mode yet.
+  with a null `user`. It was tried with psql, psycopg, pgjdbc and Metabase. In PHI mode,
+  its catalog copy lists only the columns PHI mode serves, each typed as it comes back, and
+  `\d+` says what each column becomes.
 
 ### Documentation
 

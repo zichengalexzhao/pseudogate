@@ -355,9 +355,13 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   to its end, or to Postgres's 30-second statement timeout. On DuckDB, a long query holds
   up every other client's queries until it ends.
 - Results past `max_rows` are cut, with a warning the client shows.
-- PHI mode is not served yet: with `phi: safe_harbor` in the config, or `--demo clinic`,
-  serve-pg does not start, because its catalog copy would still list the columns PHI mode
-  removes and the types it changes. Serve PHI mode with `pseudogate` or `serve-http`.
+- PHI mode: with `phi: safe_harbor` in the config, `--phi` or `--demo clinic`, each query
+  gets PHI mode's changes, as with `run_query`, and the catalog copy follows them. Removed
+  and withheld columns are not listed. Each other column is typed as it comes back:
+  stand-ins, birth-year and age groups, 3-digit ZIP codes and cleaned text, JSON and
+  checkpoint blobs are `text`, and years are `integer` (`bigint` on BigQuery). `\d+` with
+  a table's name says what each column comes back as, and naming a removed or withheld
+  column is refused as a column that does not exist.
 - Clients tried: psql 16 and 18, psycopg 3, pgjdbc 42.7 and Metabase 0.66 (adding the
   database, its sync, questions in the editor and native queries). With pgjdbc's
   `preferQueryMode=simple`, the driver writes a date parameter into the query as text
@@ -673,8 +677,8 @@ Health names join the name rules in PHI mode: `mrn`, `member_id`, `subscriber_id
 kind. Primary and foreign keys are read from the database, and a foreign key gets the kind
 of the column it points to, so the two still join. Removed and withheld columns are left out
 of `SELECT *`, and naming one is refused with the reason. `list_tables` and
-`describe_table` say what each column becomes, and the startup log names each column's
-change, never a value.
+`describe_table`, and psql's `\d+` through `serve-pg`, say what each column becomes, and the
+startup log names each column's change, never a value.
 
 ### Made-up stand-ins
 
@@ -1001,7 +1005,7 @@ pseudogate [--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo [shop|c
         [--audit-log FILE]
 pseudogate serve-http <same options> --issuer URL --public-url URL
         [--audience VALUE] [--scope NAME]... [--host ADDRESS] [--port N]
-pseudogate serve-pg <same options but --phi> [--host ADDRESS] [--port N]
+pseudogate serve-pg <same options> [--host ADDRESS] [--port N]
         [--tls-cert FILE --tls-key FILE]
 pseudogate check <same options as the server> [--json]
 pseudogate suggest <same source options> [--rows N]
