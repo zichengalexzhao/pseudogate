@@ -283,6 +283,8 @@ HEALTH_NAMES = [
     ("emergency_contact_name", "VARCHAR", phi.FAKE, "PERSON"),
     ("chief_complaint", "VARCHAR", phi.WITHHELD, None),
     ("guardian_name", "VARCHAR", phi.FAKE, "PERSON"),
+    ("middle_initial", "VARCHAR", phi.FAKE, "FIRST_NAME"),
+    ("last_initial", "VARCHAR", phi.FAKE, "LAST_NAME"),
     ("visit_id", "INTEGER", phi.FAKE, "KEY"),
     ("checked_in", "TIME", phi.REMOVED, None),
     ("x_ray", "BLOB", phi.REMOVED, None),

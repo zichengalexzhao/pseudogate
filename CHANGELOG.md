@@ -22,7 +22,10 @@ All notable changes to pseudogate are listed here. The format follows
   `pseudogate[phi]` is installed; without it, text and JSON are withheld with the install
   command and checkpoint blobs removed. JSON keys are cleaned too. The finder can miss
   identifiers in text. SQL can only select, group, count and test cleaned text for NULL, and
-  read a long cell in pieces with `substr`, cut from the cleaned text.
+  read a long cell in pieces with `substr`, cut from the cleaned text. A cell that is one
+  letter alone, such as a sex code `F` or `M`, comes back as it is, though the model reads a
+  lone letter as a first name; a column named for an initial, such as `middle_initial`, is a
+  name stand-in.
 - `pseudogate serve-pg` serves the same read-only, tokenized queries to any Postgres
   client (psql, psycopg, JDBC, a BI tool). It listens on 127.0.0.1 by default, signs
   clients in with SCRAM-SHA-256 and the password in `PSEUDOGATE_PG_PASSWORD`, takes TLS
