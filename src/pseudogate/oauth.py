@@ -32,7 +32,7 @@ ALGORITHMS = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES
 LEEWAY_SECONDS = 60  # clock difference allowed between pseudogate and the provider
 FETCH_TIMEOUT_SECONDS = 10
 KEYS_MAX_AGE_SECONDS = 3600  # fetch the published keys again after this long, so a removed key stops working
-KEYS_MIN_REFETCH_SECONDS = 60  # an unknown key id fetches them again at most this often
+KEYS_MIN_REFETCH_SECONDS = 60  # the keys are fetched again at most this often, whatever the reason
 NAME_CLAIMS = ("email", "preferred_username", "upn", "name")
 CLIENT_ID_CLAIMS = ("client_id", "azp", "cid", "appid")  # RFC 9068, OIDC, Okta, Microsoft Entra ID
 
@@ -123,10 +123,12 @@ class Keys:
         self._fetch = fetch
         self._lock = threading.Lock()
         self._keys: dict[str | None, jwt.PyJWK] = {}
-        self._fetched = float("-inf")
+        self._fetched = float("-inf")  # when the keys were last read
+        self._tried = float("-inf")  # when a read was last attempted, read or not
         self.load()
 
     def load(self) -> None:
+        self._tried = time.monotonic()
         try:
             data = self._fetch(self.url)
             keys = {}
@@ -148,9 +150,13 @@ class Keys:
 
     def find(self, key_id: str | None) -> jwt.PyJWK | None:
         with self._lock:
-            age = time.monotonic() - self._fetched
+            now = time.monotonic()
             known = key_id in self._keys or (key_id is None and len(self._keys) == 1)
-            if age > KEYS_MAX_AGE_SECONDS or (not known and age > KEYS_MIN_REFETCH_SECONDS):
+            old = now - self._fetched > KEYS_MAX_AGE_SECONDS
+            # A failed read counts as a try too. While the provider is down or slow, a fetch, which
+            # holds the lock for up to FETCH_TIMEOUT_SECONDS, then happens at most once a minute
+            # rather than for every request, requests naming a made-up key id included.
+            if (old or not known) and now - self._tried > KEYS_MIN_REFETCH_SECONDS:
                 try:
                     self.load()
                 except SignInError as error:

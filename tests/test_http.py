@@ -23,8 +23,10 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 
 import anyio
@@ -42,6 +44,7 @@ from mcp.shared.auth import AuthorizationCodeResult, OAuthClientMetadata
 from mcp.types import Implementation
 from test_bypass import CASES
 
+from pseudogate import oauth
 from pseudogate.cli import main, parse_serve_http_args
 from pseudogate.demo import DEMO_CONFIG
 
@@ -358,3 +361,28 @@ def test_serve_http_needs_an_identity_provider_and_listens_on_this_machine_by_de
 
     args = parse_serve_http_args(["--demo", "--issuer", "https://idp.example.test", "--public-url", "https://p.example.test/mcp"])
     assert args.host == "127.0.0.1"
+
+
+def test_keys_are_fetched_at_most_once_a_minute_while_the_identity_provider_is_down(monkeypatch):
+    """A failed fetch of the provider's keys counts as a try: each fetch holds the lock every
+    sign-in waits on, so fetching on every request while the provider is down would stall
+    all of them, and anyone could cause it with a token naming a made-up key id."""
+    clock = [5000.0]
+    monkeypatch.setattr(oauth, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    provider = scratch_idp.ScratchIdP("https://login.example.test")
+    fetched = []
+
+    def fetch(url):
+        fetched.append(url)
+        if len(fetched) > 1:
+            raise urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))
+        return provider.jwks()
+
+    keys = oauth.Keys(f"{provider.issuer}/jwks", fetch)
+    clock[0] += 61
+    assert [keys.find("made-up-key-id") for _ in range(3)] == [None] * 3
+    assert len(fetched) == 2  # one at startup, one failed refetch
+
+    clock[0] += 3600  # the keys read at startup are now over an hour old
+    assert [keys.find(scratch_idp.KEY_ID) is not None for _ in range(3)] == [True] * 3
+    assert len(fetched) == 3  # the old keys still check tokens while the provider is down
