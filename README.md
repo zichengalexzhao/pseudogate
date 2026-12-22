@@ -297,20 +297,31 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   then refuse connections without it (clients connect with `sslmode=require`).
 - SQL: queries are written in the served database's SQL, as with `run_query`: DuckDB SQL
   for a DuckDB file. A bound parameter (`$1`) is put into the query as a typed value and
-  checked like one, so comparing it with a personal column is refused too.
+  checked like one, so comparing it with a personal column is refused too. A parameter
+  the client sends without a type takes the type Postgres would give it: the column it is
+  compared with, its cast, or `bigint` in `LIMIT`. A date or timestamp sent with a zone
+  offset, as pgjdbc sends dates, is read as Postgres reads it.
 - Catalog: a query that reads only `pg_catalog` and `information_schema`, such as psql's
   `\dt` and `\d customers` or a BI tool's schema browser, is answered from a copy that
   holds only the tables pseudogate serves, with personal columns typed `text` and
-  described as tokens. A query that mixes the catalog with a data table, and statistics
-  views such as `pg_stats`, are refused.
+  described as tokens. `pg_settings` shows the session's settings, and
+  `pg_stat_user_tables` has no rows. A query that mixes the catalog with a data table,
+  and statistics views such as `pg_stats`, are refused.
 - Sessions: `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints are accepted for clients that
   send them, but each statement is read on its own, with no snapshot shared between
-  them; `BEGIN READ WRITE` is refused. `SET` takes only `application_name`,
+  them; `BEGIN READ WRITE` is refused. `SET TRANSACTION` and `SET SESSION
+  CHARACTERISTICS`, which JDBC drivers send, are accepted and ignored in the same way,
+  and `READ WRITE` is refused there too. `SET` takes only `application_name`,
   `client_encoding` (UTF8) and `extra_float_digits`; `SHOW` works. `COPY`, cursors,
   `LISTEN` and function calls are refused, and cancel requests are ignored: a query runs
   to its end, or to Postgres's 30-second statement timeout. On DuckDB, a long query holds
   up every other client's queries until it ends.
 - Results past `max_rows` are cut, with a warning the client shows.
+- Clients tried: psql 16 and 18, psycopg 3, pgjdbc 42.7 and Metabase 0.66 (adding the
+  database, its sync, questions in the editor and native queries). With pgjdbc's
+  `preferQueryMode=simple`, the driver writes a date parameter into the query as text
+  with a zone offset, which DuckDB refuses to compare with a date; the default mode
+  sends it as a parameter and works.
 
 ## What the agent can and cannot do
 

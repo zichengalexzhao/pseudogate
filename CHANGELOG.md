@@ -46,7 +46,9 @@ All notable changes to pseudogate are listed here. The format follows
   clients in with SCRAM-SHA-256 and the password in `PSEUDOGATE_PG_PASSWORD`, takes TLS
   with `--tls-cert` and `--tls-key`, and answers catalog queries such as psql's `\dt`
   from a copy that shows only the served tables. Its statements go to the audit log too.
-- The audit log's `user` field names who signed in over HTTP; it is null over stdio.
+  It was tried with psql, psycopg, pgjdbc and Metabase.
+- The audit log's `user` field names who signed in over HTTP; it is null over stdio and
+  for Postgres clients.
 - Each tool has a title and is marked closed-world (`openWorldHint: false`) as well as
   read-only.
 - PHI mode (`phi: safe_harbor` or `--phi`, off by default): each column gets a Safe Harbor
@@ -115,6 +117,9 @@ All notable changes to pseudogate are listed here. The format follows
   "Required module 'pytz' failed to import". DuckDB 1.x, the newest DuckDB for Python
   3.10, needs pytz for that type, so pseudogate now installs it there.
 - The README's link to the read-only bypass tests works on PyPI, where it led nowhere.
+- A column written with its schema and table, such as `main.customers.id`, as BI tools
+  such as Metabase write columns, now works on a table with personal columns; the
+  database refused it before.
 - On Postgres, a connection the server closed, after a restart or a failover, is opened
   again: the query that finds it closed fails and the next one connects.
 
