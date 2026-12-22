@@ -1,7 +1,7 @@
 """BigQuery: the dry-run byte cap and tokens computed by BigQuery itself.
 
 Intent: a BigQuery query over the byte cap is
-refused before it runs. The stand-in tests show the order of jobs the gateway sends;
+refused before it runs, and PHI mode reads BigQuery's keys. The stand-in tests show the order of jobs the gateway sends;
 the live tests run against a real BigQuery project and are skipped unless
 PSEUDOGATE_TEST_BIGQUERY_PROJECT names one (a free sandbox project is enough). Set
 PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an access token instead of Application
@@ -19,6 +19,7 @@ import pytest
 import sqlglot
 from conftest import CUSTOMER_COUNT, SIGNUPS_FROM_CUSTOMERS, TEST_KEY, TOP_CUSTOMER, expected_token, table_rows
 
+from pseudogate import phi
 from pseudogate.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend
 from pseudogate.catalog import Catalog, Table
 from pseudogate.config import load_settings
@@ -72,6 +73,57 @@ def test_query_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway):
     with pytest.raises(GatewayError, match="Refused before running: this query would scan 5.0 GB, over the limit of 1.0 GB"):
         stand_in_gateway(client).run_query("SELECT * FROM orders")
     assert [job.dry_run for job in client.jobs] == [True]
+
+
+class Listing:
+    """Stands in for the BigQuery client's catalog calls, answering with real table objects."""
+
+    def __init__(self, tables):
+        self.tables = {table.table_id: table for table in tables}
+
+    def list_tables(self, dataset):
+        return [SimpleNamespace(reference=table.reference) for table in self.tables.values()]
+
+    def get_table(self, reference):
+        return self.tables[reference.table_id]
+
+
+def test_phi_mode_follows_bigquery_foreign_keys():
+    # Intent: in PHI mode primary and foreign keys are identifiers, and a foreign key gets the
+    # kind of the column it points to, so a join on them still matches. BigQuery keeps keys as
+    # unenforced table constraints.
+    from google.cloud import bigquery
+    from google.cloud.bigquery.table import ColumnReference, ForeignKey, PrimaryKey, TableConstraints
+
+    charts = bigquery.Table(
+        "demo-project.clinic.charts", schema=[bigquery.SchemaField("mrn", "STRING"), bigquery.SchemaField("opened", "DATE")]
+    )
+    charts.table_constraints = TableConstraints(primary_key=PrimaryKey(columns=["mrn"]), foreign_keys=None)
+    scans = bigquery.Table(
+        "demo-project.clinic.scans", schema=[bigquery.SchemaField("scan_ref", "STRING"), bigquery.SchemaField("chart", "STRING")]
+    )
+    scans.table_constraints = TableConstraints(
+        primary_key=PrimaryKey(columns=["scan_ref"]),
+        foreign_keys=[
+            ForeignKey(
+                name="scans_chart",
+                referenced_table=charts.reference,
+                column_references=[ColumnReference(referencing_column="chart", referenced_column="mrn")],
+            )
+        ],
+    )
+    settings = BigQuerySettings(project="demo-project", datasets=["clinic"], max_bytes=GIGABYTE)
+    backend = BigQueryBackend(settings, client=Listing([charts, scans]))
+    catalog = backend.load_catalog(["clinic"])
+    backend.load_keys(catalog)
+    phi.classify(catalog.tables, [])
+    changes = {(t.name, c.name): (c.change, c.kind) for t in catalog.tables for c in t.columns}
+    assert changes == {
+        ("charts", "mrn"): (phi.FAKE, "MRN"),
+        ("charts", "opened"): (phi.YEAR, None),
+        ("scans", "scan_ref"): (phi.FAKE, "KEY"),
+        ("scans", "chart"): (phi.FAKE, "MRN"),
+    }
 
 
 def test_dry_run_that_is_not_a_select_is_refused(stand_in_gateway):
