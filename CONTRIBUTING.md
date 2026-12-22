@@ -10,6 +10,11 @@ easiest help to act on.
 - **A database we do not serve yet:** use the database request template.
 - **Security problems:** do not open an issue. Follow [SECURITY.md](SECURITY.md).
 
+## Roadmap
+
+[ROADMAP.md](ROADMAP.md) lists the goals, how each is checked and what comes next. A
+change that serves none of them needs a reason in the pull request.
+
 ## Set up
 
 ```sh
@@ -41,3 +46,10 @@ Changes must keep these, or say why they change them in the pull request:
 - The gateway stays read-only and serves one `SELECT` at a time.
 - A personal value comes back only as a token, computed in the database.
 - The token key never appears in a query, a reply or a log line.
+- PHI mode is never described as compliant, certified or guaranteed, not even to deny
+  it. Say what it does and that it can miss PHI.
+- Text an agent reads, such as the server's instructions and tool descriptions, states
+  facts. It never ranks pseudogate against other tools or tells an agent to prefer it.
+
+`tests/test_wording.py` checks the last two rules in the README, the roadmap, the docs,
+the changelog, `server.json` and the server's text.

@@ -7,6 +7,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Added
 
+- `ROADMAP.md` lists the project's goals, how each is checked and what comes next.
 - `pseudogate serve-http` serves the three tools over MCP Streamable HTTP at `/mcp`, for
   clients that reach a server by URL, such as claude.ai custom connectors and ChatGPT
   developer mode. Every request needs an OAuth access token from your own identity

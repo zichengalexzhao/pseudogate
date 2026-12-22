@@ -818,6 +818,11 @@ Bug reports, feature ideas and database requests are welcome as issues. See
 privately from the [Security tab](https://github.com/zichengalexzhao/pseudogate/security),
 as [SECURITY.md](https://github.com/zichengalexzhao/pseudogate/blob/main/SECURITY.md) explains.
 
+## Roadmap
+
+What pseudogate is for, how each goal is checked and what comes next:
+[ROADMAP.md](https://github.com/zichengalexzhao/pseudogate/blob/main/ROADMAP.md).
+
 ## Changes
 
 Each release is listed in [CHANGELOG.md](https://github.com/zichengalexzhao/pseudogate/blob/main/CHANGELOG.md).
