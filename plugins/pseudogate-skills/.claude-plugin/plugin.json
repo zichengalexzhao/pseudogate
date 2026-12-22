@@ -1,0 +1,14 @@
+{
+  "name": "pseudogate-skills",
+  "displayName": "pseudogate skills",
+  "version": "0.2.1",
+  "description": "Two skills for agents that query a database through the pseudogate MCP server: what its tools and tokens are, and how to connect a real database. The server itself is installed separately.",
+  "author": {
+    "name": "zichengalexzhao",
+    "url": "https://github.com/zichengalexzhao"
+  },
+  "homepage": "https://github.com/zichengalexzhao/pseudogate",
+  "repository": "https://github.com/zichengalexzhao/pseudogate",
+  "license": "Apache-2.0",
+  "keywords": ["mcp", "sql", "privacy", "pii", "postgres", "bigquery", "duckdb"]
+}

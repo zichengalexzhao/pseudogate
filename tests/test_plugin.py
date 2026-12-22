@@ -105,7 +105,10 @@ def test_launch_script_defaults_to_the_demo_and_runs_the_locked_server():
 def test_marketplaces_point_at_the_plugin_folder():
     claude = load(ROOT / ".claude-plugin" / "marketplace.json")
     codex = load(ROOT / ".agents" / "plugins" / "marketplace.json")
-    assert [(p["name"], p["source"]) for p in claude["plugins"]] == [("pseudogate", "./plugins/pseudogate")]
+    assert [(p["name"], p["source"]) for p in claude["plugins"]] == [
+        ("pseudogate", "./plugins/pseudogate"),
+        ("pseudogate-skills", "./plugins/pseudogate-skills"),
+    ]
     assert [(p["name"], p["source"]["path"]) for p in codex["plugins"]] == [("pseudogate", "./plugins/pseudogate")]
     assert (ROOT / "plugins" / "pseudogate").is_dir()
 
@@ -151,3 +154,29 @@ def test_every_eval_case_has_a_prompt_and_a_grader():
 def test_root_mcp_json_runs_the_demo_server_for_directories_that_read_it():
     server = load(ROOT / ".mcp.json")["mcpServers"]["pseudogate"]
     assert (server["command"], server["args"]) == ("uvx", ["pseudogate", "--demo"])
+
+
+SKILLS_ONLY = ROOT / "plugins" / "pseudogate-skills"
+
+
+def test_skills_only_plugin_holds_nothing_the_directory_reserves_for_verified_organizations():
+    # The directory takes a local server, scripts and package-manager files only from
+    # Verified organizations, so this plugin is text, JSON and one image.
+    manifest = load(SKILLS_ONLY / ".claude-plugin" / "plugin.json")
+    assert not {"mcpServers", "hooks", "userConfig", "network"} & manifest.keys()
+    assert manifest["version"] == pinned_version()
+    allowed = {".md", ".json", ".png"}
+    files = [p for p in SKILLS_ONLY.rglob("*") if p.is_file()]
+    assert files and all(p.suffix in allowed or p.name == "LICENSE" for p in files), files
+    assert not any(p.read_bytes().startswith(b"#!") for p in files)
+    assert (SKILLS_ONLY / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
+
+
+def test_skills_only_plugin_has_the_tokens_skill_unchanged_and_a_setup_skill_without_a_launcher():
+    same = (ROOT / "skills" / "pseudogate" / "SKILL.md").read_bytes()
+    assert (SKILLS_ONLY / "skills" / "pseudogate" / "SKILL.md").read_bytes() == same
+    setup = (SKILLS_ONLY / "skills" / "pseudogate-setup" / "SKILL.md").read_text(encoding="utf-8")
+    assert not re.search(r"\buvx?\b", setup)
+    assert re.search(r"[Nn]ever ask for a password or key in the chat", setup)
+    words = re.sub(r"```.*?```", "", (SKILLS_ONLY / "README.md").read_text(encoding="utf-8"), flags=re.S)
+    assert len(words.split()) >= 40

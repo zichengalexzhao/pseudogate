@@ -1,6 +1,9 @@
 {
   "name": "pseudogate",
-  "owner": { "name": "zichengalexzhao", "url": "https://github.com/zichengalexzhao" },
+  "owner": {
+    "name": "zichengalexzhao",
+    "url": "https://github.com/zichengalexzhao"
+  },
   "description": "The pseudogate MCP server as a plugin: read-only SQL for agents, with personal columns returned as tokens.",
   "plugins": [
     {
@@ -11,7 +14,27 @@
       "license": "Apache-2.0",
       "homepage": "https://github.com/zichengalexzhao/pseudogate",
       "category": "database",
-      "keywords": ["mcp", "sql", "privacy", "pii"]
+      "keywords": [
+        "mcp",
+        "sql",
+        "privacy",
+        "pii"
+      ]
+    },
+    {
+      "name": "pseudogate-skills",
+      "source": "./plugins/pseudogate-skills",
+      "description": "Two skills for agents that query a database through the pseudogate MCP server. The server is installed separately.",
+      "version": "0.2.1",
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/zichengalexzhao/pseudogate",
+      "category": "database",
+      "keywords": [
+        "mcp",
+        "sql",
+        "privacy",
+        "pii"
+      ]
     }
   ]
 }

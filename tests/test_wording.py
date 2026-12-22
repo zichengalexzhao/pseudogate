@@ -155,6 +155,9 @@ def scanned_texts() -> dict[str, str]:
     paths += sorted((ROOT / "plugins" / "pseudogate").glob("README.md"))
     paths += sorted((ROOT / "plugins" / "pseudogate").glob("*/plugin.json"))
     paths += sorted((ROOT / "plugins" / "pseudogate" / "skills").glob("*/SKILL.md"))
+    paths += sorted((ROOT / "plugins" / "pseudogate-skills").glob("README.md"))
+    paths += sorted((ROOT / "plugins" / "pseudogate-skills").glob("*/plugin.json"))
+    paths += sorted((ROOT / "plugins" / "pseudogate-skills" / "skills").glob("*/SKILL.md"))
     texts = {path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8") for path in paths}
     texts["site/index.html"] = page_text((ROOT / "site" / "index.html").read_text(encoding="utf-8"))
     return {**texts, **server_texts()}
@@ -165,7 +168,8 @@ def test_scan_reaches_every_text_it_names():
     for name in ("README.md", "ROADMAP.md", "CHANGELOG.md", "server.json", "docs/read-only-bypass-tests.md",
                  "site/index.html", "site/llms.txt", "gemini-extension.json", "plugins/pseudogate/README.md",
                  "plugins/pseudogate/skills/pseudogate/SKILL.md", "plugins/pseudogate/skills/pseudogate-setup/SKILL.md",
-                 "plugins/pseudogate/.claude-plugin/plugin.json"):
+                 "plugins/pseudogate/.claude-plugin/plugin.json", "plugins/pseudogate-skills/README.md",
+                 "plugins/pseudogate-skills/skills/pseudogate-setup/SKILL.md"):
         assert texts[name].strip(), name
     assert {"server instructions for Postgres", "server instructions with no database", "tool answer with no database",
             "server instructions when the database could not be served",
