@@ -668,6 +668,33 @@ def test_a_long_cell_is_read_in_pieces_cut_from_the_cleaned_text(long_note_gatew
     assert "Zebadiah" not in reply and "84729103" not in reply
 
 
+def test_a_piece_holds_200_of_the_cells_own_characters_when_the_reply_escapes_some(tmp_path, monkeypatch):
+    # The live run read JSON whose nested strings hold backslashes. A reply writes each
+    # backslash and pipe as two characters, and counting those cut the first 197 characters
+    # short, so reading on from 198 skipped text.
+    note = "Path C:\\scans\\ward | bed 4. " * 10 + "Seen by Zebadiah Quux. " + "Lives alone. " * 10
+    db = tmp_path / "escaped.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE notes (body VARCHAR)")
+        con.execute("INSERT INTO notes VALUES (?)", [note])
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\n')
+    gateway = _phi_gateway(db, config, Marks(**{"Zebadiah Quux": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    try:
+        first = gateway.run_query("SELECT body FROM notes")
+        second = gateway.run_query("SELECT substr(body, 198, 200) FROM notes")
+        person = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Zebadiah Quux"))
+    finally:
+        gateway.backend.close()
+    cleaned = note.replace("Zebadiah Quux", person)
+
+    def written(text):
+        return text.replace("\\", "\\\\").replace("|", "\\|")
+
+    assert f"| {written(cleaned[:197])}... |" in first
+    assert f"| {written(cleaned[197:397])} |" in second
+
+
 def test_the_rest_of_a_cell_and_a_group_by_the_whole_column_run(long_note_gateway):
     gateway = long_note_gateway
     gateway.run_query("SELECT body FROM notes")

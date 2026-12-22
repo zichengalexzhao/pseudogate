@@ -382,8 +382,12 @@ def _cell(value) -> str:
         text = "0x" + bytes(value).hex()
     else:
         text = str(value)
-    text = text.replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
-    return text if len(text) <= MAX_CELL_CHARS else text[: MAX_CELL_CHARS - 3] + "..."
+    text = text.replace("\r", " ").replace("\n", " ")
+    # Cut before escaping: the 197 characters shown are the cell's own, so a piece read on with
+    # substr(column, 198, 200) starts right after them however many backslashes or pipes they hold.
+    if len(text) > MAX_CELL_CHARS:
+        text = text[: MAX_CELL_CHARS - 3] + "..."
+    return text.replace("\\", "\\\\").replace("|", "\\|")
 
 
 def _table(result: Result) -> str:
