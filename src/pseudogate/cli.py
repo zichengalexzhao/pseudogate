@@ -799,7 +799,7 @@ def _build_phi_gateway(args: argparse.Namespace, settings: Settings, backend, ca
     fakes = Fakes(key)
     mode = phi.Mode(fakes)
     finder = phitext.load_finder() if clean_text else None
-    cleaner = phitext.Cleaner(fakes, finder, cutoff=mode.cutoff()) if finder else None
+    cleaner = phitext.Cleaner(fakes, finder, cutoff=mode.cutoff) if finder else None
     scan = None
     if finder is not None and settings.detect not in ("off", "names"):
         try:
