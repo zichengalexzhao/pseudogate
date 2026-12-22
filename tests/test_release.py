@@ -97,8 +97,9 @@ def test_readme_carries_the_registry_ownership_line_for_the_server_name():
 
 
 def test_registry_repository_matches_the_project_url():
-    assert SERVER["repository"]["url"] == PROJECT["urls"]["Homepage"]
-    assert SERVER["name"] == "io.github." + PROJECT["urls"]["Homepage"].split("/")[-2] + "/" + PROJECT["name"]
+    assert SERVER["repository"]["url"] == PROJECT["urls"]["Repository"]
+    assert SERVER["websiteUrl"] == PROJECT["urls"]["Homepage"]
+    assert SERVER["name"] == "io.github." + PROJECT["urls"]["Repository"].split("/")[-2] + "/" + PROJECT["name"]
 
 
 

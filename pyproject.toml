@@ -48,7 +48,7 @@ presidio = ["presidio-analyzer>=2.2"]
 phi = ["presidio-analyzer>=2.2", "transformers>=4.40", "torch>=2.2"]
 
 [project.urls]
-Homepage = "https://github.com/zichengalexzhao/pseudogate"
+Homepage = "https://zichengalexzhao.github.io/pseudogate/"
 Documentation = "https://github.com/zichengalexzhao/pseudogate#readme"
 Repository = "https://github.com/zichengalexzhao/pseudogate"
 Issues = "https://github.com/zichengalexzhao/pseudogate/issues"

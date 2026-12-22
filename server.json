@@ -3,7 +3,7 @@
   "name": "io.github.zichengalexzhao/pseudogate",
   "title": "pseudogate",
   "description": "Agent data gateway: read-only SQL on Postgres, BigQuery or DuckDB; personal columns become tokens.",
-  "websiteUrl": "https://github.com/zichengalexzhao/pseudogate",
+  "websiteUrl": "https://zichengalexzhao.github.io/pseudogate/",
   "repository": {
     "url": "https://github.com/zichengalexzhao/pseudogate",
     "source": "github"
