@@ -1,0 +1,162 @@
+# PHI accuracy bench
+
+The bench measures pseudogate's free-text cleaning against the 18 identifier kinds that the
+HIPAA Safe Harbor method lists in 45 CFR 164.514(b)(2)(i)(A)-(R). For each kind it reports:
+
+- how many identifiers the cleaning leaves raw in text and JSON, as a rate with a 95% Wilson
+  interval;
+- how many other letters and digits it removes, which is text a reader loses for nothing;
+- how long it takes per 1,000 characters of text.
+
+```sh
+uv sync
+uv run python -m bench.phi
+```
+
+The run prints a markdown report and writes it, with the same numbers as JSON, to
+`bench-results/phi-bench.md` and `bench-results/phi-bench.json`. git ignores
+`bench-results/`. The first run downloads a 151 MB file into the user cache folder:
+`~/Library/Caches/pseudogate-bench` on macOS, `%LOCALAPPDATA%\pseudogate-bench` on Windows,
+and `$XDG_CACHE_HOME/pseudogate-bench` or `~/.cache/pseudogate-bench` elsewhere. Pass
+`--cache` to use another folder. A full run takes about two minutes on a laptop.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--sets` | `nemotron traces` | the data sets to run |
+| `--systems` | `none pseudogate presidio-all` | the systems to measure |
+| `--records` | 1000 | Nemotron-PII records to read |
+| `--traces` | 200 | made-up traces to generate |
+| `--seed` | 20261221 | the seed for the record sample and the traces |
+| `--out` | `bench-results` | the folder for the reports |
+| `--baseline FILE` | | exit 1 when pseudogate leaves more identifiers raw than `FILE` allows |
+| `--write-baseline FILE` | | write this run's counts to `FILE` |
+
+## The data
+
+Every value the bench reads is public synthetic data or made up. No real record is used.
+
+### Nemotron-PII health records
+
+[Nemotron-PII](https://huggingface.co/datasets/nvidia/Nemotron-PII) by NVIDIA is synthetic
+data, licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The bench
+downloads the test split at one pinned revision, checks the file's SHA-256 and reads it as
+it is. The repository never holds a copy, and nothing in the file is changed.
+
+The bench takes the US records in the Health and Healthcare Providers domains, orders them
+by `uid`, shuffles them with the seed, and keeps the first 1,000. Each labeled span counts
+as one identifier, so a name labeled twice counts twice. The labels map to kinds as follows:
+
+| Kind | Nemotron-PII labels |
+| --- | --- |
+| A. Names | `first_name`, `last_name` |
+| B. Places smaller than a state | `street_address`, `city`, `county`, `postcode`, `coordinate` |
+| C. Dates (not year) and ages over 89 | `date_of_birth`, `date`, `date_time`, and `age` when it is over 89 |
+| D. Phone numbers | `phone_number` |
+| E. Fax numbers | `fax_number` |
+| F. Email addresses | `email` |
+| G. Social Security numbers | `ssn` |
+| H. Medical record numbers | `medical_record_number` |
+| I. Health plan beneficiary numbers | `health_plan_beneficiary_number` |
+| J. Account numbers | `account_number`, `credit_debit_card` |
+| K. Certificate and license numbers | `certificate_license_number` |
+| L. Vehicle identifiers and plates | `license_plate`, `vehicle_identifier` |
+| M. Device identifiers and serial numbers | `device_identifier`, `mac_address` |
+| N. Web addresses (URLs) | `url` |
+| O. IP addresses | `ipv4`, `ipv6` |
+| P. Biometric identifiers | `biometric_identifier` |
+| Q. Full-face photos and comparable images | none |
+| R. Other unique numbers and codes | `national_id`, `tax_id`, `employee_id`, `customer_id`, `unique_id`, `user_name` |
+
+Other labels, such as `state`, `gender`, `occupation`, `company_name`, `cvv` and
+`password`, are not counted.
+
+### Made-up agent traces
+
+`bench/phi/traces.py` writes traces from the seed, in four shapes taken in turn. Each trace
+is one made-up patient's conversation with a clinic's scheduling assistant, which calls a
+`lookup_patient` tool and answers.
+
+| Shape | Tables | How the text is stored |
+| --- | --- | --- |
+| `langchain` | `langchain_conversations` | a JSON list of langchain-core `messages_to_dict` entries; the AI message's tool call carries its arguments as a JSON string |
+| `langgraph` | `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` | the rows langgraph-checkpoint-postgres 3.x writes for one run of a three-node graph: JSONB checkpoints and metadata, and messages as msgpack in BYTEA |
+| `langfuse` | `langfuse_observations` | observations whose `input` and `output` are strings holding JSON |
+| `note` | `clinical_notes` | clinical-style notes as plain text |
+
+Tables keep their source's column names. DuckDB holds them, so JSONB is a JSON column written
+with JSONB's key order, and BYTEA is a BLOB.
+
+Every trace plants identifiers of all 18 kinds, among them a small face drawn as a base64
+PNG for kind Q. Names come from lists in the file, with some letters outside ASCII so the
+JSON-escaped forms are exercised. Phone and fax numbers use the 555-0100 to 555-0199 range
+set aside for fiction, email addresses and web addresses use the `example` domains, and IP
+addresses come from the documentation and private ranges. Any other match with a real person
+or number is chance. A trace whose planted values also stand somewhere else in it is drawn
+again, so a finder that removes every planted value leaves nothing behind.
+
+## How a reply is scored
+
+The bench writes both sets into a DuckDB file in a temporary folder and starts pseudogate's
+gateway on it with `clean_free_text: true` and `detect: off`, so free-text cleaning is the
+only thing that changes a value. It reads each table whole, in order, through the gateway's
+query path, and scores each cell as the cleaner returns it. The reply the agent sees shows at
+most 200 characters per cell; the bench scores whole cells, because an agent can read the
+rest of a cell with `substr`.
+
+- **Left raw.** An identifier leaks when its exact text, or its JSON-escaped form, is still in
+  any cell of the reply for its record or trace. The escaped forms cover JSON inside JSON, such
+  as tool-call arguments, with and without `\uXXXX` escapes. A bytes cell is searched for the
+  UTF-8 bytes of each form.
+- **Other letters and digits removed.** The bench aligns each stored text cell with its reply
+  word by word and counts the letters and digits that are gone. Text holding JSON is read as
+  its string values, so JSON written again with other spacing or escapes does not count as
+  removed. A character belongs to an identifier when it lies inside a labeled span or inside
+  any occurrence of an identifier's text in the same cell. Bytes cells are left out.
+- **Time.** Seconds spent in the cleaner, per 1,000 characters of text cells. Bytes cells are
+  not counted, because the cleaner does not read them. The time comes from one run on one
+  machine, so compare it only within a report.
+
+The systems are:
+
+- `none`: no cleaning. Every identifier the oracle can find is left raw, which shows the oracle
+  finds them. Two Nemotron-PII labels spell a name differently from the text (`Mckeown` for
+  `McKeown`), so no reply can hold them, and `none` leaves 5,958 of the 5,960 raw.
+- `pseudogate`: pseudogate's free-text cleaning as it ships.
+- `presidio-all`: a reference that runs Presidio with every recognizer pseudogate loads, keeps
+  every entity at score 0.35 or more, walks JSON as pseudogate does, and replaces each span
+  with `[X]`.
+
+## The baseline
+
+`bench/phi/baseline.json` holds how many identifiers pseudogate left raw on each set, with
+what the set was. `--baseline bench/phi/baseline.json` makes the run exit 1 when pseudogate
+leaves more raw than that, or when the set differs from the baseline's.
+
+The `phi-bench` workflow runs the bench against the baseline on pull requests that change the
+finder code (`src/pseudogate/freetext.py`, `src/pseudogate/chatnames.py`), the bench,
+`pyproject.toml` or `uv.lock`, where the model is pinned. The release workflow runs it before
+it builds, so a release may not leave more identifiers raw. It can also be run by hand from
+the Actions tab. Each run keeps the reports as an artifact and adds the markdown to the job
+summary.
+
+When a change leaves fewer identifiers raw, the run says so. Write the new counts with
+`--write-baseline bench/phi/baseline.json` in the same change, so later changes keep the gain.
+A change to the set, such as a new generator template, also needs a new baseline in the same
+change. A new finder module needs adding to the workflow's paths.
+
+## What the numbers do not say
+
+- A leak is a plain text match, so the rate is an upper bound: an identifier counts as left
+  raw when its text appears anywhere in its record's reply, even inside other text. Short
+  values, such as a first name that is also a common word, can count as left raw when a finder
+  did remove the labeled span.
+- Nemotron-PII's labels come from the same process that made the text. A missed label is not
+  counted, and seven `date` labels are years alone, which Safe Harbor lets a data set keep;
+  the bench counts them as kind C.
+- The traces come from one conversation pattern and fixed sentences. A finder tuned to them
+  can score well without doing well on other text. Identifiers in one trace repeat across its
+  rows, so they are not independent, and the intervals are narrower than the data supports.
+- Column-level detection is off. Columns that pseudogate tokenizes by name or by value, such as
+  a date-of-birth column, are not measured here.
+- Kind P is represented by biometric template IDs and kind Q by base64 pictures. The bench
+  checks whether that text is left, not whether a picture shows a face.

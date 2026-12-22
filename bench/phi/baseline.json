@@ -1,0 +1,22 @@
+{
+  "sets": {
+    "nemotron": {
+      "revision": "b70ffaf5ff39e079776134c5bf4381f00a9fd1ed",
+      "seed": 20261221,
+      "records": 1000,
+      "identifiers": 5960
+    },
+    "traces": {
+      "seed": 20261221,
+      "traces": 200,
+      "digest": "e0073cc19be794b2e9d899582994c9d6d1ba96b8e5c058b7c5568a725f4ab104",
+      "identifiers": 6002
+    }
+  },
+  "leaked": {
+    "pseudogate": {
+      "nemotron": 2860,
+      "traces": 4611
+    }
+  }
+}

@@ -72,3 +72,5 @@ packages = ["src/pseudogate"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The repository root, so tests can import the bench in bench/.
+pythonpath = ["."]
