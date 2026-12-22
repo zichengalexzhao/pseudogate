@@ -7,6 +7,7 @@ import atexit
 import hashlib
 import logging
 import os
+import secrets
 import shutil
 import sys
 import tempfile
@@ -334,13 +335,16 @@ def _value_detector(settings: Settings, wanted: bool):
 
 def build_gateway(args: argparse.Namespace) -> Gateway:
     settings, backend, catalog = _prepare(args)
-    key, generated = TokenKey.from_env()
     if args.phi or settings.phi:
+        # A key of its own for every run, never PSEUDOGATE_TOKEN_KEY: with the key a server in
+        # normal mode uses, an agent could match a stand-in column against a keyed token that
+        # server showed, as in mrn = (SELECT 'MRN_...'), and link the row to its exact values.
         try:
-            return _build_phi_gateway(args, settings, backend, catalog, key)
+            return _build_phi_gateway(args, settings, backend, catalog, TokenKey(secrets.token_bytes(32)))
         except Exception:
             backend.close()
             raise
+    key, generated = TokenKey.from_env()
     if generated:
         logger.warning("%s is not set; tokens stay the same only until this server restarts", KEY_ENV)
     cleaner = column_cleaner = scan = None
@@ -414,9 +418,9 @@ def _open_audit(args: argparse.Namespace, settings: Settings) -> AuditLog | None
 def _build_phi_gateway(args: argparse.Namespace, settings: Settings, backend, catalog: Catalog, key: TokenKey) -> Gateway:
     """A gateway in PHI mode: every column gets its Safe Harbor change (phi.py).
 
-    The key need not be set: stand-ins are drawn anew each run, so keyed tokens never need to
-    stay the same across restarts. Text and JSON are withheld, so free-text cleaning and the
-    value scan have nothing to do.
+    ``key`` is drawn for this run alone: stand-ins are drawn anew each run, so keyed tokens never
+    need to stay the same across restarts. Text and JSON are withheld, so free-text cleaning and
+    the value scan have nothing to do.
     """
     logger.warning(phi.NOTICE)
     if args.clean_free_text or settings.clean_free_text:

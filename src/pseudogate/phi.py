@@ -67,6 +67,7 @@ PICTURE = "a photo, image or biometric"
 BINARY = "binary data"
 TIME_OF_DAY = "a time of day, which is part of a date"
 DATE_NUMBER = "a date stored as a number or text"
+DATE_INTERVAL = "an age or date stored as an interval, which can give away the date"
 TEXT = "text or JSON, which PHI mode does not clean yet"
 
 # Identifier kinds by name, checked in order. Terms match the end of a snake_case or camelCase
@@ -216,6 +217,8 @@ def _change_for_name(column: Column) -> tuple[str, str, str | None]:
         return FAKE, "", "DEVICE"
     if _ends_with(words, KEY_TERMS) or column.key or kind_of_type == "uuid":
         return FAKE, "", "UUID" if kind_of_type == "uuid" else "KEY"
+    if kind_of_type == "interval" and (_ends_with(words, BIRTH_TERMS + DATE_TERMS) or "age" in words):
+        return WITHHELD, DATE_INTERVAL, None  # such as the output of age(), exact to the day
     if kind_of_type in ("number", "interval"):
         return VALUE, "", None
     if _ends_with(words, BIRTH_TERMS + DATE_TERMS) or "age" in words:

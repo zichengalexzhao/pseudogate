@@ -457,7 +457,7 @@ check. This is not legal advice. pseudogate logs this once at every start in PHI
 | a ZIP code, text or number | its first 3 digits, or `000` where that 3-digit area had 20,000 people or fewer in the 2020 Census |
 | street, city, county, latitude and longitude names, `GEOGRAPHY` and `GEOMETRY` | removed |
 | photo and image names, binary types, time-of-day types | removed |
-| other text, JSON and arrays, and dates kept as numbers or text | withheld |
+| other text, JSON and arrays, dates kept as numbers or text, and ages or dates kept as intervals | withheld |
 | numbers and booleans with other names | unchanged |
 | a column listed under `public:` | unchanged, with a startup warning |
 
@@ -496,20 +496,23 @@ Stand-ins come from ranges set aside so they reach no one:
 
 How they work:
 
-- The database still turns each identifier into its keyed token (see Tokens). pseudogate
-  swaps each token in a reply for a stand-in drawn at random from a table in its own
-  memory. A stand-in is never computed from the value, and the keyed tokens and the table
-  never leave the process: no reply, log line or audit line holds them.
+- The database still turns each identifier into its keyed token (see Tokens), with a key
+  drawn at random for each run rather than `PSEUDOGATE_TOKEN_KEY`, so a token shown by a
+  server in normal mode matches nothing here. pseudogate swaps each token in a reply for a
+  stand-in drawn at random from a table in its own memory. A stand-in is never computed from
+  the value, and the keyed tokens and the table never leave the process: no reply, log line
+  or audit line holds them.
 - The same value gets the same stand-in for the whole server run, so joins, `GROUP BY` and
   `COUNT(DISTINCT ...)` give real answers. A new run draws new stand-ins. Over `serve-http`,
   everyone signed in to one server shares its run and sees the same stand-ins.
 - The agent can name a stand-in it was shown, as in `WHERE mrn = '76271480'`: pseudogate
   swaps it back to its keyed token before the database sees the query. A value that is not a
   stand-in from this run is refused without being repeated.
-- A stand-in never equals a value read from the database. Each one drawn is checked against
-  the keyed tokens already read, and every token in a reply is read before any stand-in for
-  it is drawn. If a value equal to an earlier stand-in turns up later, it gets a stand-in of
-  its own, and the earlier stand-in keeps meaning the record it was drawn for.
+- A stand-in is never one of the identifier values already read when it is drawn: each one
+  drawn is checked against the keyed tokens already read, and every token in a reply is read
+  before any stand-in for it is drawn. A value read later can still equal an earlier
+  stand-in; it then gets a stand-in of its own, and the earlier stand-in keeps meaning the
+  record it was drawn for.
 - `list_tables` tells the agent which columns hold stand-ins and that they are not real
   people, numbers or addresses.
 

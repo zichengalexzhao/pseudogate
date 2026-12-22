@@ -208,6 +208,15 @@ def test_ages_over_89_are_one_group(clinic):
     assert ages == {"90 or older": "2", "89": "1", "77": "1", "61": "1", "52": "1", "45": "1", "30": "1"}
 
 
+# Review finding: an age kept as an interval, such as the output of age(), is exact to the day
+# and came back unchanged, so ages over 89 were not grouped.
+@pytest.mark.parametrize("name", ["age", "age_at_admission"])
+def test_an_age_kept_as_an_interval_is_withheld(name):
+    column = Column(name, "INTERVAL")
+    phi.classify([Table("main", "t", [column])], [])
+    assert (column.change, column.why) == (phi.WITHHELD, phi.DATE_INTERVAL)
+
+
 def test_zip_codes_keep_3_digits_or_000_for_small_areas(clinic):
     # 82190, 05901 and 20202 lie in areas 821, 059 and 202, each 20,000 people or fewer.
     patients = counts(clinic.run_query("SELECT zip, COUNT(*) FROM patients GROUP BY zip"))
@@ -368,6 +377,33 @@ def test_a_new_run_draws_new_stand_ins(clinic_source, monkeypatch):
     assert one != two
 
 
+# Review finding: keyed with PSEUDOGATE_TOKEN_KEY, a token that a server in normal mode showed
+# for the same value matched a stand-in column through a subquery or a CTE, linking the
+# stand-in to that server's exact dates and values.
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT email, birth_date FROM patients WHERE email = (SELECT '{token}')",
+        "WITH shown AS (SELECT '{token}' AS e) SELECT p.email, p.birth_date FROM patients p JOIN shown ON p.email = shown.e",
+    ],
+)
+def test_a_token_shown_in_normal_mode_matches_nothing_in_phi_mode(clinic_source, monkeypatch, tmp_path, sql):
+    names_only = tmp_path / "normal-mode.yaml"
+    names_only.write_text("detect: names\n", encoding="utf-8")
+    normal = open_clinic(*clinic_source, monkeypatch=monkeypatch, config=names_only)
+    try:
+        [[token]] = table_rows(normal.run_query("SELECT email FROM patients WHERE age = 93"))
+    finally:
+        normal.backend.close()
+    phi_mode = open_clinic(*clinic_source, monkeypatch=monkeypatch)
+    try:
+        rows = table_rows(phi_mode.run_query(sql.format(token=token)))
+    finally:
+        phi_mode.backend.close()
+    assert token.startswith("EMAIL_")
+    assert rows == []
+
+
 def test_stand_in_is_drawn_without_reading_the_value():
     key = TokenKey(TEST_KEY.encode())
     one = Fakes(key, rng=random.Random(7)).for_value("PERSON", "Zephyrine Quillfeather")
@@ -375,7 +411,7 @@ def test_stand_in_is_drawn_without_reading_the_value():
     assert one == two
 
 
-def test_stand_in_never_equals_a_value_read_from_the_data():
+def test_stand_in_is_never_a_value_already_read():
     key = TokenKey(TEST_KEY.encode())
     drawn = Fakes(key, rng=random.Random(11)).for_value("KEY", "first record")
     fakes = Fakes(key, rng=random.Random(11))
