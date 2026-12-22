@@ -268,7 +268,9 @@ class Gateway:
             if error.type_error and entry.query is not None and entry.query.typed_tokens:
                 # The database's own error would quote the rewritten SQL and suggest a cast,
                 # which fails on a token too.
-                raise GatewayError(self._checked(token_type_error(entry.query.typed_tokens))) from None
+                raise GatewayError(
+                    self._checked(token_type_error(entry.query.typed_tokens)), sqlstate=error.sqlstate
+                ) from None
             message = str(error)
             if self.phi:
                 # The database can quote the SQL it ran, which holds keyed tokens, or a text cell.
