@@ -169,8 +169,7 @@ def test_without_presidio_free_text_cleaning_is_a_problem_naming_both_installs(c
 
 
 def test_an_unreadable_saved_detection_file_is_one_problem_line(capsys, monkeypatch, unlabelled_shop, detector, tmp_path):
-    # The server stops with one line for this file; the review of this command found check
-    # ending in a traceback instead.
+    # The server stops with one line for this file, so check gives one problem line, not a traceback.
     monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
     saved = tmp_path / "pseudogate.detected.yaml"
@@ -184,7 +183,7 @@ def test_an_unreadable_saved_detection_file_is_one_problem_line(capsys, monkeypa
 
 def test_postgres_without_presidio_names_one_install_with_both_extras(capsys, monkeypatch, postgres_demo):
     # Following a line that names presidio alone would drop the postgres driver, and the
-    # other way round; the review of this command found the two lines sending a user back and forth.
+    # other way round.
     from pseudogate.freetext import Detector
 
     monkeypatch.setattr("pseudogate.cli.Detector", Detector)
@@ -257,7 +256,7 @@ def test_postgres_is_ready_as_the_reader_role(capsys, monkeypatch, postgres_demo
     host, port = params.get("host", "localhost"), params.get("port", "5432")
     assert out[0] == f"ok      source: Postgres database {params['dbname']} on {host}:{port} as role {READER_ROLE} (from --postgres)"
     assert "ok      token: public.customers.email becomes EMAIL tokens, labelled in the config file" in out
-    # The review of this command found the line naming places check does not read for Postgres.
+    # The line names only the places check reads for Postgres.
     assert (
         "ok      credentials: none found in environment variables pseudogate does not read itself, this folder's .env "
         "files or ~/.pgpass; run pseudogate check-env in the agent's shell to check its environment too"
