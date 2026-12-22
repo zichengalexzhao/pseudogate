@@ -2,13 +2,13 @@
 
 Intent: PHI mode with the phi extra installed finds Safe Harbor identifiers in text and JSON
 cells with a pinned model, Presidio's pattern recognizers and our rules (a code rule, dates kept
-as their year, ages over 89 as "90 or older", a cell of one letter kept as it is), and swaps each
-for a fake from the table columns use, so one real value gets one fake for the run. JSON keys
-named like identifier columns get that column's change. LangGraph msgpack checkpoint blobs are
-decoded without importing classes; pickle, unknown bytes and base64 pictures and sounds are
-removed. SQL may not compute on a text column, because the database holds its raw text. Without
-the extra, text stays withheld and the reply says what to install. Each rule's test fails with
-that rule off.
+as their year, ages over 89 as "90 or older", a cell of one letter or of two letters in one case
+kept as it is), and swaps each for a fake from the table columns use, so one real value gets one
+fake for the run. JSON keys named like identifier columns get that column's change. LangGraph
+msgpack checkpoint blobs are decoded without importing classes; pickle, unknown bytes and base64
+pictures and sounds are removed. SQL may not compute on a text column, because the database holds
+its raw text. Without the extra, text stays withheld and the reply says what to install. Each
+rule's test fails with that rule off.
 
 The model is not loaded here: stub finders stand in for it, and the rules run themselves.
 """
@@ -94,27 +94,57 @@ def test_ages_over_89_become_90_or_older():
     assert text == "Patient is 90 or older (90 or older). Neighbour is 40 years old, aged 45."
 
 
-class LoneLetters:
-    """The pinned model as seen live: any text that is one letter alone is a first name."""
+class ShortWords:
+    """The pinned model as seen live on a text of one or two letters alone: it reads every lone
+    letter, codes such as DC, AL, WA and AB, and names such as Al and Jo as first names. This
+    stand-in reads every such text as one."""
 
     def find_batch(self, texts):
         found = []
         for text in texts:
+            word = text.strip()
             at = len(text) - len(text.lstrip())
-            found.append([Span(at, at + 1, "FIRST_NAME")] if len(text.strip()) == 1 else [])
+            found.append([Span(at, at + len(word), "FIRST_NAME")] if word.isalpha() and len(word) <= 2 else [])
         return found
 
 
 def test_a_cell_of_one_letter_stays_as_it_is():
-    clean = cleaner(LoneLetters())
+    clean = cleaner(ShortWords())
     assert [clean.clean_text(text) for text in ("F", "m", " Y ", "Ж")] == ["F", "m", " Y ", "Ж"]
     assert json.loads(clean.clean_value({"sex": "F", "smoker": "N"})) == {"sex": "F", "smoker": "N"}
+
+
+def test_a_cell_of_two_letters_in_one_case_stays_as_it_is():
+    clean = cleaner(ShortWords())
+    texts = ["DC", "AL", "wa", " AB ", "ЖЖ"]
+    assert [clean.clean_text(text) for text in texts] == texts
+    assert json.loads(clean.clean_value({"state": "WA", "blood_type": "AB"})) == {"state": "WA", "blood_type": "AB"}
+
+
+def test_a_two_letter_name_in_title_case_is_still_replaced():
+    # Two letters without case, such as the Chinese name 李明, are not a code either.
+    shared = fakes()
+    clean = Cleaner(shared, ShortWords())
+    names = ["Al", "Jo", "李明"]
+    assert [clean.clean_text(name) for name in names] == [shared.for_token(KEY.token("FIRST_NAME", n)) for n in names]
 
 
 def test_a_letter_inside_longer_text_is_still_replaced():
     shared = fakes()
     text = Cleaner(shared, Marks(J="FIRST_NAME")).clean_text("Seen with J. Smith")
     assert text == f"Seen with {shared.for_token(KEY.token('FIRST_NAME', 'J'))}. Smith"
+
+
+def test_an_initial_with_its_dot_is_still_replaced():
+    shared = fakes()
+    text = Cleaner(shared, Marks(J="FIRST_NAME")).clean_text("J.")
+    assert text == f"{shared.for_token(KEY.token('FIRST_NAME', 'J'))}."
+
+
+def test_two_capitals_inside_longer_text_are_still_replaced():
+    shared = fakes()
+    text = Cleaner(shared, Marks(AL="FIRST_NAME")).clean_text("AL came in today")
+    assert text == f"{shared.for_token(KEY.token('FIRST_NAME', 'AL'))} came in today"
 
 
 # --- fakes shared with columns -------------------------------------------------------------
@@ -434,7 +464,7 @@ def test_value_detection_leaves_a_column_of_one_letter_codes_as_cleaned_text(tmp
     config = tmp_path / "pseudogate.yaml"
     config.write_text(CLINIC_CONFIG.read_text() + 'detect: "values"\n')
     detected = tmp_path / "detected.yaml"
-    gateway = _phi_gateway(db, config, LoneLetters(), detected, monkeypatch)
+    gateway = _phi_gateway(db, config, ShortWords(), detected, monkeypatch)
     try:
         gateway.scan.join()
         listed = gateway.describe_table("patients")
@@ -445,6 +475,27 @@ def test_value_detection_leaves_a_column_of_one_letter_codes_as_cleaned_text(tmp
     assert "main.patients" in read_saved(detected).scanned
     assert ("main.patients", "sex") not in read_saved(detected).detected
     assert sorted(rows) == [["F", "5"], ["M", "3"]]
+
+
+@pytest.mark.parametrize("detect", ["values", "off"])
+def test_a_state_column_left_off_public_comes_back_as_stored(tmp_path, monkeypatch, detect):
+    # Live, with patients.state not listed under public:, the model read the clinic's DC as a
+    # first name: grouping by state gave a made-up name in place of DC, with value detection on
+    # or off.
+    db = build_demo_duckdb(tmp_path / "clinic.duckdb", "clinic")
+    config = tmp_path / "pseudogate.yaml"
+    lines = [line for line in CLINIC_CONFIG.read_text().splitlines() if line.strip() != "- patients.state"]
+    config.write_text("\n".join(lines) + f'\ndetect: "{detect}"\n')
+    gateway = _phi_gateway(db, config, ShortWords(), tmp_path / "detected.yaml", monkeypatch)
+    try:
+        if gateway.scan:
+            gateway.scan.join()
+        listed = gateway.describe_table("patients")
+        rows = table_rows(gateway.run_query("SELECT state, count(*) AS n FROM patients GROUP BY state"))
+    finally:
+        gateway.backend.close()
+    assert "| state | VARCHAR | cleaned after the query" in listed
+    assert sorted(rows) == [["DC", "1"], ["MA", "1"], ["NULL", "1"], ["NY", "1"], ["OR", "2"], ["VT", "1"], ["WY", "1"]]
 
 
 def test_value_detection_reads_each_columns_samples_in_one_finder_call(tmp_path, monkeypatch):

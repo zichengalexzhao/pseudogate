@@ -285,6 +285,7 @@ HEALTH_NAMES = [
     ("guardian_name", "VARCHAR", phi.FAKE, "PERSON"),
     ("middle_initial", "VARCHAR", phi.FAKE, "FIRST_NAME"),
     ("last_initial", "VARCHAR", phi.FAKE, "LAST_NAME"),
+    ("patient_initials", "VARCHAR", phi.FAKE, "PERSON"),
     ("visit_id", "INTEGER", phi.FAKE, "KEY"),
     ("checked_in", "TIME", phi.REMOVED, None),
     ("x_ray", "BLOB", phi.REMOVED, None),
