@@ -977,6 +977,10 @@ bigquery:
     projects/p/locations/us/taxonomies/1/policyTags/2: EMAIL
 ```
 
+Pass the file with `--config FILE`, or set `PSEUDOGATE_CONFIG` to its path so an MCP client can keep it
+in a plain setting. The option wins over the variable, and a path that cannot be read stops the
+server with the file's name. A relative path resolves against the folder the server starts in.
+
 Personal columns come from three places, and a column is personal if any of them
 says so (columns still unlabelled are then checked by name, see Unlabelled columns):
 

@@ -34,8 +34,14 @@ from .tokens import KEY_ENV, TokenKey
 from .valuescan import SAVED_FILE, ValueScan
 
 logger = logging.getLogger("pseudogate")
+CONFIG_ENV = "PSEUDOGATE_CONFIG"
 PHI_CLEANS_NO_TEXT = "PHI mode withholds text and JSON columns, so clean_free_text has nothing to clean"
 PHI_CLEANS_TEXT_ITSELF = "PHI mode cleans text itself, so clean_free_text has nothing to clean"
+
+
+def _config_from_env() -> str | None:
+    """The config path from PSEUDOGATE_CONFIG, so an MCP client can keep it in a plain setting."""
+    return os.environ.get(CONFIG_ENV, "").strip() or None
 
 
 def _add_source_options(parser: argparse.ArgumentParser) -> None:
@@ -61,7 +67,12 @@ def _add_source_options(parser: argparse.ArgumentParser) -> None:
         choices=["shop", "clinic"],
         help="serve a built-in demo of made-up people on DuckDB: the shop (default), or the clinic, served in PHI mode",
     )
-    parser.add_argument("--config", metavar="FILE", help="pseudogate.yaml with personal columns, schemas and limits")
+    parser.add_argument(
+        "--config",
+        metavar="FILE",
+        default=_config_from_env(),
+        help=f"pseudogate.yaml with personal columns, schemas and limits (default: the file {CONFIG_ENV} names, if set)",
+    )
     parser.add_argument("--dbt-manifest", metavar="FILE", help="dbt manifest.json for column labels and descriptions")
     parser.add_argument("--schema", action="append", default=[], metavar="NAME", help="schema or dataset to serve; repeat for more")
     parser.add_argument("--max-rows", type=int, metavar="N", help=f"row cap per result (default {DEFAULT_MAX_ROWS})")
@@ -206,7 +217,12 @@ def parse_flow_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--manifest", default="target/manifest.json", metavar="FILE", help="dbt manifest.json (default target/manifest.json)")
     parser.add_argument("--base-manifest", metavar="FILE", help="manifest of the base branch: report only columns that are new compared with it")
-    parser.add_argument("--config", metavar="FILE", help="pseudogate.yaml whose personal entries label columns as well as dbt meta")
+    parser.add_argument(
+        "--config",
+        metavar="FILE",
+        default=_config_from_env(),
+        help=f"pseudogate.yaml whose personal entries label columns as well as dbt meta (default: the file {CONFIG_ENV} names, if set)",
+    )
     parser.add_argument("--ai-tag", action="append", default=[], metavar="TAG", help="tag marking an AI-facing model or exposure; repeat for more (default ai)")
     parser.add_argument("--mask-function", action="append", default=[], metavar="NAME", help="extra function that masks its input, such as a project macro's SQL function")
     parser.add_argument("--path-prefix", default="", metavar="DIR", help="folder of the dbt project inside the repository, put before file paths in reports")
