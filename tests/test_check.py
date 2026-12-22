@@ -1,0 +1,353 @@
+"""`pseudogate check`: what the server would serve, one line per fact.
+
+Intent: the agent-ready plan asks for `pseudogate check` with the server's source options
+and --json, printing one line each for the backend, the tables served, the columns that
+become tokens and how each was labelled or detected, whether the key is set, missing
+extras or spaCy model, and the credential warnings; never a value; exit 0 when ready, 1
+on a problem, 2 on a usage error. Its checks: output and exit codes on the demo and on a
+scratch Postgres, and no value in the output. The demo shop's people are made up.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import duckdb
+import pytest
+from conftest import READER_PASSWORD, READER_ROLE, TEST_KEY, role_dsn
+
+from pseudogate.cli import main
+from pseudogate.demo import DEMO_CONFIG, SHOP_SQL
+from pseudogate.extras import NLP_MODEL_URL
+from pseudogate.tokens import TokenKey
+
+KEPT_VARIABLES = ("PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP")  # what Python and the databases need to run
+DEMO_TABLES = ["main.customers", "main.newsletter_signups", "main.orders", "main.support_notes"]
+# The demo's labels, typed from src/pseudogate/demo/shop.yaml and its dbt manifest.
+DEMO_TOKENS = [
+    "token: main.customers.full_name becomes PERSON tokens, labelled in the config file",
+    "token: main.customers.email becomes EMAIL tokens, labelled in the config file",
+    "token: main.customers.phone becomes PHONE tokens, labelled in the config file",
+    "token: main.customers.birth_date becomes DATE tokens, labelled in the config file",
+    "token: main.newsletter_signups.email becomes EMAIL tokens, labelled in dbt meta",
+]
+
+
+@pytest.fixture(autouse=True)
+def shell(tmp_path, monkeypatch) -> Path:
+    """A shell with no database settings or credentials, working in an empty project folder."""
+    for name in list(os.environ):
+        if name not in KEPT_VARIABLES:
+            monkeypatch.delenv(name)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    return project
+
+
+def check(capsys, *args: str) -> tuple[int, list[str]]:
+    with pytest.raises(SystemExit) as finished:
+        main(["check", *args])
+    return finished.value.code, capsys.readouterr().out.splitlines()
+
+
+def statuses(out: list[str]) -> list[str]:
+    return [line.split()[0] for line in out[:-1]]
+
+
+def test_the_demo_is_ready_with_one_line_per_fact(capsys, monkeypatch):
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    code, out = check(capsys, "--demo")
+    assert code == 0
+    lines = [line.split(None, 1)[1] for line in out[:-1]]
+    assert lines[0] == "source: the demo shop of made-up people on DuckDB (from --demo)"
+    assert lines[1] == f"tables: 4 served from main: {', '.join(DEMO_TABLES)}"
+    assert [line for line in lines if line.startswith("token: ")] == DEMO_TOKENS
+    assert "key: PSEUDOGATE_TOKEN_KEY is set" in lines
+    assert any(line.startswith("extras: columns are checked by name only") for line in lines)
+    assert "credentials: the DuckDB file is outside this folder, so an agent working here does not find it" in lines
+    assert set(statuses(out)) == {"ok", "warn"}
+    assert out[-1] == "ready: an MCP client can start pseudogate with these settings"
+
+
+def test_json_carries_the_same_lines_with_the_column_how_and_kind(capsys, monkeypatch):
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    _, text = check(capsys, "--demo")
+    code, out = check(capsys, "--demo", "--json")
+    report = json.loads("\n".join(out))
+    assert code == 0 and report["ready"] is True and report["problems"] == 0
+    assert [f"{line['status']:<8}{line['item']}: {line['text']}" for line in report["lines"]] == text[:-1]
+    tokens = [(line["column"], line["kind"], line["how"]) for line in report["lines"] if line["item"] == "token"]
+    assert tokens == [
+        ("main.customers.full_name", "PERSON", "config"),
+        ("main.customers.email", "EMAIL", "config"),
+        ("main.customers.phone", "PHONE", "config"),
+        ("main.customers.birth_date", "DATE", "config"),
+        ("main.newsletter_signups.email", "EMAIL", "dbt"),
+    ]
+    assert report["lines"][1]["tables"] == DEMO_TABLES
+
+
+def test_a_missing_key_warns_and_a_short_key_is_a_problem_that_is_not_printed(capsys, monkeypatch):
+    code, out = check(capsys, "--demo")
+    assert code == 0
+    assert any(line.startswith("warn    key: PSEUDOGATE_TOKEN_KEY is not set") for line in out)
+
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "short-key-9")
+    code, out = check(capsys, "--demo")
+    assert code == 1
+    assert "problem key: PSEUDOGATE_TOKEN_KEY must be at least 16 bytes long" in out
+    assert "short-key-9" not in "\n".join(out)
+    assert out[-1] == "not ready: 1 problem above"
+
+
+def test_no_database_is_a_problem_that_says_where_to_set_it(capsys):
+    code, out = check(capsys)
+    assert code == 1
+    assert out[0].startswith("problem source: no database is set; set PSEUDOGATE_SOURCE in this server's settings")
+    assert out[-1] == "not ready: 1 problem above"
+
+
+def test_a_usage_error_exits_2(capsys):
+    with pytest.raises(SystemExit) as finished:
+        main(["check", "--demo", "--duckdb", "shop.duckdb"])
+    assert finished.value.code == 2
+
+
+@pytest.fixture
+def unlabelled_shop(tmp_path) -> Path:
+    path = tmp_path / "data" / "shop.duckdb"
+    path.parent.mkdir()
+    with duckdb.connect(str(path)) as con:
+        con.execute(SHOP_SQL.read_text(encoding="utf-8"))
+    return path
+
+
+def test_with_no_config_it_names_the_columns_detected_by_name(capsys, monkeypatch, unlabelled_shop):
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    code, out = check(capsys, "--duckdb", str(unlabelled_shop))
+    assert code == 0
+    assert [line for line in out if " token: " in line] == [
+        "ok      token: main.customers.full_name becomes PERSON tokens, detected by its name",
+        "ok      token: main.customers.email becomes EMAIL tokens, detected by its name",
+        "ok      token: main.customers.phone becomes PHONE tokens, detected by its name",
+        "ok      token: main.customers.birth_date becomes DATE tokens, detected by its name",
+        "ok      token: main.newsletter_signups.email becomes EMAIL tokens, detected by its name",
+    ]
+
+
+def test_with_presidio_it_names_text_detected_by_values_and_writes_no_file(capsys, monkeypatch, unlabelled_shop, detector):
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    code, out = check(capsys, "--duckdb", str(unlabelled_shop))
+    assert code == 0
+    assert (
+        "ok      text: main.support_notes.note: personal data inside the text becomes tokens, detected by its values" in out
+    )
+    assert "ok      extras: presidio and its spaCy model are installed, so column values are checked too" in out
+    assert not list(Path.cwd().iterdir())
+
+
+def test_without_presidio_free_text_cleaning_is_a_problem_naming_both_installs(capsys, monkeypatch):
+    from pseudogate.freetext import Detector
+
+    monkeypatch.setattr("pseudogate.cli.Detector", Detector)
+    monkeypatch.setitem(sys.modules, "presidio_analyzer", None)  # as on an install without the presidio extra
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    code, out = check(capsys, "--demo", "--clean-free-text")
+    assert code == 1
+    (line,) = [line for line in out if line.startswith("problem extras: ")]
+    assert "uvx --from 'pseudogate[presidio]' --with 'en-core-web-lg @ https://" in line
+    assert "pip install 'pseudogate[presidio]'" in line
+
+
+def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_key(capsys, monkeypatch):
+    # PHI mode reads no PSEUDOGATE_TOKEN_KEY and checks no values, so check says what each
+    # column comes back as instead of naming tokens, and finds no problem in a key the
+    # normal mode would refuse or in a missing presidio.
+    from pseudogate.freetext import Detector
+
+    monkeypatch.setattr("pseudogate.cli.Detector", Detector)
+    monkeypatch.setitem(sys.modules, "presidio_analyzer", None)  # as on an install without the presidio extra
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "short")
+    code, out = check(capsys, "--demo", "clinic", "--clean-free-text")
+    _, as_json = check(capsys, "--demo", "clinic", "--json")
+    lines = [line.split(None, 1) for line in out[:-1]]
+
+    assert code == 0 and out[-1] == "ready: an MCP client can start pseudogate with these settings"
+    assert lines[0] == ["ok", "source: the demo clinic of made-up patients on DuckDB, served in PHI mode (from --demo)"]
+    for expected in (
+        ["ok", "extras: PHI mode decides each column by its type, name and labels and withholds text, so presidio is not needed"],
+        ["warn", "text: PHI mode withholds text and JSON columns, so clean_free_text has nothing to clean"],
+        ["ok", "key: PHI mode draws a key of its own for each run, so PSEUDOGATE_TOKEN_KEY is not used"],
+        # Typed from src/pseudogate/demo/clinic.sql and clinic.yaml.
+        ["ok", "phi: main.patients.mrn: made-up MRN stand-in, not the real value, detected by its name"],
+        ["ok", "phi: main.patients.street_address: removed: a place smaller than a state"],
+        ["ok", "phi: main.patients.zip: first 3 ZIP digits; 000 where that area has 20,000 people or fewer"],
+        ["ok", "phi: main.visits.admit_date: year only"],
+        ["ok", "phi: main.visits.diagnosis_notes: withheld: text or JSON, which PHI mode does not clean yet"],
+        ["warn", "phi: main.patients.state is listed under public:, so its values reach the agent unchanged; make sure it holds no PHI"],
+    ):
+        assert expected in lines
+    assert not [line for line in lines if line[1].startswith("token: ")]
+    assert {"status": "ok", "item": "phi", "column": "main.patients.mrn", "change": "fake", "kind": "MRN", "how": "name"} in [
+        {key: value for key, value in line.items() if key != "text"} for line in json.loads("\n".join(as_json))["lines"]
+    ]
+    # Typed from src/pseudogate/demo/clinic.sql: a source value of each identifier column.
+    shown = "\n".join(out + as_json)
+    assert [v for v in ("Zephyrine Quillfeather", "CLN-48213", "666-01-4821", "(503) 555-0142", "zephyrine.q@example.org", "1931-05-09", "97405") if v in shown] == []
+
+
+def test_an_unreadable_saved_detection_file_is_one_problem_line(capsys, monkeypatch, unlabelled_shop, detector, tmp_path):
+    # The server stops with one line for this file, so check gives one problem line, not a traceback.
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    saved = tmp_path / "pseudogate.detected.yaml"
+    saved.write_text("detected: [unclosed\n", encoding="utf-8")
+    code, out = check(capsys, "--duckdb", str(unlabelled_shop), "--detected-file", str(saved))
+    assert code == 1
+    assert [line for line in out if line.startswith("problem")] == [
+        f"problem detected: {saved} could not be read; delete it or start with --rescan to check the values again"
+    ]
+
+
+def test_postgres_without_presidio_names_one_install_with_both_extras(capsys, monkeypatch, postgres_demo):
+    # Following a line that names presidio alone would drop the postgres driver, and the
+    # other way round.
+    from pseudogate.freetext import Detector
+
+    monkeypatch.setattr("pseudogate.cli.Detector", Detector)
+    monkeypatch.setitem(sys.modules, "presidio_analyzer", None)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    code, out = check(capsys, "--postgres", postgres_demo, "--clean-free-text")
+    assert code == 1
+    (line,) = [line for line in out if line.startswith("problem extras: ")]
+    assert "start pseudogate with uvx --from 'pseudogate[postgres,presidio]' --with 'en-core-web-lg @ https://" in line
+    assert "or pip install 'pseudogate[postgres,presidio]' and python -m spacy download en_core_web_lg" in line
+
+
+def test_bigquery_names_the_places_it_reads_for_credentials(tmp_path, shell):
+    # Run as a client would, so google.auth reads NO_GCE_CHECK when it is first imported.
+    env = {name: os.environ[name] for name in KEPT_VARIABLES if name in os.environ}
+    env.update(HOME=os.environ["HOME"], CLOUDSDK_CONFIG=str(tmp_path / "gcloud"), NO_GCE_CHECK="true", PSEUDOGATE_TOKEN_KEY=TEST_KEY)
+    finished = subprocess.run(
+        [sys.executable, "-m", "pseudogate", "check", "--bigquery", "example-project"],
+        env=env, cwd=shell, capture_output=True, text=True, timeout=60,
+    )
+    assert finished.returncode == 1
+    assert (
+        "ok      credentials: none found in this folder's .env files or gcloud's application-default credentials; "
+        "run pseudogate check-env in the agent's shell to check its environment too"
+    ) in finished.stdout.splitlines()
+
+
+def test_a_missing_duckdb_file_is_one_problem_line(capsys, monkeypatch, tmp_path):
+    missing = tmp_path / "nowhere" / "shop.duckdb"
+    monkeypatch.setenv("PSEUDOGATE_SOURCE", f"duckdb:{missing}")
+    code, out = check(capsys)
+    assert code == 1
+    assert [line for line in out if line.startswith("problem")] == [
+        f"problem database: the DuckDB file {missing} does not exist; give the full path of an existing file in PSEUDOGATE_SOURCE"
+    ]
+
+
+def test_a_missing_duckdb_file_named_inside_the_agents_folder_is_one_problem_line(capsys, monkeypatch, shell):
+    # A file that does not exist is no credential an agent can open, wherever it was named.
+    monkeypatch.setenv("PSEUDOGATE_SOURCE", "duckdb:data/shop.duckdb")
+    code, out = check(capsys)
+    assert code == 1
+    assert [line for line in out if line.startswith("problem")] == [
+        f"problem database: the DuckDB file {shell / 'data' / 'shop.duckdb'} does not exist (a relative path is read "
+        "from the folder pseudogate starts in); give the full path of an existing file in PSEUDOGATE_SOURCE"
+    ]
+
+
+def test_value_detection_in_the_config_makes_missing_presidio_a_problem_without_the_driver(capsys, monkeypatch, shell):
+    # With detect: values the server stops without presidio, so check must not say it would
+    # check columns by name only, even when the database's driver is missing too.
+    from pseudogate.freetext import Detector
+
+    monkeypatch.setattr("pseudogate.cli.Detector", Detector)
+    monkeypatch.setitem(sys.modules, "psycopg", None)  # as on an install without the postgres extra
+    monkeypatch.setitem(sys.modules, "presidio_analyzer", None)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    (shell / "values.yaml").write_text("detect: values\n", encoding="utf-8")
+    code, out = check(capsys, "--postgres", "postgresql://reader@127.0.0.1:1/shop", "--config", "values.yaml")
+    assert code == 1
+    fix = (
+        f"start pseudogate with uvx --from 'pseudogate[postgres,presidio]' --with 'en-core-web-lg @ {NLP_MODEL_URL}' "
+        "pseudogate, or pip install 'pseudogate[postgres,presidio]' and python -m spacy download en_core_web_lg"
+    )
+    assert [line for line in out if " extras: " in line] == [
+        f"problem extras: connecting to Postgres needs the postgres extra: {fix}",
+        f"problem extras: checking values and cleaning free text need the presidio extra and the spaCy model en_core_web_lg: {fix}",
+    ]
+
+
+def test_a_database_file_inside_the_agents_folder_is_a_credentials_problem(capsys, monkeypatch, shell):
+    # A first install by an agent served shop.duckdb from the agent's own folder, where the agent can open it.
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    with duckdb.connect(str(shell / "shop.duckdb")) as con:
+        con.execute(SHOP_SQL.read_text(encoding="utf-8"))
+    code, out = check(capsys, "--duckdb", "shop.duckdb")
+    assert code == 1
+    assert [line for line in out if line.startswith("problem")] == [
+        "problem credentials: the database file shop.duckdb: it is the DuckDB file pseudogate serves, inside the "
+        "working folder, so the agent can open it with duckdb or Python; an agent that reads it can reach the "
+        "database without pseudogate"
+    ]
+
+
+def test_no_value_from_the_demo_reaches_the_output(capsys, monkeypatch, raw_personal_values, detector):
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    _, text = check(capsys, "--demo")
+    _, as_json = check(capsys, "--demo", "--json")
+    seen = "\n".join(text + as_json)
+    assert "becomes PERSON tokens" in seen
+    assert not [value for value in raw_personal_values if value in seen]
+    assert not TokenKey(TEST_KEY.encode()).appears_in(seen)
+
+
+def test_postgres_is_ready_as_the_reader_role(capsys, monkeypatch, postgres_demo):
+    from psycopg.conninfo import conninfo_to_dict
+
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    params = conninfo_to_dict(postgres_demo)
+    code, out = check(capsys, "--postgres", postgres_demo, "--config", str(DEMO_CONFIG))
+    assert code == 0, out
+    host, port = params.get("host", "localhost"), params.get("port", "5432")
+    assert out[0] == f"ok      source: Postgres database {params['dbname']} on {host}:{port} as role {READER_ROLE} (from --postgres)"
+    assert "ok      token: public.customers.email becomes EMAIL tokens, labelled in the config file" in out
+    # The line names only the places check reads for Postgres.
+    assert (
+        "ok      credentials: none found in environment variables pseudogate does not read itself, this folder's .env "
+        "files or ~/.pgpass; run pseudogate check-env in the agent's shell to check its environment too"
+    ) in out
+    assert READER_PASSWORD not in "\n".join(out)
+
+
+def test_postgres_with_a_wrong_password_or_a_program_running_role_is_one_problem_line(capsys, monkeypatch, postgres_demo):
+    from psycopg.conninfo import make_conninfo
+
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    code, out = check(capsys, "--postgres", make_conninfo(postgres_demo, password="wrong-password-5521"))
+    assert code == 1
+    (problem,) = [line for line in out if line.startswith("problem")]
+    assert problem.startswith("problem database: Postgres at ")
+    assert f"refused the password for role {READER_ROLE}; set the right password in PGPASSWORD" in problem
+    assert "wrong-password-5521" not in "\n".join(out)
+
+    code, out = check(capsys, "--postgres", role_dsn("pseudogate_program_runner"))
+    assert code == 1
+    (problem,) = [line for line in out if line.startswith("problem")]
+    assert problem.startswith("problem database: refusing to connect to Postgres as pseudogate_program_runner")
+    assert READER_PASSWORD not in "\n".join(out)

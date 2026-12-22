@@ -20,6 +20,7 @@
 - [Suggesting labels](https://github.com/zichengalexzhao/pseudogate#suggesting-labels): proposing a personal: block for pseudogate.yaml
 - [Checking dbt models](https://github.com/zichengalexzhao/pseudogate#checking-dbt-models): following personal columns through a dbt project
 - [Configuration](https://github.com/zichengalexzhao/pseudogate#configuration): the settings of pseudogate.yaml and where personal columns are labelled
+- [Checking a setup](https://github.com/zichengalexzhao/pseudogate#checking-a-setup): pseudogate check, which says what the server would serve with the same options and environment, and exits 0 when ready
 - [Serving over HTTP](https://github.com/zichengalexzhao/pseudogate#serving-over-http): the same tools over MCP Streamable HTTP with sign-in through your own identity provider
 - [Read-only and limits](https://github.com/zichengalexzhao/pseudogate#read-only-and-limits): how each database is opened read-only, which queries are refused, and the row, time and byte limits
 - [Audit log](https://github.com/zichengalexzhao/pseudogate#audit-log): one JSON line per query

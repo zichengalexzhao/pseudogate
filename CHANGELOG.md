@@ -39,12 +39,32 @@ All notable changes to pseudogate are listed here. The format follows
   from `site/` by GitHub Pages. It works without JavaScript, follows the light or dark
   setting, keeps WCAG AA contrast, and shows the link-preview picture when shared. Its
   `llms.txt` links each section of the README.
+- `pseudogate check` (with `--json`) says what the server would serve with the same
+  options and environment: the database, the tables, each column that becomes a token and
+  how it was labelled or detected (in PHI mode, what each column comes back as), the key,
+  missing extras and credentials an agent could find. It exits with 0 when ready, 1 on a
+  problem and 2 on a usage error.
+- `PSEUDOGATE_SOURCE` names the database (`demo`, `duckdb:PATH`, `bigquery:PROJECT`, a
+  Postgres URL, or `postgres` for libpq's variables) when no source option is given, so an
+  MCP client can keep it in the server's secret settings.
+- With no database set, the server over stdio starts and every tool answers that the user
+  should set one in the server's settings, not in the chat.
+- The server reports its version and website.
 
 ### Changed
 
 - The README's opening token table is a Markdown table, which screen readers read by row
   and column, and the demo recording plays once and stops on its answer instead of
   looping.
+- When the server cannot open its database or lacks an extra, it prints one line with the
+  cause and the fix instead of a traceback, and a missing extra names the `uvx --from`
+  form as well as `pip install`.
+- The server instructions open with when to use the tools, never to reach the database
+  another way, and a sentence the agent can tell the user, within the first 512 characters,
+  in PHI mode too.
+- The MCP registry entry no longer requires `--duckdb`; it lists `PSEUDOGATE_SOURCE`,
+  `PGPASSWORD`, `GOOGLE_APPLICATION_CREDENTIALS` and `PSEUDOGATE_TOKEN_KEY`, the ones that
+  can hold a password marked secret.
 
 ### Fixed
 

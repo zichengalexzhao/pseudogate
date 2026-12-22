@@ -17,9 +17,9 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 from .backends import Result
+from .extras import NLP_MODEL, MissingExtra
 from .tokens import TOKEN_IN_TEXT, TokenKey
 
-NLP_MODEL = "en_core_web_lg"
 # Presidio entity name -> token kind: what suggest and value detection look for.
 ENTITY_KINDS = {"PERSON": "PERSON", "EMAIL_ADDRESS": "EMAIL", "PHONE_NUMBER": "PHONE"}
 # Names in chat text that the model's entity tagger misses, found by chatnames.ChatNameRecognizer.
@@ -88,17 +88,14 @@ def _load_analyzer():
         from presidio_analyzer import AnalyzerEngine
         from presidio_analyzer.nlp_engine import NlpEngineProvider
     except ImportError:
-        raise RuntimeError(
-            "free-text cleaning needs the presidio extra: pip install 'pseudogate[presidio]' "
-            f"and python -m spacy download {NLP_MODEL}"
+        raise MissingExtra(
+            "presidio", f"checking values and cleaning free text need the presidio extra and the spaCy model {NLP_MODEL}"
         ) from None
     import spacy.util
 
     if not spacy.util.is_package(NLP_MODEL):
         # Presidio would download the model itself, writing pip output to the MCP channel.
-        raise RuntimeError(
-            f"the spaCy model {NLP_MODEL} is not installed: python -m spacy download {NLP_MODEL}"
-        )
+        raise MissingExtra("presidio", f"the spaCy model {NLP_MODEL} is not installed")
     configuration = {
         "nlp_engine_name": "spacy",
         "models": [{"lang_code": "en", "model_name": NLP_MODEL}],

@@ -4,10 +4,10 @@ Intent: (1) a sentence that names PHI or HIPAA never says compliant, compliance,
 certified or guaranteed, so PHI mode is never described that way, not even to deny it;
 (2) text an agent reads states facts and never ranks pseudogate or tells an agent to
 prefer it. The scan covers README.md, ROADMAP.md, docs/*.md, CHANGELOG.md,
-server.json, the site's page (its text, alt text and descriptions) and llms.txt, and the
-server's instructions and tool descriptions, in normal mode and in PHI mode.
-CONTRIBUTING.md states the rules and so names the banned words; it and this file are left
-out.
+server.json, the site's page (its text, alt text and descriptions) and llms.txt, the
+server's instructions for each database, in normal mode and in PHI mode, its tool
+descriptions in both modes and its answer when no database is set. CONTRIBUTING.md
+states the rules and so names the banned words; it and this file are left out.
 """
 
 from __future__ import annotations
@@ -23,7 +23,9 @@ import pytest
 
 from pseudogate.fakes import Fakes
 from pseudogate.phi import Mode
-from pseudogate.server import build_server
+from pseudogate.rewrite import DIALECT_NAMES
+from pseudogate.server import build_server, instructions
+from pseudogate.source import NO_DATABASE
 from pseudogate.tokens import TokenKey
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -111,13 +113,19 @@ def page_text(html: str) -> str:
 
 
 def server_texts() -> dict[str, str]:
-    # build_server reads only the gateway's phi setting until a tool is called, so a namespace
-    # holding it stands in for the gateway.
     texts = {}
-    for mode, phi_mode in (("", None), (" in PHI mode", Mode(Fakes(TokenKey(secrets.token_bytes(32)))))):
-        server = build_server(SimpleNamespace(phi=phi_mode))
-        texts[f"server instructions{mode}"] = server.instructions or ""
-        tools = anyio.run(server.list_tools)
+    for mode, phi in (("", False), (" in PHI mode", True)):
+        for dialect, name in DIALECT_NAMES.items():
+            texts[f"server instructions for {name}{mode}"] = instructions(dialect, phi=phi)
+        texts[f"server instructions for the demo shop{mode}"] = instructions("duckdb", demo="shop", phi=phi)
+    texts["server instructions for the demo clinic in PHI mode"] = instructions("duckdb", demo="clinic", phi=True)
+    texts["server instructions with no database"] = instructions(None)
+    texts["tool answer with no database"] = NO_DATABASE
+    # build_server reads only the gateway's phi setting and its catalog's dialect until a tool
+    # is called, so a namespace holding them stands in for the gateway.
+    phi_gateway = SimpleNamespace(phi=Mode(Fakes(TokenKey(secrets.token_bytes(32)))), catalog=SimpleNamespace(dialect="duckdb"))
+    for mode, gateway in (("", None), (" in PHI mode", phi_gateway)):
+        tools = anyio.run(build_server(gateway).list_tools)
         texts.update({f"description of tool {tool.name}{mode}": tool.description or "" for tool in tools})
     return texts
 
@@ -136,9 +144,10 @@ def test_scan_reaches_every_text_it_names():
     for name in ("README.md", "ROADMAP.md", "CHANGELOG.md", "server.json", "docs/read-only-bypass-tests.md",
                  "site/index.html", "site/llms.txt"):
         assert texts[name].strip(), name
-    assert "server instructions" in texts
+    assert {"server instructions for Postgres", "server instructions with no database", "tool answer with no database"} <= texts.keys()
     assert {"description of tool run_query", "description of tool list_tables"} <= texts.keys()
-    assert "PHI mode" in texts["server instructions in PHI mode"]
+    assert "PHI mode" in texts["server instructions for Postgres in PHI mode"]
+    assert "PHI mode" in texts["server instructions for the demo clinic in PHI mode"]
     for tool in ("list_tables", "describe_table", "run_query"):
         assert "PHI mode" in texts[f"description of tool {tool} in PHI mode"], tool
     assert "CONTRIBUTING.md" not in texts

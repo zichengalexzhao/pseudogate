@@ -103,6 +103,7 @@ class ValueScan:
         *,
         rescan: bool = False,
         rows: int = SAMPLE_ROWS,
+        save: bool = True,
     ):
         self._backend = backend
         self._catalog = catalog
@@ -110,10 +111,12 @@ class ValueScan:
         self._public = public
         self._path = path
         self._rows = rows
+        self._save = save  # False for `pseudogate check`, which must leave the saved file as the server wrote it
         self._lock = threading.Lock()
         self._pending: set[str] = set()
         self._failed: set[str] = set()
         self._saved = Saved({}, {}) if rescan or not path.exists() else read_saved(path)
+        self.unreadable: frozenset[str] = self._saved.unreadable  # tables served on name rules alone
         self._thread: threading.Thread | None = None
         self._todo: list[tuple[Table, list[str]]] = []
 
@@ -186,10 +189,12 @@ class ValueScan:
                 with self._lock:
                     self._pending.discard(name)
                     self._failed.add(name)
-        try:
-            write_saved(self._path, Saved(scanned, detected, frozenset(unreadable)))
-        except OSError as error:
-            logger.warning("could not save %s: %s", self._path.name, type(error).__name__)
+        self.unreadable = frozenset(unreadable)
+        if self._save:
+            try:
+                write_saved(self._path, Saved(scanned, detected, frozenset(unreadable)))
+            except OSError as error:
+                logger.warning("could not save %s: %s", self._path.name, type(error).__name__)
         logger.info("value scan finished")
         if not any(c.kind or c.clean_text for t in self._catalog.tables for c in t.columns):
             logger.warning(NO_PERSONAL_WARNING)

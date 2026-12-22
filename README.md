@@ -357,6 +357,14 @@ python -m spacy download en_core_web_lg
 claude mcp add pseudogate-free-text -- pseudogate --demo --clean-free-text
 ```
 
+Or let uvx bring both. The spaCy model is not on PyPI, so uvx takes it from its release:
+
+```sh
+claude mcp add pseudogate-free-text -- uvx --from 'pseudogate[presidio]' \
+  --with 'en-core-web-lg @ https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl' \
+  pseudogate --demo --clean-free-text
+```
+
 - Presidio runs inside the pseudogate process. The key stays on the server and the text
   goes to no service.
 - Text that holds a JSON object or array, such as a chat's list of messages, is read as
@@ -691,12 +699,13 @@ says so (columns still unlabelled are then checked by name, see Unlabelled colum
 Command line options override the file:
 
 ```
-pseudogate (--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo [shop|clinic])
+pseudogate [--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo [shop|clinic]]
         [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
         [--max-rows N] [--max-bytes N] [--clean-free-text] [--phi] [--rescan] [--detected-file FILE]
         [--audit-log FILE]
 pseudogate serve-http <same options> --issuer URL --public-url URL
         [--audience VALUE] [--scope NAME]... [--host ADDRESS] [--port N]
+pseudogate check <same options as the server> [--json]
 pseudogate suggest <same source options> [--rows N]
 pseudogate check-env [--duckdb PATH | --postgres DSN | --bigquery PROJECT] [--folder DIR]
 pseudogate flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-tag TAG]...
@@ -715,6 +724,70 @@ which sits in the agent's folder:
   agent's folder. Without it pseudogate signs in with gcloud's application-default
   credentials, which any Google tool the agent runs can use too, and it warns about
   them at every start.
+
+### The database from the environment
+
+Without a source option, pseudogate reads the database from `PSEUDOGATE_SOURCE`, so an MCP
+client can keep it in the server's settings, marked secret, rather than in its arguments.
+An option on the command line wins over the variable.
+
+| `PSEUDOGATE_SOURCE` | Serves |
+| --- | --- |
+| `demo` | The made-up demo shop (the clinic needs `--demo clinic`) |
+| `duckdb:PATH` | A DuckDB file, opened read-only |
+| `bigquery:PROJECT` | BigQuery, running queries in `PROJECT` |
+| `postgresql://USER@HOST:PORT/DATABASE`, or `host=HOST dbname=DATABASE user=USER` | Postgres |
+| `postgres` | Postgres, from libpq's `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE` |
+
+```sh
+claude mcp add --scope user pseudogate-postgres \
+  -e PSEUDOGATE_SOURCE=postgresql://pseudogate_reader@localhost:5432/shop \
+  -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" \
+  -- uvx --from 'pseudogate[postgres]' pseudogate
+```
+
+With no database set, the server still starts and logs a line saying so. Every tool then
+answers that no database is set and that the user should set one in this server's settings,
+not in the chat, so an agent that installed pseudogate by itself knows what to ask for.
+`serve-http` reads the variable too, but stops with that line when no database is set.
+
+## Checking a setup
+
+`pseudogate check` takes the server's options and environment and says what the server
+would serve, without starting it: the database, the tables, each column that becomes a
+token and how it was labelled or detected, whether the key is set, a missing extra or spaCy
+model, and credentials an agent could find (see [Credential check](#credential-check)). It
+prints no value from the database and no secret.
+
+```sh
+pseudogate check --demo
+```
+
+```
+ok      source: the demo shop of made-up people on DuckDB (from --demo)
+ok      tables: 4 served from main: main.customers, main.newsletter_signups, main.orders, main.support_notes
+warn    extras: columns are checked by name only, not by their values; checking values and cleaning free text need the presidio extra ...
+ok      token: main.customers.full_name becomes PERSON tokens, labelled in the config file
+ok      token: main.customers.email becomes EMAIL tokens, labelled in the config file
+...
+warn    key: PSEUDOGATE_TOKEN_KEY is not set, so tokens change each time the server restarts; ...
+ok      credentials: the DuckDB file is outside this folder, so an agent working here does not find it
+ready: an MCP client can start pseudogate with these settings
+```
+
+`--json` prints the same lines as JSON, with the column, kind and how for each token. It
+exits with 0 when ready, 1 when a line says `problem`, and 2 on a usage error. It does not
+save what value detection finds, so `pseudogate.detected.yaml` stays as the server wrote it.
+In PHI mode (`--phi`, `phi: safe_harbor` or `--demo clinic`), a `phi` line for each column
+says what it comes back as, and columns listed under `public:` are warnings; PHI mode draws
+its own key for each run, so the key line says `PSEUDOGATE_TOKEN_KEY` is not used.
+
+When the server cannot open its database, it prints one line with the cause and the fix,
+and exits with 2:
+
+```
+pseudogate: cannot reach Postgres at localhost:5432 (connection refused); start the database server, or fix the host and port in PSEUDOGATE_SOURCE
+```
 
 ## Serving over HTTP
 

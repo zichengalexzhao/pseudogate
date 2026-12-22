@@ -353,6 +353,46 @@ def test_the_bypass_set_is_refused_over_http(idp, backend, request):
     ]
 
 
+def test_serve_http_reads_the_database_from_pseudogate_source(idp, tmp_path):
+    # Agent setup: with no source option, the database comes from PSEUDOGATE_SOURCE, here the
+    # demo, whose instructions say its data is made up.
+    served = serve(idp, tmp_path, [], {"PSEUDOGATE_SOURCE": "demo"})
+    token = idp.sign(idp.claims("source-test", served.url, SCOPE))
+
+    async def run():
+        async with Client(streamable_http_client(served.url, http_client=bearer(token))) as client:
+            return client.instructions, await client.call_tool("run_query", {"sql": TOP_EMAIL_SQL})
+
+    try:
+        instructions, result = anyio.run(run)
+    finally:
+        stop(served)
+    assert table_rows(text_of(result)) == [[expected_token("EMAIL", TOP_CUSTOMER["email"])]]
+    assert "The data is made up." in instructions
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["no-source", "missing-duckdb-file"])
+def test_serve_http_stops_with_one_line_when_it_cannot_open_a_database(idp, tmp_path, missing):
+    # Agent setup: a database that cannot be opened stops the server with one line naming the
+    # cause and the fix, and no traceback.
+    path = tmp_path / "shop.duckdb"
+    source = ["--duckdb", str(path)] if missing else []
+    env = {name: value for name, value in os.environ.items() if name != "PSEUDOGATE_SOURCE"}
+    done = subprocess.run(
+        [sys.executable, "-m", "pseudogate", "serve-http", *source,
+         "--issuer", idp.issuer, "--public-url", "http://127.0.0.1:8000/mcp"],
+        env={**env, "PSEUDOGATE_TOKEN_KEY": TEST_KEY}, capture_output=True, text=True, timeout=120,
+    )
+
+    expected = (
+        f"pseudogate: the DuckDB file {path} does not exist" if missing
+        else "pseudogate: no database is set: pass --duckdb, --postgres, --bigquery or --demo, or set PSEUDOGATE_SOURCE"
+    )
+    assert (done.returncode, done.stdout) == (2, "")
+    assert len(done.stderr.splitlines()) == 1, done.stderr
+    assert done.stderr.startswith(expected), done.stderr
+
+
 def test_serve_http_needs_an_identity_provider_and_listens_on_this_machine_by_default(capsys):
     with pytest.raises(SystemExit) as stopped:
         main(["serve-http", "--demo", "--public-url", "http://127.0.0.1:8000/mcp"])

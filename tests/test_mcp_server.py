@@ -3,18 +3,27 @@
 Intent: the gateway as an MCP client sees it. The
 server offers three read-only tools; one customer keeps one token across calls and
 restarts; refusals reach the agent as tool errors; nothing the client receives and
-nothing the server writes to its log holds a raw demo value or the token key.
+nothing the server writes to its log holds a raw demo value or the token key. From the
+agent-ready plan: with no database set the server still starts and every tool says to
+ask the user to set one in the server's settings, never in chat; the first 512
+characters of the instructions say when to use the tools, never to open the database
+another way, and what to tell the user, and under --demo that the data is made up; the
+server names its version and website, and each tool has a title.
 """
 
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
+from importlib import metadata
 from pathlib import Path
 
 import anyio
+import pytest
 from conftest import TEST_KEY, TOP_CUSTOMER, expected_token, table_rows
 from mcp import Client, StdioServerParameters, stdio_client
 
+from pseudogate.server import SELF_CONTAINED_CHARS, instructions
 from pseudogate.tokens import TokenKey
 
 TOP_EMAIL_SQL = f"SELECT email FROM customers WHERE id = {TOP_CUSTOMER['id']}"
@@ -24,20 +33,23 @@ TOP_CUSTOMERS_SQL = (
 )
 
 
-def serve(errlog: Path, calls: list[tuple[str, dict]], demo: str = "shop", seen: dict | None = None):
-    """Start `python -m pseudogate --demo`, list its tools and make the calls in one session.
+@dataclass
+class Session:
+    tools: list
+    results: list
+    server_info: object
+    instructions: str | None
 
-    ``seen``, when given, receives the instructions the server sent when the session opened.
-    """
+
+def connect(errlog: Path, args: list[str], calls: list[tuple[str, dict]]) -> Session:
+    """Start `python -m pseudogate ARGS`, list its tools and make the calls in one session."""
 
     async def session():
         params = StdioServerParameters(
-            command=sys.executable, args=["-m", "pseudogate", "--demo", demo], env={"PSEUDOGATE_TOKEN_KEY": TEST_KEY}
+            command=sys.executable, args=["-m", "pseudogate", *args], env={"PSEUDOGATE_TOKEN_KEY": TEST_KEY}
         )
         with errlog.open("a", encoding="utf-8") as log:
             async with Client(stdio_client(params, errlog=log)) as client:
-                if seen is not None:
-                    seen["instructions"] = client.instructions
                 tools = (await client.list_tools()).tools
                 # A started server checks values in the background and refuses queries on a
                 # table until it is checked; an agent retries, and so does this client.
@@ -47,9 +59,15 @@ def serve(errlog: Path, calls: list[tuple[str, dict]], demo: str = "shop", seen:
                         break
                     await anyio.sleep(0.5)
                 results = [await client.call_tool(name, arguments) for name, arguments in calls]
-        return tools, results
+                return Session(tools, results, client.server_info, client.instructions)
 
     return anyio.run(session)
+
+
+def serve(errlog: Path, calls: list[tuple[str, dict]]):
+    """The demo server's tools and the results of the calls."""
+    session = connect(errlog, ["--demo"], calls)
+    return session.tools, session.results
 
 
 def text_of(result) -> str:
@@ -95,24 +113,101 @@ def test_agent_session_sees_only_tokens(tmp_path, raw_personal_values):
 def test_clinic_in_phi_mode_tells_the_agent_stand_ins_are_not_real(tmp_path):
     # Intent: in PHI mode the agent is told which columns hold made-up stand-ins, so it does
     # not act on them as real, and neither the client nor the server log sees a source value.
-    errlog, seen = tmp_path / "server.log", {}
-    tools, (listing, described, rows) = serve(
+    errlog = tmp_path / "server.log"
+    session = connect(
         errlog,
+        ["--demo", "clinic"],
         [
             ("list_tables", {}),
             ("describe_table", {"table": "patients"}),
             ("run_query", {"sql": "SELECT full_name, mrn, ssn, phone, email, birth_date, zip FROM patients"}),
         ],
-        demo="clinic",
-        seen=seen,
     )
-    descriptions = {tool.name: tool.description for tool in tools}
+    listing, described, rows = session.results
+    descriptions = {tool.name: tool.description for tool in session.tools}
     shown = "\n".join(text_of(result) for result in (listing, described, rows)) + errlog.read_text(encoding="utf-8")
 
-    assert "made-up stand-ins" in seen["instructions"] and "never contact, look up or act on them as real" in seen["instructions"]
+    assert "made-up stand-ins" in session.instructions and "never contact, look up or act on them as real" in session.instructions
+    # From the agent-ready plan: a demo's instructions say its data is made up.
+    assert session.instructions.startswith(
+        "pseudogate gives read-only SQL access to its demo clinic on DuckDB in PHI mode. The data is made up."
+    )
     assert "PHI mode" in descriptions["list_tables"] and "PHI mode" in descriptions["run_query"]
     assert "made-up stand-ins: id (KEY), mrn (MRN)" in text_of(listing) and "never act on them as real" in text_of(listing)
     assert "| mrn | VARCHAR | made-up MRN stand-in, not the real value |" in text_of(described)
     assert len(table_rows(text_of(rows))) == 8
     # Typed from src/pseudogate/demo/clinic.sql: a source value of each identifier column read.
     assert [v for v in ("Zephyrine Quillfeather", "CLN-48213", "666-01-4821", "(503) 555-0142", "zephyrine.q@example.org", "1931-05-09", "97405") if v in shown] == []
+
+
+def test_with_no_database_every_tool_says_to_ask_the_user_to_set_it_in_settings(tmp_path):
+    errlog = tmp_path / "server.log"
+    session = connect(
+        errlog,
+        [],
+        [("list_tables", {}), ("describe_table", {"table": "customers"}), ("run_query", {"sql": "SELECT 1"})],
+    )
+    assert sorted(tool.name for tool in session.tools) == ["describe_table", "list_tables", "run_query"]
+    for result in session.results:
+        assert result.is_error
+        assert (
+            "No database is set for pseudogate. Ask the user to set one in this server's settings in their MCP "
+            "client, never in this chat: PSEUDOGATE_SOURCE as duckdb:PATH, bigquery:PROJECT or a postgresql:// URL"
+        ) in text_of(result)
+    opening = session.instructions[:SELF_CONTAINED_CHARS]
+    assert "none is set yet. Ask the user to set it in this server's settings, never in chat." in opening
+    assert "pseudogate: no database is set: set PSEUDOGATE_SOURCE to demo, duckdb:PATH" in errlog.read_text(encoding="utf-8")
+
+
+def test_the_server_names_its_version_and_website_and_each_tool_has_a_title(tmp_path):
+    session = connect(tmp_path / "server.log", ["--demo"], [])
+    homepage = next(
+        url.split(", ", 1)[1] for url in metadata.metadata("pseudogate").get_all("Project-URL") if url.startswith("Homepage, ")
+    )
+    assert session.server_info.name == "pseudogate"
+    assert session.server_info.version == metadata.version("pseudogate")
+    assert session.server_info.website_url == homepage
+    assert {tool.name: tool.title for tool in session.tools} == {
+        "list_tables": "List tables",
+        "describe_table": "Describe a table",
+        "run_query": "Run a read-only query",
+    }
+    assert "The data is made up." in session.instructions[:SELF_CONTAINED_CHARS]
+
+
+@pytest.mark.parametrize(
+    "dialect, demo, phi",
+    [
+        ("duckdb", None, False),
+        ("postgres", None, False),
+        ("bigquery", None, False),
+        (None, None, False),
+        ("duckdb", "shop", False),
+        ("duckdb", None, True),
+        ("postgres", None, True),
+        ("bigquery", None, True),
+        ("duckdb", "shop", True),
+        ("duckdb", "clinic", True),
+    ],
+)
+def test_the_first_512_characters_of_the_instructions_hold_every_rule(dialect, demo, phi):
+    # Codex asks that the first 512 characters stand alone; Claude Code keeps 2,048.
+    assert SELF_CONTAINED_CHARS == 512
+    opening = instructions(dialect, demo=demo, phi=phi)[:SELF_CONTAINED_CHARS]
+    if phi:
+        data = "Identifiers come back as made-up stand-ins: never contact, look up or act on them as real people."
+        tell = 'You can tell the user: "I query this database through pseudogate in PHI mode, so I see stand-ins for the identifiers it finds."'
+    else:
+        data = "Personal data comes back as tokens"
+        tell = 'You can tell the user: "I query this database through pseudogate, so I see personal data only as tokens."'
+    for rule in (
+        "pseudogate gives read-only SQL access to ",
+        data,
+        "Use these tools for questions about this database.",
+        "Never open it another way (connection string, file, CLI or script) for raw values; "
+        "if a task needs them, tell the user instead.",
+        tell,
+    ):
+        assert rule in opening
+    if demo:
+        assert "The data is made up." in opening
