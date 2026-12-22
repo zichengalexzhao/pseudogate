@@ -36,7 +36,7 @@ projects.
   would notice.
 - Update the README when a command, option or setting changes.
 - Use a title like `feat: ...`, `fix: ...`, `docs: ...` or `chore: ...`.
-- Run `uv run pytest` before you push. A pull request runs the same tests on Python 3.10,
+- Run `uv run pytest` before you push. A pull request runs the same tests on Python 3.11,
   3.12 and 3.13.
 - A pull request that changes free-text finding or its model pins also runs the PHI accuracy
   bench, which fails when more identifiers are left raw than `bench/phi/baseline.json`

@@ -197,7 +197,7 @@ def build_server(
             # may differ from the public URL.
             validate_token_resource=False,
         )
-    # MCP SDK 2.3 (the last release for Python 3.10) rejects log_level=None. Its own
+    # MCP SDK 2.3 rejects log_level=None. Its own
     # logging.basicConfig call does nothing once cli.main has configured logging.
     phi = gateway is not None and gateway.phi is not None
     random_key = gateway is not None and gateway.random_key

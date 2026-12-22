@@ -5,6 +5,13 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** pseudogate needs Python 3.11 or newer. Python 3.10 reached end of life on
+  2026-10-01, and every fixed release of `filelock`, which the optional `pseudogate[presidio]`
+  and `pseudogate[phi]` extras pull in, needs Python 3.11. Stay on pseudogate 0.2.1 to keep
+  using Python 3.10.
+
 ### Added
 
 - A skills-only plugin (`plugins/pseudogate-skills`), listed by the Claude Code marketplace, holds the two skills and no server, scripts or lockfile, so a plugin directory that accepts local servers only from verified organizations can list it. The server is installed from the `pseudogate` plugin.
