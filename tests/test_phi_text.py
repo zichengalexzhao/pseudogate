@@ -521,6 +521,24 @@ def test_columns_the_database_changed_are_not_cleaned_again(changed_columns_db, 
     assert f"| 1951 | 941 | 90 or older | {stand_in} called back |" in sample
 
 
+@pytest.mark.parametrize(
+    "sql", ["SELECT * REPLACE (note AS zip) FROM patients", "SELECT p.* REPLACE (p.note AS zip) FROM patients p"]
+)
+def test_a_star_that_replaces_a_changed_column_with_text_still_cleans_it(changed_columns_db, tmp_path, monkeypatch, sql):
+    # Review of this change found that REPLACE keeps the star's column names and count, so only
+    # tracing a star with modifiers to "clean everything" keeps the raw note out of zip.
+    finder = Marks(**{"Ada Lovelace": "PERSON"})
+    gateway = _phi_gateway(*changed_columns_db, finder, tmp_path / "none.yaml", monkeypatch)
+    try:
+        reply = gateway.run_query(sql)
+        rows = table_rows(reply)
+        stand_in = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Ada Lovelace"))
+    finally:
+        gateway.backend.close()
+    assert "Ada Lovelace" not in reply
+    assert rows[0][1] == f"{stand_in} called back"
+
+
 REFUSED_ON_TEXT = [
     ("SELECT count(*) FROM patients WHERE notes LIKE '%Tybalt%'", "phi-text"),
     ("SELECT length(notes) FROM patients", "phi-text"),
