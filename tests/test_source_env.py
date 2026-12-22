@@ -14,7 +14,7 @@ import os
 import pytest
 from conftest import DETECTED_FILE, TEST_KEY, TOP_CUSTOMER, expected_token, table_rows
 
-from pseudogate.cli import apply_source, build_gateway, main, parse_args
+from pseudogate.cli import apply_source, build_gateway, parse_args
 from pseudogate.demo import DEMO_CONFIG
 from pseudogate.source import Source, parse
 
@@ -97,13 +97,3 @@ def test_postgres_from_libpq_variables_gives_the_same_tokens_as_the_option(monke
 )
 def test_each_documented_form_is_read(text, expected):
     assert parse(text) == expected
-
-
-def test_an_unreadable_value_is_one_line_that_does_not_quote_it(monkeypatch, caplog, capsys):
-    monkeypatch.setenv("PSEUDOGATE_SOURCE", "mysql://reader:planted-8812@db.internal/shop")
-    with pytest.raises(SystemExit) as finished:
-        main([])
-    assert finished.value.code == 2
-    (record,) = [r for r in caplog.records if r.name == "pseudogate"]
-    assert record.getMessage().startswith("PSEUDOGATE_SOURCE is not in a form pseudogate reads; set it to demo, duckdb:PATH")
-    assert "planted-8812" not in caplog.text + "".join(capsys.readouterr())

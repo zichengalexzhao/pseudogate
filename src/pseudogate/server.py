@@ -1,6 +1,7 @@
 """The MCP server: three read-only tools over stdio or Streamable HTTP.
 
-With no Gateway, every tool answers that no database is set.
+With no Gateway, every tool answers that no database is set, or why the one set could not
+be served.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from . import __version__
 from .gateway import Gateway, GatewayError
 from .oauth import TokenChecker, caller
 from .rewrite import DIALECT_NAMES
-from .source import NO_DATABASE
+from .source import NO_DATABASE, not_serving
 
 WEBSITE = "https://github.com/zichengalexzhao/pseudogate"
 # Codex's MCP guide asks servers to make the first 512 characters of their instructions stand
@@ -84,10 +85,18 @@ def _read_only(tool: str) -> ToolAnnotations:
     )
 
 
-def instructions(dialect: str | None, *, demo: str | None = None, phi: bool = False) -> str:
-    """The server instructions for a database of this dialect, a demo (shop or clinic), or no database (None)."""
+def instructions(dialect: str | None, *, demo: str | None = None, phi: bool = False, failed: bool = False) -> str:
+    """The server instructions for a database of this dialect, a demo (shop or clinic), or no database (None).
+
+    ``failed`` means a database is set but could not be served; it takes the place of the others.
+    """
     mode = " in PHI mode" if phi else ""
-    if demo:
+    if failed:
+        opening = (
+            "pseudogate gives read-only SQL access to a database, but could not start serving the one set: "
+            "each tool says why and how to fix it. Tell the user."
+        )
+    elif demo:
         opening = f"pseudogate gives read-only SQL access to its demo {demo} on DuckDB{mode}. The data is made up."
     elif dialect:
         opening = f"pseudogate gives read-only SQL access to a {DIALECT_NAMES[dialect]} database{mode}."
@@ -100,8 +109,11 @@ def instructions(dialect: str | None, *, demo: str | None = None, phi: bool = Fa
     return f"{opening} {rules}\n\n{usage}"
 
 
-def build_server(gateway: Gateway | None, checker: TokenChecker | None = None, *, demo: str | None = None) -> MCPServer:
-    """The MCP server over ``gateway``; with None, every tool answers that no database is set.
+def build_server(
+    gateway: Gateway | None, checker: TokenChecker | None = None, *, demo: str | None = None, failure: str | None = None
+) -> MCPServer:
+    """The MCP server over ``gateway``. With None, every tool answers with ``failure``, the startup
+    line saying why the database set could not be served, or else that no database is set.
 
     With ``checker``, every HTTP request needs a valid access token.
     """
@@ -119,9 +131,12 @@ def build_server(gateway: Gateway | None, checker: TokenChecker | None = None, *
     # MCP SDK 2.3 (the last release for Python 3.10) rejects log_level=None. Its own
     # logging.basicConfig call does nothing once cli.main has configured logging.
     phi = gateway is not None and gateway.phi is not None
+    unavailable = NO_DATABASE if failure is None else not_serving(failure)
     server = MCPServer(
         name="pseudogate",
-        instructions=instructions(gateway.catalog.dialect if gateway else None, demo=demo, phi=phi),
+        instructions=instructions(
+            gateway.catalog.dialect if gateway else None, demo=demo, phi=phi, failed=failure is not None
+        ),
         version=__version__,
         website_url=WEBSITE,
         log_level="WARNING",
@@ -134,7 +149,7 @@ def build_server(gateway: Gateway | None, checker: TokenChecker | None = None, *
     )
     def list_tables() -> str:
         """List the tables you can read, their descriptions, and which columns come back as tokens."""
-        return _call(gateway, "list_tables")
+        return _call(gateway, unavailable, "list_tables")
 
     @server.tool(
         title=TITLES["describe_table"],
@@ -146,7 +161,7 @@ def build_server(gateway: Gateway | None, checker: TokenChecker | None = None, *
 
         table: a name from list_tables, such as main.customers.
         """
-        return _call(gateway, "describe_table", table, _client_name(ctx), _caller())
+        return _call(gateway, unavailable, "describe_table", table, _client_name(ctx), _caller())
 
     @server.tool(
         title=TITLES["run_query"], annotations=_read_only("run_query"), description=PHI_RUN_QUERY if phi else None
@@ -158,7 +173,7 @@ def build_server(gateway: Gateway | None, checker: TokenChecker | None = None, *
         A filter that compares a personal column with a typed value is refused; filter on a
         token from an earlier result instead.
         """
-        return _call(gateway, "run_query", sql, _client_name(ctx), _caller())
+        return _call(gateway, unavailable, "run_query", sql, _client_name(ctx), _caller())
 
     return server
 
@@ -194,9 +209,9 @@ def _caller() -> dict | None:
     return caller(token) if token is not None else None
 
 
-def _call(gateway: Gateway | None, tool: str, *args) -> str:
+def _call(gateway: Gateway | None, unavailable: str, tool: str, *args) -> str:
     if gateway is None:
-        raise ToolError(NO_DATABASE)
+        raise ToolError(unavailable)
     try:
         return getattr(gateway, tool)(*args)
     except GatewayError as error:

@@ -176,24 +176,25 @@ def test_the_server_names_its_version_and_website_and_each_tool_has_a_title(tmp_
 
 
 @pytest.mark.parametrize(
-    "dialect, demo, phi",
+    "dialect, demo, phi, failed",
     [
-        ("duckdb", None, False),
-        ("postgres", None, False),
-        ("bigquery", None, False),
-        (None, None, False),
-        ("duckdb", "shop", False),
-        ("duckdb", None, True),
-        ("postgres", None, True),
-        ("bigquery", None, True),
-        ("duckdb", "shop", True),
-        ("duckdb", "clinic", True),
+        ("duckdb", None, False, False),
+        ("postgres", None, False, False),
+        ("bigquery", None, False, False),
+        (None, None, False, False),
+        ("duckdb", "shop", False, False),
+        ("duckdb", None, True, False),
+        ("postgres", None, True, False),
+        ("bigquery", None, True, False),
+        ("duckdb", "shop", True, False),
+        ("duckdb", "clinic", True, False),
+        (None, None, False, True),
     ],
 )
-def test_the_first_512_characters_of_the_instructions_hold_every_rule(dialect, demo, phi):
+def test_the_first_512_characters_of_the_instructions_hold_every_rule(dialect, demo, phi, failed):
     # Codex asks that the first 512 characters stand alone; Claude Code keeps 2,048.
     assert SELF_CONTAINED_CHARS == 512
-    opening = instructions(dialect, demo=demo, phi=phi)[:SELF_CONTAINED_CHARS]
+    opening = instructions(dialect, demo=demo, phi=phi, failed=failed)[:SELF_CONTAINED_CHARS]
     if phi:
         data = "Identifiers come back as made-up stand-ins: never contact, look up or act on them as real people."
         tell = 'You can tell the user: "I query this database through pseudogate in PHI mode, so I see stand-ins for the identifiers it finds."'
@@ -211,3 +212,5 @@ def test_the_first_512_characters_of_the_instructions_hold_every_rule(dialect, d
         assert rule in opening
     if demo:
         assert "The data is made up." in opening
+    if failed:
+        assert "could not start serving the one set: each tool says why and how to fix it. Tell the user." in opening

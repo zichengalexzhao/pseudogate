@@ -1,9 +1,9 @@
 """The report `pseudogate check` prints: one line per fact, as text or JSON.
 
-Each line has a status: ok, warn (the server starts, but something is worth fixing) or
-problem (the server would not start, would serve nothing, or the database can be reached
-without it). A line names tables, columns, kinds, paths and variable names, never a value
-from the database, a password or the token key.
+Each line has a status: ok, warn (the server serves, but something is worth fixing) or
+problem (the server would serve nothing, or the database can be reached without it). A
+line names tables, columns, kinds, paths and variable names, never a value from the
+database, a password or the token key.
 """
 
 from __future__ import annotations
