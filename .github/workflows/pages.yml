@@ -1,6 +1,7 @@
 name: pages
 # Publishes the one-page site at https://zichengalexzhao.github.io/pseudogate/ from main.
-# A pull request that touches the site runs only the build, so a broken page fails there.
+# A pull request that touches the site only builds it, so a file the site copies that is
+# missing fails there; it never deploys. The page's own checks run in ci.yml's tests.
 on:
   push:
     branches: [main]

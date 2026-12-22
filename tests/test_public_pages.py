@@ -53,6 +53,9 @@ PREVIEW_SIZE = (1280, 640)
 ICON_SRC_MAX = 255
 # WCAG 2.2 success criterion 1.4.3 (AA): text reads at 4.5:1 or more on its background.
 AA_TEXT_CONTRAST = 4.5
+# README sections about working on pseudogate itself rather than using it: llms.txt links
+# the roadmap and changelog files instead, and leaves the rest out.
+README_SECTIONS_NOT_IN_LLMS_TXT = {"development", "contributing-and-security", "roadmap", "changes", "license"}
 
 
 class _Tags(HTMLParser):
@@ -374,11 +377,11 @@ def page_install_line(html: str) -> str:
     return "".join(page(html).install).strip()
 
 
-def github_slugs(markdown: str) -> set[str]:
-    """The anchors GitHub gives the README's headings: lower case, punctuation dropped,
-    spaces as hyphens, and -1, -2 after a repeated one."""
+def github_slugs(markdown: str) -> dict[str, int]:
+    """The anchors GitHub gives the README's headings, with each heading's level: lower
+    case, punctuation dropped, spaces as hyphens, and -1, -2 after a repeated one."""
     tokens = MarkdownIt("commonmark").parse(markdown)
-    slugs: set[str] = set()
+    slugs: dict[str, int] = {}
     for index, token in enumerate(tokens):
         if token.type != "heading_open":
             continue
@@ -387,13 +390,13 @@ def github_slugs(markdown: str) -> set[str]:
         while slug in slugs:
             repeat += 1
             slug = f"{base}-{repeat}"
-        slugs.add(slug)
+        slugs[slug] = int(token.tag[1])
     return slugs
 
 
 def dead_readme_anchors(addresses: list[str], markdown: str) -> list[str]:
     # #readme is the anchor GitHub gives the README itself on the repository page.
-    slugs = github_slugs(markdown) | {"readme"}
+    slugs = set(github_slugs(markdown)) | {"readme"}
     return [
         address for address in addresses
         if address.startswith(REPOSITORY + "#") and address.split("#", 1)[1] not in slugs
@@ -402,6 +405,14 @@ def dead_readme_anchors(addresses: list[str], markdown: str) -> list[str]:
 
 def llms_addresses(text: str) -> list[str]:
     return re.findall(r"\]\((\S+?)\)", text)
+
+
+def readme_sections_missing_from_llms_txt(markdown: str, llms: str) -> list[str]:
+    linked = {address.split("#", 1)[1] for address in llms_addresses(llms) if address.startswith(REPOSITORY + "#")}
+    return [
+        slug for slug, level in github_slugs(markdown).items()
+        if level == 2 and slug not in README_SECTIONS_NOT_IN_LLMS_TXT and slug not in linked
+    ]
 
 
 def unpublished_references(html: str, published: set[str]) -> list[str]:
@@ -461,6 +472,18 @@ def test_page_and_llms_txt_link_only_to_readme_sections_that_exist():
     addresses = page(page_html()).addresses + llms_addresses((SITE / "llms.txt").read_text(encoding="utf-8"))
     assert any(address.startswith(REPOSITORY + "#") for address in addresses)
     assert dead_readme_anchors(addresses, readme()) == []
+
+
+def test_llms_txt_links_every_readme_section_for_people_using_pseudogate():
+    # Intent: llms.txt points at the README's sections, so a new section is linked there too.
+    llms = (SITE / "llms.txt").read_text(encoding="utf-8")
+    assert readme_sections_missing_from_llms_txt(readme(), llms) == []
+
+
+def test_planted_readme_section_missing_from_llms_txt_is_caught():
+    llms = (SITE / "llms.txt").read_text(encoding="utf-8")
+    grown = readme() + "\n## For AI agents\n\nWhat an agent reads first.\n"
+    assert readme_sections_missing_from_llms_txt(grown, llms) == ["for-ai-agents"]
 
 
 def test_site_publishes_every_file_the_page_names(tmp_path):

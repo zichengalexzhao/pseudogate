@@ -2,10 +2,11 @@
 
 > Agent data gateway: an MCP server between an AI agent and a database (DuckDB, Postgres or BigQuery). The agent sends one read-only SQL query at a time, and personal columns come back as stable tokens that the database computes with a keyed hash, so the agent can join, group and count on them without seeing raw values.
 
-`claude mcp add pseudogate -- uvx pseudogate --demo` serves a made-up demo shop that needs no database and no config. The Python package is `pseudogate` on PyPI, and the MCP registry name is `io.github.zichengalexzhao/pseudogate`. The README is the documentation; each link below is one of its sections.
+`claude mcp add pseudogate -- uvx pseudogate --demo` serves a made-up demo shop that needs no database and no config. The Python package is `pseudogate` on PyPI, and the MCP registry name is `io.github.zichengalexzhao/pseudogate`. The README is the documentation.
 
-## README sections
+## Docs
 
+- [README as Markdown](https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/README.md): the whole documentation in one file; the links below are its sections on GitHub
 - [Where the gateway stops](https://github.com/zichengalexzhao/pseudogate#where-the-gateway-stops): what pseudogate does not protect, and how to make it the only way to the database
 - [Install](https://github.com/zichengalexzhao/pseudogate#install): the demo server for Claude Code, Claude Desktop, Cursor and VS Code
 - [Try it](https://github.com/zichengalexzhao/pseudogate#try-it): serving the demo shop on DuckDB, Postgres and BigQuery, and your own database with no config
@@ -27,8 +28,7 @@
 
 ## Optional
 
-- [README as Markdown](https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/README.md): the whole README in one file
-- [Changelog](https://github.com/zichengalexzhao/pseudogate/blob/main/CHANGELOG.md): changes in each release
-- [Roadmap](https://github.com/zichengalexzhao/pseudogate/blob/main/ROADMAP.md): goals, how each is checked and what comes next
+- [Changelog](https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/CHANGELOG.md): changes in each release
+- [Roadmap](https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/ROADMAP.md): goals, how each is checked and what comes next
 - [PyPI](https://pypi.org/project/pseudogate/): the package and its versions
 - [MCP registry entry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.zichengalexzhao/pseudogate): the server's registry record as JSON
