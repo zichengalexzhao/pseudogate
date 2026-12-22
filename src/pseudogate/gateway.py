@@ -6,11 +6,15 @@ import datetime
 import decimal
 import logging
 import time
+from dataclasses import replace
 
-from .audit import AuditLog, Entry
+from . import phi as phi_rules
+from .audit import AuditLog, Entry, token_kinds
 from .backends import DatabaseError, Result, human_bytes
 from .catalog import Catalog
-from .rewrite import DIALECT_NAMES, Refused, rewrite
+from .fakes import has_token
+from .refusal import Refused
+from .rewrite import DIALECT_NAMES, rewrite
 from .tokens import TokenKey
 
 logger = logging.getLogger("pseudogate")
@@ -44,6 +48,7 @@ class Gateway:
         column_cleaner=None,
         scan=None,
         audit: AuditLog | None = None,
+        phi: phi_rules.Mode | None = None,
     ):
         self.backend = backend
         self.catalog = catalog
@@ -54,8 +59,11 @@ class Gateway:
         self.column_cleaner = column_cleaner  # cleans results that read a column found to hold personal text
         self.scan = scan
         self.audit = audit
+        self.phi = phi  # PHI mode: every column gets its Safe Harbor change, identifiers come back as stand-ins
 
     def list_tables(self) -> str:
+        if self.phi:
+            return self._list_phi_tables()
         lines = [
             f"Tables you can read ({DIALECT_NAMES[self.catalog.dialect]}). "
             "Columns marked as tokens come back as stable tokens such as EMAIL_0123456789abcdef: "
@@ -87,12 +95,52 @@ class Gateway:
         lines = [f"{found.display_name}" + (f": {found.description}" if found.description else "")]
         lines.append("| column | type | comes back as | description |")
         lines.append("| --- | --- | --- | --- |")
+        cutoff = self.phi.cutoff() if self.phi else 0
         for column in found.columns:
-            shown = f"token {column.kind}_..." if column.kind else "text, personal data replaced" if column.clean_text else "value"
+            if self.phi:
+                shown = phi_rules.describe(column, cutoff)
+            else:
+                shown = f"token {column.kind}_..." if column.kind else "text, personal data replaced" if column.clean_text else "value"
             lines.append(f"| {column.name} | {column.type} | {shown} | {_cell(column.description)} |")
         ref = self.catalog.table_ref(found).sql(dialect=self.catalog.dialect)
         result = self._run(f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}", "describe_table", client, user)
-        lines += ["", "Sample rows (personal columns already tokenized):", _table(result)]
+        if self.phi:
+            heading = "Sample rows (PHI mode changes applied; made-up stand-ins are not real values):"
+        else:
+            heading = "Sample rows (personal columns already tokenized):"
+        lines += ["", heading, _table(result)]
+        return self._checked("\n".join(lines))
+
+    def _list_phi_tables(self) -> str:
+        cutoff = self.phi.cutoff()
+        lines = [
+            f"Tables you can read ({DIALECT_NAMES[self.catalog.dialect]}). PHI mode is on: identifier columns "
+            "hold made-up stand-ins drawn at random for this server run, such as names, phone numbers in "
+            "555-0100 to 555-0199 and email addresses under example.com. They are not real people, numbers or "
+            "addresses: never act on them as real. The same real value gets the same stand-in all run, so "
+            "you can join, group and count on them, and compare them with = or IN to stand-ins you were shown. "
+            "Dates come back as years, ZIP codes as 3 digits, and some columns are removed or withheld."
+        ]
+        groups = (
+            (phi_rules.FAKE, "made-up stand-ins", lambda c: f"{c.name} ({c.kind})"),
+            (phi_rules.YEAR, "year only", lambda c: c.name),
+            (phi_rules.BIRTH_YEAR, f"birth year, {cutoff} or earlier grouped", lambda c: c.name),
+            (phi_rules.AGE, "age, over 89 grouped", lambda c: c.name),
+            (phi_rules.ZIP3, "first 3 ZIP digits", lambda c: c.name),
+            (phi_rules.PUBLIC, "unchanged, listed as public", lambda c: c.name),
+            (phi_rules.REMOVED, "removed", lambda c: f"{c.name} ({c.why})"),
+            (phi_rules.WITHHELD, "withheld", lambda c: f"{c.name} ({c.why})"),
+        )
+        for table in self.catalog.tables:
+            line = f"- {table.display_name} ({len(table.columns)} columns)"
+            for change, words, shown in groups:
+                found = [shown(c) for c in table.columns if c.change == change]
+                if found:
+                    line += f"; {words}: " + ", ".join(found)
+            if table.description:
+                line += f". {table.description}"
+            lines.append(line)
+        logger.info("list_tables ok tables=%d", len(self.catalog.tables))
         return self._checked("\n".join(lines))
 
     def run_query(self, sql: str, client: str | None = None, user: dict | None = None) -> str:
@@ -111,7 +159,7 @@ class Gateway:
         return self._checked("\n".join(lines))
 
     def _run(self, sql: str, tool: str, client: str | None = None, user: dict | None = None) -> Result:
-        entry = Entry(tool, sql, client, user)
+        entry = Entry(tool, sql, client, user, phi=self.phi is not None)
         try:
             result = self._query(entry)
         except Exception:
@@ -140,7 +188,9 @@ class Gateway:
             # Read before rewriting: a table that finishes its check during the rewrite
             # was rewritten without its detected columns and must still wait.
             waiting = self.scan.waiting() if self.scan else frozenset()
-            query = rewrite(sql, self.catalog, max_rows=self.max_rows, allow_functions=self.allow_functions)
+            query = rewrite(
+                sql, self.catalog, max_rows=self.max_rows, allow_functions=self.allow_functions, phi=self.phi
+            )
             for table in query.tables:
                 if table.display_name in waiting:
                     raise Refused("still-checking", self.scan.refusal(table))
@@ -149,7 +199,11 @@ class Gateway:
                 cleaner, only = self.column_cleaner, query.text_columns
             entry.query = query
             result = self.backend.execute(query, self.key, self.max_rows)
-            if cleaner:
+            if self.phi:
+                entry.kinds = token_kinds(result.rows)
+                columns, rows = self.phi.fakes.swap_rows(result.columns, result.rows)
+                result = replace(result, columns=columns, rows=rows)
+            elif cleaner:
                 entry.outcome = "withheld"  # until cleaning succeeds
                 result = self._clean(result, cleaner, only)
         except Refused as refusal:
@@ -158,7 +212,13 @@ class Gateway:
             raise GatewayError(self._checked(refusal.message), refusal.reason) from None
         except DatabaseError as error:
             logger.info("%s database-error", tool)
-            raise GatewayError(self._checked(f"The database rejected the query: {self._clean_error(str(error), cleaner)}")) from None
+            message = str(error)
+            if self.phi:
+                # The database can quote the SQL it ran, which holds keyed tokens.
+                message = self.phi.fakes.swap_text(message)
+            else:
+                message = self._clean_error(message, cleaner)
+            raise GatewayError(self._checked(f"The database rejected the query: {message}")) from None
         logger.info(
             "%s ok rows=%d cut=%s tables=%s ms=%d",
             tool,
@@ -199,6 +259,11 @@ class Gateway:
         if self.key.appears_in(text):
             logger.error("withheld a reply that contained the token key")
             raise GatewayError("The reply was withheld because it contained the server's token key.")
+        if self.phi and has_token(text):
+            # Every keyed token was swapped for its stand-in; one left over, in any spelling,
+            # means a path the swap did not reach.
+            logger.error("withheld a reply that contained a keyed token")
+            raise GatewayError("The reply was withheld because it held a keyed token in PHI mode.")
         return text
 
 

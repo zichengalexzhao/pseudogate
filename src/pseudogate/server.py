@@ -26,6 +26,33 @@ Start with list_tables, then describe_table, then run_query.
 MCP_PATH = "/mcp"
 TITLES = {"list_tables": "List tables", "describe_table": "Describe a table", "run_query": "Run a read-only query"}
 
+PHI_INSTRUCTIONS = """\
+pseudogate gives read-only SQL access to a database in PHI mode. Identifier columns
+(names, record numbers, phones, emails, addresses on the web, device and vehicle numbers,
+keys) come back as made-up stand-ins drawn at random for this server run: realistic
+names, phones in 555-0100 to 555-0199, emails under example.com. They are not real:
+never contact, look up or act on them as real people. The same real value gets the
+same stand-in all run, so you can join, group by, count (COUNT(DISTINCT mrn) is the
+real number) and compare with = or IN to a stand-in you were shown. Nothing else runs
+on those columns. Dates come back as years, ZIP codes as 3 digits, and place, picture
+and text columns are removed or withheld. Start with list_tables, then describe_table,
+then run_query.
+"""
+
+PHI_LIST_TABLES = "List the tables you can read, their descriptions, and what each column comes back as in PHI mode."
+
+PHI_DESCRIBE_TABLE = """Show a table's columns, what each comes back as in PHI mode, and a few sample rows with those changes applied.
+
+table: a name from list_tables, such as main.patients.
+"""
+
+PHI_RUN_QUERY = """Run one read-only SELECT query and return a short table.
+
+PHI mode is on: identifier columns come back as made-up stand-ins and can only be selected,
+compared with = or IN, joined, grouped and counted. Dates come back as years. Results are cut
+at the row cap, with a note.
+"""
+
 
 def _read_only(tool: str) -> ToolAnnotations:
     # openWorldHint is false: the tools reach only the database pseudogate serves.
@@ -49,16 +76,27 @@ def build_server(gateway: Gateway, checker: TokenChecker | None = None) -> MCPSe
         )
     # MCP SDK 2.3 (the last release for Python 3.10) rejects log_level=None. Its own
     # logging.basicConfig call does nothing once cli.main has configured logging.
+    phi = gateway.phi is not None
     server = MCPServer(
-        name="pseudogate", instructions=INSTRUCTIONS, log_level="WARNING", auth=auth, token_verifier=checker
+        name="pseudogate",
+        instructions=PHI_INSTRUCTIONS if phi else INSTRUCTIONS,
+        log_level="WARNING",
+        auth=auth,
+        token_verifier=checker,
     )
 
-    @server.tool(title=TITLES["list_tables"], annotations=_read_only("list_tables"))
+    @server.tool(
+        title=TITLES["list_tables"], annotations=_read_only("list_tables"), description=PHI_LIST_TABLES if phi else None
+    )
     def list_tables() -> str:
         """List the tables you can read, their descriptions, and which columns come back as tokens."""
         return _call(gateway.list_tables)
 
-    @server.tool(title=TITLES["describe_table"], annotations=_read_only("describe_table"))
+    @server.tool(
+        title=TITLES["describe_table"],
+        annotations=_read_only("describe_table"),
+        description=PHI_DESCRIBE_TABLE if phi else None,
+    )
     def describe_table(table: str, ctx: Context) -> str:
         """Show a table's columns, types, descriptions and a few sample rows with personal columns tokenized.
 
@@ -66,7 +104,9 @@ def build_server(gateway: Gateway, checker: TokenChecker | None = None) -> MCPSe
         """
         return _call(gateway.describe_table, table, _client_name(ctx), _caller())
 
-    @server.tool(title=TITLES["run_query"], annotations=_read_only("run_query"))
+    @server.tool(
+        title=TITLES["run_query"], annotations=_read_only("run_query"), description=PHI_RUN_QUERY if phi else None
+    )
     def run_query(sql: str, ctx: Context) -> str:
         """Run one read-only SELECT query and return a short table.
 

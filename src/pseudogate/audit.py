@@ -3,7 +3,9 @@
 A line says who asked (the MCP client and, over HTTP, the person signed in), what they
 sent, what pseudogate sent to the database, which tables and columns that reads, and how
 many rows came back. It never holds a value the database returned, nor the text of a
-database error, which can quote a cell.
+database error, which can quote a cell. In PHI mode the SQL sent to the database is logged
+with the stand-ins the agent typed, not the keyed tokens they were swapped for, so the log
+never links a stand-in to its token.
 """
 
 from __future__ import annotations
@@ -34,12 +36,14 @@ class Entry:
     reason: str | None = None  # why pseudogate refused it
     query: Rewritten | None = None  # set once the query is sent to the database
     result: Result | None = None  # the rows the agent receives
+    phi: bool = False  # PHI mode was on
+    kinds: set[str] | None = None  # in PHI mode, the token kinds of the result, read before stand-ins replace them
     at: datetime.datetime = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
     started: float = field(default_factory=time.monotonic)
 
     def fields(self) -> dict:
         query, result = self.query, self.result
-        return {
+        fields = {
             "time": self.at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "client": self.client,
             "user": self.user,
@@ -47,7 +51,7 @@ class Entry:
             "outcome": self.outcome,
             "reason": self.reason,
             "sql": self.sql,
-            "rewritten_sql": query.sql if query else None,
+            "rewritten_sql": (query.log_sql or query.sql) if query else None,
             "tables": [table.display_name for table in query.tables] if query else [],
             "columns": [
                 {
@@ -60,11 +64,14 @@ class Entry:
             ]
             if query
             else [],
-            "token_kinds": sorted(token_kinds(result.rows)) if result else [],
+            "token_kinds": sorted(self.kinds if self.kinds is not None else token_kinds(result.rows)) if result else [],
             "rows": len(result.rows) if result else None,
             "truncated": result.truncated if result else None,
             "ms": round((time.monotonic() - self.started) * 1000),
         }
+        if self.phi:
+            fields["phi"] = "safe_harbor"
+        return fields
 
 
 def token_kinds(rows: list[tuple]) -> set[str]:

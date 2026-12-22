@@ -1,0 +1,779 @@
+"""PHI mode: a Safe Harbor change for every column, made inside the database.
+
+With ``phi: safe_harbor`` (or ``--phi``) each column gets one change, decided once at startup
+from its type, its name and its labels, and written into the subquery that replaces each
+table in the agent's SQL (rewrite.py). Only changed values ever leave the database:
+
+- identifiers become made-up stand-ins (fakes.py); the database computes their keyed token
+  so joins and counts still work, and the gateway swaps each token for its fake;
+- dates and timestamps become the year; birth years 90 or more years back are grouped;
+- ages over 89 become "90 or older";
+- ZIP codes keep their first 3 digits where that area held more than 20,000 people in the
+  2020 Census, else become 000;
+- street, city, county, coordinates, geography, binary and image columns are removed;
+- text and JSON are withheld until PHI mode can clean text.
+
+The rules follow 45 CFR 164.514(b)(2)(i) and HHS's 2012 de-identification guidance. They
+remove what a column's type and name show; they cannot find identifiers a column's name
+hides, and they alone do not make data de-identified.
+"""
+
+from __future__ import annotations
+
+import datetime
+import logging
+import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+from sqlglot import exp
+
+from .catalog import Column, Table, ascii_lower
+from .detect import is_boolean_type, name_words
+from .fakes import Fakes
+from .labels import Label
+from .refusal import Refused
+
+logger = logging.getLogger("pseudogate")
+
+NOTICE = (
+    "PHI mode is on: columns get Safe Harbor changes inside the database, and text and JSON "
+    "columns are withheld. It can miss PHI in text, and in columns whose name and type do not "
+    "show it; it alone does not make data de-identified under HIPAA; this is not legal advice"
+)
+
+# What a column becomes in PHI mode.
+FAKE = "fake"
+YEAR = "year"
+BIRTH_YEAR = "birth_year"
+AGE = "age"
+ZIP3 = "zip3"
+REMOVED = "removed"
+WITHHELD = "withheld"
+VALUE = "value"
+PUBLIC = "public"
+HIDDEN = (REMOVED, WITHHELD)
+LABELS = ("config", "dbt", "policy_tag")  # Column.labelled values that set a kind
+
+OLDEST_AGE = 89  # 164.514(b)(2)(i)(C): ages over 89 are grouped as 90 or older
+SMALL_ZIP_AREA = 20_000  # 164.514(b)(2)(i)(B): 3-digit areas of 20,000 people or fewer become 000
+ZIP_DATA = Path(__file__).parent / "data" / "zip3_2020.csv"
+
+# Why a column is removed or withheld, as list_tables and refusals word it.
+PLACE = "a place smaller than a state"
+PICTURE = "a photo, image or biometric"
+BINARY = "binary data"
+TIME_OF_DAY = "a time of day, which is part of a date"
+DATE_NUMBER = "a date stored as a number or text"
+TEXT = "text or JSON, which PHI mode does not clean yet"
+
+# Identifier kinds by name, checked in order. Terms match the end of a snake_case or camelCase
+# name, as detect.NAME_RULES do, so `emergency_contact_phone` is a phone.
+IDENTIFIER_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("IP", ("ip", "ip_address", "ipaddress", "ip_addr", "ipv4", "ipv6")),
+    ("DEVICE", ("mac_address", "macaddress", "serial", "serial_number", "serial_no", "serialnumber", "device_id", "deviceid", "imei")),
+    ("UDI", ("udi",)),
+    ("URL", ("url", "uri", "website", "web_site", "web_address", "homepage")),
+    ("EMAIL", ("email", "e_mail", "mail", "emailaddress", "email_address")),
+    ("FAX", ("fax", "fax_number", "faxnumber", "fax_no")),
+    ("PHONE", ("phone", "phone_number", "phonenumber", "mobile", "tel", "telephone", "cell", "cellphone", "cell_phone", "pager")),
+    ("SSN", ("ssn", "social_security", "social_security_number", "social_security_no")),
+    ("MRN", ("mrn", "medical_record", "medical_record_number", "medical_record_no", "chart_number")),
+    ("PLAN", (
+        "member_id", "memberid", "subscriber_id", "subscriberid", "policy_number", "policy_no", "policy_id",
+        "insurance_id", "beneficiary_id", "medicaid_id", "medicare_id", "mbi", "hicn", "group_number",
+    )),
+    ("ACCOUNT", (
+        "account_number", "accountnumber", "account_no", "account_id", "acct", "acct_number", "acct_no", "iban",
+        "card_number", "credit_card", "routing_number",
+    )),
+    ("PLATE", ("plate", "license_plate", "licenseplate", "plate_number", "plate_no")),
+    ("VIN", ("vin", "vin_number")),
+    ("LICENSE", (
+        "license", "license_number", "license_no", "licence", "licence_number", "drivers_license",
+        "dea_number", "certificate", "certificate_number", "cert_number",
+    )),
+    ("ID", ("national_id", "nationalid", "passport", "passport_number", "tax_id", "taxid", "ein", "itin")),
+    ("FIRST_NAME", ("first_name", "firstname", "given_name", "givenname", "fname", "middle_name", "nickname")),
+    ("LAST_NAME", ("last_name", "lastname", "surname", "family_name", "familyname", "lname", "maiden_name")),
+    ("PERSON", (
+        "full_name", "fullname", "patient_name", "provider_name", "doctor_name", "physician_name",
+        "nurse_name", "contact_name", "guardian_name", "caregiver_name", "member_name", "subscriber_name",
+        "employee_name", "spouse_name", "parent_name", "mother_name", "father_name", "relative_name",
+        "next_of_kin",
+    )),
+]
+ZIP_TERMS = ("zip", "zipcode", "zip_code", "zip5", "zip4", "zip_plus4", "postal_code", "postalcode", "postcode", "post_code")
+PLACE_TERMS = (
+    "street", "street_address", "street_number", "house_number", "address", "address_line", "addr",
+    "address1", "address2", "address_line1", "address_line2", "apartment", "apt", "po_box", "city", "town",
+    "county", "borough", "neighborhood", "neighbourhood", "district", "precinct", "latitude", "longitude",
+    "lat", "lng", "lon", "geo", "geom", "geometry", "geography", "coordinates", "coords", "gps", "geohash",
+)
+PICTURE_TERMS = (
+    "photo", "photograph", "image", "picture", "avatar", "selfie", "headshot", "portrait", "mugshot",
+    "fingerprint", "voiceprint", "retina", "iris_scan", "faceprint", "biometric",
+)
+BIRTH_YEAR_TERMS = ("birth_year", "year_of_birth", "yob", "birthyear")
+BIRTH_TERMS = BIRTH_YEAR_TERMS + (
+    "birth_date", "birthdate", "date_of_birth", "dateofbirth", "dob", "birthday", "birth_dt", "born", "born_on",
+)
+# Last words of names that hold a date or part of one, such as an admission time kept as a number.
+DATE_TERMS = (
+    "date", "dt", "at", "on", "time", "timestamp", "ts", "datetime", "day", "month", "week",
+    "admit", "admitted", "admission", "discharge", "discharged", "death", "died", "deceased", "dod",
+)
+# Names of keys and of "any other unique identifying number, characteristic, or code".
+KEY_TERMS = ("id", "uuid", "guid", "key", "sk", "pk", "fk", "number", "num", "no", "nbr")
+_QUALIFIERS = {"number", "no", "num", "address"}
+
+_NUMBER = re.compile(
+    r"^(TINYINT|SMALLINT|INTEGER|INT|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|UHUGEINT|VARINT"
+    r"|INT[1248]|INT16|INT32|INT64|INT128|SERIAL|BIGSERIAL|SMALLSERIAL|DECIMAL|NUMERIC|BIGNUMERIC|BIGDECIMAL"
+    r"|DOUBLE|DOUBLE PRECISION|FLOAT|FLOAT4|FLOAT8|FLOAT64|REAL|MONEY)\s*(\(.*\))?$"
+)
+_DATE = re.compile(r"^(DATE|DATETIME|TIMESTAMP(\s.*|_S|_MS|_NS)?|TIMESTAMPTZ)$")
+_TIME = re.compile(r"^(TIME|TIMETZ|TIME_NS|TIME WITH(OUT)? TIME ZONE)\s*(\(.*\))?$")
+_BINARY = re.compile(r"^(BLOB|BYTEA|BYTES|BINARY|VARBINARY|LONGBLOB|BIT|BIT VARYING|BITSTRING|VARBIT)\s*(\(.*\))?$")
+_GEO = re.compile(r"^(GEOGRAPHY|GEOMETRY|POINT|LINE|LSEG|BOX|PATH|POLYGON|CIRCLE|WKB_BLOB|(POINT|LINESTRING|POLYGON|BOX)_[234]D)$")
+
+
+def type_class(type_name: str) -> str:
+    """number, boolean, date, time, binary, geo, uuid, ip, mac, interval or text (anything else)."""
+    upper = type_name.upper().strip()
+    if upper.endswith("]") or upper.startswith(("STRUCT", "MAP", "ARRAY", "RECORD", "LIST", "UNION")):
+        return "text"
+    for name, pattern in (("number", _NUMBER), ("date", _DATE), ("time", _TIME), ("binary", _BINARY), ("geo", _GEO)):
+        if pattern.match(upper):
+            return name
+    if is_boolean_type(upper):
+        return "boolean"
+    return {"UUID": "uuid", "INET": "ip", "CIDR": "ip", "MACADDR": "mac", "MACADDR8": "mac"}.get(
+        upper, "interval" if upper.startswith("INTERVAL") else "text"
+    )
+
+
+def _ends_with(words: list[str], terms: Iterable[str]) -> bool:
+    for term in terms:
+        parts = term.split("_")
+        if words[-len(parts):] == parts:
+            return True
+    return False
+
+
+def identifier_kind(name: str) -> str | None:
+    """The stand-in kind an identifier's column name implies, or None."""
+    words = name_words(name)
+    if not words:
+        return None
+    if words == ["name"]:
+        return "PERSON"
+    candidates = [words]
+    if len(words) > 1 and words[-1] in _QUALIFIERS:
+        candidates.append(words[:-1])  # phone_no is a phone, email_address an email
+    for candidate in candidates:
+        for kind, terms in IDENTIFIER_RULES:
+            if _ends_with(candidate, terms):
+                return kind
+    return None
+
+
+def _change_for_name(column: Column) -> tuple[str, str, str | None]:
+    """(change, why, kind) for an unlabelled column, from its type and name."""
+    kind_of_type = type_class(column.type)
+    words = name_words(column.name)
+    if kind_of_type == "binary":
+        return REMOVED, BINARY, None
+    if kind_of_type == "geo":
+        return REMOVED, PLACE, None
+    if kind_of_type == "time":
+        return REMOVED, TIME_OF_DAY, None
+    if kind_of_type == "boolean":
+        return VALUE, "", None  # a yes or no holds no identifier, whatever its name
+    if kind_of_type == "date":
+        return (BIRTH_YEAR if _ends_with(words, BIRTH_TERMS) else YEAR), "", None
+    if _ends_with(words, ZIP_TERMS):
+        return ZIP3, "", None
+    kind = identifier_kind(column.name)
+    if kind:
+        return FAKE, "", kind
+    if _ends_with(words, PICTURE_TERMS):
+        return REMOVED, PICTURE, None
+    if _ends_with(words, PLACE_TERMS):
+        return REMOVED, PLACE, None
+    if kind_of_type == "number":
+        if _ends_with(words, BIRTH_YEAR_TERMS):
+            return BIRTH_YEAR, "", None
+        if "age" in words:  # age, age_years, age_at_admission
+            return AGE, "", None
+        if _ends_with(words, BIRTH_TERMS + DATE_TERMS):
+            return WITHHELD, DATE_NUMBER, None  # such as 19310509 or seconds since 1970
+    if kind_of_type == "ip":
+        return FAKE, "", "IP"
+    if kind_of_type == "mac":
+        return FAKE, "", "DEVICE"
+    if _ends_with(words, KEY_TERMS) or column.key or kind_of_type == "uuid":
+        return FAKE, "", "UUID" if kind_of_type == "uuid" else "KEY"
+    if kind_of_type in ("number", "interval"):
+        return VALUE, "", None
+    if _ends_with(words, BIRTH_TERMS + DATE_TERMS) or "age" in words:
+        return WITHHELD, DATE_NUMBER, None
+    return WITHHELD, TEXT, None
+
+
+def _change_for_label(column: Column) -> tuple[str, str, str | None]:
+    """(change, why, kind) for a column a config, dbt or policy-tag label marked personal."""
+    kind_of_type = type_class(column.type)
+    if kind_of_type in ("binary", "geo", "time"):
+        return _change_for_name(column)
+    if kind_of_type == "date":
+        # The DATE kind is how labels mark a date of birth.
+        birth = column.kind == "DATE" or _ends_with(name_words(column.name), BIRTH_TERMS)
+        return (BIRTH_YEAR if birth else YEAR), "", None
+    if _ends_with(name_words(column.name), ZIP_TERMS):
+        return ZIP3, "", None
+    if column.kind == "ADDRESS":
+        return REMOVED, PLACE, None
+    if column.kind == "DATE":
+        return WITHHELD, DATE_NUMBER, None
+    return FAKE, "", column.kind
+
+
+def classify(tables: list[Table], public: list[Label]) -> None:
+    """Give every column its PHI change.
+
+    A labelled column keeps its kind, so stand-ins join where its tokens would; a label wins
+    over ``public:``. A column listed under ``public:`` keeps its value. Columns joined by
+    foreign keys share one kind, so a join between them still matches.
+    """
+    for table in tables:
+        for column in table.columns:
+            column.change, column.why = "", ""
+            if column.labelled in LABELS and column.kind:
+                column.change, column.why, column.kind = _change_for_label(column)
+            elif any(label.matches(table, column.name) for label in public):
+                column.labelled, column.change, column.kind = "public", PUBLIC, None
+            else:
+                column.change, column.why, column.kind = _change_for_name(column)
+                column.detected = "name" if column.change == FAKE else ""
+    _share_key_kinds(tables)
+
+
+def _share_key_kinds(tables: list[Table]) -> None:
+    # A token's kind is part of it, so both sides of a join need one kind. Each group of
+    # columns linked by foreign keys takes the kind of the column the links end at (the
+    # primary key), or of its first member by name when the links form a loop.
+    columns = {(ascii_lower(t.schema), ascii_lower(t.name), ascii_lower(c.name)): c for t in tables for c in t.columns}
+    group: dict[tuple, tuple] = {name: name for name in columns}
+
+    def root(name: tuple) -> tuple:
+        while group[name] != name:
+            name = group[name]
+        return name
+
+    for name, column in columns.items():
+        target = tuple(ascii_lower(p) for p in column.references) if column.references else None
+        if target in columns and column.change == FAKE and columns[target].change == FAKE:
+            group[root(name)] = root(target)
+    members: dict[tuple, list[tuple]] = {}
+    for name in columns:
+        members.setdefault(root(name), []).append(name)
+    for names in members.values():
+        if len(names) < 2:
+            continue
+        ends = sorted(n for n in names if not columns[n].references) or sorted(names)
+        kind = columns[ends[0]].kind
+        for name in names:
+            if columns[name].labelled not in LABELS:
+                columns[name].kind = kind
+
+
+def log_changes(tables: list[Table]) -> None:
+    """One startup line per change, naming columns and never a value."""
+    for change, text in (
+        (FAKE, "made-up stand-ins"),
+        (YEAR, "year only"),
+        (BIRTH_YEAR, "birth year, oldest grouped"),
+        (AGE, "age, over 89 grouped"),
+        (ZIP3, "ZIP first 3 digits"),
+        (REMOVED, "removed"),
+        (WITHHELD, "withheld"),
+    ):
+        found = [
+            f"{t.display_name}.{c.name}" + (f" ({c.kind})" if change == FAKE else "")
+            for t in tables
+            for c in t.columns
+            if c.change == change
+        ]
+        if found:
+            logger.info("PHI mode, %s: %s", text, ", ".join(found))
+    for table in tables:
+        for column in table.columns:
+            if column.change == PUBLIC:
+                logger.warning(
+                    "PHI mode: %s.%s is listed under public:, so its values reach the agent unchanged; "
+                    "make sure it holds no PHI",
+                    table.display_name,
+                    column.name,
+                )
+
+
+def birth_cutoff(today: datetime.date | None = None) -> int:
+    """The latest birth year that is 90 or more years back: those years are shown as one group."""
+    return (today or datetime.date.today()).year - (OLDEST_AGE + 1)
+
+
+def describe(column: Column, cutoff: int) -> str:
+    """What the agent receives for a column, in words."""
+    return {
+        FAKE: f"made-up {column.kind} stand-in, not the real value",
+        YEAR: "year only",
+        BIRTH_YEAR: f"birth year; {cutoff} or earlier shown as '{cutoff} or earlier'",
+        AGE: "age; over 89 shown as '90 or older'",
+        ZIP3: "first 3 ZIP digits; 000 where that area has 20,000 people or fewer",
+        REMOVED: f"removed: {column.why}",
+        WITHHELD: f"withheld: {column.why}",
+        VALUE: "value",
+        PUBLIC: "value, listed under public: and served unchanged",
+    }[column.change]
+
+
+@lru_cache(maxsize=1)
+def large_zip_areas() -> tuple[str, ...]:
+    """3-digit ZIP areas that held more than 20,000 people in the 2020 Census.
+
+    Any other prefix, including one the Census lists no people for, becomes 000.
+    """
+    lines = [line for line in ZIP_DATA.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
+    rows = [line.split(",") for line in lines[1:]]
+    return tuple(prefix for prefix, people in rows if int(people) > SMALL_ZIP_AREA)
+
+
+def _fn(name: str, *args: exp.Expression) -> exp.Expression:
+    return exp.Anonymous(this=name, expressions=list(args))
+
+
+def _cast(value: exp.Expression, to: str) -> exp.Expression:
+    return exp.Cast(this=value, to=exp.DataType.build(to))
+
+
+def _text(value: exp.Expression) -> exp.Expression:
+    return _cast(value, "TEXT")
+
+
+def _year(value: exp.Expression) -> exp.Expression:
+    return exp.Extract(this=exp.var("YEAR"), expression=value)
+
+
+def _grouped(year: exp.Expression, cutoff: int) -> exp.Expression:
+    return (
+        exp.Case()
+        .when(exp.LTE(this=year.copy(), expression=exp.Literal.number(cutoff)), exp.Literal.string(f"{cutoff} or earlier"))
+        .else_(_text(_cast(year, "INT")))
+    )
+
+
+def _zip3(value: exp.Expression, numeric: bool) -> exp.Expression:
+    if numeric:
+        # A ZIP kept as a number has lost its leading zeros, and a ZIP+4 kept as one number has
+        # 9 digits. The clamp keeps the cast from failing, so no error message can quote a value.
+        clamped = _fn("LEAST", _fn("GREATEST", value.copy(), exp.Literal.number(0)), exp.Literal.number(999_999_999))
+        width = exp.Case().when(exp.GTE(this=value.copy(), expression=exp.Literal.number(100_000)), exp.Literal.number(9)).else_(exp.Literal.number(5))
+        digits = _fn("LPAD", _text(_cast(clamped, "BIGINT")), width, exp.Literal.string("0"))
+    else:
+        digits = exp.Trim(this=_text(value.copy()))
+    prefix = exp.Substring(this=digits, start=exp.Literal.number(1), length=exp.Literal.number(3))
+    allowed = exp.In(this=prefix.copy(), expressions=[exp.Literal.string(p) for p in large_zip_areas()])
+    return (
+        exp.Case()
+        .when(exp.Is(this=value.copy(), expression=exp.Null()), exp.Null())
+        .when(allowed, prefix)
+        .else_(exp.Literal.string("000"))
+    )
+
+
+def column_sql(column: Column, value: exp.Expression, cutoff: int) -> exp.Expression | None:
+    """The changed value for a column that is not a stand-in; None when it is removed or withheld."""
+    change = column.change
+    if change in HIDDEN:
+        return None
+    if change in (VALUE, PUBLIC):
+        return value
+    numeric = type_class(column.type) == "number"
+    if change == YEAR:
+        return _cast(_year(value), "INT")
+    if change == BIRTH_YEAR:
+        year = _fn("LEAST", value, exp.Literal.number(9999)) if numeric else _year(value)
+        return _grouped(year, cutoff)
+    if change == AGE:
+        return (
+            exp.Case()
+            .when(exp.GT(this=value.copy(), expression=exp.Literal.number(OLDEST_AGE)), exp.Literal.string(f"{OLDEST_AGE + 1} or older"))
+            .else_(_text(value))
+        )
+    if change == ZIP3:
+        return _zip3(value, numeric)
+    raise ValueError(f"no SQL for change {change!r}")
+
+
+@dataclass
+class Mode:
+    """PHI mode for one server run: its stand-in table and the clock birth years are grouped by."""
+
+    fakes: Fakes
+    today: Callable[[], datetime.date] = datetime.date.today
+
+    def cutoff(self) -> int:
+        return birth_cutoff(self.today())
+
+
+# How an agent's SQL may use a column that holds stand-ins: select it, compare it with = or IN,
+# join, group and count on it. Anything else could compute on the keyed token behind it, and
+# that token must never leave the process in any form.
+EQUALITY = (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.NullSafeNEQ)
+GROUPING = (exp.Tuple, exp.Rollup, exp.Cube, exp.GroupingSets, exp.Paren)
+# Where a query whose output holds stand-ins may be read: as a table, as a CTE, as one part of
+# a UNION, by IN or EXISTS, or as a named select item.
+QUERY_READERS = (exp.From, exp.Join, exp.Lateral, exp.CTE, exp.SetOperation, exp.Exists)
+ALLOWED_USES = (
+    "It can be selected, compared with = or IN, joined on, grouped by and counted; "
+    "nothing else is run on it."
+)
+
+
+def check_query(tree: exp.Expression, sources: list, fakes: Fakes) -> list[tuple[exp.Literal, str]]:
+    """Refuse what PHI mode does not run, and find the stand-ins the agent's SQL names.
+
+    ``sources`` pairs each table reference in the SQL with its catalog table. Returns each
+    literal that names a stand-in with the keyed token it stands for: the caller writes the
+    token into the SQL the database runs and keeps the stand-in in the SQL it logs.
+    """
+    _refuse_shapes(tree)
+    _refuse_hidden(tree, sources)
+    names = _identifier_names(tree, sources)
+    if not names:
+        return []
+    _refuse_row_reads(tree, sources, names)
+    swaps: dict[int, tuple[exp.Literal, str]] = {}
+    for column in tree.find_all(exp.Column):
+        if not isinstance(column.this, exp.Star) and ascii_lower(column.name) in names:
+            _check_use(column, names, fakes, swaps)
+    _check_query_readers(tree, names)
+    _check_orders(tree, names)
+    return list(swaps.values())
+
+
+def _refuse_shapes(tree: exp.Expression) -> None:
+    # Each of these renames or reaches columns by position or pattern, which the name-based
+    # checks below cannot follow.
+    for node in tree.walk():
+        if isinstance(node, (exp.Columns, exp.PositionalColumn)):
+            raise Refused("phi-unsupported", "COLUMNS() and #n positions are not run in PHI mode; name the columns instead.")
+        if isinstance(node, exp.Pivot):
+            raise Refused("phi-unsupported", "PIVOT and UNPIVOT are not run in PHI mode.")
+        if isinstance(node, exp.Star) and node.args.get("rename"):
+            raise Refused("phi-unsupported", "* RENAME is not run in PHI mode; name the columns with AS instead.")
+        if isinstance(node, exp.TableAlias) and node.args.get("columns"):
+            raise Refused(
+                "phi-unsupported", "Column alias lists such as t(a, b) are not run in PHI mode; name each column with AS."
+            )
+        if isinstance(node, exp.Star) and not _star_in_place(node):
+            raise Refused("phi-star", "In PHI mode, * is only accepted in a select list and in COUNT(*).")
+
+
+def _star_in_place(star: exp.Star) -> bool:
+    parent = star.parent
+    if isinstance(parent, exp.Column):  # t.*
+        parent = parent.parent
+    return isinstance(parent, (exp.Select, exp.Count))
+
+
+def _refuse_hidden(tree: exp.Expression, sources: list) -> None:
+    """Name the reason when the SQL reads a removed or withheld column.
+
+    Such columns are left out of the subquery, so the database would refuse the query anyway;
+    this says why.
+    """
+    by_reference: dict[tuple[str, str], Column] = {}
+    by_name: dict[str, Column] = {}
+    visible: set[str] = set()
+    for node, table in sources:
+        for column in table.columns:
+            name = ascii_lower(column.name)
+            if column.change in HIDDEN:
+                by_reference[(ascii_lower(node.alias_or_name), name)] = column
+                by_name.setdefault(name, column)
+            else:
+                visible.add(name)
+    if not by_name:
+        return
+    visible |= {ascii_lower(alias.alias) for alias in tree.find_all(exp.Alias)}
+    used = [(ascii_lower(c.table), ascii_lower(c.name)) for c in tree.find_all(exp.Column) if not isinstance(c.this, exp.Star)]
+    for join in tree.find_all(exp.Join):
+        used += [("", ascii_lower(identifier.name)) for identifier in join.args.get("using") or []]
+    for qualifier, name in used:
+        column = by_reference.get((qualifier, name)) if qualifier else None if name in visible else by_name.get(name)
+        if column is not None:
+            raise Refused(
+                "phi-hidden-column",
+                f"{column.name} is {describe(column, 0).replace(':', ' in PHI mode:', 1)}. "
+                "Call describe_table to see what each column comes back as.",
+            )
+
+
+def _identifier_names(tree: exp.Expression, sources: list) -> dict[str, set[str]]:
+    """Every name in the SQL that can hold stand-ins, with their kinds.
+
+    That is each stand-in column, and each name such a column takes further on: an alias of
+    the bare column or of a subquery returning it, and the output name of a UNION whose parts
+    put it at that position.
+    """
+    names: dict[str, set[str]] = {}
+    for _, table in sources:
+        for column in table.columns:
+            if column.change == FAKE:
+                names.setdefault(ascii_lower(column.name), set()).add(column.kind)
+    if not names:
+        return names
+    every = {kind for kinds in names.values() for kind in kinds}
+
+    def add(name: str, kinds: set[str]) -> bool:
+        known = names.setdefault(ascii_lower(name), set())
+        if kinds <= known:
+            return False
+        known |= kinds
+        return True
+
+    changed = True
+    while changed:
+        changed = False
+        for alias in tree.find_all(exp.Alias):
+            kinds = _carries(alias.this, names, every)
+            if kinds and add(alias.alias, kinds):
+                changed = True
+        for operation in tree.find_all(exp.SetOperation):
+            parts = _parts(operation)
+            if operation.args.get("by_name"):
+                for part in parts:
+                    for item in part.expressions if isinstance(part, exp.Select) else []:
+                        kinds = _carries(_item(item), names, every)
+                        if kinds and add(_output_name(item), kinds):
+                            changed = True
+                continue
+            for position, kinds in enumerate(_part_kinds(parts, names, every)):
+                if not kinds:
+                    continue
+                first = parts[0]
+                name = _output_name(first.expressions[position]) if isinstance(first, exp.Select) and position < len(first.expressions) else ""
+                if not name:
+                    raise Refused(
+                        "phi-unsupported",
+                        "Name each column of the first part of a UNION, INTERSECT or EXCEPT with AS, "
+                        "so PHI mode can follow the column with stand-ins.",
+                    )
+                if add(name, kinds):
+                    changed = True
+    return names
+
+
+def _item(item: exp.Expression) -> exp.Expression:
+    return item.this if isinstance(item, exp.Alias) else item
+
+
+def _output_name(item: exp.Expression) -> str:
+    if isinstance(item, exp.Alias):
+        return item.alias
+    return item.name if isinstance(item, exp.Column) and not isinstance(item.this, exp.Star) else ""
+
+
+def _unwrap(node: exp.Expression) -> exp.Expression:
+    while isinstance(node, exp.Paren):
+        node = node.this
+    return node
+
+
+def _carries(node: exp.Expression, names: dict[str, set[str]], every: set[str]) -> set[str]:
+    """The stand-in kinds an expression passes on unchanged, or an empty set."""
+    node = _unwrap(node)
+    if isinstance(node, exp.Column):
+        if isinstance(node.this, exp.Star):
+            return set(every)
+        return set(names.get(ascii_lower(node.name), ()))
+    if isinstance(node, exp.Star):
+        return set(every)
+    if isinstance(node, exp.Subquery):
+        return _query_kinds(node.this, names, every)
+    return set()
+
+
+def _query_kinds(query: exp.Expression, names: dict[str, set[str]], every: set[str]) -> set[str]:
+    query = _unwrap(query)
+    if isinstance(query, exp.Subquery):
+        return _query_kinds(query.this, names, every)
+    if isinstance(query, exp.SetOperation):
+        return _query_kinds(query.this, names, every) | _query_kinds(query.expression, names, every)
+    if isinstance(query, exp.Select):
+        kinds: set[str] = set()
+        for item in query.expressions:
+            kinds |= _carries(_item(item), names, every)
+        return kinds
+    return set()
+
+
+def _parts(operation: exp.Expression) -> list[exp.Expression]:
+    operation = _unwrap(operation)
+    if isinstance(operation, exp.Subquery):
+        return _parts(operation.this)
+    if isinstance(operation, exp.SetOperation):
+        return _parts(operation.this) + _parts(operation.expression)
+    return [operation]
+
+
+def _part_kinds(parts: list[exp.Expression], names: dict[str, set[str]], every: set[str]) -> list[set[str]]:
+    """For each output position of a set operation, the stand-in kinds any part puts there."""
+    positions: list[set[str]] = []
+    for part in parts:
+        if not isinstance(part, exp.Select):
+            if _query_kinds(part, names, every):
+                raise Refused("phi-unsupported", "PHI mode cannot follow this UNION; name the columns of each part.")
+            continue
+        for position, item in enumerate(part.expressions):
+            if isinstance(_item(item), exp.Star) or (isinstance(item, exp.Column) and isinstance(item.this, exp.Star)):
+                raise Refused(
+                    "phi-star",
+                    "In PHI mode, name the columns in each part of a UNION, INTERSECT or EXCEPT instead of using *.",
+                )
+            while len(positions) <= position:
+                positions.append(set())
+            positions[position] |= _carries(_item(item), names, every)
+    return positions
+
+
+def _refuse_row_reads(tree: exp.Expression, sources: list, names: dict[str, set[str]]) -> None:
+    """Refuse a whole-row reference such as to_json(p), which would carry keyed tokens out inside a row."""
+    relations = {ascii_lower(node.alias_or_name) for node, _ in sources}
+    relations |= {ascii_lower(alias.name) for alias in tree.find_all(exp.TableAlias) if alias.name}
+    columns = {ascii_lower(c.name) for _, table in sources for c in table.columns}
+    columns |= {ascii_lower(alias.alias) for alias in tree.find_all(exp.Alias)} | set(names)
+    for column in tree.find_all(exp.Column):
+        name = ascii_lower(column.name)
+        if not isinstance(column.this, exp.Star) and name in relations and name not in columns:
+            raise Refused(
+                "phi-whole-row", f"{column.name} reads whole rows, which PHI mode does not run. Name the columns instead."
+            )
+
+
+def _check_use(column: exp.Column, names: dict[str, set[str]], fakes: Fakes, swaps: dict) -> None:
+    child, node = column, column.parent
+    while isinstance(node, exp.Paren):
+        child, node = node, node.parent
+    if isinstance(node, exp.Select) and any(child is item for item in node.expressions):
+        return
+    if isinstance(node, exp.Alias) and isinstance(node.parent, (exp.Select, exp.Star)):
+        return
+    kinds = names[ascii_lower(column.name)]
+    if isinstance(node, EQUALITY):
+        _check_other(node.expression if child is node.this else node.this, column, kinds, fakes, swaps)
+        return
+    if isinstance(node, exp.In) and child is not node.args.get("query"):
+        if node.args.get("unnest") is not None or node.args.get("field") is not None:
+            _refuse_use(column)
+        for other in [node.this, *node.expressions]:
+            if other is not child:
+                _check_other(other, column, kinds, fakes, swaps)
+        return
+    if isinstance(node, exp.Is) and child is node.this and isinstance(node.expression, exp.Null):
+        return
+    if isinstance(node, exp.Count) and child is node.this:
+        return
+    if isinstance(node, exp.Window) and any(child is item for item in node.args.get("partition_by") or []):
+        return
+    while isinstance(node, GROUPING):
+        child, node = node, node.parent
+    if isinstance(node, exp.Group):
+        return
+    if isinstance(node, exp.Distinct) and isinstance(node.parent, (exp.Select, exp.Count)):
+        return
+    if isinstance(node, exp.Ordered):
+        raise Refused(
+            "phi-order",
+            f"{column.name} holds made-up stand-ins in PHI mode, so it cannot be sorted. Sort by another column.",
+        )
+    _refuse_use(column)
+
+
+def _refuse_use(column: exp.Column) -> None:
+    raise Refused("phi-expression", f"{column.name} holds made-up stand-ins in PHI mode. {ALLOWED_USES}")
+
+
+def _check_other(other: exp.Expression, column: exp.Column, kinds: set[str], fakes: Fakes, swaps: dict) -> None:
+    """The other side of an = or IN with a stand-in column: a column, a subquery, NULL or a stand-in."""
+    other = _unwrap(other)
+    if isinstance(other, (exp.Column, exp.Subquery, exp.Null)):
+        return
+    if isinstance(other, exp.Literal):
+        if id(other) in swaps:
+            return
+        for kind in sorted(kinds):
+            token = fakes.token_for(kind, other.this)
+            if token is not None:
+                swaps[id(other)] = (other, token)
+                return
+        # The literal is not echoed: an agent could have been told a real value.
+        raise Refused(
+            "phi-unknown-stand-in",
+            f"{column.name} is compared with a value that is not one of its stand-ins in this server run. "
+            "Compare it with a stand-in from an earlier result, or join on it.",
+        )
+    _refuse_use(column)
+
+
+def _check_query_readers(tree: exp.Expression, names: dict[str, set[str]]) -> None:
+    """Refuse a subquery that returns stand-ins where its result would be computed on, as in ARRAY(SELECT ...)."""
+    every = {kind for kinds in names.values() for kind in kinds}
+    for query in tree.find_all(exp.Select, exp.SetOperation):
+        if query is tree or not _query_kinds(query, names, every):
+            continue
+        child, node = query, query.parent
+        while isinstance(node, (exp.Subquery, exp.Paren)):
+            child, node = node, node.parent
+        if isinstance(node, QUERY_READERS):
+            continue
+        if isinstance(node, exp.In) and child is node.args.get("query"):
+            continue
+        if isinstance(node, exp.Alias) and isinstance(node.parent, exp.Select):
+            continue
+        if isinstance(node, EQUALITY):
+            other = _unwrap(node.expression if child is node.this else node.this)
+            if isinstance(other, (exp.Column, exp.Subquery, exp.Null)):
+                continue
+        raise Refused(
+            "phi-subquery",
+            "A subquery that returns made-up stand-ins can only be read as a table, by IN or EXISTS, "
+            "compared with =, or selected under a name given with AS.",
+        )
+
+
+def _check_orders(tree: exp.Expression, names: dict[str, set[str]]) -> None:
+    """Refuse ORDER BY 2 and ORDER BY ALL when they would sort on stand-ins."""
+    every = {kind for kinds in names.values() for kind in kinds}
+    for order in tree.find_all(exp.Order):
+        query = order.parent
+        parts = _parts(query) if isinstance(query, exp.SetOperation) else [query]
+        for ordered in order.expressions:
+            key = ordered.this
+            if isinstance(key, exp.Var) and key.name.upper() == "ALL":
+                if any(_query_kinds(part, names, every) for part in parts):
+                    raise Refused("phi-order", "ORDER BY ALL would sort on made-up stand-ins; sort by named columns.")
+            elif isinstance(key, exp.Literal) and not key.is_string and key.this.isdigit():
+                position = int(key.this) - 1
+                for part in parts:
+                    items = part.expressions if isinstance(part, exp.Select) else []
+                    if 0 <= position < len(items) and _carries(_item(items[position]), names, every):
+                        raise Refused(
+                            "phi-order", f"Output column {key.this} holds made-up stand-ins, so it cannot be sorted."
+                        )
+                    if any(isinstance(_item(i), exp.Star) or (isinstance(i, exp.Column) and isinstance(i.this, exp.Star)) for i in items):
+                        raise Refused("phi-order", "ORDER BY a position is not run with * in PHI mode; sort by a named column.")

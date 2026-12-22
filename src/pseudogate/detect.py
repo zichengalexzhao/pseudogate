@@ -58,14 +58,18 @@ def is_boolean_type(type_name: str) -> bool:
     return type_name.upper() in ("BOOL", "BOOLEAN")
 
 
+def name_words(column: str) -> list[str]:
+    """A column name's lower-case words: `billingPhone_Number` is billing, phone, number."""
+    return [w for w in re.split(r"[^a-z0-9]+", _CAMEL.sub("_", column).lower()) if w]
+
+
 def kind_for_name(column: str) -> str | None:
     """The token kind a column's name implies, or None.
 
     The name matches when it ends with a rule's words: `email`, `customer_email` and
     `billing_phone_number` all match, `email_verified` does not.
     """
-    words = re.split(r"[^a-z0-9]+", _CAMEL.sub("_", column).lower())
-    words = [w for w in words if w]
+    words = name_words(column)
     candidates = [words]
     if len(words) > 1 and words[-1] in _QUALIFIERS:
         candidates.insert(0, words[:-1])

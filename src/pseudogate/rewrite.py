@@ -16,7 +16,9 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
+from . import phi as phi_rules
 from .catalog import Catalog, Column, Table, ascii_lower, normalize
+from .refusal import Refused
 from .tokens import TOKEN_PATTERN, token_sql
 
 DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery"}
@@ -66,15 +68,6 @@ INNER_TABLE_ARGS = ("version", "system_time", "when", "only", "sample", "partiti
 OUTER_TABLE_ARGS = ("alias", "pivots", "joins", "laterals")
 
 
-class Refused(Exception):
-    """A query pseudogate will not run. ``message`` is written for the agent."""
-
-    def __init__(self, reason: str, message: str):
-        super().__init__(message)
-        self.reason = reason
-        self.message = message
-
-
 @dataclass
 class Rewritten:
     sql: str
@@ -84,6 +77,9 @@ class Rewritten:
     # data inside text; None when that cannot be traced, so every output column counts.
     text_columns: frozenset[int] | None = frozenset()
     columns: list[tuple[Table, Column]] = field(default_factory=list)  # catalog columns the query reads
+    # The SQL as the audit log keeps it. In PHI mode it names stand-ins where ``sql`` has the
+    # keyed tokens they stand for, which must never leave the process.
+    log_sql: str = ""
 
 
 def rewrite(
@@ -92,6 +88,7 @@ def rewrite(
     *,
     max_rows: int,
     allow_functions: frozenset[str] = frozenset(),
+    phi: phi_rules.Mode | None = None,
 ) -> Rewritten:
     dialect = catalog.dialect
     tree = _parse_one(sql, dialect)
@@ -110,13 +107,21 @@ def rewrite(
             )
         sources.append((node, table))
 
-    _refuse_typed_filters(tree, sources, dialect)
-    text_columns = _text_output_columns(tree, sources)
+    swaps: list[tuple[exp.Literal, str]] = []
+    if phi:
+        swaps = phi_rules.check_query(tree, sources, phi.fakes)
+        text_columns: frozenset[int] | None = frozenset()
+    else:
+        _refuse_typed_filters(tree, sources, dialect)
+        text_columns = _text_output_columns(tree, sources)
     columns = _read_columns(tree, sources)
 
     uses_key = False
     for node, table in sources:
-        if table.personal:
+        if phi and any(c.change not in (phi_rules.VALUE, phi_rules.PUBLIC) for c in table.columns):
+            node.replace(_token_subquery(node, table, catalog, phi.cutoff()))
+            uses_key = uses_key or any(c.change == phi_rules.FAKE for c in table.columns)
+        elif table.personal and not phi:
             node.replace(_token_subquery(node, table, catalog))
             uses_key = True
         else:
@@ -128,8 +133,17 @@ def rewrite(
 
     _cap_rows(tree, max_rows + 1)
     unique = list({id(t): t for _, t in sources}.values())
+    log_sql = tree.sql(dialect=dialect)
+    for literal, token in swaps:
+        literal.set("this", token)
+        literal.set("is_string", True)
     return Rewritten(
-        sql=tree.sql(dialect=dialect), tables=unique, uses_key=uses_key, text_columns=text_columns, columns=columns
+        sql=tree.sql(dialect=dialect) if swaps else log_sql,
+        tables=unique,
+        uses_key=uses_key,
+        text_columns=text_columns,
+        columns=columns,
+        log_sql=log_sql,
     )
 
 
@@ -324,7 +338,9 @@ def _in_recursive_term(table: exp.Table, body: exp.Expression) -> bool:
     return False
 
 
-def _token_subquery(node: exp.Table, table: Table, catalog: Catalog) -> exp.Subquery:
+def _token_subquery(node: exp.Table, table: Table, catalog: Catalog, birth_cutoff: int | None = None) -> exp.Subquery:
+    """The subquery that stands in for a table: tokens for personal columns, or with
+    ``birth_cutoff`` set, every column's PHI mode change (phi.py)."""
     dialect = catalog.dialect
     unsupported = [
         key for key, value in node.args.items()
@@ -334,7 +350,8 @@ def _token_subquery(node: exp.Table, table: Table, catalog: Catalog) -> exp.Subq
     if unsupported:
         raise Refused(
             "table-clause",
-            f"That table clause is not supported on {table.display_name}, which has personal columns.",
+            f"That table clause is not supported on {table.display_name}, "
+            + ("which PHI mode changes." if birth_cutoff is not None else "which has personal columns."),
         )
     inner = catalog.table_ref(table)
     for key in INNER_TABLE_ARGS:
@@ -343,12 +360,19 @@ def _token_subquery(node: exp.Table, table: Table, catalog: Catalog) -> exp.Subq
     projection = []
     for column in table.columns:
         ref = exp.column(column.name, quoted=True)
-        if column.kind:
+        if birth_cutoff is not None and column.change != phi_rules.FAKE:
+            changed = phi_rules.column_sql(column, ref, birth_cutoff)
+            if changed is not None:
+                projection.append(changed if changed is ref else exp.alias_(changed, column.name, quoted=True))
+        elif column.kind:
             projection.append(
                 exp.alias_(token_sql(ref, column.kind, dialect, column.type), column.name, quoted=True)
             )
         else:
             projection.append(ref)
+    if not projection:
+        # Every column is removed or withheld: the table still answers COUNT(*).
+        projection.append(exp.alias_(exp.Literal.number(1), "pseudogate_no_columns", quoted=True))
     subquery = exp.Subquery(this=exp.select(*projection).from_(inner))
     alias = node.args.get("alias") or exp.TableAlias(this=node.this.copy())
     subquery.set("alias", alias)

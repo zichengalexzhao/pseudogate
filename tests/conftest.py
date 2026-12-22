@@ -2,7 +2,7 @@
 
 Postgres tests run when PSEUDOGATE_TEST_POSTGRES_DSN names a throwaway database and a
 superuser of its server; the fixture drops and recreates the demo tables in its default
-schema, sets the database's DateStyle to a non-ISO one, adds the dblink extension when
+schema (and the demo clinic in a schema named clinic, for PHI mode), sets the database's DateStyle to a non-ISO one, adds the dblink extension when
 the server has it, and creates the roles below, which it drops when the tests end. The
 gateway refuses a superuser, so it connects as pseudogate_reader, which can only SELECT
 the demo tables, as a deployment would. With the pg_stat_statements extension installed there, a test also reads query
@@ -21,7 +21,7 @@ import duckdb
 import pytest
 
 from pseudogate.cli import build_gateway, parse_args
-from pseudogate.demo import DEMO_CONFIG, SHOP_SQL, build_demo_duckdb
+from pseudogate.demo import CLINIC_SQL, DEMO_CONFIG, SHOP_SQL, build_demo_duckdb
 
 TEST_KEY = "pseudogate-test-key-0123456789"
 POSTGRES_DSN = os.environ.get("PSEUDOGATE_TEST_POSTGRES_DSN")  # a superuser, for setting up and watching
@@ -102,6 +102,30 @@ def postgres_demo():
         for role in (READER_ROLE, PROGRAM_ROLE):
             conn.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
             conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+CLINIC_SCHEMA = "clinic"
+
+
+@pytest.fixture(scope="session")
+def postgres_clinic(postgres_demo):
+    """The demo clinic in its own schema of the test database, readable by the reader role."""
+    import psycopg
+
+    from psycopg import sql
+
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
+        schema = sql.Identifier(CLINIC_SCHEMA)
+        conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(schema))
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
+        conn.execute(sql.SQL("SET search_path TO {}").format(schema))
+        conn.execute(CLINIC_SQL.read_text(encoding="utf-8"))
+        reader = sql.Identifier(READER_ROLE)
+        conn.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema, reader))
+        conn.execute(sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA {} TO {}").format(schema, reader))
+    yield postgres_demo
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
+        conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(CLINIC_SCHEMA)))
 
 
 def role_dsn(role: str) -> str:

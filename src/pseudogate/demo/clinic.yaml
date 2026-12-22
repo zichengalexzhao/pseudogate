@@ -1,0 +1,8 @@
+# The demo clinic is served in PHI mode: every column gets a Safe Harbor change in the database.
+phi: safe_harbor
+# Codes and categories that name no one, served unchanged. pseudogate warns about each at start.
+public:
+  - patients.state
+  - providers.specialty
+  - visits.reason_code
+max_rows: 100

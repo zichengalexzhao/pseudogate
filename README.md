@@ -177,7 +177,7 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 
 | Tool | What it does |
 | --- | --- |
-| `list_tables` | Tables the agent can read, their descriptions, and which columns come back as tokens |
+| `list_tables` | Tables the agent can read, their descriptions, and which columns come back as tokens (in PHI mode, what each column becomes) |
 | `describe_table` | Columns, types, descriptions and three sample rows, already tokenized |
 | `run_query` | One read-only `SELECT`, returned as a short table, cut at the row cap with a note |
 
@@ -429,6 +429,109 @@ Each result cell shows its first 200 characters, so an agent reads messages one 
 with DuckDB's JSON functions; when `input` holds a list of messages, for example
 `SELECT id, unnest(json_extract_string(input, '$[*].content')) FROM observations`.
 
+## PHI mode
+
+PHI mode gives every column one change from the HIPAA Safe Harbor method
+([45 CFR 164.514(b)(2)](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-E/section-164.514)),
+made inside the database, so the raw value never leaves it. It is off unless you turn it on:
+
+```yaml
+# pseudogate.yaml
+phi: safe_harbor             # or off, the default
+```
+
+or pass `--phi`. `pseudogate --demo clinic` serves a made-up clinic in PHI mode.
+
+PHI mode removes what a column's type and name show. It can miss PHI in text, which it
+withholds for now, and in columns whose name and type do not show what they hold. It alone
+does not make data de-identified under HIPAA: Safe Harbor also asks that whoever releases the
+data has no actual knowledge that what is left could identify someone, which no tool can
+check. This is not legal advice. pseudogate logs this once at every start in PHI mode.
+
+| Column | Comes back as |
+| --- | --- |
+| Names, `id`, `*_id`, primary and foreign keys, and the identifiers Safe Harbor lists (phone, fax, email, SSN, medical record, health plan, account, license, vehicle, device, URL and IP numbers) | a made-up stand-in, see below |
+| `DATE` and `TIMESTAMP` | the year |
+| a birth date or birth year | the year; years 90 or more years back become one value, such as `1936 or earlier` |
+| an age | the age; over 89 becomes `90 or older` |
+| a ZIP code, text or number | its first 3 digits, or `000` where that 3-digit area had 20,000 people or fewer in the 2020 Census |
+| street, city, county, latitude and longitude names, `GEOGRAPHY` and `GEOMETRY` | removed |
+| photo and image names, binary types, time-of-day types | removed |
+| other text, JSON and arrays, and dates kept as numbers or text | withheld |
+| numbers and booleans with other names | unchanged |
+| a column listed under `public:` | unchanged, with a startup warning |
+
+Health names join the name rules in PHI mode: `mrn`, `member_id`, `subscriber_id`,
+`policy_number`, `account_number`, `license_number`, `vin`, `plate`, `serial`, `udi`,
+`device_id`, `ip_address`, `url`, `fax`, admission, discharge and death dates, `age`, `zip`,
+`city` and `county`. A column labelled with `personal:`, dbt meta or a policy tag keeps its
+kind. Primary and foreign keys are read from the database, and a foreign key gets the kind
+of the column it points to, so the two still join. Removed and withheld columns are left out
+of `SELECT *`, and naming one is refused with the reason. `list_tables` and
+`describe_table` say what each column becomes, and the startup log names each column's
+change, never a value.
+
+### Made-up stand-ins
+
+An identifier comes back as a realistic made-up value of its kind instead of a token, so an
+agent reads `Marylynn Still` and `434-555-0196` rather than `PERSON_afd1c68414659734`:
+
+| full_name | mrn | phone | birth_date | age | zip | visits |
+| --- | --- | --- | --- | --- | --- | --- |
+| Marylynn Still | 76271480 | 434-555-0196 | 1936 or earlier | 90 or older | 974 | 2 |
+| Lan Steen | 31113308 | 273-555-0163 | 1937 | 89 | 000 | 1 |
+| Alexandra Fullerton | 82311225 | 731-555-0150 | 1965 | 61 | 100 | 1 |
+
+Stand-ins come from ranges set aside so they reach no one:
+
+| Kind | Stand-in |
+| --- | --- |
+| names | a first name and a surname from the 1990 Census name frequency lists |
+| phone and fax | an area code, then 555-0100 to 555-0199, the range kept for fiction |
+| email | `first.last` and a number at `example.com` ([RFC 2606](https://www.rfc-editor.org/rfc/rfc2606)) |
+| URL | a path on a host under `example.com` |
+| IP address | the documentation blocks of [RFC 5737](https://www.rfc-editor.org/rfc/rfc5737), then [RFC 3849](https://www.rfc-editor.org/rfc/rfc3849) for IPv6 |
+| SSN | area numbers 900 to 999, which are never issued |
+| medical record, plan, account, license, vehicle, plate, device and other IDs, keys | random letters and digits in the usual shape of that kind |
+
+How they work:
+
+- The database still turns each identifier into its keyed token (see Tokens). pseudogate
+  swaps each token in a reply for a stand-in drawn at random from a table in its own
+  memory. A stand-in is never computed from the value, and the keyed tokens and the table
+  never leave the process: no reply, log line or audit line holds them.
+- The same value gets the same stand-in for the whole server run, so joins, `GROUP BY` and
+  `COUNT(DISTINCT ...)` give real answers. A new run draws new stand-ins.
+- The agent can name a stand-in it was shown, as in `WHERE mrn = '76271480'`: pseudogate
+  swaps it back to its keyed token before the database sees the query. A value that is not a
+  stand-in from this run is refused without being repeated.
+- A stand-in never equals a value read from the database. Each one drawn is checked against
+  the keyed tokens already read, and every token in a reply is read before any stand-in for
+  it is drawn. If a value equal to an earlier stand-in turns up later, it gets a stand-in of
+  its own, and the earlier stand-in keeps meaning the record it was drawn for.
+- `list_tables` tells the agent which columns hold stand-ins and that they are not real
+  people, numbers or addresses.
+
+On an identifier column the agent can select it, compare it with `=`, `<>` or `IN`, test it
+with `IS NULL`, join, `GROUP BY`, `PARTITION BY`, `DISTINCT` and `COUNT`. Anything else
+(functions, `LIKE`, casts, sorting, `MIN` and `MAX`, a whole-row read such as `to_json(t)`,
+`COLUMNS(...)` or positional references) is refused with what it can do instead, since it
+would run on the keyed token. `*` works in `COUNT(*)` and in the select list of a query that
+is not part of a `UNION`.
+
+The audit log marks each line with `"phi": "safe_harbor"`, and its `rewritten_sql` holds the
+stand-ins the agent typed where the database received keyed tokens.
+
+The ZIP areas come from `src/pseudogate/data/zip3_2020.csv`, the population of each 3-digit
+area summed from the 2020 Census ZIP Code Tabulation Areas, as HHS's
+[de-identification guidance](https://www.hhs.gov/hipaa/for-professionals/special-topics/de-identification/index.html)
+(question 3.1) describes. `scripts/build_phi_data.py` rebuilds it and the name lists from the
+Census Bureau's own files; each file names its source.
+
+Free-text cleaning has nothing to do in PHI mode, since text is withheld. Numbers whose names
+do not show a date, an age or an identifier come back unchanged, and a count of a few people
+can still point to one of them.
+
 ## Suggesting labels
 
 ```sh
@@ -548,6 +651,7 @@ public: [customers.city]     # columns the name rules and strict mode leave read
 detect: values               # off | names | values; values when Presidio is installed, else names
 strict: false                # true: unlabelled text, JSON and array columns become TEXT tokens
 audit_log: pseudogate-audit.jsonl    # one JSON line per query, relative to this file; off when unset
+phi: off                     # safe_harbor: PHI mode, see PHI mode
 max_bytes: 1000000000        # BigQuery: bytes one query may scan
 allow_functions: [jaro_similarity]   # extra functions sqlglot does not know
 bigquery:
@@ -570,9 +674,9 @@ says so (columns still unlabelled are then checked by name, see Unlabelled colum
 Command line options override the file:
 
 ```
-pseudogate (--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo)
+pseudogate (--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo [shop|clinic])
         [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
-        [--max-rows N] [--max-bytes N] [--clean-free-text] [--rescan] [--detected-file FILE]
+        [--max-rows N] [--max-bytes N] [--clean-free-text] [--phi] [--rescan] [--detected-file FILE]
         [--audit-log FILE]
 pseudogate serve-http <same options> --issuer URL --public-url URL
         [--audience VALUE] [--scope NAME]... [--host ADDRESS] [--port N]
@@ -714,9 +818,10 @@ each `describe_table`. It is off unless set. A line holds:
 | `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |
-| `token_kinds` | the token kinds in the result, such as `EMAIL` |
+| `token_kinds` | the token kinds in the result, such as `EMAIL`; in PHI mode, the kinds of its stand-ins |
 | `rows`, `truncated` | how many rows the agent received, and whether they were cut at the row cap |
 | `ms` | how long it took |
+| `phi` | `safe_harbor` when PHI mode is on; absent otherwise |
 
 The log never holds a value from the database: no result cell and no database error
 text, which can quote a cell. It holds the SQL as the agent typed it, so a value the agent
@@ -790,7 +895,8 @@ uv run pytest
 ```
 
 The tests use the demo shop (free-text tests need the spaCy model `en_core_web_lg`, which `uv sync` installs) in `src/pseudogate/demo/shop.sql`, where every person is
-made up. The `serve-http` tests start `pseudogate serve-http` and a scratch identity
+made up, and PHI mode's tests use the demo clinic in `src/pseudogate/demo/clinic.sql`, which is
+made up too. The `serve-http` tests start `pseudogate serve-http` and a scratch identity
 provider, `tests/scratch_idp.py`, with one made-up user and a key made for the run, on
 loopback ports; `python tests/scratch_idp.py --port 9000` runs that provider alone.
 Optional suites:
@@ -800,7 +906,8 @@ Optional suites:
   `DateStyle`, add `dblink` when the server has it, and create the roles
   `pseudogate_reader`, which the gateway signs in as, and `pseudogate_program_runner`,
   with a password made for the run, dropping them when they end; with the
-  `pg_stat_statements` extension installed they also read query history. CI
+  `pg_stat_statements` extension installed they also read query history. PHI mode's tests
+  load the demo clinic into a `clinic` schema there and drop it when they end. CI
   runs them against a Postgres on the runner.
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
   works). The tests load the demo tables into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
