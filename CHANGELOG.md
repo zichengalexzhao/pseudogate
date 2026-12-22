@@ -15,7 +15,12 @@ All notable changes to pseudogate are listed here. The format follows
   array column until it is listed under `public:`.
 - `pseudogate suggest` works on a plain install, proposing labels from column names.
 - Value detection: with the `presidio` extra and its spaCy model installed, startup also
-  checks sampled values of unlabelled columns, and `detect` defaults to `values`.
+  checks sampled values of unlabelled columns, and `detect` defaults to `values`. The
+  decisions are saved to `pseudogate.detected.yaml` beside the config file or in the
+  current folder (the user cache folder when that is not writable), with no values in it,
+  and later starts reuse it. `--rescan` checks everything again and `--detected-file`
+  moves the file. A query on a table that is still being checked is refused with a
+  "try again shortly" message.
 - A demo recording and install snippets for Claude Code, Claude Desktop, Cursor and VS Code.
 - Try-it steps for Postgres and BigQuery with the packaged demo labels and the demo data
   (`examples/bigquery_demo` holds the CSV files for BigQuery).
@@ -40,11 +45,6 @@ All notable changes to pseudogate are listed here. The format follows
   as a role that can only SELECT the tables it serves.
 - The README's Try-it steps set `PSEUDOGATE_TOKEN_KEY`, so tokens stay the same across
   starts.
-
-### Fixed
-
-- Columns found by value are saved to the user cache folder when the current folder is not
-  writable, and later starts read them back.
 
 ## [0.1.0] - 2026-12-21
 
