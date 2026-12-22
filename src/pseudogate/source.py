@@ -39,6 +39,18 @@ NO_DATABASE_LOG = (
 )
 
 
+def not_serving(line: str) -> str:
+    """What every tool answers when the database is set but the server could not start serving it.
+
+    ``line`` is the startup line the log shows, with the cause and the fix. It goes last and
+    whole, as some lines end with a full sentence of their own.
+    """
+    return (
+        "pseudogate could not start serving its database, so every tool gives this answer until the cause "
+        f"is fixed and this server restarts: {line}"
+    )
+
+
 @dataclass(frozen=True)
 class Source:
     kind: str  # duckdb, postgres, bigquery or demo

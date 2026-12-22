@@ -831,16 +831,24 @@ def serve_http(gateway: Gateway, checker, host: str, port: int, *, demo: str | N
     uvicorn.run(app, host=host, port=port, log_config=None, access_log=False, server_header=False)
 
 
-def _open_gateway(args: argparse.Namespace, source: Source) -> Gateway:
-    """The gateway over ``source``, or exit 2 after the one line that says what failed and how to fix it."""
+def _try_gateway(args: argparse.Namespace, source: Source) -> tuple[Gateway | None, str | None]:
+    """The gateway over ``source``, or None and the logged line that says what failed and how to fix it."""
     try:
-        return build_gateway(args)
+        return build_gateway(args), None
     except Exception as error:
         message = startup_failure(error, source, args)
         if message is None:
             raise
         logger.error("%s", message)
-        raise SystemExit(2) from None
+        return None, message
+
+
+def _open_gateway(args: argparse.Namespace, source: Source) -> Gateway:
+    """The gateway over ``source``, or exit 2 after the one line that says what failed and how to fix it."""
+    gateway, _ = _try_gateway(args, source)
+    if gateway is None:
+        raise SystemExit(2)
+    return gateway
 
 
 def _close(gateway: Gateway) -> None:
@@ -928,21 +936,23 @@ def main(argv: list[str] | None = None) -> None:
             _close(gateway)
         return
     args = parse_args(argv)
+    # An agent cannot see a server that exits, but it reads what the tools answer. So without a
+    # database it can serve, the server still starts and every tool answers why.
+    gateway = failure = None
     try:
         source = apply_source(args, os.environ)
     except ValueError as error:
-        logger.error("%s", error)
-        raise SystemExit(2) from None
-    gateway = None
-    if source is None:
-        # An agent cannot see a server that exits, but it reads what the tools answer.
-        logger.warning("%s", NO_DATABASE_LOG)
+        failure = str(error)
+        logger.error("%s", failure)
     else:
-        gateway = _open_gateway(args, source)
+        if source is None:
+            logger.warning("%s", NO_DATABASE_LOG)
+        else:
+            gateway, failure = _try_gateway(args, source)
     from .server import build_server
 
     try:
-        build_server(gateway, demo=args.demo).run("stdio")
+        build_server(gateway, demo=args.demo, failure=failure).run("stdio")
     finally:
         if gateway is not None:
             _close(gateway)

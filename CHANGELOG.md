@@ -56,9 +56,12 @@ All notable changes to pseudogate are listed here. The format follows
 - The README's opening token table is a Markdown table, which screen readers read by row
   and column, and the demo recording plays once and stops on its answer instead of
   looping.
-- When the server cannot open its database or lacks an extra, it prints one line with the
+- When the server cannot open its database or lacks an extra, it logs one line with the
   cause and the fix instead of a traceback, and a missing extra names the `uvx --from`
-  form as well as `pip install`.
+  form as well as `pip install`. Over stdio the server keeps running, and every tool
+  answers with that line until the cause is fixed and the server restarts, so an agent
+  that installed pseudogate, such as from the MCP registry with no extras, can tell the
+  user what to change. `serve-http` and `suggest` still exit with 2.
 - The server instructions open with when to use the tools, never to reach the database
   another way, and a sentence the agent can tell the user, within the first 512 characters,
   in PHI mode too.

@@ -281,7 +281,8 @@ strict: true
 Names miss a column called `contact` or `c1`. When the `presidio` extra and the spaCy
 model are installed (see Free text), pseudogate also reads values at startup, with the
 rule `pseudogate suggest` uses, and `detect` defaults to `values`. Without them it uses
-names only. `detect: values` without them stops startup and says what to install.
+names only. `detect: values` without them keeps pseudogate from serving the database, and
+it says what to install.
 
 For each table it samples 20 rows into memory, spread through the table on DuckDB
 (`USING SAMPLE`) and Postgres (`ORDER BY random() LIMIT 20`), and the first 20 rows on
@@ -749,6 +750,7 @@ claude mcp add --scope user pseudogate-postgres \
 With no database set, the server still starts and logs a line saying so. Every tool then
 answers that no database is set and that the user should set one in this server's settings,
 not in the chat, so an agent that installed pseudogate by itself knows what to ask for.
+The same goes for a database the server cannot open (see [Checking a setup](#checking-a-setup)).
 `serve-http` reads the variable too, but stops with that line when no database is set.
 
 ## Checking a setup
@@ -782,12 +784,20 @@ In PHI mode (`--phi`, `phi: safe_harbor` or `--demo clinic`), a `phi` line for e
 says what it comes back as, and columns listed under `public:` are warnings; PHI mode draws
 its own key for each run, so the key line says `PSEUDOGATE_TOKEN_KEY` is not used.
 
-When the server cannot open its database, it prints one line with the cause and the fix,
-and exits with 2:
+When the server cannot open its database, it logs one line with the cause and the fix:
 
 ```
 pseudogate: cannot reach Postgres at localhost:5432 (connection refused); start the database server, or fix the host and port in PSEUDOGATE_SOURCE
 ```
+
+It keeps running all the same, because an agent cannot see a server that exits but reads
+what its tools answer. Each tool answers with an error that holds the same line, until the
+cause is fixed and the server restarts. This covers a missing extra, a wrong password, an
+unreachable host, a missing DuckDB file, missing Google credentials, an unreadable
+`PSEUDOGATE_SOURCE` and every other startup failure that has such a line. A command line
+it cannot read, such as an unknown option, still stops it with a usage message.
+`serve-http` and `suggest` print the line and exit with 2, since a person runs them and
+reads it.
 
 ## Serving over HTTP
 
@@ -877,7 +887,7 @@ proxy works the same way when it passes the `Host` header on.
 
 - DuckDB opens the file read-only with external access off.
 - Postgres sessions run read-only with a 30-second statement timeout. Connect as
-  a role that can only `SELECT` the tables you serve. pseudogate refuses to start as
+  a role that can only `SELECT` the tables you serve. pseudogate refuses to serve as
   a superuser or a member of `pg_execute_server_program`, `pg_read_server_files` or
   `pg_write_server_files`, roles that can run programs or read files on the server.
 - Every query is checked before it is sent: one statement, `SELECT` only, no write,

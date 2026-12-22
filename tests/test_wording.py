@@ -6,8 +6,9 @@ certified or guaranteed, so PHI mode is never described that way, not even to de
 prefer it. The scan covers README.md, ROADMAP.md, docs/*.md, CHANGELOG.md,
 server.json, the site's page (its text, alt text and descriptions) and llms.txt, the
 server's instructions for each database, in normal mode and in PHI mode, its tool
-descriptions in both modes and its answer when no database is set. CONTRIBUTING.md
-states the rules and so names the banned words; it and this file are left out.
+descriptions in both modes and its answers when no database is set or the one set could
+not be served. CONTRIBUTING.md states the rules and so names the banned words; it and
+this file are left out.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from pseudogate.fakes import Fakes
 from pseudogate.phi import Mode
 from pseudogate.rewrite import DIALECT_NAMES
 from pseudogate.server import build_server, instructions
-from pseudogate.source import NO_DATABASE
+from pseudogate.source import NO_DATABASE, not_serving
 from pseudogate.tokens import TokenKey
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -121,6 +122,11 @@ def server_texts() -> dict[str, str]:
     texts["server instructions for the demo clinic in PHI mode"] = instructions("duckdb", demo="clinic", phi=True)
     texts["server instructions with no database"] = instructions(None)
     texts["tool answer with no database"] = NO_DATABASE
+    texts["server instructions when the database could not be served"] = instructions(None, failed=True)
+    texts["tool answer when the database could not be served"] = not_serving(
+        "cannot reach Postgres at localhost:5432 (connection refused); start the database server, "
+        "or fix the host and port in PSEUDOGATE_SOURCE"
+    )
     # build_server reads only the gateway's phi setting and its catalog's dialect until a tool
     # is called, so a namespace holding them stands in for the gateway.
     phi_gateway = SimpleNamespace(phi=Mode(Fakes(TokenKey(secrets.token_bytes(32)))), catalog=SimpleNamespace(dialect="duckdb"))
@@ -144,7 +150,9 @@ def test_scan_reaches_every_text_it_names():
     for name in ("README.md", "ROADMAP.md", "CHANGELOG.md", "server.json", "docs/read-only-bypass-tests.md",
                  "site/index.html", "site/llms.txt"):
         assert texts[name].strip(), name
-    assert {"server instructions for Postgres", "server instructions with no database", "tool answer with no database"} <= texts.keys()
+    assert {"server instructions for Postgres", "server instructions with no database", "tool answer with no database",
+            "server instructions when the database could not be served",
+            "tool answer when the database could not be served"} <= texts.keys()
     assert {"description of tool run_query", "description of tool list_tables"} <= texts.keys()
     assert "PHI mode" in texts["server instructions for Postgres in PHI mode"]
     assert "PHI mode" in texts["server instructions for the demo clinic in PHI mode"]
