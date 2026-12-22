@@ -414,7 +414,7 @@ class Connection:
                 self.send(b"v", body)
             return params
 
-    def _read_password_message(self) -> bytes:
+    def _read_sasl_message(self) -> bytes:
         kind = self._recv(1)
         length = struct.unpack("!i", self._recv(4))[0]
         if kind != b"p" or length < 4 or length > MAX_STARTUP_BYTES:
@@ -425,7 +425,7 @@ class Connection:
         verifier = self.server.verifier
         self.send(b"R", struct.pack("!i", 10) + _cstring("SCRAM-SHA-256") + b"\x00")
         self.flush()
-        reader = _Reader(self._read_password_message())
+        reader = _Reader(self._read_sasl_message())
         mechanism = reader.cstring()
         if mechanism != "SCRAM-SHA-256":
             self.fatal("28000", "the client chose a SASL mechanism the server did not offer")
@@ -447,7 +447,7 @@ class Connection:
         self.send(b"R", struct.pack("!i", 11) + server_first.encode())
         self.flush()
 
-        client_final = self._read_password_message().decode("utf-8", "replace")
+        client_final = self._read_sasl_message().decode("utf-8", "replace")
         without_proof, _, proof_part = client_final.rpartition(",p=")
         final = _scram_attributes(without_proof) if without_proof else {}
         expected_binding = base64.b64encode(gs2_header.encode()).decode()
