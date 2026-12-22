@@ -3,7 +3,9 @@
 Intent: an agent gets personal data
 only as stable tokens computed in the database; joins and counts still work; typed
 filters on personal columns are refused; the gateway is read-only with a row cap;
-no raw value or token key reaches output, logs or query text.
+no raw value or token key reaches output, logs or query text. From the first-use
+research: a date function on a token column is answered with that the column holds
+tokens and what works instead, not the database's error.
 """
 
 from __future__ import annotations
@@ -113,6 +115,42 @@ def test_typed_value_filter_on_personal_column_is_refused(gateway, where):
 def test_typed_value_inside_an_aggregate_is_refused(gateway):
     with pytest.raises(GatewayError, match="email comes back as a token"):
         gateway.run_query("SELECT count(CASE WHEN email = 'a@b.com' THEN 1 END) FROM customers")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT year(birth_date) AS born, count(*) FROM customers GROUP BY 1",
+        "SELECT extract(year FROM birth_date) FROM customers",
+        "SELECT date_trunc('month', birth_date) FROM customers",
+        "SELECT birth_date + INTERVAL '1 day' FROM customers",
+        "SELECT CAST(birth_date AS DATE) FROM customers",
+        "SELECT id FROM customers WHERE birth_date > current_date",
+    ],
+)
+def test_date_functions_on_a_token_column_say_the_column_holds_tokens(gateway, backend_source, sql):
+    # From the first-use research: year(birth_date) failed with the database's own error, which
+    # quoted the rewritten SQL and gave no hint that birth_date is a token. The agent is told
+    # the column holds tokens and what it can do instead.
+    stored = {"duckdb": "DATE", "postgres": "date"}[backend_source[0]]
+    with pytest.raises(GatewayError) as rejected:
+        gateway.run_query(sql)
+    assert str(rejected.value) == (
+        "The database rejected the query. birth_date comes back as a token (DATE_...), which is text, "
+        f"so functions, casts, arithmetic and comparisons that need its {stored} type cannot run on it. "
+        "You can select, group, join and count it, as in COUNT(DISTINCT birth_date), or compare it "
+        "with = to a token from an earlier result. If the question needs the real values, tell the "
+        "user that pseudogate returns birth_date only as a token."
+    )
+
+
+def test_a_type_error_on_a_column_that_is_not_a_token_keeps_the_database_message(gateway):
+    # birth_date is a token but only counted, which works on tokens; year(city) fails because
+    # city is text in the database too, so naming birth_date would mislead.
+    with pytest.raises(GatewayError) as rejected:
+        gateway.run_query("SELECT count(DISTINCT birth_date), year(city) FROM customers")
+    assert str(rejected.value).startswith("The database rejected the query: ")
+    assert "comes back as a token" not in str(rejected.value)
 
 
 def test_filter_on_a_token_follows_one_customer(gateway):

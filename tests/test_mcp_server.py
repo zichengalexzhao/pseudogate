@@ -8,7 +8,9 @@ agent-ready plan: with no database set the server still starts and every tool sa
 ask the user to set one in the server's settings, never in chat; the first 512
 characters of the instructions say when to use the tools, never to open the database
 another way, and what to tell the user, and under --demo that the data is made up; the
-server names its version and website, and each tool has a title.
+server names its version and website, and each tool has a title. From the first-use
+research: with PSEUDOGATE_TOKEN_KEY unset, the instructions and list_tables say tokens
+change on restart.
 """
 
 from __future__ import annotations
@@ -41,12 +43,18 @@ class Session:
     instructions: str | None
 
 
-def connect(errlog: Path, args: list[str], calls: list[tuple[str, dict]]) -> Session:
-    """Start `python -m pseudogate ARGS`, list its tools and make the calls in one session."""
+def connect(errlog: Path, args: list[str], calls: list[tuple[str, dict]], env: dict | None = None) -> Session:
+    """Start `python -m pseudogate ARGS`, list its tools and make the calls in one session.
+
+    ``env`` replaces the test token key; the server also gets the MCP client's short list of
+    inherited variables, such as PATH and HOME.
+    """
 
     async def session():
         params = StdioServerParameters(
-            command=sys.executable, args=["-m", "pseudogate", *args], env={"PSEUDOGATE_TOKEN_KEY": TEST_KEY}
+            command=sys.executable,
+            args=["-m", "pseudogate", *args],
+            env={"PSEUDOGATE_TOKEN_KEY": TEST_KEY} if env is None else env,
         )
         with errlog.open("a", encoding="utf-8") as log:
             async with Client(stdio_client(params, errlog=log)) as client:
@@ -108,6 +116,23 @@ def test_agent_session_sees_only_tokens(tmp_path, raw_personal_values):
     assert "run_query ok rows=3" in seen, "the server log was not captured"
     assert not [value for value in raw_personal_values if value in seen]
     assert not TokenKey(TEST_KEY.encode()).appears_in(seen)
+
+
+def test_without_a_token_key_the_agent_is_told_tokens_change_on_restart(tmp_path):
+    # From the first-use research: with PSEUDOGATE_TOKEN_KEY unset only the server's log said
+    # tokens change on restart, and an agent never sees that log, so it could match a token
+    # from an earlier session and get a wrong join with no error.
+    errlog = tmp_path / "server.log"
+    unkeyed = connect(errlog, ["--demo"], [("list_tables", {})], env={})
+    keyed = connect(errlog, ["--demo"], [("list_tables", {})])
+    note = (
+        "PSEUDOGATE_TOKEN_KEY is not set, so tokens stay the same only until this server restarts: a token "
+        "from an earlier session will not match the same value. If the user needs tokens that stay the "
+        "same across restarts, they can set PSEUDOGATE_TOKEN_KEY in this server's settings, never in this chat."
+    )
+    assert note in unkeyed.instructions
+    assert note in text_of(unkeyed.results[0])
+    assert "PSEUDOGATE_TOKEN_KEY" not in keyed.instructions + text_of(keyed.results[0])
 
 
 def test_clinic_in_phi_mode_tells_the_agent_stand_ins_are_not_real(tmp_path):

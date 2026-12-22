@@ -679,6 +679,7 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         column_cleaner=column_cleaner,
         scan=scan,
         audit=audit,
+        random_key=generated,
     )
     return gateway
 

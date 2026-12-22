@@ -17,6 +17,13 @@ from collections.abc import Mapping
 from sqlglot import exp
 
 KEY_ENV = "PSEUDOGATE_TOKEN_KEY"
+# What the server instructions and list_tables say when the key was drawn at random. The
+# startup log says it too, but an agent never sees the log.
+RANDOM_KEY_NOTE = (
+    f"{KEY_ENV} is not set, so tokens stay the same only until this server restarts: a token from "
+    "an earlier session will not match the same value. If the user needs tokens that stay the same "
+    f"across restarts, they can set {KEY_ENV} in this server's settings, never in this chat."
+)
 TOKEN_HEX_DIGITS = 16
 KIND_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
 TOKEN_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,31}_[0-9a-f]{%d}$" % TOKEN_HEX_DIGITS)

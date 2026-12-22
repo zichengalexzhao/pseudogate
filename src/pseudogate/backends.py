@@ -19,7 +19,39 @@ from .tokens import BIGQUERY_PARAM_NAMES, TokenKey
 
 
 class DatabaseError(Exception):
-    """The database rejected a query; the message is the database's own."""
+    """The database rejected a query; the message is the database's own.
+
+    ``type_error`` is True when the database could not apply a function, operator,
+    comparison or cast to a value of the type it was given, such as year() on text.
+    """
+
+    def __init__(self, message: str, *, type_error: bool = False):
+        super().__init__(message)
+        self.type_error = type_error
+
+
+# DuckDB raises BinderException for unknown columns too, so its type errors are told apart
+# by their wording.
+DUCKDB_TYPE_ERRORS = (
+    "No function matches the given name and argument types",
+    "Could not choose a best candidate function",
+    "Cannot compare values of type",
+    "Cannot mix values of type",
+)
+# SQLSTATEs for a function or operator with no match for its argument types (42883), a
+# type mismatch (42804), a cast that cannot be made (42846, 22018), and text that is not a
+# valid date, time or number (22007, 22008, 22P02).
+POSTGRES_TYPE_ERRORS = frozenset({"42883", "42804", "42846", "22018", "22007", "22008", "22P02"})
+BIGQUERY_TYPE_ERRORS = (
+    "No matching signature for",
+    "Invalid date",
+    "Invalid datetime",
+    "Invalid timestamp",
+    "Bad int64 value",
+    "Bad double value",
+    "Bad numeric value",
+    "Bad bool value",
+)
 
 
 @dataclass
@@ -139,8 +171,15 @@ class DuckDBBackend:
                 columns = [d[0] for d in cursor.description]
                 rows = cursor.fetchmany(max_rows + 1)
             except self._duckdb.Error as error:
-                raise DatabaseError(str(error)) from None
+                raise DatabaseError(str(error), type_error=self._type_error(error)) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows)
+
+    def _type_error(self, error) -> bool:
+        if isinstance(error, self._duckdb.ConversionException):
+            return True
+        return isinstance(error, self._duckdb.BinderException) and any(
+            wording in str(error) for wording in DUCKDB_TYPE_ERRORS
+        )
 
     def sample(
         self, table: Table, columns: list[str], rows: int, *, spread: bool = False, cell_chars: int | None = None
@@ -290,7 +329,7 @@ class PostgresBackend:
                     columns = [d.name for d in cursor.description]
                     rows = cursor.fetchmany(max_rows + 1)
             except self._psycopg.Error as error:
-                raise DatabaseError(str(error).strip()) from None
+                raise DatabaseError(str(error).strip(), type_error=error.sqlstate in POSTGRES_TYPE_ERRORS) from None
             finally:
                 self._end_transaction()
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows)
@@ -435,7 +474,8 @@ class BigQueryBackend:
             columns = [f.name for f in rows_iter.schema]
             rows = [tuple(row.values()) for row in rows_iter]
         except GoogleAPICallError as error:
-            raise DatabaseError(getattr(error, "message", None) or str(error)) from None
+            message = getattr(error, "message", None) or str(error)
+            raise DatabaseError(message, type_error=any(w in message for w in BIGQUERY_TYPE_ERRORS)) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, bytes_scanned=scanned)
 
     def sample(

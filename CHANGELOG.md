@@ -53,6 +53,13 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Changed
 
+- When the database rejects a query because it hands a token column to a function, cast,
+  arithmetic or comparison that needs the column's stored type, such as `year(birth_date)`
+  or a cast to `DATE`, the agent is told the column comes back as tokens and what it can do
+  instead. Before, it got the database's own error, which quoted the rewritten SQL.
+- With `PSEUDOGATE_TOKEN_KEY` unset, the server instructions and `list_tables` say that
+  tokens stay the same only until the server restarts. Before, only the server's log said
+  so, and an agent does not see that log.
 - The README's opening token table is a Markdown table, which screen readers read by row
   and column, and the demo recording plays once and stops on its answer instead of
   looping.

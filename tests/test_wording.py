@@ -5,10 +5,11 @@ certified or guaranteed, so PHI mode is never described that way, not even to de
 (2) text an agent reads states facts and never ranks pseudogate or tells an agent to
 prefer it. The scan covers README.md, ROADMAP.md, docs/*.md, CHANGELOG.md,
 server.json, the site's page (its text, alt text and descriptions) and llms.txt, the
-server's instructions for each database, in normal mode and in PHI mode, its tool
-descriptions in both modes and its answers when no database is set or the one set could
-not be served. CONTRIBUTING.md states the rules and so names the banned words; it and
-this file are left out.
+server's instructions for each database, in normal mode and in PHI mode and without a
+token key, its tool descriptions in both modes, its answers when no database is set or the
+one set could not be served, and its answer when a query needs a token column's stored
+type. CONTRIBUTING.md states the rules and so names the banned words; it and this file are
+left out.
 """
 
 from __future__ import annotations
@@ -22,7 +23,9 @@ from types import SimpleNamespace
 import anyio
 import pytest
 
+from pseudogate.catalog import Column
 from pseudogate.fakes import Fakes
+from pseudogate.gateway import token_type_error
 from pseudogate.phi import Mode
 from pseudogate.rewrite import DIALECT_NAMES
 from pseudogate.server import build_server, instructions
@@ -121,15 +124,22 @@ def server_texts() -> dict[str, str]:
         texts[f"server instructions for the demo shop{mode}"] = instructions("duckdb", demo="shop", phi=phi)
     texts["server instructions for the demo clinic in PHI mode"] = instructions("duckdb", demo="clinic", phi=True)
     texts["server instructions with no database"] = instructions(None)
+    texts["server instructions without PSEUDOGATE_TOKEN_KEY"] = instructions("duckdb", random_key=True)
     texts["tool answer with no database"] = NO_DATABASE
     texts["server instructions when the database could not be served"] = instructions(None, failed=True)
     texts["tool answer when the database could not be served"] = not_serving(
         "cannot reach Postgres at localhost:5432 (connection refused); start the database server, "
         "or fix the host and port in PSEUDOGATE_SOURCE"
     )
-    # build_server reads only the gateway's phi setting and its catalog's dialect until a tool
-    # is called, so a namespace holding them stands in for the gateway.
-    phi_gateway = SimpleNamespace(phi=Mode(Fakes(TokenKey(secrets.token_bytes(32)))), catalog=SimpleNamespace(dialect="duckdb"))
+    birth_date = Column("birth_date", "DATE", kind="DATE")
+    visited_at = Column("visited_at", "TIMESTAMP", kind="DATE")
+    texts["tool answer for a date function on a token column"] = token_type_error([birth_date])
+    texts["tool answer for date functions on two token columns"] = token_type_error([birth_date, visited_at])
+    # build_server reads only the gateway's phi and random_key settings and its catalog's
+    # dialect until a tool is called, so a namespace holding them stands in for the gateway.
+    phi_gateway = SimpleNamespace(
+        phi=Mode(Fakes(TokenKey(secrets.token_bytes(32)))), random_key=False, catalog=SimpleNamespace(dialect="duckdb")
+    )
     for mode, gateway in (("", None), (" in PHI mode", phi_gateway)):
         tools = anyio.run(build_server(gateway).list_tools)
         texts.update({f"description of tool {tool.name}{mode}": tool.description or "" for tool in tools})
@@ -153,6 +163,8 @@ def test_scan_reaches_every_text_it_names():
     assert {"server instructions for Postgres", "server instructions with no database", "tool answer with no database",
             "server instructions when the database could not be served",
             "tool answer when the database could not be served"} <= texts.keys()
+    assert "PSEUDOGATE_TOKEN_KEY is not set" in texts["server instructions without PSEUDOGATE_TOKEN_KEY"]
+    assert "comes back as a token" in texts["tool answer for a date function on a token column"]
     assert {"description of tool run_query", "description of tool list_tables"} <= texts.keys()
     assert "PHI mode" in texts["server instructions for Postgres in PHI mode"]
     assert "PHI mode" in texts["server instructions for the demo clinic in PHI mode"]
