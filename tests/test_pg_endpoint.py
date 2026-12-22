@@ -508,9 +508,15 @@ def test_a_statement_the_endpoint_refuses_itself_gets_an_audit_line(endpoint, au
     client.until(b"Z")
     client.send(b"P", b"\x00SELECT 1; DELETE FROM orders\x00" + struct.pack("!h", 0))
     client.send(b"S")
+    client.until(b"Z")
+    client.send(b"P", b"one\x00SELECT $1::int\x00" + struct.pack("!h", 0))
+    client.send(b"B", b"\x00one\x00" + struct.pack("!hhh", 0, 0, 0))  # no value for $1
+    client.send(b"S")
     statements = [
         "SET client_encoding TO 'LATIN1'",
         "SHOW wal_level",
+        "SAVEPOINT early",
+        "BEGIN ISOLATION LEVEL SOMETIMES",
         "BEGIN",
         "SELECT * FROM salaries",
         "SELECT count(*) FROM orders",
@@ -529,8 +535,11 @@ def test_a_statement_the_endpoint_refuses_itself_gets_an_audit_line(endpoint, au
     lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
     assert [(line["tool"], line["outcome"], line["reason"], line["sql"]) for line in lines] == [
         ("postgres-session", "refused", "statements", "SELECT 1; DELETE FROM orders"),
+        ("postgres-session", "refused", "parameter", "SELECT $1::int"),
         ("postgres-session", "refused", "setting", "SET client_encoding TO 'LATIN1'"),
         ("postgres-session", "refused", "setting", "SHOW wal_level"),
+        ("postgres-session", "refused", "transaction", "SAVEPOINT early"),
+        ("postgres-session", "refused", "parse", "BEGIN ISOLATION LEVEL SOMETIMES"),
         ("postgres-session", "ok", None, "BEGIN"),
         ("postgres", "refused", "unknown-table", "SELECT * FROM salaries"),
         ("postgres-session", "refused", "failed-transaction", "SELECT count(*) FROM orders"),
