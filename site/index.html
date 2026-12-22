@@ -157,7 +157,9 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--edge);
     <img src="demo-last-frame.png" width="960" height="540" loading="lazy"
       alt="A terminal. Asked which customers ordered most, the agent calls list_tables, which shows full_name, email, phone and birth_date as personal columns, then run_query, which returns five rows of PERSON and EMAIL tokens with 12, 10, 9, 5 and 5 orders.">
     <figcaption>The demo's last frame: with no config, the agent gets names and emails as
-    tokens. <a href="demo-no-config.gif">Play the demo</a> (a 15-second animated GIF).</figcaption>
+    tokens. They differ from the table above because the demo has no token key set, so each run
+    makes a random key and gives the same customers new tokens. <a href="demo-no-config.gif">Play the demo</a>
+    (a 15-second animated GIF).</figcaption>
   </figure>
 
   <h2>Install</h2>

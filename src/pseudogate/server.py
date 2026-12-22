@@ -25,7 +25,7 @@ from .rewrite import DIALECT_NAMES
 from .source import NO_DATABASE, not_serving
 from .tokens import RANDOM_KEY_NOTE
 
-WEBSITE = "https://github.com/zichengalexzhao/pseudogate"
+WEBSITE = "https://zichengalexzhao.github.io/pseudogate/"
 # Codex's MCP guide asks servers to make the first 512 characters of their instructions stand
 # alone, as that is the guidance it has when deciding how to use a server, and Claude Code cuts
 # instructions at 2,048. So the start alone says what the server is, when to use it, what never
