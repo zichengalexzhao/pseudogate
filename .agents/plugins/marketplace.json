@@ -1,0 +1,12 @@
+{
+  "name": "pseudogate",
+  "interface": { "displayName": "pseudogate" },
+  "plugins": [
+    {
+      "name": "pseudogate",
+      "source": { "source": "local", "path": "./plugins/pseudogate" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}

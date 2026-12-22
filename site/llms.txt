@@ -10,6 +10,7 @@
 - [For AI agents](https://github.com/zichengalexzhao/pseudogate#for-ai-agents): when to use it, one-line installs for six clients, `pseudogate check`, the one step a user takes for a real database, and what to tell the user
 - [Where the gateway stops](https://github.com/zichengalexzhao/pseudogate#where-the-gateway-stops): what pseudogate does not protect, and how to make it the only way to the database
 - [Install](https://github.com/zichengalexzhao/pseudogate#install): the demo server for Claude Code, Claude Desktop, Cursor and VS Code
+- [Plugins](https://github.com/zichengalexzhao/pseudogate#plugins): the Claude Code and Codex plugins and the Gemini CLI extension, pinned to a released version, with the settings for a database and secrets
 - [Try it](https://github.com/zichengalexzhao/pseudogate#try-it): serving the demo shop on DuckDB, Postgres and BigQuery, and your own database with no config
 - [Tools](https://github.com/zichengalexzhao/pseudogate#tools): list_tables, describe_table and run_query
 - [Postgres endpoint](https://github.com/zichengalexzhao/pseudogate#postgres-endpoint): `pseudogate serve-pg`, the same read-only, tokenized queries for psql, psycopg, JDBC and BI tools

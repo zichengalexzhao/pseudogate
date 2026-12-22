@@ -1,0 +1,73 @@
+{
+  "name": "pseudogate",
+  "displayName": "pseudogate",
+  "version": "0.2.1",
+  "description": "A read-only SQL gateway for Postgres, BigQuery and DuckDB. Personal columns come back as tokens the agent can join, group and count on. Serves a made-up demo shop until you set a database.",
+  "author": {
+    "name": "zichengalexzhao",
+    "url": "https://github.com/zichengalexzhao"
+  },
+  "homepage": "https://github.com/zichengalexzhao/pseudogate",
+  "repository": "https://github.com/zichengalexzhao/pseudogate",
+  "license": "Apache-2.0",
+  "keywords": [
+    "mcp",
+    "sql",
+    "privacy",
+    "pii",
+    "postgres",
+    "bigquery",
+    "duckdb"
+  ],
+  "userConfig": {
+    "source": {
+      "type": "string",
+      "title": "Database",
+      "description": "demo (a made-up shop, no database needed), duckdb:PATH, bigquery:PROJECT, a postgresql://USER@HOST:5432/DB URL, or postgres to use the PG* variables. Leave it as demo to try the plugin.",
+      "default": "demo"
+    },
+    "token_key": {
+      "type": "string",
+      "title": "Token key",
+      "description": "The secret that keys the personal-data tokens. Keep the same key to keep the same tokens. Leave empty on the demo.",
+      "sensitive": true
+    },
+    "postgres_password": {
+      "type": "string",
+      "title": "Postgres password",
+      "description": "The password of the Postgres database user (PGPASSWORD). Leave empty unless the database is Postgres.",
+      "sensitive": true
+    },
+    "google_credentials": {
+      "type": "file",
+      "title": "BigQuery key file",
+      "description": "Path to a Google service-account key file (GOOGLE_APPLICATION_CREDENTIALS). Leave empty unless the database is BigQuery and you do not use gcloud sign-in."
+    }
+  },
+  "mcpServers": {
+    "pseudogate": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--locked",
+        "--project",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "pseudogate"
+      ],
+      "env": {
+        "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_DATA}/venv",
+        "PSEUDOGATE_SOURCE": "${user_config.source}",
+        "PSEUDOGATE_TOKEN_KEY": "${user_config.token_key}",
+        "PGPASSWORD": "${user_config.postgres_password}",
+        "GOOGLE_APPLICATION_CREDENTIALS": "${user_config.google_credentials}"
+      }
+    }
+  },
+  "network": {
+    "hosts": [
+      "pypi.org",
+      "files.pythonhosted.org",
+      "releases.astral.sh"
+    ]
+  }
+}

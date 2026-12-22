@@ -1,0 +1,17 @@
+{
+  "name": "pseudogate",
+  "owner": { "name": "zichengalexzhao", "url": "https://github.com/zichengalexzhao" },
+  "description": "The pseudogate MCP server as a plugin: read-only SQL for agents, with personal columns returned as tokens.",
+  "plugins": [
+    {
+      "name": "pseudogate",
+      "source": "./plugins/pseudogate",
+      "description": "Read-only SQL gateway for Postgres, BigQuery and DuckDB. Personal columns come back as tokens the agent can join and count on. Serves a made-up demo shop until you set a database.",
+      "version": "0.2.1",
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/zichengalexzhao/pseudogate",
+      "category": "database",
+      "keywords": ["mcp", "sql", "privacy", "pii"]
+    }
+  ]
+}

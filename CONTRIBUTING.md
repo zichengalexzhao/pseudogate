@@ -65,4 +65,4 @@ Changes must keep these, or say why they change them in the pull request:
   facts. It never ranks pseudogate against other tools or tells an agent to prefer it.
 
 `tests/test_wording.py` checks the last two rules in the README, the roadmap, the docs,
-the changelog, `server.json`, the site's page and `llms.txt`, and the server's text.
+the changelog, `server.json`, the site's page and `llms.txt`, the plugin's README, manifests and skills, `gemini-extension.json`, and the server's text.

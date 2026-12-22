@@ -1,0 +1,21 @@
+{
+  "name": "pseudogate",
+  "version": "0.2.1",
+  "description": "A read-only SQL gateway for Postgres, BigQuery and DuckDB. Personal columns come back as tokens the agent can join, group and count on. Serves a made-up demo shop until you set a database.",
+  "author": { "name": "zichengalexzhao", "url": "https://github.com/zichengalexzhao" },
+  "homepage": "https://github.com/zichengalexzhao/pseudogate",
+  "repository": "https://github.com/zichengalexzhao/pseudogate",
+  "license": "Apache-2.0",
+  "keywords": ["mcp", "sql", "privacy", "pii", "postgres", "bigquery", "duckdb"],
+  "skills": "./skills/",
+  "mcpServers": "./codex-mcp.json",
+  "interface": {
+    "displayName": "pseudogate",
+    "shortDescription": "Read-only SQL with personal columns as tokens",
+    "longDescription": "An MCP server between the agent and a Postgres, BigQuery or DuckDB database. It runs one read-only SELECT at a time and returns personal columns as stable tokens. It serves a made-up demo shop until you set a database.",
+    "developerName": "zichengalexzhao",
+    "category": "Developer Tools",
+    "capabilities": ["Read"],
+    "websiteURL": "https://github.com/zichengalexzhao/pseudogate"
+  }
+}
