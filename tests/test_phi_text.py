@@ -2,9 +2,10 @@
 
 Intent: PHI mode with the phi extra installed finds Safe Harbor identifiers in text and JSON
 cells with a pinned model, Presidio's pattern recognizers and our rules (a code rule, dates kept
-as their year, ages over 89 as "90 or older", a cell of one letter or of two letters in one case
-kept as it is), and swaps each for a fake from the table columns use, so one real value gets one
-fake for the run. JSON keys named like identifier columns get that column's change. LangGraph
+as their year, ages over 89 as "90 or older", a cell of one letter, of two letters in one case or
+of three letters in one case that are not a Census name kept as it is), and swaps each for a fake
+from the table columns use, so one real value gets one fake for the run. JSON keys named like
+identifier columns get that column's change. LangGraph
 msgpack checkpoint blobs are decoded without importing classes; pickle, unknown bytes and base64
 pictures and sounds are removed. SQL may not compute on a text column, because the database holds
 its raw text. Without the extra, text stays withheld and the reply says what to install. Each
@@ -95,16 +96,16 @@ def test_ages_over_89_become_90_or_older():
 
 
 class ShortWords:
-    """The pinned model as seen live on a text of one or two letters alone: it reads every lone
-    letter, codes such as DC, AL, WA and AB, and names such as Al and Jo as first names. This
-    stand-in reads every such text as one."""
+    """The pinned model as seen live on a text of one to three letters alone: it reads every lone
+    letter, codes such as DC, AL, WA, AB, JFK and CHF, and names such as Al, Jo, BOB and Tom as
+    first names. This stand-in reads every such text as one."""
 
     def find_batch(self, texts):
         found = []
         for text in texts:
             word = text.strip()
             at = len(text) - len(text.lstrip())
-            found.append([Span(at, at + len(word), "FIRST_NAME")] if word.isalpha() and len(word) <= 2 else [])
+            found.append([Span(at, at + len(word), "FIRST_NAME")] if word.isalpha() and len(word) <= 3 else [])
         return found
 
 
@@ -129,6 +130,35 @@ def test_a_two_letter_name_in_title_case_is_still_replaced():
     assert [clean.clean_text(name) for name in names] == [shared.for_token(KEY.token("FIRST_NAME", n)) for n in names]
 
 
+def test_a_cell_of_three_letters_in_one_case_stays_as_it_is():
+    # Live, the model read SFO as a place and JFK, CHF and OBG as names, and nearly every
+    # lower-case code, such as usd or mcg, as an ID.
+    clean = cleaner(ShortWords())
+    texts = ["USD", "SFO", "JFK", "CHF", "OBG", "usd", "mcg", " ICU "]
+    assert [clean.clean_text(text) for text in texts] == texts
+    assert json.loads(clean.clean_value({"currency": "EUR", "unit": "tab"})) == {"currency": "EUR", "unit": "tab"}
+
+
+@pytest.mark.parametrize("name", ["BOB", "TOM", "ANN", "AMY", "EVE", "JOE", "SUE", "KIM", "LEE", "ann", "Tom", "Ann"])
+def test_a_three_letter_name_is_still_replaced(name):
+    shared = fakes()
+    assert Cleaner(shared, ShortWords()).clean_text(name) == shared.for_token(KEY.token("FIRST_NAME", name))
+
+
+def test_three_letters_that_are_not_a_plain_code_are_still_replaced():
+    # KEN is Kenya's code and a Census name, so it goes to the model like the name. Letters
+    # outside ASCII, such as the Swedish name ÅSA, and mixed case are not a code either.
+    shared = fakes()
+    clean = Cleaner(shared, ShortWords())
+    texts = ["KEN", "ÅSA", "UsD"]
+    assert [clean.clean_text(text) for text in texts] == [shared.for_token(KEY.token("FIRST_NAME", t)) for t in texts]
+
+
+def test_four_capitals_alone_are_still_replaced():
+    shared = fakes()
+    assert Cleaner(shared, Marks(ANNA="FIRST_NAME")).clean_text("ANNA") == shared.for_token(KEY.token("FIRST_NAME", "ANNA"))
+
+
 def test_a_letter_inside_longer_text_is_still_replaced():
     shared = fakes()
     text = Cleaner(shared, Marks(J="FIRST_NAME")).clean_text("Seen with J. Smith")
@@ -145,6 +175,12 @@ def test_two_capitals_inside_longer_text_are_still_replaced():
     shared = fakes()
     text = Cleaner(shared, Marks(AL="FIRST_NAME")).clean_text("AL came in today")
     assert text == f"{shared.for_token(KEY.token('FIRST_NAME', 'AL'))} came in today"
+
+
+def test_three_capitals_inside_longer_text_are_still_replaced():
+    shared = fakes()
+    text = Cleaner(shared, Marks(JFK="FIRST_NAME")).clean_text("Signed by JFK at noon")
+    assert text == f"Signed by {shared.for_token(KEY.token('FIRST_NAME', 'JFK'))} at noon"
 
 
 # --- fakes shared with columns -------------------------------------------------------------
@@ -496,6 +532,29 @@ def test_a_state_column_left_off_public_comes_back_as_stored(tmp_path, monkeypat
         gateway.backend.close()
     assert "| state | VARCHAR | cleaned after the query" in listed
     assert sorted(rows) == [["DC", "1"], ["MA", "1"], ["NULL", "1"], ["NY", "1"], ["OR", "2"], ["VT", "1"], ["WY", "1"]]
+
+
+@pytest.mark.parametrize("detect", ["values", "off"])
+def test_a_column_of_three_letter_codes_comes_back_as_stored(tmp_path, monkeypatch, detect):
+    # Live, a currency column came back with CHF swapped for a made-up first name and USD as
+    # stored, so grouping by currency split; names alone in a cell must still be hidden.
+    db = tmp_path / "pharmacy.duckdb"
+    con = duckdb.connect(str(db))
+    con.execute("CREATE TABLE refills (currency VARCHAR, dose_unit VARCHAR, filled_by VARCHAR)")
+    con.execute("INSERT INTO refills VALUES ('USD', 'mcg', 'BOB'), ('CHF', 'tab', 'ANN'), ('USD', 'mcg', 'Tom')")
+    con.close()
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(f'detect: "{detect}"\n')
+    gateway = _phi_gateway(db, config, ShortWords(), tmp_path / "detected.yaml", monkeypatch)
+    try:
+        if gateway.scan:
+            gateway.scan.join()
+        codes = table_rows(gateway.run_query("SELECT currency, dose_unit, count(*) AS n FROM refills GROUP BY currency, dose_unit"))
+        names = table_rows(gateway.run_query("SELECT filled_by FROM refills"))
+    finally:
+        gateway.backend.close()
+    assert sorted(codes) == [["CHF", "tab", "1"], ["USD", "mcg", "2"]]
+    assert len(names) == 3 and not {"BOB", "ANN", "Tom"} & {row[0] for row in names}
 
 
 def test_value_detection_reads_each_columns_samples_in_one_finder_call(tmp_path, monkeypatch):

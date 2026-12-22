@@ -3,9 +3,10 @@
 The finder is OpenMed's clinical token classifier, pinned and run on the CPU as a Presidio
 recognizer, plus Presidio's pattern recognizers. Our rules sit on top: a catch-all code
 rule, dates kept as their year, ages over 89 shown as "90 or older", and a text that is a
-short code alone (one letter, or two letters in one case) kept as it is. Each find is swapped
-for a fake from the run's shared table (fakes.py). Without the phi extra the columns stay
-withheld and the startup line names what to install.
+short code alone (one letter, two letters in one case, or three letters in one case that are
+not a Census name) kept as it is. Each find is swapped for a fake from the run's shared table
+(fakes.py). Without the phi extra the columns stay withheld and the startup line names what to
+install.
 """
 
 from __future__ import annotations
@@ -20,10 +21,11 @@ import struct
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 
 from .backends import Result
 from .detect import name_words
-from .fakes import SHAPES, Fakes
+from .fakes import SHAPES, Fakes, names
 from .freetext import MAX_CELL_CHARS, WALK_ON, WITHHELD, walk
 from .phi import (
     AGE,
@@ -278,27 +280,43 @@ def _join_names(text: str, spans: list[Span]) -> list[Span]:
     return out
 
 
-def _is_short_code(text: str) -> bool:
-    """One letter alone, such as a sex code F or a flag Y, or two letters in one case alone,
-    such as a state code DC or wa or a blood type AB. Spaces around it do not count.
+@lru_cache(maxsize=1)
+def _three_letter_names() -> frozenset[str]:
+    return frozenset(name.upper() for name in names("three_letter_names.txt"))
 
-    Two letters in title case, such as Al or Jo, are how a name is written, so they are not a
-    code, and neither are two letters without case, such as the Chinese name 李明.
+
+def _is_short_code(text: str) -> bool:
+    """One letter alone, such as a sex code F or a flag Y; two letters in one case alone, such
+    as a state code DC or wa or a blood type AB; or three ASCII letters in one case alone, such
+    as a currency USD, an airport SFO or a unit mcg, unless they spell a first name or surname
+    of the 1990 Census lists, such as BOB, LEE or KEN. Spaces around it do not count.
+
+    Letters in title case, such as Al or Tom, are how a name is written, so they are not a
+    code, and neither are letters without case, such as the Chinese name 李明. Two letters
+    take no name check because it would undo the rule: the Census lists' two-letter names
+    include 19 of the 56 US state and territory codes, such as AL, MA and NY. Their 973
+    three-letter names hold every common upper-case name, such as BOB and ANN, and about one
+    in five currency, country, airport, unit and clinical codes, such as SEK, SEA and KEN,
+    which still go to the model and may be replaced.
     """
     code = text.strip()
-    if not code.isalpha():
+    if not code.isalpha() or len(code) > 3:
         return False
-    return len(code) == 1 or (len(code) == 2 and (code.isupper() or code.islower()))
+    if len(code) == 1:
+        return True
+    if not (code.isupper() or code.islower()):
+        return False
+    return len(code) == 2 or (code.isascii() and code.upper() not in _three_letter_names())
 
 
 def spans_in(text: str, found: list[Span]) -> list[Span]:
     """The finder's spans for a text with our rules added, ready to replace.
 
     A short code alone (_is_short_code) has none. With no words around it, the model tags such a
-    text as a first name or an ID by chance: every lone letter, DC, AL and WA but not CA or TX,
-    and most lower-case codes. A column of codes would otherwise come back partly as made-up
-    names, and grouping by it would split. A code inside longer text, such as the J of
-    "J. Smith", keeps what the finder found.
+    text as a first name, a place or an ID by chance: every lone letter, DC, AL and WA but not
+    CA or TX, SFO, JFK and CHF but not USD or LAX, and nearly every lower-case code. A column
+    of codes would otherwise come back partly as made-up names, and grouping by it would split.
+    A code inside longer text, such as the J of "J. Smith", keeps what the finder found.
     """
     if _is_short_code(text):
         return []
