@@ -72,7 +72,8 @@ pseudogate protects only what passes through it. The agent talks to pseudogate o
 MCP, or over the Postgres protocol through `pseudogate serve-pg`, and pseudogate talks to
 the database. A script, notebook or BI tool the agent would point at the database can be
 given pseudogate's address and password instead: it then gets tokens, read-only, and
-every query lands in the audit log, like the agent's own (see Postgres endpoint).
+every query lands in the audit log, like the agent's own (see
+[Postgres endpoint](#postgres-endpoint)).
 
 If an agent, a tool or a client still opens its own database connection (a Postgres
 DSN, a DuckDB file, BigQuery credentials, a shell or a Python session on the same

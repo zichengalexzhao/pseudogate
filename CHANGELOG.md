@@ -41,6 +41,11 @@ All notable changes to pseudogate are listed here. The format follows
   Document; there are no API keys. It listens on `127.0.0.1:8000` by default and leaves
   TLS to a reverse proxy, with a Caddy example in the README. Microsoft Entra ID does not
   work with it yet.
+- `pseudogate serve-pg` serves the same read-only, tokenized queries to any Postgres
+  client (psql, psycopg, JDBC, a BI tool). It listens on 127.0.0.1 by default, signs
+  clients in with SCRAM-SHA-256 and the password in `PSEUDOGATE_PG_PASSWORD`, takes TLS
+  with `--tls-cert` and `--tls-key`, and answers catalog queries such as psql's `\dt`
+  from a copy that shows only the served tables. Its statements go to the audit log too.
 - The audit log's `user` field names who signed in over HTTP; it is null over stdio.
 - Each tool has a title and is marked closed-world (`openWorldHint: false`) as well as
   read-only.
