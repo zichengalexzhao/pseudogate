@@ -1,0 +1,34 @@
+# pseudogate
+
+> Agent data gateway: an MCP server between an AI agent and a database (DuckDB, Postgres or BigQuery). The agent sends one read-only SQL query at a time, and personal columns come back as stable tokens that the database computes with a keyed hash, so the agent can join, group and count on them without seeing raw values.
+
+`claude mcp add pseudogate -- uvx pseudogate --demo` serves a made-up demo shop that needs no database and no config. The Python package is `pseudogate` on PyPI, and the MCP registry name is `io.github.zichengalexzhao/pseudogate`. The README is the documentation.
+
+## Docs
+
+- [README as Markdown](https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/README.md): the whole documentation in one file; the links below are its sections on GitHub
+- [Where the gateway stops](https://github.com/zichengalexzhao/pseudogate#where-the-gateway-stops): what pseudogate does not protect, and how to make it the only way to the database
+- [Install](https://github.com/zichengalexzhao/pseudogate#install): the demo server for Claude Code, Claude Desktop, Cursor and VS Code
+- [Try it](https://github.com/zichengalexzhao/pseudogate#try-it): serving the demo shop on DuckDB, Postgres and BigQuery, and your own database with no config
+- [Tools](https://github.com/zichengalexzhao/pseudogate#tools): list_tables, describe_table and run_query
+- [What the agent can and cannot do](https://github.com/zichengalexzhao/pseudogate#what-the-agent-can-and-cannot-do): how each query is rewritten so it sees only tokens
+- [Tokens](https://github.com/zichengalexzhao/pseudogate#tokens): how a token is computed and keyed
+- [Unlabelled columns](https://github.com/zichengalexzhao/pseudogate#unlabelled-columns): the column names tokenized with no config
+- [Detection by values](https://github.com/zichengalexzhao/pseudogate#detection-by-values): finding personal columns from their values at startup
+- [Free text](https://github.com/zichengalexzhao/pseudogate#free-text): tokenizing names, emails and other values inside text cells
+- [PHI mode](https://github.com/zichengalexzhao/pseudogate#phi-mode): an opt-in mode that makes one Safe Harbor change per column in the database; it can miss PHI
+- [Suggesting labels](https://github.com/zichengalexzhao/pseudogate#suggesting-labels): proposing a personal: block for pseudogate.yaml
+- [Checking dbt models](https://github.com/zichengalexzhao/pseudogate#checking-dbt-models): following personal columns through a dbt project
+- [Configuration](https://github.com/zichengalexzhao/pseudogate#configuration): the settings of pseudogate.yaml and where personal columns are labelled
+- [Serving over HTTP](https://github.com/zichengalexzhao/pseudogate#serving-over-http): the same tools over MCP Streamable HTTP with sign-in through your own identity provider
+- [Read-only and limits](https://github.com/zichengalexzhao/pseudogate#read-only-and-limits): how each database is opened read-only, which queries are refused, and the row, time and byte limits
+- [Audit log](https://github.com/zichengalexzhao/pseudogate#audit-log): one JSON line per query
+- [Credential check](https://github.com/zichengalexzhao/pseudogate#credential-check): finding database credentials an agent could use to go around the gateway
+- [Known limits](https://github.com/zichengalexzhao/pseudogate#known-limits): what pseudogate does not catch
+
+## Optional
+
+- [Changelog](https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/CHANGELOG.md): changes in each release
+- [Roadmap](https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/ROADMAP.md): goals, how each is checked and what comes next
+- [PyPI](https://pypi.org/project/pseudogate/): the package and its versions
+- [MCP registry entry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.zichengalexzhao/pseudogate): the server's registry record as JSON

@@ -6,13 +6,19 @@ alt text says nothing to a screen reader. The MCP registry and the clients that 
 show the first icon server.json names, fetched from this repository's main branch.
 GitHub's link preview takes a picture only under 1 MB and shows 1280x640 best.
 
+The one-page site in site/, published on GitHub Pages, keeps WCAG AA contrast in its
+light and dark schemes, headings in order, alt text and no media that plays by itself;
+its install line is the README's, and every file it names is published with it.
+
 Each check is a function that lists what it finds; the planted cases show each one
 catches the breach it is for.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import re
 import struct
 import sys
 from html.parser import HTMLParser
@@ -32,6 +38,10 @@ PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["
 REPOSITORY = PROJECT["urls"]["Repository"]
 RAW_MAIN = REPOSITORY.replace("https://github.com/", "https://raw.githubusercontent.com/") + "/main/"
 SOCIAL_PREVIEW = ROOT / "docs" / "brand" / "social-preview.png"
+SITE = ROOT / "site"
+# GitHub Pages serves a project repository at https://OWNER.github.io/REPOSITORY/.
+_OWNER, _NAME = urlsplit(REPOSITORY).path.strip("/").split("/")
+PAGES_URL = f"https://{_OWNER}.github.io/{_NAME}/"
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 # GitHub's docs on the link preview: "a PNG, JPG, or GIF file under 1 MB in size", and
@@ -41,6 +51,11 @@ PREVIEW_MAX_BYTES = 1_000_000
 PREVIEW_SIZE = (1280, 640)
 # The 2025-12-11 server.json schema caps an icon's src at 255 characters.
 ICON_SRC_MAX = 255
+# WCAG 2.2 success criterion 1.4.3 (AA): text reads at 4.5:1 or more on its background.
+AA_TEXT_CONTRAST = 4.5
+# README sections about working on pseudogate itself rather than using it: llms.txt links
+# the roadmap and changelog files instead, and leaves the rest out.
+README_SECTIONS_NOT_IN_LLMS_TXT = {"development", "contributing-and-security", "roadmap", "changes", "license"}
 
 
 class _Tags(HTMLParser):
@@ -224,3 +239,350 @@ def test_planted_preview_over_1_mb_is_caught():
     heavy = SOCIAL_PREVIEW.read_bytes() + bytes(PREVIEW_MAX_BYTES)
     assert png_size(heavy) == PREVIEW_SIZE
     assert preview_problems(heavy)
+
+
+class _Page(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.headings: list[int] = []
+        self.images: list[dict[str, str | None]] = []
+        self.autoplay: list[str] = []
+        self.addresses: list[str] = []
+        self.meta: dict[str, str] = {}
+        self.install: list[str] = []
+        self.style = ""
+        self._install_tag: str | None = None
+        self._install_depth = 0
+        self._in_style = False
+
+    def handle_starttag(self, tag, attrs):
+        found = dict(attrs)
+        if self._install_depth and tag == self._install_tag:
+            self._install_depth += 1
+        elif not self._install_depth and found.get("id") == "install-command":
+            self._install_tag, self._install_depth = tag, 1
+        self._in_style = self._in_style or tag == "style"
+        if re.fullmatch(r"h[1-6]", tag):
+            self.headings.append(int(tag[1]))
+        if tag == "img":
+            self.images.append(found)
+        if "autoplay" in found:
+            self.autoplay.append(tag)
+        if tag == "meta" and found.get("content") is not None:
+            self.meta[found.get("property") or found.get("name") or ""] = found["content"]
+        for name in ("href", "src"):
+            if found.get(name) is not None:
+                self.addresses.append(found[name])
+        if found.get("srcset"):
+            self.addresses += [part.split()[0] for part in found["srcset"].split(",") if part.strip()]
+
+    def handle_endtag(self, tag):
+        if self._install_depth and tag == self._install_tag:
+            self._install_depth -= 1
+        if tag == "style":
+            self._in_style = False
+
+    def handle_data(self, data):
+        if self._install_depth:
+            self.install.append(data)
+        if self._in_style:
+            self.style += data
+
+
+def page(html: str) -> _Page:
+    parser = _Page()
+    parser.feed(html)
+    return parser
+
+
+def page_html() -> str:
+    return (SITE / "index.html").read_text(encoding="utf-8")
+
+
+def heading_problems(html: str) -> list[str]:
+    levels = page(html).headings
+    problems = []
+    if not levels or levels[0] != 1:
+        problems.append(f"the first heading is h{levels[0] if levels else '-'}, not h1")
+    if levels.count(1) > 1:
+        problems.append(f"{levels.count(1)} h1 headings")
+    for before, after in zip(levels, levels[1:]):
+        if after > before + 1:
+            problems.append(f"h{after} follows h{before}")
+    return problems
+
+
+def page_images_without_alt(html: str) -> list[str]:
+    # An empty alt marks an image as decorative, such as the mark beside the name; an image
+    # with no alt at all is read out by its file name.
+    return [str(image.get("src")) for image in page(html).images if image.get("alt") is None]
+
+
+def media_that_plays_by_itself(html: str) -> list[str]:
+    found = page(html)
+    return [f"<{tag} autoplay>" for tag in found.autoplay] + [
+        str(image.get("src")) for image in found.images
+        if urlsplit(image.get("src") or "").path.lower().endswith(".gif")
+    ]
+
+
+def _luminance(color: str) -> float:
+    channels = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+    r, g, b = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(foreground: str, background: str) -> float:
+    lighter, darker = sorted((_luminance(foreground), _luminance(background)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def color_schemes(css: str) -> list[dict[str, str]]:
+    """The page's color variables: the light scheme, then the dark one over it."""
+    blocks = [dict(re.findall(r"(--[\w-]+)\s*:\s*(#[0-9a-fA-F]{6})\s*;", body))
+              for body in re.findall(r":root\s*\{([^}]*)\}", css)]
+    return blocks[:1] + [{**blocks[0], **block} for block in blocks[1:]]
+
+
+def contrast_problems(css: str) -> list[str]:
+    """Each --fg color on --bg and each --term-fg color on --term-bg, in every scheme."""
+    problems = []
+    for scheme, colors in zip(("light", "dark"), color_schemes(css)):
+        for name, foreground in colors.items():
+            match = re.fullmatch(r"--(term-)?fg(-[\w-]+)?", name)
+            if not match:
+                continue
+            background_name = f"--{match.group(1) or ''}bg"
+            background = colors[background_name]
+            ratio = contrast(foreground, background)
+            if ratio < AA_TEXT_CONTRAST:
+                problems.append(f"{scheme}: {name} {foreground} on {background_name} {background}"
+                                f" is {ratio:.2f}:1")
+    return problems
+
+
+def readme_install_line(markdown: str) -> str:
+    """The first shell command under the README's Install heading."""
+    tokens = MarkdownIt("commonmark").parse(markdown)
+    in_install = False
+    for index, token in enumerate(tokens):
+        if token.type == "heading_open" and token.tag == "h2":
+            in_install = tokens[index + 1].content == "Install"
+        elif in_install and token.type == "fence" and token.info == "sh":
+            return token.content.strip()
+    raise AssertionError("no sh block under the README's Install heading")
+
+
+def page_install_line(html: str) -> str:
+    return "".join(page(html).install).strip()
+
+
+def github_slugs(markdown: str) -> dict[str, int]:
+    """The anchors GitHub gives the README's headings, with each heading's level: lower
+    case, punctuation dropped, spaces as hyphens, and -1, -2 after a repeated one."""
+    tokens = MarkdownIt("commonmark").parse(markdown)
+    slugs: dict[str, int] = {}
+    for index, token in enumerate(tokens):
+        if token.type != "heading_open":
+            continue
+        base = re.sub(r"[^\w\- ]", "", tokens[index + 1].content.strip().lower()).replace(" ", "-")
+        slug, repeat = base, 0
+        while slug in slugs:
+            repeat += 1
+            slug = f"{base}-{repeat}"
+        slugs[slug] = int(token.tag[1])
+    return slugs
+
+
+def dead_readme_anchors(addresses: list[str], markdown: str) -> list[str]:
+    # #readme is the anchor GitHub gives the README itself on the repository page.
+    slugs = set(github_slugs(markdown)) | {"readme"}
+    return [
+        address for address in addresses
+        if address.startswith(REPOSITORY + "#") and address.split("#", 1)[1] not in slugs
+    ]
+
+
+def llms_addresses(text: str) -> list[str]:
+    return re.findall(r"\]\((\S+?)\)", text)
+
+
+def readme_sections_missing_from_llms_txt(markdown: str, llms: str) -> list[str]:
+    linked = {address.split("#", 1)[1] for address in llms_addresses(llms) if address.startswith(REPOSITORY + "#")}
+    return [
+        slug for slug, level in github_slugs(markdown).items()
+        if level == 2 and slug not in README_SECTIONS_NOT_IN_LLMS_TXT and slug not in linked
+    ]
+
+
+def unpublished_references(html: str, published: set[str]) -> list[str]:
+    """Files the page names, by a relative address or one under the Pages address, that
+    the site does not publish."""
+    found = page(html)
+    references = found.addresses + [
+        found.meta[key] for key in found.meta if key in ("og:image", "og:url", "twitter:image")
+    ]
+    missing = []
+    for address in references:
+        if address.startswith(PAGES_URL):
+            path = address[len(PAGES_URL):]
+        elif not urlsplit(address).scheme and not address.startswith("#"):
+            path = address
+        else:
+            continue
+        if (urlsplit(path).path or "index.html") not in published:
+            missing.append(address)
+    return missing
+
+
+def _build_site(out: Path) -> list[Path]:
+    spec = importlib.util.spec_from_file_location("build_site", ROOT / "scripts" / "build_site.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.build(out)
+
+
+def test_page_headings_are_in_order():
+    assert page(page_html()).headings
+    assert heading_problems(page_html()) == []
+
+
+def test_every_page_image_has_alt_text():
+    assert page(page_html()).images
+    assert page_images_without_alt(page_html()) == []
+
+
+def test_nothing_on_the_page_plays_by_itself():
+    assert media_that_plays_by_itself(page_html()) == []
+
+
+def test_page_text_colors_meet_wcag_aa_in_both_schemes():
+    schemes = color_schemes(page(page_html()).style)
+    assert len(schemes) == 2
+    assert {"--fg", "--term-fg"} <= schemes[0].keys()
+    assert contrast_problems(page(page_html()).style) == []
+
+
+def test_page_install_line_is_the_readmes():
+    # Intent: the page's install line stays equal to the README's, the one owner of it.
+    assert page_install_line(page_html()) == readme_install_line(readme())
+
+
+def test_page_and_llms_txt_link_only_to_readme_sections_that_exist():
+    addresses = page(page_html()).addresses + llms_addresses((SITE / "llms.txt").read_text(encoding="utf-8"))
+    assert any(address.startswith(REPOSITORY + "#") for address in addresses)
+    assert dead_readme_anchors(addresses, readme()) == []
+
+
+def test_llms_txt_links_every_readme_section_for_people_using_pseudogate():
+    # Intent: llms.txt points at the README's sections, so a new section is linked there too.
+    llms = (SITE / "llms.txt").read_text(encoding="utf-8")
+    assert readme_sections_missing_from_llms_txt(readme(), llms) == []
+
+
+def test_planted_readme_section_missing_from_llms_txt_is_caught():
+    llms = (SITE / "llms.txt").read_text(encoding="utf-8")
+    grown = readme() + "\n## For AI agents\n\nWhat an agent reads first.\n"
+    assert readme_sections_missing_from_llms_txt(grown, llms) == ["for-ai-agents"]
+
+
+def test_site_publishes_every_file_the_page_names(tmp_path):
+    published = {path.name for path in _build_site(tmp_path / "_site")}
+    assert unpublished_references(page_html(), published) == []
+
+
+def test_page_link_preview_is_the_brand_picture_at_an_absolute_address(tmp_path):
+    preview = page(page_html()).meta["og:image"]
+    assert preview == PAGES_URL + SOCIAL_PREVIEW.name
+    built = tmp_path / "_site"
+    _build_site(built)
+    assert (built / SOCIAL_PREVIEW.name).read_bytes() == SOCIAL_PREVIEW.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<h2>Install</h2><h1>pseudogate</h1>",
+        "<h1>pseudogate</h1><h3>Install</h3>",
+        "<h1>pseudogate</h1><h2>Install</h2><h1>Read more</h1>",
+    ],
+)
+def test_planted_heading_out_of_order_is_caught(html):
+    assert heading_problems(html)
+
+
+def test_headings_that_step_down_one_level_and_back_pass():
+    assert heading_problems("<h1>a</h1><h2>b</h2><h3>c</h3><h2>d</h2>") == []
+
+
+def test_planted_page_image_without_alt_is_caught():
+    assert page_images_without_alt('<img src="demo-last-frame.png">')
+    assert page_images_without_alt('<img src="mark.svg" alt="">') == []
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        '<img alt="The demo" src="demo-no-config.gif">',
+        '<video src="demo.mp4" autoplay muted></video>',
+    ],
+)
+def test_planted_media_that_plays_by_itself_is_caught(html):
+    assert media_that_plays_by_itself(html)
+
+
+@pytest.mark.parametrize(
+    ("css", "scheme"),
+    [
+        # #777777 on white is 4.48:1, just under AA.
+        (":root { --bg: #ffffff; --fg: #1f2328; --fg-muted: #777777; }", "light"),
+        (":root { --bg: #ffffff; --fg: #1f2328; --term-bg: #12151c; --term-fg: #d3d4da; }"
+         " @media (prefers-color-scheme: dark) { :root { --term-bg: #1b1f27; --term-fg-label: #5c6370; } }",
+         "dark"),
+    ],
+)
+def test_planted_low_contrast_color_is_caught(css, scheme):
+    problems = contrast_problems(css)
+    assert problems and all(problem.startswith(scheme) for problem in problems)
+
+
+def test_contrast_matches_wcag_reference_values():
+    # Black on white is the 21:1 maximum; #767676 on white is the lightest grey at 4.5:1.
+    assert round(contrast("#000000", "#ffffff"), 2) == 21.0
+    assert round(contrast("#767676", "#ffffff"), 2) == 4.54
+
+
+def test_page_install_line_is_the_whole_text_of_the_install_element():
+    html = '<pre><code id="install-command">uvx <b>pseudogate</b> --demo</code></pre><code>other</code>'
+    assert page_install_line(html) == "uvx pseudogate --demo"
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        REPOSITORY + "#where-the-gateway-stop",
+        REPOSITORY + "#the-demo-shop,-with-its-packaged-labels",
+        REPOSITORY + "#Install",
+    ],
+)
+def test_planted_dead_readme_anchor_is_caught(address):
+    assert dead_readme_anchors([address], readme()) == [address]
+
+
+def test_readme_anchors_github_gives_pass():
+    addresses = [REPOSITORY + "#readme", REPOSITORY + "#the-demo-shop-with-its-packaged-labels",
+                 REPOSITORY + "#your-own-database-what-is-tokenized-with-no-config"]
+    assert dead_readme_anchors(addresses, readme()) == []
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        '<img alt="The demo" src="demo-still.png">',
+        f'<meta property="og:image" content="{PAGES_URL}preview.png">',
+        '<link rel="icon" href="favicon.ico">',
+    ],
+)
+def test_planted_reference_to_an_unpublished_file_is_caught(html, tmp_path):
+    published = {path.name for path in _build_site(tmp_path / "_site")}
+    assert unpublished_references(html, published)
