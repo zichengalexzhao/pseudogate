@@ -12,6 +12,7 @@ from .tokens import check_kind
 
 KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
+DEFAULT_MAX_ROWS = 100
 
 
 @dataclass
@@ -19,7 +20,7 @@ class Settings:
     personal: dict[str, str] = field(default_factory=dict)
     schemas: list[str] = field(default_factory=list)
     dbt_manifest: Path | None = None
-    max_rows: int = 100
+    max_rows: int = DEFAULT_MAX_ROWS
     max_bytes: int = 1_000_000_000
     allow_functions: frozenset[str] = frozenset()
     clean_free_text: bool = False
@@ -57,7 +58,7 @@ def load_settings(path: str | Path | None) -> Settings:
             personal={str(k): str(v) for k, v in _mapping(data.get("personal"), "personal").items()},
             schemas=_strings(data.get("schemas"), "schemas"),
             dbt_manifest=(path.parent / manifest) if manifest else None,
-            max_rows=positive_int(data.get("max_rows", 100), "max_rows"),
+            max_rows=positive_int(data.get("max_rows", DEFAULT_MAX_ROWS), "max_rows"),
             max_bytes=positive_int(data.get("max_bytes", 1_000_000_000), "max_bytes"),
             allow_functions=frozenset(f.lower() for f in _strings(data.get("allow_functions"), "allow_functions")),
             clean_free_text=_flag(data.get("clean_free_text", False), "clean_free_text"),

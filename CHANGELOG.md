@@ -72,6 +72,12 @@ All notable changes to pseudogate are listed here. The format follows
 - The server instructions open with when to use the tools, never to reach the database
   another way, and a sentence the agent can tell the user, within the first 512 characters,
   in PHI mode too.
+- The tool descriptions say how the three tools fit together and what each answer holds:
+  `list_tables` comes first and holds every table in one reply, `describe_table` shows up to
+  3 sample rows and leaves more rows, filters and joins to `run_query`, and `run_query`
+  names the SQL dialect, the row cap the server enforces (`--max-rows` or `max_rows`,
+  default 100) and what a refused query returns. The `table` and `sql` parameters each
+  carry a description in the input schema.
 - The MCP registry entry no longer requires `--duckdb`; it lists `PSEUDOGATE_SOURCE`,
   `PGPASSWORD`, `GOOGLE_APPLICATION_CREDENTIALS` and `PSEUDOGATE_TOKEN_KEY`, the ones that
   can hold a password marked secret.
