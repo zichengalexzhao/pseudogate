@@ -21,7 +21,8 @@ read-only query at a time, with personal columns returned as stable tokens. The
 database computes each token with a keyed hash, so raw names, emails and phone
 numbers never leave it, and the agent can still join, group and count on them.
 It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
-whatever language the agent or the client is written in.
+whatever language the agent or the client is written in, and with `pseudogate serve-pg`
+it also speaks the Postgres protocol, so psql, psycopg and other Postgres clients can too.
 
 | full_name                 | email                    | orders |
 | ------------------------- | ------------------------ | ------ |
@@ -68,12 +69,18 @@ See [Where the gateway stops](#where-the-gateway-stops) for what it does not cov
 ## Where the gateway stops
 
 pseudogate protects only what passes through it. The agent talks to pseudogate over
-MCP, and pseudogate talks to the database. If an agent, a tool or a client opens its
-own database connection (a Postgres DSN, a DuckDB file, BigQuery credentials, a
-shell or a Python session on the same machine), that traffic does not pass the
-gateway and nothing here limits it. To make the gateway the only way in, give the
-agent no database credentials and no access to the file, and let only pseudogate's
-own database role (one that can only `SELECT` the tables you serve) connect.
+MCP, or over the Postgres protocol through `pseudogate serve-pg`, and pseudogate talks to
+the database. A script, notebook or BI tool the agent would point at the database can be
+given pseudogate's address and password instead: it then gets tokens, read-only, and
+every query lands in the audit log, like the agent's own (see
+[Postgres endpoint](#postgres-endpoint)).
+
+If an agent, a tool or a client still opens its own database connection (a Postgres
+DSN, a DuckDB file, BigQuery credentials, a shell or a Python session on the same
+machine), that traffic does not pass the gateway and nothing here limits it. To make
+the gateway the only way in, give the agent no database credentials and no access to
+the file, and let only pseudogate's own database role (one that can only `SELECT` the
+tables you serve) connect.
 `pseudogate check-env` looks for those credentials where an agent would find them, and
 pseudogate warns at startup when its working folder holds them (see Credential check).
 
@@ -254,6 +261,71 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 Each has a title and is marked read-only (`readOnlyHint`) and closed-world
 (`openWorldHint: false`, it reaches only your database) for the client.
 
+## Postgres endpoint
+
+`pseudogate serve-pg` serves the same gateway as a Postgres server, for clients that
+speak Postgres rather than MCP: psql, psycopg, JDBC, a notebook or a BI tool. Each
+query goes through the same checks, tokens, row cap and audit log as `run_query`.
+
+```sh
+export PSEUDOGATE_PG_PASSWORD="$(openssl rand -hex 16)"
+uvx pseudogate serve-pg --demo
+```
+
+and, in another shell with the same password:
+
+```sh
+PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
+  "SELECT full_name, email FROM customers LIMIT 2"
+```
+
+```
+        full_name        |         email
+-------------------------+------------------------
+ PERSON_768e2c98ff212c07 | EMAIL_81a707ab8259fdbe
+ PERSON_45c19ccf0891dc63 | EMAIL_42a7434cec75534e
+(2 rows)
+```
+
+- Sign-in: clients sign in with SCRAM-SHA-256 and the password in
+  `PSEUDOGATE_PG_PASSWORD` (at least 16 characters), under any user name and database
+  name. No other method is offered, so the password never crosses the connection, and
+  pseudogate does not start without it.
+- Address: it listens on 127.0.0.1, port 5433, so only programs on the same computer can
+  connect. `--host` and `--port` change that; with an address other computers can reach,
+  pseudogate logs a warning at startup. `--tls-cert FILE --tls-key FILE` turn on TLS and
+  then refuse connections without it (clients connect with `sslmode=require`).
+- SQL: queries are written in the served database's SQL, as with `run_query`: DuckDB SQL
+  for a DuckDB file. A bound parameter (`$1`) is put into the query as a typed value and
+  checked like one, so comparing it with a personal column is refused too. A parameter
+  the client sends without a type takes the type Postgres would give it: the column it is
+  compared with, its cast, or `bigint` in `LIMIT`. A date or timestamp sent with a zone
+  offset, as pgjdbc sends dates, is read as Postgres reads it.
+- Catalog: a query that reads only `pg_catalog` and `information_schema`, such as psql's
+  `\dt` and `\d customers` or a BI tool's schema browser, is answered from a copy that
+  holds only the tables pseudogate serves, with personal columns typed `text` and
+  described as tokens. `pg_settings` shows the session's settings, and
+  `pg_stat_user_tables` has no rows. A query that mixes the catalog with a data table,
+  and statistics views such as `pg_stats`, are refused.
+- Sessions: `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints are accepted for clients that
+  send them, but each statement is read on its own, with no snapshot shared between
+  them; `BEGIN READ WRITE` is refused. `SET TRANSACTION` and `SET SESSION
+  CHARACTERISTICS`, which JDBC drivers send, are accepted and ignored in the same way,
+  and `READ WRITE` is refused there too. `SET` takes only `application_name`,
+  `client_encoding` (UTF8) and `extra_float_digits`; `SHOW` works. `COPY`, cursors,
+  `LISTEN` and function calls are refused, and cancel requests are ignored: a query runs
+  to its end, or to Postgres's 30-second statement timeout. On DuckDB, a long query holds
+  up every other client's queries until it ends.
+- Results past `max_rows` are cut, with a warning the client shows.
+- PHI mode is not served yet: with `phi: safe_harbor` in the config, or `--demo clinic`,
+  serve-pg does not start, because its catalog copy would still list the columns PHI mode
+  removes and the types it changes. Serve PHI mode with `pseudogate` or `serve-http`.
+- Clients tried: psql 16 and 18, psycopg 3, pgjdbc 42.7 and Metabase 0.66 (adding the
+  database, its sync, questions in the editor and native queries). With pgjdbc's
+  `preferQueryMode=simple`, the driver writes a date parameter into the query as text
+  with a zone offset, which DuckDB refuses to compare with a date; the default mode
+  sends it as a parameter and works.
+
 ## What the agent can and cannot do
 
 Every query is parsed with [sqlglot](https://github.com/tobymao/sqlglot). Each
@@ -273,11 +345,13 @@ pseudogate refuses, with a message saying what to do instead:
   or `LIKE '%@example.com'`
 - anything but a single `SELECT`: writes, DDL, `SELECT INTO`, `FOR UPDATE`,
   `SET`, `COPY`, several statements
-- tables it does not serve, system catalogs and statistics views
+- tables it does not serve, system catalogs and statistics views (the Postgres endpoint
+  answers catalog queries from a copy that holds only the served tables)
 - table functions, and functions sqlglot does not recognise unless they are on a
   short list of pure ones (this stops `read_csv`, `query_to_xml`, `getenv` and
   the like); add more with `allow_functions`
-- query parameters
+- query parameters (the Postgres endpoint puts a client's bound parameters into the
+  query as typed values)
 
 When the database rejects a query because it hands a token column to a function, cast,
 arithmetic or comparison that needs the column's stored type, such as `year(birth_date)`
@@ -885,6 +959,8 @@ pseudogate [--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo [shop|c
         [--audit-log FILE]
 pseudogate serve-http <same options> --issuer URL --public-url URL
         [--audience VALUE] [--scope NAME]... [--host ADDRESS] [--port N]
+pseudogate serve-pg <same options but --phi> [--host ADDRESS] [--port N]
+        [--tls-cert FILE --tls-key FILE]
 pseudogate check <same options as the server> [--json]
 pseudogate suggest <same source options> [--rows N]
 pseudogate check-env [--duckdb PATH | --postgres DSN | --bigquery PROJECT] [--folder DIR]
@@ -930,7 +1006,7 @@ With no database set, the server still starts and logs a line saying so. Every t
 answers that no database is set and that the user should set one in this server's settings,
 not in the chat, so an agent that installed pseudogate by itself knows what to ask for.
 The same goes for a database the server cannot open (see [Checking a setup](#checking-a-setup)).
-`serve-http` reads the variable too, but stops with that line when no database is set.
+`serve-http` and `serve-pg` read the variable too, but stop with that line when no database is set.
 
 ## Checking a setup
 
@@ -977,8 +1053,8 @@ cause is fixed and the server restarts. This covers a missing extra, a wrong pas
 unreachable host, a missing DuckDB file, missing Google credentials, an unreadable
 `PSEUDOGATE_SOURCE` and every other startup failure that has such a line. A command line
 it cannot read, such as an unknown option, still stops it with a usage message.
-`serve-http` and `suggest` print the line and exit with 2, since a person runs them and
-reads it.
+`serve-http`, `serve-pg` and `suggest` print the line and exit with 2, since a person runs
+them and reads it.
 
 ## Serving over HTTP
 
@@ -1080,22 +1156,28 @@ proxy works the same way when it passes the `Host` header on.
 - BigQuery dry-runs each query first and refuses it before it runs when it would
   scan more than `max_bytes`; the real job also carries `maximum_bytes_billed`.
 - Results stop at `max_rows` rows, with a note that rows were cut.
+- `serve-pg` listens on 127.0.0.1 unless `--host` says otherwise, and signs clients in
+  with SCRAM-SHA-256; catalog queries read a copy of the catalog that holds only the
+  served tables, and stop after 10 seconds or 10,000 rows.
 
 ## Audit log
 
 Set `audit_log` in the config file, or pass `--audit-log FILE`, and pseudogate appends
-one JSON line to that file for each query: each `run_query`, and the sample query of
-each `describe_table`. It is off unless set. A line holds:
+one JSON line to that file for each query: each `run_query`, the sample query of
+each `describe_table`, and each statement a Postgres client sends to `serve-pg`. When a
+Postgres client asks for a prepared statement's columns before binding its parameters,
+pseudogate writes one more line, for the query it sends to learn them: the statement
+with every parameter NULL and `LIMIT 0`. It is off unless set. A line holds:
 
 | Field | What it holds |
 | --- | --- |
 | `time` | when the query arrived, in UTC |
-| `client` | the name the MCP client gave when it connected, such as `claude-code` |
-| `user` | over HTTP, who signed in: the token's `subject`, a `name` (the first of its `email`, `preferred_username`, `upn` or `name` claims) and the OAuth `client_id`; null over stdio |
-| `tool` | `run_query` or `describe_table` |
+| `client` | the name the MCP client gave when it connected, such as `claude-code`; for a Postgres client, its `application_name`, else its user name |
+| `user` | over HTTP, who signed in: the token's `subject`, a `name` (the first of its `email`, `preferred_username`, `upn` or `name` claims) and the OAuth `client_id`; null over stdio and for a Postgres client |
+| `tool` | `run_query` or `describe_table`; for a Postgres client, `postgres` for a query, `postgres-catalog` for one answered from the catalog copy, and `postgres-session` for `BEGIN`, `SET`, `SHOW` and the like, and for a statement the endpoint refuses itself, such as several statements in one prepared statement |
 | `outcome` | `ok`; `refused` by pseudogate before the database; `error` from the database; or `withheld` when free-text cleaning failed |
-| `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter` |
-| `sql` | the SQL as the agent sent it |
+| `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter`; for a statement `serve-pg` refuses itself, why, such as `statements`, `setting`, `transaction`, `failed-transaction` or `function-call` |
+| `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in |
 | `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |
@@ -1179,11 +1261,13 @@ The tests use the demo shop (free-text tests need the spaCy model `en_core_web_l
 made up, and PHI mode's tests use the demo clinic in `src/pseudogate/demo/clinic.sql`, which is
 made up too. The `serve-http` tests start `pseudogate serve-http` and a scratch identity
 provider, `tests/scratch_idp.py`, with one made-up user and a key made for the run, on
-loopback ports; `python tests/scratch_idp.py --port 9000` runs that provider alone.
-Optional suites:
+loopback ports; `python tests/scratch_idp.py --port 9000` runs that provider alone. The
+Postgres endpoint tests also run `psql` and make a TLS certificate with `openssl` when
+those are installed, and skip those checks when not. Optional suites:
 
 - Postgres: set `PSEUDOGATE_TEST_POSTGRES_DSN` to a throwaway database and a superuser
-  of its server. The tests drop and recreate the demo tables there, change its
+  of its server. The tests drop and recreate the demo tables and a
+  `pseudogate_unserved` schema there, change its
   `DateStyle`, add `dblink` when the server has it, and create the roles
   `pseudogate_reader`, which the gateway signs in as, and `pseudogate_program_runner`,
   with a password made for the run, dropping them when they end; with the

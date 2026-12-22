@@ -30,11 +30,13 @@ class GatewayError(Exception):
 
     ``reason`` names the check that refused the query before the database saw it, such as
     ``read-only``; it is None when the database rejected it or a result was withheld.
+    ``sqlstate`` is the error code a Postgres database gave, when it gave one.
     """
 
-    def __init__(self, message: str, reason: str | None = None):
+    def __init__(self, message: str, reason: str | None = None, sqlstate: str | None = None):
         super().__init__(message)
         self.reason = reason
+        self.sqlstate = sqlstate
 
 
 class Gateway:
@@ -176,10 +178,34 @@ class Gateway:
             lines.append(f"Scanned {human_bytes(result.bytes_scanned)}.")
         return self._checked("\n".join(lines))
 
-    def _run(self, sql: str, tool: str, client: str | None = None, user: dict | None = None) -> Result:
+    def query(self, sql: str, tool: str, client: str | None = None, *, max_rows: int | None = None) -> Result:
+        """Run one query for a client that takes rows rather than text, such as the Postgres endpoint.
+
+        ``max_rows`` 0 asks for the columns only: BigQuery then stops after its dry run.
+        """
+        result = self._run(sql, tool, client, max_rows=max_rows)
+        pending = [*result.columns, *(value for row in result.rows for value in row)]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, (list, tuple)):
+                pending.extend(value)
+            elif isinstance(value, dict):
+                pending.extend(value.keys())
+                pending.extend(value.values())
+            elif value is not None:
+                self._checked(bytes(value).hex() if isinstance(value, (bytes, bytearray, memoryview)) else str(value))
+        return result
+
+    def record(self, entry: Entry) -> None:
+        """Write the audit line for a statement answered without the database, such as a catalog query."""
+        self._audit(entry)
+
+    def _run(
+        self, sql: str, tool: str, client: str | None = None, user: dict | None = None, max_rows: int | None = None
+    ) -> Result:
         entry = Entry(tool, sql, client, user, phi=self.phi is not None)
         try:
-            result = self._query(entry)
+            result = self._query(entry, self.max_rows if max_rows is None else max_rows)
         except Exception:
             self._audit(entry)
             raise
@@ -199,7 +225,7 @@ class Gateway:
                 "Ask the person running pseudogate to check it."
             ) from None
 
-    def _query(self, entry: Entry) -> Result:
+    def _query(self, entry: Entry, max_rows: int) -> Result:
         sql, tool = entry.sql, entry.tool
         cleaner = self.cleaner
         try:
@@ -216,7 +242,7 @@ class Gateway:
             if cleaner is None and self.column_cleaner and query.text_columns != frozenset():
                 cleaner, only = self.column_cleaner, query.text_columns
             entry.query = query
-            result = self.backend.execute(query, self.key, self.max_rows)
+            result = self.backend.execute(query, self.key, max_rows)
             if self.phi:
                 entry.kinds = token_kinds(result.rows)
                 if self.phi_cleaner:
@@ -242,7 +268,9 @@ class Gateway:
             if error.type_error and entry.query is not None and entry.query.typed_tokens:
                 # The database's own error would quote the rewritten SQL and suggest a cast,
                 # which fails on a token too.
-                raise GatewayError(self._checked(token_type_error(entry.query.typed_tokens))) from None
+                raise GatewayError(
+                    self._checked(token_type_error(entry.query.typed_tokens)), sqlstate=error.sqlstate
+                ) from None
             message = str(error)
             if self.phi:
                 # The database can quote the SQL it ran, which holds keyed tokens, or a text cell.
@@ -255,7 +283,9 @@ class Gateway:
                 message = self.phi.fakes.swap_text(message)
             else:
                 message = self._clean_error(message, cleaner)
-            raise GatewayError(self._checked(f"The database rejected the query: {message}")) from None
+            raise GatewayError(
+                self._checked(f"The database rejected the query: {message}"), sqlstate=error.sqlstate
+            ) from None
         logger.info(
             "%s ok rows=%d cut=%s tables=%s ms=%d",
             tool,

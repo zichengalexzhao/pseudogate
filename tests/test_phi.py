@@ -210,6 +210,19 @@ def test_ages_over_89_are_one_group(clinic):
     assert ages == {"90 or older": "2", "89": "1", "77": "1", "61": "1", "52": "1", "45": "1", "30": "1"}
 
 
+def test_columns_named_with_schema_and_table_read_their_changes(clinic):
+    # Intent: BI tools such as Metabase name every column as schema.table.column, and such a
+    # column failed on a table that is swapped for a subquery, as every PHI mode table is.
+    # PT-0001 in clinic.sql: born 1931-05-09, age 93, died 2025-11-03.
+    table = f'"{clinic.catalog.search_schemas[0]}"."patients"'
+    rows = table_rows(
+        clinic.run_query(
+            f'SELECT {table}."birth_date", {table}."age", {table}."death_date" FROM {table} WHERE {table}."deceased"'
+        )
+    )
+    assert rows == [["1936 or earlier", "90 or older", "2025"]]
+
+
 # Review finding: an age kept as an interval, such as the output of age(), is exact to the day
 # and came back unchanged, so ages over 89 were not grouped.
 @pytest.mark.parametrize("name", ["age", "age_at_admission"])

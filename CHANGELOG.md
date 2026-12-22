@@ -12,6 +12,13 @@ All notable changes to pseudogate are listed here. The format follows
   command and checkpoint blobs removed. JSON keys are cleaned too. The finder can miss
   identifiers in text. SQL can only select, group, count and test cleaned text for NULL, and
   read a long cell in pieces with `substr`, cut from the cleaned text.
+- `pseudogate serve-pg` serves the same read-only, tokenized queries to any Postgres
+  client (psql, psycopg, JDBC, a BI tool). It listens on 127.0.0.1 by default, signs
+  clients in with SCRAM-SHA-256 and the password in `PSEUDOGATE_PG_PASSWORD`, takes TLS
+  with `--tls-cert` and `--tls-key`, and answers catalog queries such as psql's `\dt`
+  from a copy that shows only the served tables. Its statements go to the audit log too,
+  with a null `user`. It was tried with psql, psycopg, pgjdbc and Metabase. It does not
+  serve PHI mode yet.
 
 ### Fixed
 
@@ -21,6 +28,9 @@ All notable changes to pseudogate are listed here. The format follows
 - A cell longer than 200 characters that holds backslashes or pipes shows its first 197
   characters. Before, the reply's escape characters counted toward the 200, so it showed
   fewer.
+- A column written with its schema and table, such as `main.customers.id`, as BI tools
+  such as Metabase write columns, now works on a table with personal columns; the
+  database refused it before.
 
 ## [0.2.1] - 2026-12-22
 

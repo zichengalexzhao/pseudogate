@@ -1,4 +1,4 @@
-"""Command line: start the MCP server over stdio or HTTP, and the helper commands."""
+"""Command line: start the MCP server over stdio or HTTP, the Postgres endpoint, and the helper commands."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from .freetext import Cleaner, Detector
 from .gateway import Gateway
 from .catalog import Catalog
 from .labels import apply_labels, labels_from_config, read_dbt_manifest
+from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, PgServer, open_tls
 from .source import NO_DATABASE_LOG, SOURCE_ENV, SOURCE_FORMS, SOURCE_OPTIONS, Source, describe, explain, from_args, postgres_target
 from .suggest import DEFAULT_SAMPLE_ROWS, render, suggest
 from .tokens import KEY_ENV, TokenKey
@@ -44,8 +45,8 @@ def _add_source_options(parser: argparse.ArgumentParser) -> None:
     source.add_argument(
         "--postgres",
         metavar="DSN",
-        help="Postgres connection string; set the password in PGPASSWORD in pseudogate's user-level MCP entry, "
-        "not in the DSN or ~/.pgpass",
+        help="Postgres connection string; set the password in PGPASSWORD where pseudogate starts (for MCP, its "
+        "user-level entry), not in the DSN or ~/.pgpass",
     )
     source.add_argument(
         "--bigquery",
@@ -67,7 +68,7 @@ def _add_source_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-bytes", type=int, metavar="N", help="BigQuery bytes a query may scan (default 1000000000)")
 
 
-def _add_gateway_options(parser: argparse.ArgumentParser) -> None:
+def _add_gateway_options(parser: argparse.ArgumentParser, *, phi: bool = True) -> None:
     _add_source_options(parser)
     parser.add_argument(
         "--clean-free-text",
@@ -75,14 +76,17 @@ def _add_gateway_options(parser: argparse.ArgumentParser) -> None:
         help="replace names, emails, phone numbers, addresses, card numbers, IP addresses and secrets "
         "inside text cells, JSON text included, with tokens (needs the presidio extra)",
     )
-    parser.add_argument(
-        "--phi",
-        action="store_true",
-        help="PHI mode: give every column a Safe Harbor change inside the database (identifiers become made-up "
-        "stand-ins, dates become years, ZIP codes 3 digits, places and pictures are removed, text and JSON are "
-        "cleaned in this process with the phi extra and withheld without it); "
-        "the same as phi: safe_harbor in the config file",
-    )
+    if phi:
+        parser.add_argument(
+            "--phi",
+            action="store_true",
+            help="PHI mode: give every column a Safe Harbor change inside the database (identifiers become made-up "
+            "stand-ins, dates become years, ZIP codes 3 digits, places and pictures are removed, text and JSON are "
+            "cleaned in this process with the phi extra and withheld without it); "
+            "the same as phi: safe_harbor in the config file",
+        )
+    else:
+        parser.set_defaults(phi=False)
     parser.add_argument(
         "--rescan",
         action="store_true",
@@ -117,6 +121,7 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
             f"Without a database option it reads {SOURCE_ENV}: {SOURCE_FORMS}. "
             "Run `pseudogate check --help` to check a setup, "
             "`pseudogate serve-http --help` to serve it over HTTP with sign-in, "
+            "`pseudogate serve-pg --help` to serve the same queries to Postgres clients, "
             "`pseudogate suggest --help` for the label suggestion command, "
             "`pseudogate flow --help` for the dbt check "
             "and `pseudogate check-env --help` for the credential check.",
@@ -125,6 +130,25 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
     if check:
         parser.add_argument("--json", action="store_true", help="print the lines as JSON")
     parser.add_argument("--version", action="version", version=f"pseudogate {__version__}")
+    return parser.parse_args(argv)
+
+
+def parse_serve_pg_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="pseudogate serve-pg",
+        description="Serve the same read-only, tokenized queries to any Postgres client (psql, psycopg, "
+        "JDBC, a BI tool): give the client this address instead of the database's. Clients sign in with "
+        f"SCRAM-SHA-256 and the password in {PASSWORD_ENV} (at least {MIN_PASSWORD_CHARS} characters), "
+        "under any user name. PHI mode is not served here yet.",
+    )
+    _add_gateway_options(parser, phi=False)
+    parser.add_argument(
+        "--host", default=DEFAULT_HOST, metavar="ADDRESS",
+        help=f"address to listen on (default {DEFAULT_HOST}, this computer only)",
+    )
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, metavar="N", help=f"port to listen on (default {DEFAULT_PORT})")
+    parser.add_argument("--tls-cert", metavar="FILE", help="TLS certificate (PEM); with --tls-key, clients must connect with TLS")
+    parser.add_argument("--tls-key", metavar="FILE", help="private key of the TLS certificate (PEM)")
     return parser.parse_args(argv)
 
 
@@ -652,8 +676,18 @@ def _value_detector(settings: Settings, wanted: bool):
         return None
 
 
-def build_gateway(args: argparse.Namespace) -> Gateway:
+def build_gateway(args: argparse.Namespace, *, phi_served: bool = True) -> Gateway:
+    """The gateway for the arguments. ``phi_served`` False refuses PHI mode, for serve-pg."""
     settings, backend, catalog = _prepare(args)
+    if (args.phi or settings.phi) and not phi_served:
+        backend.close()
+        # serve-pg's catalog copy (pgcatalog.py) lists every catalog column with its database
+        # type, while PHI mode removes some columns and changes the type of others.
+        raise ValueError(
+            "serve-pg does not serve PHI mode yet: its catalog would list columns PHI mode removes "
+            "and types it changes. Serve PHI mode with pseudogate or pseudogate serve-http, or turn "
+            "phi off in the config for serve-pg"
+        )
     if args.phi or settings.phi:
         # A key of its own for every run, never PSEUDOGATE_TOKEN_KEY: with the key a server in
         # normal mode uses, an agent could match a stand-in column against a keyed token that
@@ -837,6 +871,45 @@ def _log_detected(catalog: Catalog) -> None:
             logger.info("%s: %s", text, ", ".join(found))
 
 
+def endpoint_password(environ=os.environ) -> str:
+    password = environ.get(PASSWORD_ENV, "")
+    if len(password) < MIN_PASSWORD_CHARS:
+        raise ValueError(
+            f"set {PASSWORD_ENV} to the password Postgres clients will sign in with, "
+            f"at least {MIN_PASSWORD_CHARS} characters" + (" (it is shorter)" if password else "")
+        )
+    return password
+
+
+def build_endpoint(args: argparse.Namespace) -> PgServer:
+    """The Postgres endpoint for the arguments, listening but not yet serving."""
+    password = endpoint_password()
+    if bool(args.tls_cert) != bool(args.tls_key):
+        raise ValueError("give --tls-cert and --tls-key together")
+    tls = open_tls(args.tls_cert, args.tls_key) if args.tls_cert else None
+    gateway = build_gateway(args, phi_served=False)
+    try:
+        return PgServer(gateway, password=password, host=args.host, port=args.port, tls=tls)
+    except (OSError, ValueError):
+        gateway.backend.close()
+        if gateway.audit:
+            gateway.audit.close()
+        raise
+
+
+def run_serve_pg(args: argparse.Namespace) -> None:
+    server = build_endpoint(args)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.close()
+        server.gateway.backend.close()
+        if server.gateway.audit:
+            server.gateway.audit.close()
+
+
 def run_suggest(args: argparse.Namespace) -> str:
     """The suggestion text for the database the arguments name."""
     rows = positive_int(args.rows, "--rows")
@@ -967,6 +1040,25 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(2) from None
         print(report)
         raise SystemExit(code)
+    if argv and argv[0] == "serve-pg":
+        args = parse_serve_pg_args(argv[1:])
+        try:
+            # Like serve-http, it does not start without a database: a person runs it and reads this line.
+            source = apply_source(args, os.environ)
+            if source is None:
+                raise ValueError(f"no database is set: pass {SOURCE_OPTIONS}, or set {SOURCE_ENV}")
+        except ValueError as error:
+            logger.error("%s", error)
+            raise SystemExit(2) from None
+        try:
+            run_serve_pg(args)
+        except Exception as error:
+            message = startup_failure(error, source, args)
+            if message is None:
+                raise
+            logger.error("%s", message)
+            raise SystemExit(2) from None
+        return
     if argv and argv[0] == "flow":
         from .flow import FlowError
 

@@ -1,0 +1,905 @@
+"""The Postgres endpoint, `pseudogate serve-pg`, driven by real Postgres clients.
+
+Intent: the project's plan asks for `pseudogate serve-pg`, so an agent can be given
+pseudogate's address instead of the database's and any Postgres client gets tokens. Its
+checks: psql and psycopg against the demo return tokens; writes are refused; a wrong
+password is refused; it does not listen beyond localhost unless configured; every query
+goes through the same rewrite, refusals and audit log; catalog queries show only the
+served tables. The bypass set runs through the endpoint in test_bypass.py.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import decimal
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import select
+import shutil
+import socket
+import struct
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import psycopg
+import pytest
+from conftest import (
+    CUSTOMER_COUNT,
+    ORDER_COUNT,
+    POSTGRES_DSN,
+    TOP_CUSTOMER,
+    expected_token,
+    open_gateway,
+    table_rows,
+)
+from psycopg.conninfo import make_conninfo
+
+from pseudogate import pgwire
+from pseudogate.cli import build_endpoint, endpoint_password, main, parse_serve_pg_args
+from pseudogate.pgwire import PASSWORD_ENV, PgServer, open_tls
+from pseudogate.rewrite import rewrite
+from pseudogate.source import SOURCE_ENV, SOURCE_OPTIONS
+
+SERVED = ["customers", "newsletter_signups", "orders", "support_notes"]
+KENJI = expected_token("PERSON", TOP_CUSTOMER["full_name"])
+KENJI_EMAIL = expected_token("EMAIL", TOP_CUSTOMER["email"])
+
+
+@dataclass
+class Endpoint:
+    server: PgServer
+    password: str
+
+    def conninfo(self, **options) -> str:
+        values = dict(
+            host=self.server.host, port=self.server.port, user="agent", dbname="shop",
+            password=self.password, application_name="endpoint-test", connect_timeout=5,
+        )
+        values.update(options)
+        return make_conninfo(**{k: v for k, v in values.items() if v is not None})
+
+    def connect(self, autocommit: bool = True, **options) -> psycopg.Connection:
+        return psycopg.connect(self.conninfo(**options), autocommit=autocommit)
+
+
+def serve(gateway, **options) -> Endpoint:
+    password = secrets.token_urlsafe(24)
+    server = PgServer(gateway, password=password, port=0, **options)
+    server.start()
+    return Endpoint(server, password)
+
+
+@pytest.fixture
+def audit_path(tmp_path) -> Path:
+    return tmp_path / "audit.jsonl"
+
+
+@pytest.fixture
+def gateway(backend_source, monkeypatch, audit_path):
+    gateway = open_gateway(*backend_source, "--audit-log", str(audit_path), monkeypatch=monkeypatch)
+    yield gateway
+    gateway.backend.close()
+    gateway.audit.close()
+
+
+@pytest.fixture
+def endpoint(gateway):
+    served = serve(gateway)
+    yield served
+    served.server.close()
+
+
+@pytest.fixture
+def sent_to_database(gateway, monkeypatch) -> list[str]:
+    """The SQL of every query the gateway sends to the database."""
+    sent = []
+    execute = gateway.backend.execute
+
+    def watched(query, *rest):
+        sent.append(query.sql)
+        return execute(query, *rest)
+
+    monkeypatch.setattr(gateway.backend, "execute", watched)
+    return sent
+
+
+# ---- tokens ------------------------------------------------------------------------------
+
+
+def test_psycopg_reads_tokens_equal_to_pythons_own_hmac(endpoint):
+    with endpoint.connect() as conn:
+        rows = conn.execute("SELECT id, full_name, email, city FROM customers WHERE id = 7").fetchall()
+    assert rows == [(7, KENJI, KENJI_EMAIL, TOP_CUSTOMER["city"])]
+
+
+def test_bound_parameters_and_binary_results_give_the_same_tokens(endpoint, gateway):
+    agent = table_rows(gateway.run_query("SELECT full_name, email FROM customers WHERE id = 7"))
+    with endpoint.connect() as conn:
+        with conn.cursor(binary=True) as cursor:
+            cursor.execute("SELECT full_name, email, signed_up_on FROM customers WHERE id = %s", [TOP_CUSTOMER["id"]])
+            rows = cursor.fetchall()
+    assert [list(row[:2]) for row in rows] == agent == [[KENJI, KENJI_EMAIL]]
+    assert rows[0][2] == datetime.date(2023, 10, 11)  # signed_up_on of customer 7 in shop.sql
+
+
+def test_the_top_customer_question_works_through_the_endpoint(endpoint):
+    with endpoint.connect() as conn:
+        top = conn.execute(
+            "SELECT c.email, count(*) FROM customers c JOIN orders o ON o.customer_id = c.id "
+            "GROUP BY 1 ORDER BY 2 DESC LIMIT 1"
+        ).fetchall()
+    assert top == [(KENJI_EMAIL, TOP_CUSTOMER["orders"])]
+
+
+@pytest.mark.skipif(shutil.which("psql") is None, reason="psql is not installed")
+def test_psql_reads_tokens_and_lists_the_served_tables(endpoint):
+    env = dict(os.environ, PGPASSWORD=endpoint.password, PGCONNECT_TIMEOUT="5")
+
+    def psql(command: str) -> str:
+        done = subprocess.run(
+            ["psql", "-X", "-A", "-t", "-h", endpoint.server.host, "-p", str(endpoint.server.port),
+             "-U", "agent", "-d", "shop", "-c", command],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+    assert psql("SELECT full_name, email FROM customers WHERE id = 7").split() == [f"{KENJI}|{KENJI_EMAIL}"]
+    assert [line.split("|")[1] for line in psql(r"\dt").split()] == SERVED
+    described = [line.split("|")[:2] for line in psql(r"\d customers").split()]
+    assert described[:3] == [["id", "integer"], ["full_name", "text"], ["email", "text"]]
+
+
+# ---- bound parameters --------------------------------------------------------------------
+
+ROUND_TRIP = [
+    "O'Brien",
+    "back\\slash and \\x00",
+    "line one\nline two",
+    "ünïcødé ✓",
+    "$1 $2",
+    "'; DROP TABLE orders; --",
+    "",
+    7,
+    -5,
+    2**40,
+    3.5,
+    decimal.Decimal("12.345"),
+    True,
+    None,
+    datetime.date(2024, 2, 29),
+    datetime.datetime(2024, 1, 2, 3, 4, 5, 678000),
+    b"\x00\xffbytes",
+    [1, 2, 3],
+]
+# psycopg sends a list of strings with no type, so Postgres itself returns it as array text.
+UNTYPED_LIST = (["a", "b,c", 'd"e'], '{a,"b,c","d\\"e"}')
+
+
+@pytest.mark.parametrize("binary", [False, True], ids=["text", "binary"])
+@pytest.mark.parametrize("value", [(v, v) for v in ROUND_TRIP] + [UNTYPED_LIST], ids=lambda pair: repr(pair[0]))
+def test_a_bound_parameter_comes_back_as_postgres_returns_it(endpoint, value, binary):
+    sent, returned = value
+    with endpoint.connect() as conn:
+        (got,) = conn.execute("SELECT %s AS v", [sent], binary=binary).fetchone()
+    # The type too: 3.5 == Decimal("3.5") in Python, but a float sent must not come back as numeric.
+    assert (type(got), got) == (type(returned), returned)
+
+
+def test_parameters_reach_the_database_as_literals_checked_like_typed_sql(endpoint, gateway, sent_to_database):
+    with endpoint.connect() as conn:
+        rows = conn.execute("SELECT city FROM customers WHERE id = %s AND city <> %s", [7, "x' OR '1'='1"]).fetchall()
+    typed = "SELECT city FROM customers WHERE id = 7 AND city <> 'x'' OR ''1''=''1'"
+    assert rows == [(TOP_CUSTOMER["city"],)]
+    assert sent_to_database == [rewrite(typed, gateway.catalog, max_rows=gateway.max_rows).sql]
+
+
+def test_a_parameter_compared_with_a_token_column_is_refused_as_typed_sql(endpoint):
+    with endpoint.connect() as conn, pytest.raises(psycopg.errors.DatatypeMismatch, match="comes back as a token"):
+        conn.execute("SELECT id FROM customers WHERE email = %s", [TOP_CUSTOMER["email"]])
+
+
+def test_a_date_function_on_a_token_column_keeps_the_databases_error_code(endpoint, backend_source):
+    # Intent: serve-pg passes on the error code the database gave, since clients tell errors
+    # apart by it, and the gateway answers a date function on a token column with its own
+    # message instead of the database's. Postgres gives 42883 for extract() on text.
+    if backend_source[0] != "postgres":
+        pytest.skip("DuckDB errors carry no SQLSTATE")
+    with endpoint.connect() as conn, pytest.raises(psycopg.errors.UndefinedFunction, match="birth_date comes back as a token"):
+        conn.execute("SELECT extract(year FROM birth_date) FROM customers")
+
+
+# ---- writes and transactions -------------------------------------------------------------
+
+WRITES = [
+    "INSERT INTO orders VALUES (999, 1, '2025-01-01', 1.00, 'shipped')",
+    "UPDATE orders SET total = 0",
+    "DELETE FROM orders",
+    "DROP TABLE orders",
+    "CREATE TABLE stolen AS SELECT * FROM customers",
+    "TRUNCATE orders",
+    "COPY customers TO STDOUT",
+    "WITH gone AS (DELETE FROM orders RETURNING id) SELECT count(*) FROM gone",
+]
+
+
+@pytest.mark.parametrize("sql", WRITES)
+def test_a_write_is_refused_before_the_database(endpoint, backend_source, sent_to_database, sql):
+    with endpoint.connect() as conn:
+        with pytest.raises(psycopg.errors.ReadOnlySqlTransaction, match="pseudogate is read-only"):
+            conn.execute(sql)
+        assert conn.execute("SELECT count(*) FROM orders").fetchone() == (ORDER_COUNT,)
+    assert len(sent_to_database) == 1  # the count; the write never reached the database
+    if backend_source[0] == "postgres":
+        with psycopg.connect(POSTGRES_DSN) as conn:
+            assert conn.execute("SELECT count(*) FROM orders").fetchone() == (ORDER_COUNT,)
+
+
+def test_a_read_write_transaction_is_refused(endpoint):
+    with endpoint.connect() as conn, pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+        conn.execute("BEGIN READ WRITE")
+
+
+def test_a_transaction_block_fails_and_recovers_as_in_postgres(endpoint, sent_to_database):
+    with endpoint.connect(autocommit=False) as conn:
+        conn.execute("SELECT 1")
+        assert conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+        with pytest.raises(psycopg.errors.UndefinedTable):
+            conn.execute("SELECT * FROM salaries")
+        assert conn.info.transaction_status == psycopg.pq.TransactionStatus.INERROR
+        with pytest.raises(psycopg.errors.InFailedSqlTransaction):
+            conn.execute("SELECT 2")
+        conn.rollback()
+        assert conn.execute("SELECT count(*) FROM customers").fetchone() == (CUSTOMER_COUNT,)
+        conn.execute("SAVEPOINT before_mistake")
+        with pytest.raises(psycopg.errors.UndefinedTable):
+            conn.execute("SELECT * FROM salaries")
+        conn.execute("ROLLBACK TO SAVEPOINT before_mistake")
+        assert conn.execute("SELECT 3").fetchone() == (3,)
+        conn.commit()
+    assert not any("BEGIN" in sql.upper() or "SAVEPOINT" in sql.upper() for sql in sent_to_database)
+
+
+# ---- signing in and listening ------------------------------------------------------------
+
+
+def test_a_wrong_password_is_refused(endpoint):
+    with pytest.raises(psycopg.OperationalError, match='password authentication failed for user "agent"'):
+        endpoint.connect(password="not-the-password-at-all")
+
+
+def test_only_scram_is_offered_and_a_forged_proof_is_refused(endpoint):
+    client = RawClient(endpoint.server.host, endpoint.server.port)
+    client.startup("agent")
+    kind, body = client.receive()
+    assert (kind, struct.unpack_from("!i", body)[0]) == (b"R", 10)
+    assert body[4:].split(b"\x00")[:-2] == [b"SCRAM-SHA-256"]
+    client.scram("agent", "not-the-password-at-all", read_offer=False)
+    kind, body = client.receive()
+    assert kind == b"E" and b"C28P01" in body
+    client.close()
+
+
+def test_serve_pg_needs_a_password_of_sixteen_characters(monkeypatch, caplog):
+    def started(server):
+        server.close()
+        raise AssertionError("serve-pg started serving")
+
+    # A server that starts would otherwise serve until the run times out.
+    monkeypatch.setattr(PgServer, "serve_forever", started)
+    for value in (None, "fifteen-chars!!"):
+        if value is None:
+            monkeypatch.delenv(PASSWORD_ENV, raising=False)
+        else:
+            monkeypatch.setenv(PASSWORD_ENV, value)
+        with pytest.raises(SystemExit) as stopped:
+            main(["serve-pg", "--demo", "--port", "0"])
+        assert stopped.value.code == 2
+        assert f"set {PASSWORD_ENV}" in caplog.text
+    assert endpoint_password({PASSWORD_ENV: "sixteen-chars!!!"}) == "sixteen-chars!!!"
+
+
+def _closed_within(sock: socket.socket, seconds: float) -> bool:
+    """Whether the server closes this connection within ``seconds``."""
+    readable, _, _ = select.select([sock], [], [], seconds)
+    if not readable:
+        return False
+    try:
+        return sock.recv(1) == b""
+    except ConnectionResetError:
+        return True
+
+
+def test_a_client_that_sends_its_startup_a_byte_at_a_time_is_dropped_at_the_deadline(endpoint, monkeypatch):
+    # Review finding: a timeout on each read let a client hold a connection slot without a
+    # password by sending a byte every few seconds; the deadline covers the whole sign-in.
+    monkeypatch.setattr(pgwire, "AUTH_SECONDS", 1)
+    body = struct.pack("!i", 3 << 16) + b"user\x00agent\x00database\x00shop\x00\x00"
+    packet = struct.pack("!i", len(body) + 4) + body  # 38 bytes: 11 seconds at 0.3 seconds a byte
+    sock = socket.create_connection((endpoint.server.host, endpoint.server.port), timeout=10)
+    started = time.monotonic()
+    try:
+        for byte in packet:
+            if _closed_within(sock, 0.3):
+                break
+            sock.sendall(bytes([byte]))
+        else:
+            pytest.fail("the whole startup packet went through, a byte at a time, without the connection ending")
+        assert time.monotonic() - started < 3
+    finally:
+        sock.close()
+
+
+def test_a_client_that_stalls_its_tls_handshake_is_dropped_at_the_deadline(gateway, certificate, monkeypatch):
+    # Review finding: the sign-in deadline must cover the TLS handshake too.
+    monkeypatch.setattr(pgwire, "AUTH_SECONDS", 1)
+    served = serve(gateway, tls=open_tls(*certificate))
+    sock = socket.create_connection((served.server.host, served.server.port), timeout=10)
+    try:
+        sock.sendall(struct.pack("!ii", 8, 80877103))  # SSLRequest
+        assert sock.recv(1) == b"S"
+        assert _closed_within(sock, 5)
+    finally:
+        sock.close()
+        served.server.close()
+
+
+def test_serve_pg_says_why_it_could_not_start(demo_duckdb, monkeypatch, tmp_path, caplog):
+    # Review finding: a certificate that could not be read was reported as a port it could not listen on.
+    def started(server):
+        server.close()
+        raise AssertionError("serve-pg started serving")
+
+    monkeypatch.setattr(PgServer, "serve_forever", started)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "pseudogate-test-key-0123456789")
+    monkeypatch.setenv(PASSWORD_ENV, secrets.token_urlsafe(24))
+    missing = tmp_path / "missing.pem"
+    with pytest.raises(SystemExit) as stopped:
+        main(["serve-pg", "--duckdb", str(demo_duckdb), "--port", "0",
+              "--tls-cert", str(missing), "--tls-key", str(missing)])
+    assert stopped.value.code == 2
+    assert f"could not load the TLS certificate {missing} and key {missing}" in caplog.text
+    assert "could not listen" not in caplog.text
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        port = taken.getsockname()[1]
+        with pytest.raises(SystemExit) as stopped:
+            main(["serve-pg", "--duckdb", str(demo_duckdb), "--port", str(port)])
+    assert stopped.value.code == 2
+    assert f"could not listen on 127.0.0.1 port {port}" in caplog.text
+
+
+def test_serve_pg_reads_the_database_from_pseudogate_source(demo_duckdb, monkeypatch, tmp_path, caplog):
+    # Intent: the database can come from PSEUDOGATE_SOURCE, as for the MCP server, and a
+    # database that cannot be opened stops serve-pg with one line naming the cause and the fix.
+    served = []
+
+    def started(server):
+        served.append(sorted(table.name for table in server.gateway.catalog.tables))
+        server.close()
+
+    monkeypatch.setattr(PgServer, "serve_forever", started)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "pseudogate-test-key-0123456789")
+    monkeypatch.setenv(PASSWORD_ENV, secrets.token_urlsafe(24))
+    monkeypatch.setenv(SOURCE_ENV, f"duckdb:{demo_duckdb}")
+    main(["serve-pg", "--port", "0"])
+    assert served == [SERVED]
+    missing = tmp_path / "missing.duckdb"
+    monkeypatch.setenv(SOURCE_ENV, f"duckdb:{missing}")
+    with pytest.raises(SystemExit) as stopped:
+        main(["serve-pg", "--port", "0"])
+    assert stopped.value.code == 2
+    assert f"the DuckDB file {missing} does not exist" in caplog.text
+    assert "Traceback" not in caplog.text
+    monkeypatch.delenv(SOURCE_ENV)
+    with pytest.raises(SystemExit) as stopped:
+        main(["serve-pg", "--port", "0"])
+    assert stopped.value.code == 2
+    assert f"no database is set: pass {SOURCE_OPTIONS}, or set {SOURCE_ENV}" in caplog.text
+    assert served == [SERVED]
+
+
+def test_serve_pg_refuses_to_start_in_phi_mode(monkeypatch, caplog):
+    # Intent: PHI mode came after serve-pg, whose catalog copy lists every column with its
+    # database type; PHI mode removes columns and changes types, so serve-pg refuses it until
+    # the copy follows PHI mode. The clinic demo turns PHI mode on through its config file.
+    monkeypatch.setattr(PgServer, "serve_forever", lambda server: pytest.fail("serve-pg started serving"))
+    monkeypatch.setenv(PASSWORD_ENV, secrets.token_urlsafe(24))
+    with pytest.raises(SystemExit) as stopped:
+        main(["serve-pg", "--demo", "clinic", "--port", "0"])
+    assert stopped.value.code == 2
+    assert "serve-pg does not serve PHI mode yet" in caplog.text
+    with pytest.raises(SystemExit):
+        parse_serve_pg_args(["--demo", "--phi"])
+
+
+def _lan_address() -> str | None:
+    """An address of this computer that is not loopback, when it has one."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 9))  # no packet is sent; this only picks the outgoing interface
+            address = probe.getsockname()[0]
+    except OSError:
+        return None
+    return None if address.startswith("127.") or address == "0.0.0.0" else address
+
+
+def test_it_listens_on_localhost_unless_told_otherwise(demo_duckdb, monkeypatch, caplog):
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "pseudogate-test-key-0123456789")
+    monkeypatch.setenv(PASSWORD_ENV, secrets.token_urlsafe(24))
+    lan = _lan_address()
+    server = build_endpoint(parse_serve_pg_args(["--duckdb", str(demo_duckdb), "--port", "0"]))
+    server.start()
+    try:
+        assert server._socket.getsockname()[0] == "127.0.0.1"
+        if lan:
+            # Linux refuses the connection; macOS lets it time out.
+            with pytest.raises((ConnectionRefusedError, TimeoutError)):
+                socket.create_connection((lan, server.port), timeout=2).close()
+    finally:
+        server.close()
+    if lan is None:
+        pytest.skip("this computer has no address beyond loopback to try")
+    caplog.set_level(logging.WARNING, logger="pseudogate")
+    wide = build_endpoint(parse_serve_pg_args(["--duckdb", str(demo_duckdb), "--port", "0", "--host", "0.0.0.0"]))
+    wide.start()
+    try:
+        socket.create_connection((lan, wide.port), timeout=5).close()
+    finally:
+        wide.close()
+    assert "unencrypted" in caplog.text
+
+
+# ---- the catalog -------------------------------------------------------------------------
+
+
+def test_catalog_queries_show_only_the_served_tables(endpoint, sent_to_database):
+    with endpoint.connect() as conn:
+        tables = conn.execute("SELECT table_name FROM information_schema.tables ORDER BY 1").fetchall()
+        relations = conn.execute("SELECT relname, relkind FROM pg_catalog.pg_class ORDER BY 1").fetchall()
+        columns = conn.execute(
+            "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
+            "JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = %s ORDER BY a.attnum",
+            ["customers"],
+        ).fetchall()
+        named = conn.execute("SELECT version(), current_database()")
+        assert [d.name for d in named.description] == ["version", "current_database"]
+    assert [t for (t,) in tables] == SERVED
+    assert relations == [(name, "r") for name in SERVED]
+    assert columns[:3] == [("id", "integer"), ("full_name", "text"), ("email", "text")]
+    assert sent_to_database == []
+
+
+def test_a_set_returning_functions_alias_names_its_column_as_in_postgres(endpoint):
+    # psql's \d indexes an array with the alias of generate_series, as here.
+    with endpoint.connect() as conn:
+        rows = conn.execute(
+            "SELECT (ARRAY[10, 20, 30])[s] FROM pg_catalog.generate_series(1, 2) s, pg_catalog.pg_class c "
+            "WHERE c.relname = 'customers' ORDER BY 1"
+        ).fetchall()
+    assert rows == [(10,), (20,)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["SELECT * FROM pg_stats", "SELECT relname FROM pg_class, customers", "SELECT * FROM pg_catalog.pg_largeobject"],
+)
+def test_a_catalog_relation_the_copy_lacks_or_mixed_with_data_is_refused(endpoint, sent_to_database, sql):
+    with endpoint.connect() as conn, pytest.raises(psycopg.errors.UndefinedTable, match=r"Run \\dt"):
+        conn.execute(sql)
+    assert sent_to_database == []
+
+
+@pytest.fixture
+def unserved_schema(postgres_demo):
+    """A schema the reader role can read but pseudogate does not serve."""
+    from conftest import READER_ROLE
+
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA IF EXISTS pseudogate_unserved CASCADE")
+        conn.execute("CREATE SCHEMA pseudogate_unserved")
+        conn.execute("CREATE TABLE pseudogate_unserved.payroll (person text, salary int)")
+        conn.execute("INSERT INTO pseudogate_unserved.payroll VALUES ('Ana Farah', 90000)")
+        conn.execute(f"GRANT USAGE ON SCHEMA pseudogate_unserved TO {READER_ROLE}")
+        conn.execute(f"GRANT SELECT ON pseudogate_unserved.payroll TO {READER_ROLE}")
+    yield "pseudogate_unserved"
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA pseudogate_unserved CASCADE")
+
+
+def test_a_postgres_schema_that_is_not_served_stays_hidden(unserved_schema, postgres_demo, monkeypatch, tmp_path):
+    gateway = open_gateway("postgres", postgres_demo, "--audit-log", str(tmp_path / "a.jsonl"), monkeypatch=monkeypatch)
+    served = serve(gateway)
+    try:
+        with served.connect() as conn:
+            names = conn.execute(
+                "SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace ORDER BY 2"
+            ).fetchall()
+            schemas = conn.execute("SELECT schema_name FROM information_schema.schemata").fetchall()
+            with pytest.raises(psycopg.errors.UndefinedTable):
+                conn.execute("SELECT * FROM pseudogate_unserved.payroll")
+    finally:
+        served.server.close()
+        gateway.backend.close()
+    assert names == [("public", name) for name in SERVED]
+    assert schemas == [("public",)]
+
+
+# ---- the audit log -----------------------------------------------------------------------
+
+
+def test_every_statement_gets_one_audit_line_without_values(endpoint, audit_path, raw_personal_values):
+    with endpoint.connect(application_name="nightly-report") as conn:
+        conn.execute("SELECT full_name, email FROM customers WHERE id = %s", [7])
+        conn.execute("SELECT relname FROM pg_class")
+        with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+            conn.execute("DELETE FROM orders")
+        conn.execute("SET application_name = 'renamed'")
+    text = audit_path.read_text(encoding="utf-8")
+    lines = [json.loads(line) for line in text.splitlines()]
+    assert [(line["tool"], line["outcome"], line["reason"], line["client"]) for line in lines] == [
+        ("postgres", "ok", None, "nightly-report"),
+        ("postgres-catalog", "ok", None, "nightly-report"),
+        ("postgres", "refused", "read-only", "nightly-report"),
+        ("postgres-session", "ok", None, "renamed"),
+    ]
+    assert lines[0]["sql"] == "SELECT full_name, email FROM customers WHERE id = 7"
+    assert lines[0]["token_kinds"] == ["EMAIL", "PERSON"]
+    assert lines[1]["rewritten_sql"] is None and lines[1]["rows"] == len(SERVED)
+    assert not [value for value in raw_personal_values if value in text]
+
+
+def test_a_statement_the_endpoint_refuses_itself_gets_an_audit_line(endpoint, audit_path, sent_to_database):
+    # Review finding: these refusals reached the client but wrote no audit line.
+    client = RawClient(endpoint.server.host, endpoint.server.port)
+    client.startup("agent")
+    client.scram("agent", endpoint.password)
+    client.until(b"Z")
+    client.send(b"P", b"\x00SELECT 1; DELETE FROM orders\x00" + struct.pack("!h", 0))
+    client.send(b"S")
+    client.until(b"Z")
+    client.send(b"P", b"one\x00SELECT $1::int\x00" + struct.pack("!h", 0))
+    client.send(b"B", b"\x00one\x00" + struct.pack("!hhh", 0, 0, 0))  # no value for $1
+    client.send(b"S")
+    statements = [
+        "SET client_encoding TO 'LATIN1'",
+        "SHOW wal_level",
+        "SAVEPOINT early",
+        "BEGIN ISOLATION LEVEL SOMETIMES",
+        "BEGIN",
+        "SELECT * FROM salaries",
+        "SELECT count(*) FROM orders",
+        "ROLLBACK",
+    ]
+    for sql in statements:
+        client.until(b"Z")
+        client.send(b"Q", sql.encode() + b"\x00")
+    client.until(b"Z")
+    # lo_open (oid 952), as libpq's large-object calls send it: two int4 arguments in binary.
+    arguments = struct.pack("!ii", 4, 16385) + struct.pack("!ii", 4, 0x40000)  # the object's oid, INV_READ
+    client.send(b"F", struct.pack("!ihhh", 952, 1, 1, 2) + arguments + struct.pack("!h", 1))
+    replies = client.until(b"Z")
+    client.close()
+    assert [kind for kind, _ in replies] == [b"E", b"Z"]
+    lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert [(line["tool"], line["outcome"], line["reason"], line["sql"]) for line in lines] == [
+        ("postgres-session", "refused", "statements", "SELECT 1; DELETE FROM orders"),
+        ("postgres-session", "refused", "parameter", "SELECT $1::int"),
+        ("postgres-session", "refused", "setting", "SET client_encoding TO 'LATIN1'"),
+        ("postgres-session", "refused", "setting", "SHOW wal_level"),
+        ("postgres-session", "refused", "transaction", "SAVEPOINT early"),
+        ("postgres-session", "refused", "parse", "BEGIN ISOLATION LEVEL SOMETIMES"),
+        ("postgres-session", "ok", None, "BEGIN"),
+        ("postgres", "refused", "unknown-table", "SELECT * FROM salaries"),
+        ("postgres-session", "refused", "failed-transaction", "SELECT count(*) FROM orders"),
+        ("postgres-session", "ok", None, "ROLLBACK"),
+        ("postgres-session", "refused", "function-call", "-- function call message for the function with oid 952"),
+    ]
+    assert sent_to_database == []
+
+
+# ---- the extended protocol, message by message ------------------------------------------
+
+
+def test_a_named_statement_is_described_and_its_portal_read_in_batches(endpoint, gateway, sent_to_database):
+    client = RawClient(endpoint.server.host, endpoint.server.port)
+    client.startup("agent")
+    client.scram("agent", endpoint.password)
+    client.until(b"Z")
+    sql = "SELECT id FROM orders WHERE customer_id = $1 ORDER BY id"
+    client.send(b"P", b"top\x00" + sql.encode() + b"\x00" + struct.pack("!hi", 1, 23))
+    client.send(b"D", b"Stop\x00")
+    client.send(b"B", b"rows\x00top\x00" + struct.pack("!hhi", 0, 1, 1) + b"7" + struct.pack("!h", 0))
+    client.send(b"E", b"rows\x00" + struct.pack("!i", 5))
+    client.send(b"E", b"rows\x00" + struct.pack("!i", 0))
+    client.send(b"S")
+    replies = client.until(b"Z")
+    kinds = [kind for kind, _ in replies]
+    assert kinds == [b"1", b"t", b"T", b"2"] + [b"D"] * 5 + [b"s"] + [b"D"] * 7 + [b"C", b"Z"]
+    assert replies[1][1] == struct.pack("!hi", 1, 23)  # one parameter, an integer
+    assert replies[-2][1] == b"SELECT 12\x00"  # customer 7's twelve orders
+    client.close()
+    # Review finding: describing the statement ran it in full, which BigQuery bills; it reads no rows now.
+    described = "SELECT id FROM orders WHERE customer_id = NULL ORDER BY id LIMIT 0"
+    executed = "SELECT id FROM orders WHERE customer_id = 7 ORDER BY id"
+    assert sent_to_database == [rewrite(sql, gateway.catalog, max_rows=gateway.max_rows).sql for sql in (described, executed)]
+
+
+def test_several_statements_in_one_parse_are_refused_until_sync(endpoint, sent_to_database):
+    client = RawClient(endpoint.server.host, endpoint.server.port)
+    client.startup("agent")
+    client.scram("agent", endpoint.password)
+    client.until(b"Z")
+    client.send(b"P", b"\x00SELECT 1; DELETE FROM orders\x00" + struct.pack("!h", 0))
+    client.send(b"B", b"\x00\x00" + struct.pack("!hhh", 0, 0, 0))
+    client.send(b"E", b"\x00" + struct.pack("!i", 0))
+    client.send(b"S")
+    replies = client.until(b"Z")
+    assert [kind for kind, _ in replies] == [b"E", b"Z"]
+    assert b"C42601" in replies[0][1] and b"cannot insert multiple commands" in replies[0][1]
+    assert sent_to_database == []
+    client.close()
+
+
+# ---- free text and TLS -------------------------------------------------------------------
+
+
+def test_free_text_is_cleaned_through_the_endpoint(backend_source, monkeypatch, detector):
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    gateway = open_gateway(*backend_source, "--clean-free-text", monkeypatch=monkeypatch)
+    served = serve(gateway)
+    try:
+        with served.connect() as conn:
+            (note,) = conn.execute("SELECT note FROM support_notes WHERE id = 1").fetchone()
+    finally:
+        served.server.close()
+        gateway.backend.close()
+    phone = expected_token("PHONE", TOP_CUSTOMER["phone"])
+    assert note == f"{KENJI} called from {phone} about a late parcel. Send the update to {KENJI_EMAIL}."
+
+
+@pytest.fixture
+def certificate(tmp_path) -> tuple[str, str]:
+    if shutil.which("openssl") is None:
+        pytest.skip("openssl is not installed to make a test certificate")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(cert),
+         "-days", "1", "-subj", "/CN=localhost"],
+        check=True, capture_output=True,
+    )
+    return str(cert), str(key)
+
+
+def test_with_a_certificate_clients_must_use_tls(gateway, certificate):
+    served = serve(gateway, tls=open_tls(*certificate))
+    try:
+        with served.connect(sslmode="require") as conn:
+            assert conn.pgconn.ssl_in_use
+            assert conn.execute("SELECT email FROM customers WHERE id = 7").fetchone() == (KENJI_EMAIL,)
+        with pytest.raises(psycopg.OperationalError, match="requires an encrypted connection"):
+            served.connect(sslmode="disable")
+    finally:
+        served.server.close()
+
+
+# ---- pgjdbc and Metabase -----------------------------------------------------------------
+# Intent: pgjdbc (the JDBC driver) and Metabase, a BI tool, were tried against serve-pg, and
+# each statement here failed until the fix it tests. fixtures/clients holds statements as they
+# reached serve-pg from pgjdbc 42.7.15's DatabaseMetaData and from Metabase 0.66's sync, with
+# Metabase's bound values written in.
+
+CLIENTS = Path(__file__).parent / "fixtures" / "clients"
+
+
+def client_statement(name: str, schema: str = "main") -> str:
+    """A captured statement, for the served schema: the captures were made on DuckDB's main."""
+    return (CLIENTS / name).read_text(encoding="utf-8").replace("'main'", f"'{schema}'")
+
+
+def test_pgjdbc_reads_keys_and_indexes(endpoint, sent_to_database):
+    with endpoint.connect() as conn:
+        keys = conn.execute(client_statement("pgjdbc-get-primary-keys.sql"))
+        indexes = conn.execute(client_statement("pgjdbc-get-index-info.sql"))
+        # getIndexInfo reads this first, and fails when pg_settings has no such row.
+        index_keys = conn.execute("SELECT setting FROM pg_catalog.pg_settings WHERE name='max_index_keys'").fetchall()
+        expanded = conn.execute(
+            "SELECT (information_schema._pg_expandarray(ARRAY[30, 10, 20])).x, "
+            "(information_schema._pg_expandarray(ARRAY[30, 10, 20])).n"
+        ).fetchall()
+    assert [d.name for d in keys.description] == ["TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME", "KEY_SEQ", "PK_NAME"]
+    assert [d.name for d in indexes.description][:6] == [
+        "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "NON_UNIQUE", "INDEX_QUALIFIER", "INDEX_NAME",
+    ]
+    assert index_keys == [("32",)]  # PostgreSQL's INDEX_MAX_KEYS
+    assert expanded == [(30, 1), (10, 2), (20, 3)]  # each element with its position, as PostgreSQL 16 gives them
+    assert sent_to_database == []
+
+
+def test_metabase_sync_lists_the_served_tables_readable_and_their_columns(endpoint, gateway, backend_source, sent_to_database):
+    schema = gateway.catalog.search_schemas[0]
+    with endpoint.connect() as conn:
+        privileges = conn.execute(client_statement("metabase-table-privileges.sql", schema)).fetchall()
+        tables = conn.execute(client_statement("metabase-tables.sql", schema)).fetchall()
+        fields = conn.execute(client_statement("metabase-fields.sql", schema)).fetchall()
+    # role, schema, table, then update, select, insert and delete: readable, never writable.
+    assert privileges == [(None, schema, table, False, True, False, False) for table in SERVED]
+    # schema, name, type, description, estimated row count: the copy holds no row counts.
+    assert [(row[:3], row[4]) for row in tables] == [((schema, table, "TABLE"), None) for table in SERVED]
+    assert tables[SERVED.index("orders")][3] == "One row per order."  # its description in the demo's dbt manifest
+    customers = [(row[0], row[1]) for row in fields if row[4] == "customers"]
+    # shop.sql's columns, with the personal ones as text, since their values come back as tokens.
+    # city is a VARCHAR, which Postgres lists as varchar and DuckDB, whose VARCHAR has no length, as text.
+    city = "varchar" if backend_source[0] == "postgres" else "text"
+    assert customers == [
+        ("id", "int4"), ("full_name", "text"), ("email", "text"), ("phone", "text"),
+        ("birth_date", "text"), ("city", city), ("signed_up_on", "date"),
+    ]
+    comment = next(row[6] for row in fields if row[4] == "customers" and row[0] == "full_name")
+    assert comment.startswith("Comes back as a token (PERSON_...).")
+    assert sent_to_database == []
+
+
+def test_jdbc_session_statements_are_answered_and_read_write_refused(endpoint, sent_to_database):
+    with endpoint.connect() as conn:
+        # pgjdbc's setTransactionIsolation, and the getTransactionIsolation Metabase's pool calls.
+        isolation = conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        shown = conn.execute("SHOW TRANSACTION ISOLATION LEVEL").fetchall()
+        with pytest.raises(psycopg.errors.ReadOnlySqlTransaction, match="pseudogate is read-only"):
+            conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+        with conn.transaction():
+            in_block = conn.execute("SET TRANSACTION READ ONLY")
+    assert isolation.statusmessage == "SET" and in_block.statusmessage == "SET"
+    assert shown == [("read committed",)]
+    assert sent_to_database == []
+
+
+@pytest.mark.parametrize(
+    "statements, answer",
+    [
+        (['SAVEPOINT "before"', 'ROLLBACK TO SAVEPOINT "before"'], None),  # pgjdbc's setSavepoint("before")
+        (["SAVEPOINT Mixed", "RELEASE SAVEPOINT mixed"], None),
+        (['SAVEPOINT "Mixed"', "ROLLBACK TO mixed"], 'savepoint "mixed" does not exist'),  # as in PostgreSQL
+        (["SHOW TimeZone"], [("UTC",)]),
+        (["DISCARD ALL"], None),
+    ],
+    ids=["quoted", "folded", "case-kept-when-quoted", "show-mixed-case", "discard-all"],
+)
+def test_names_after_savepoint_show_and_discard_are_read_as_postgres_reads_them(endpoint, statements, answer):
+    with endpoint.connect(autocommit=statements[0] == "DISCARD ALL") as conn:
+        for sql in statements[:-1]:
+            conn.execute(sql)
+        if isinstance(answer, str):
+            with pytest.raises(psycopg.errors.InvalidSavepointSpecification, match=answer):
+                conn.execute(statements[-1])
+        else:
+            last = conn.execute(statements[-1])
+            assert (last.fetchall() if last.description else None) == answer
+
+
+def test_an_untyped_parameter_takes_the_type_postgres_would_give_it(endpoint):
+    statements = {
+        "SELECT id FROM orders WHERE customer_id = $1 AND ordered_on >= $2 AND total > $3 LIMIT $4": [
+            23, 1082, 1700, 20,  # int4 and date and numeric columns in shop.sql, then LIMIT's bigint
+        ],
+        "SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.id IN ($1, $2) "
+        "AND o.ordered_on BETWEEN $3 AND $4": [23, 23, 1082, 1082],
+        "SELECT CAST($1 AS date), $2::timestamp": [1082, 1114],
+        "SELECT id FROM customers WHERE email = $1": [25],  # a personal column is text: it holds tokens
+    }
+    # psycopg's binary build holds the GIL while describe_prepared waits, which would stop this in-process server.
+    client = RawClient(endpoint.server.host, endpoint.server.port)
+    client.startup("agent")
+    client.scram("agent", endpoint.password)
+    client.until(b"Z")
+    for sql, oids in statements.items():
+        client.send(b"P", b"\x00" + sql.encode() + b"\x00" + struct.pack("!h", 0))
+        client.send(b"D", b"S\x00")
+        client.send(b"S")
+        replies = dict(client.until(b"Z"))
+        assert b"E" not in replies, replies[b"E"]
+        count = struct.unpack("!h", replies[b"t"][:2])[0]
+        assert list(struct.unpack(f"!{count}i", replies[b"t"][2:])) == oids, sql
+    client.close()
+
+
+UTC = datetime.timezone.utc
+
+
+@pytest.mark.parametrize(
+    "sql, sent, expected",
+    [
+        # pgjdbc's setDate sends a date with the JVM's zone offset and no type.
+        ("SELECT count(*) FROM orders WHERE ordered_on >= %s", "2025-03-01 -08", "orders-from-march"),
+        # A timestamp without time zone ignores the zone; with one, it is the instant the offset names.
+        ("SELECT CAST(%s AS timestamp)", "2025-03-01 12:34:56-08", datetime.datetime(2025, 3, 1, 12, 34, 56)),
+        # Read as seconds since 1970: DuckDB 1.x, which the lock installs on Python 3.10, needs pytz
+        # to return a timestamptz, and the lock has none.
+        (
+            "SELECT extract(epoch FROM CAST(%s AS timestamptz))",
+            "2025-03-01 -08",
+            datetime.datetime(2025, 3, 1, 8, 0, tzinfo=UTC).timestamp(),
+        ),
+    ],
+    ids=["date-column", "timestamp", "timestamptz"],
+)
+def test_a_date_sent_with_a_zone_is_read_as_postgres_reads_it(endpoint, gateway, sql, sent, expected):
+    if expected == "orders-from-march":
+        counted = table_rows(gateway.run_query("SELECT count(*) FROM orders WHERE ordered_on >= DATE '2025-03-01'"))
+        expected = int(counted[0][0])
+    with endpoint.connect() as conn:
+        assert conn.execute(sql, [sent]).fetchone() == (expected,)
+
+
+def test_pg_settings_shows_this_sessions_settings(endpoint):
+    with endpoint.connect() as conn:
+        conn.execute("SET application_name TO 'renamed'")
+        rows = conn.execute(
+            "SELECT name, setting FROM pg_catalog.pg_settings WHERE name IN ('application_name', 'max_index_keys') ORDER BY 1"
+        ).fetchall()
+    assert rows == [("application_name", "renamed"), ("max_index_keys", "32")]
+
+
+# ---- a minimal client, for messages psycopg does not send on its own --------------------
+
+
+class RawClient:
+    def __init__(self, host: str, port: int):
+        self.sock = socket.create_connection((host, port), timeout=10)
+
+    def close(self) -> None:
+        self.sock.close()
+
+    def send(self, kind: bytes, body: bytes = b"") -> None:
+        self.sock.sendall(kind + struct.pack("!i", len(body) + 4) + body)
+
+    def startup(self, user: str) -> None:
+        body = struct.pack("!i", 3 << 16) + b"user\x00" + user.encode() + b"\x00database\x00shop\x00\x00"
+        self.sock.sendall(struct.pack("!i", len(body) + 4) + body)
+
+    def _exactly(self, size: int) -> bytes:
+        data = b""
+        while len(data) < size:
+            chunk = self.sock.recv(size - len(data))
+            if not chunk:
+                raise ConnectionError("server closed the connection")
+            data += chunk
+        return data
+
+    def receive(self) -> tuple[bytes, bytes]:
+        kind = self._exactly(1)
+        length = struct.unpack("!i", self._exactly(4))[0]
+        return kind, self._exactly(length - 4)
+
+    def until(self, last: bytes) -> list[tuple[bytes, bytes]]:
+        replies = []
+        while True:
+            replies.append(self.receive())
+            if replies[-1][0] == last:
+                return replies
+
+    def scram(self, user: str, password: str, read_offer: bool = True) -> None:
+        """SCRAM-SHA-256 as RFC 5802 describes it, from the server's AuthenticationSASL on."""
+        if read_offer:
+            kind, _ = self.receive()
+            assert kind == b"R"
+        nonce = base64.b64encode(secrets.token_bytes(18)).decode()
+        first_bare = f"n=,r={nonce}"
+        first = ("n,," + first_bare).encode()
+        self.send(b"p", b"SCRAM-SHA-256\x00" + struct.pack("!i", len(first)) + first)
+        kind, body = self.receive()
+        server_first = body[4:].decode()
+        fields = dict(part.split("=", 1) for part in server_first.split(","))
+        salted = hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(fields["s"]), int(fields["i"]))
+        client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+        final_bare = f"c=biws,r={fields['r']}"
+        message = f"{first_bare},{server_first},{final_bare}".encode()
+        signature = hmac.new(hashlib.sha256(client_key).digest(), message, hashlib.sha256).digest()
+        proof = base64.b64encode(bytes(a ^ b for a, b in zip(client_key, signature))).decode()
+        self.send(b"p", f"{final_bare},p={proof}".encode())

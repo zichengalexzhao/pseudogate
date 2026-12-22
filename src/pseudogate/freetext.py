@@ -9,6 +9,7 @@ finder. Presidio runs in this process on rows already read, so no text goes to a
 from __future__ import annotations
 
 import bisect
+import dataclasses
 import hashlib
 import json
 import re
@@ -447,7 +448,7 @@ class Cleaner:
             tuple(self.clean_value(v) if only is None or i in only else v for i, v in enumerate(row))
             for row in result.rows
         ]
-        return Result(result.columns, rows, result.truncated, result.bytes_scanned)
+        return dataclasses.replace(result, rows=rows)
 
     def _spans(self, text: str) -> tuple[Span, ...]:
         if not text.strip():

@@ -12,6 +12,7 @@
 - [Install](https://github.com/zichengalexzhao/pseudogate#install): the demo server for Claude Code, Claude Desktop, Cursor and VS Code
 - [Try it](https://github.com/zichengalexzhao/pseudogate#try-it): serving the demo shop on DuckDB, Postgres and BigQuery, and your own database with no config
 - [Tools](https://github.com/zichengalexzhao/pseudogate#tools): list_tables, describe_table and run_query
+- [Postgres endpoint](https://github.com/zichengalexzhao/pseudogate#postgres-endpoint): `pseudogate serve-pg`, the same read-only, tokenized queries for psql, psycopg, JDBC and BI tools
 - [What the agent can and cannot do](https://github.com/zichengalexzhao/pseudogate#what-the-agent-can-and-cannot-do): how each query is rewritten so it sees only tokens
 - [Tokens](https://github.com/zichengalexzhao/pseudogate#tokens): how a token is computed and keyed
 - [Unlabelled columns](https://github.com/zichengalexzhao/pseudogate#unlabelled-columns): the column names tokenized with no config

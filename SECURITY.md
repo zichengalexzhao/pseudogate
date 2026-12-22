@@ -25,6 +25,8 @@ Use made-up data in a reproduction. Do not send real personal data.
 - Anything that lets a query write, read a table pseudogate does not serve, or read a
   file or the network through the database.
 - Leaks of the token key, such as in a log line, an error or a reply.
+- Signing in to `pseudogate serve-pg` without its password, or seeing a table or schema it
+  does not serve through its catalog.
 
 Out of scope: a client or agent that opens its own database connection (see "Where the
 gateway stops" in the README), and a database server's own weaknesses.
