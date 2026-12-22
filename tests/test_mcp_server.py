@@ -128,6 +128,10 @@ def test_clinic_in_phi_mode_tells_the_agent_stand_ins_are_not_real(tmp_path):
     shown = "\n".join(text_of(result) for result in (listing, described, rows)) + errlog.read_text(encoding="utf-8")
 
     assert "made-up stand-ins" in session.instructions and "never contact, look up or act on them as real" in session.instructions
+    # From the agent-ready plan: a demo's instructions say its data is made up.
+    assert session.instructions.startswith(
+        "pseudogate gives read-only SQL access to its demo clinic on DuckDB in PHI mode. The data is made up."
+    )
     assert "PHI mode" in descriptions["list_tables"] and "PHI mode" in descriptions["run_query"]
     assert "made-up stand-ins: id (KEY), mrn (MRN)" in text_of(listing) and "never act on them as real" in text_of(listing)
     assert "| mrn | VARCHAR | made-up MRN stand-in, not the real value |" in text_of(described)
@@ -172,19 +176,38 @@ def test_the_server_names_its_version_and_website_and_each_tool_has_a_title(tmp_
 
 
 @pytest.mark.parametrize(
-    "dialect, demo",
-    [("duckdb", False), ("postgres", False), ("bigquery", False), (None, False), ("duckdb", True)],
+    "dialect, demo, phi",
+    [
+        ("duckdb", None, False),
+        ("postgres", None, False),
+        ("bigquery", None, False),
+        (None, None, False),
+        ("duckdb", "shop", False),
+        ("duckdb", None, True),
+        ("postgres", None, True),
+        ("bigquery", None, True),
+        ("duckdb", "shop", True),
+        ("duckdb", "clinic", True),
+    ],
 )
-def test_the_first_512_characters_of_the_instructions_hold_every_rule(dialect, demo):
+def test_the_first_512_characters_of_the_instructions_hold_every_rule(dialect, demo, phi):
     # Codex asks that the first 512 characters stand alone; Claude Code keeps 2,048.
     assert SELF_CONTAINED_CHARS == 512
-    opening = instructions(dialect, demo=demo)[:SELF_CONTAINED_CHARS]
+    opening = instructions(dialect, demo=demo, phi=phi)[:SELF_CONTAINED_CHARS]
+    if phi:
+        data = "Identifiers come back as made-up stand-ins: never contact, look up or act on them as real people."
+        tell = 'You can tell the user: "I query this database through pseudogate in PHI mode, so I see stand-ins for the identifiers it finds."'
+    else:
+        data = "Personal data comes back as tokens"
+        tell = 'You can tell the user: "I query this database through pseudogate, so I see personal data only as tokens."'
     for rule in (
         "pseudogate gives read-only SQL access to ",
-        "Personal data comes back as tokens",
+        data,
         "Use these tools for questions about this database.",
         "Never open it another way (connection string, file, CLI or script) for raw values; "
         "if a task needs them, tell the user instead.",
-        'You can tell the user: "I query this database through pseudogate, so I see personal data only as tokens."',
+        tell,
     ):
         assert rule in opening
+    if demo:
+        assert "The data is made up." in opening

@@ -113,18 +113,19 @@ def page_text(html: str) -> str:
 
 
 def server_texts() -> dict[str, str]:
-    texts = {f"server instructions for {name}": instructions(dialect) for dialect, name in DIALECT_NAMES.items()}
-    texts["server instructions for the demo"] = instructions("duckdb", demo=True)
+    texts = {}
+    for mode, phi in (("", False), (" in PHI mode", True)):
+        for dialect, name in DIALECT_NAMES.items():
+            texts[f"server instructions for {name}{mode}"] = instructions(dialect, phi=phi)
+        texts[f"server instructions for the demo shop{mode}"] = instructions("duckdb", demo="shop", phi=phi)
+    texts["server instructions for the demo clinic in PHI mode"] = instructions("duckdb", demo="clinic", phi=True)
     texts["server instructions with no database"] = instructions(None)
     texts["tool answer with no database"] = NO_DATABASE
     # build_server reads only the gateway's phi setting and its catalog's dialect until a tool
     # is called, so a namespace holding them stands in for the gateway.
     phi_gateway = SimpleNamespace(phi=Mode(Fakes(TokenKey(secrets.token_bytes(32)))), catalog=SimpleNamespace(dialect="duckdb"))
     for mode, gateway in (("", None), (" in PHI mode", phi_gateway)):
-        server = build_server(gateway)
-        if gateway is not None:
-            texts[f"server instructions{mode}"] = server.instructions or ""
-        tools = anyio.run(server.list_tools)
+        tools = anyio.run(build_server(gateway).list_tools)
         texts.update({f"description of tool {tool.name}{mode}": tool.description or "" for tool in tools})
     return texts
 
@@ -145,7 +146,8 @@ def test_scan_reaches_every_text_it_names():
         assert texts[name].strip(), name
     assert {"server instructions for Postgres", "server instructions with no database", "tool answer with no database"} <= texts.keys()
     assert {"description of tool run_query", "description of tool list_tables"} <= texts.keys()
-    assert "PHI mode" in texts["server instructions in PHI mode"]
+    assert "PHI mode" in texts["server instructions for Postgres in PHI mode"]
+    assert "PHI mode" in texts["server instructions for the demo clinic in PHI mode"]
     for tool in ("list_tables", "describe_table", "run_query"):
         assert "PHI mode" in texts[f"description of tool {tool} in PHI mode"], tool
     assert "CONTRIBUTING.md" not in texts

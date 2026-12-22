@@ -42,14 +42,14 @@ NO_DATABASE_LOG = (
 @dataclass(frozen=True)
 class Source:
     kind: str  # duckdb, postgres, bigquery or demo
-    target: str = ""  # path, connection string or project; empty for demo and for Postgres from libpq variables
+    target: str = ""  # path, connection string, project or which demo; empty for Postgres from libpq variables
     origin: str = SOURCE_ENV  # where it was named, such as --duckdb, for messages
 
 
 def from_args(args, environ: Mapping[str, str]) -> Source | None:
     """The database a command line option names, else the one PSEUDOGATE_SOURCE names, else None."""
-    if getattr(args, "demo", False):
-        return Source("demo", "", "--demo")
+    if getattr(args, "demo", None):
+        return Source("demo", args.demo, "--demo")
     for kind in ("duckdb", "postgres", "bigquery"):
         value = getattr(args, kind, None)
         if value is not None:
@@ -62,7 +62,7 @@ def parse(text: str) -> Source:
     """Read a PSEUDOGATE_SOURCE value. The error never quotes it: it may hold a password."""
     lowered = text.lower()
     if lowered == "demo":
-        return Source("demo")
+        return Source("demo", "shop")
     if lowered in ("postgres", "postgresql"):
         return Source("postgres")
     if lowered.startswith(("postgres://", "postgresql://")):
@@ -110,7 +110,9 @@ def _login_name() -> str:
 
 def describe(source: Source, environ: Mapping[str, str]) -> str:
     """The source in words, with no password."""
-    if source.kind == "demo":
+    if source.kind == "demo" and source.target == "clinic":
+        text = "the demo clinic of made-up patients on DuckDB, served in PHI mode"
+    elif source.kind == "demo":
         text = "the demo shop of made-up people on DuckDB"
     elif source.kind == "duckdb":
         text = f"DuckDB file {Path(source.target).absolute()}, opened read-only"

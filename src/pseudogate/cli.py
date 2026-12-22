@@ -33,6 +33,10 @@ from .tokens import KEY_ENV, TokenKey
 from .valuescan import SAVED_FILE, ValueScan
 
 logger = logging.getLogger("pseudogate")
+PHI_NEEDS_NO_PRESIDIO = (
+    "PHI mode decides each column by its type, name and labels and withholds text, so presidio is not needed"
+)
+PHI_CLEANS_NO_TEXT = "PHI mode withholds text and JSON columns, so clean_free_text has nothing to clean"
 
 
 def _add_source_options(parser: argparse.ArgumentParser) -> None:
@@ -222,7 +226,7 @@ def apply_source(args: argparse.Namespace, environ) -> Source | None:
     args.source = source
     if source is not None and source.origin == SOURCE_ENV:
         if source.kind == "demo":
-            args.demo = True
+            args.demo = source.target
         else:
             setattr(args, source.kind, source.target)
     elif source is not None and environ.get(SOURCE_ENV, "").strip():
@@ -252,6 +256,10 @@ def _extras_in_use(args: argparse.Namespace) -> set[str]:
     if asked or importlib.util.find_spec("presidio_analyzer") is not None:
         extras.add("presidio")
     return extras
+
+
+def _phi_mode(args: argparse.Namespace, settings: Settings | None) -> bool:
+    return bool(getattr(args, "phi", False) or (settings is not None and settings.phi))
 
 
 def _readable_settings(args: argparse.Namespace) -> Settings | None:
@@ -315,8 +323,15 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
             # No database means no settings from _prepare, but the config still says whether
             # the server would stop without presidio.
             readable = _readable_settings(args)
-            _check_value_extras(report, args, readable, args.clean_free_text or bool(readable and readable.clean_free_text))
-        _check_key(report, environ)
+            if _phi_mode(args, readable):
+                report.add("ok", "extras", PHI_NEEDS_NO_PRESIDIO)
+            else:
+                _check_value_extras(report, args, readable, args.clean_free_text or bool(readable and readable.clean_free_text))
+        if _phi_mode(args, settings if settings is not None else _readable_settings(args)):
+            report.add("ok", "key", f"PHI mode draws a key of its own for each run, so {KEY_ENV} is not used",
+                       set=bool(environ.get(KEY_ENV)))
+        else:
+            _check_key(report, environ)
         if settings is not None:
             _check_audit(report, args, settings)
         if source is not None:
@@ -335,6 +350,9 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
                "in the config, and that pseudogate's role can read the tables",
                tables=names)
     wanted = args.clean_free_text or settings.clean_free_text
+    if _phi_mode(args, settings):
+        _check_phi(report, settings, backend, catalog, wanted)
+        return
     detector = _check_value_extras(report, args, settings, wanted)
     scan = None
     if detector is not None and settings.detect not in ("off", "names"):
@@ -363,6 +381,28 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
         report.add("ok", "text", "personal data inside every text cell becomes tokens (free-text cleaning is on)")
     if not any(c.kind or c.clean_text for t in catalog.tables for c in t.columns):
         report.add("warn", "token", NO_PERSONAL_WARNING)
+
+
+def _check_phi(report: Report, settings: Settings, backend, catalog: Catalog, wanted: bool) -> None:
+    """One line per column PHI mode changes or passes as public, decided as at startup."""
+    report.add("ok", "extras", PHI_NEEDS_NO_PRESIDIO)
+    if wanted:
+        report.add("warn", "text", PHI_CLEANS_NO_TEXT)
+    report.add("ok", "phi", phi.NOTICE)
+    backend.load_keys(catalog)
+    phi.classify(catalog.tables, _public_labels(settings))
+    cutoff = phi.birth_cutoff()
+    for table in catalog.tables:
+        for column in table.columns:
+            name = f"{table.display_name}.{column.name}"
+            if column.change == phi.PUBLIC:
+                report.add("warn", "phi", f"{name} is listed under public:, so its values reach the agent unchanged; "
+                           "make sure it holds no PHI", column=name, change=column.change)
+            elif column.change != phi.VALUE:
+                how = column.labelled or column.detected
+                by = f", {HOW.get(how, how)}" if column.change == phi.FAKE and how else ""
+                report.add("ok", "phi", f"{name}: {phi.describe(column, cutoff)}{by}",
+                           column=name, change=column.change, kind=column.kind, how=how)
 
 
 def _check_value_extras(report: Report, args: argparse.Namespace, settings: Settings | None, wanted: bool):
@@ -660,7 +700,7 @@ def _build_phi_gateway(args: argparse.Namespace, settings: Settings, backend, ca
     """
     logger.warning(phi.NOTICE)
     if args.clean_free_text or settings.clean_free_text:
-        logger.warning("PHI mode withholds text and JSON columns, so clean_free_text has nothing to clean")
+        logger.warning(PHI_CLEANS_NO_TEXT)
     backend.load_keys(catalog)
     phi.classify(catalog.tables, _public_labels(settings))
     phi.log_changes(catalog.tables)
@@ -773,7 +813,7 @@ def prepare_sign_in(args: argparse.Namespace):
     return TokenChecker(sign_in, Keys(metadata["jwks_uri"]))
 
 
-def serve_http(gateway: Gateway, checker, host: str, port: int, *, demo: bool = False) -> None:
+def serve_http(gateway: Gateway, checker, host: str, port: int, *, demo: str | None = None) -> None:
     import uvicorn
 
     from .oauth import is_loopback
@@ -879,7 +919,7 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(2) from None
         gateway = _open_gateway(args, source)
         try:
-            serve_http(gateway, checker, args.host, args.port, demo=source.kind == "demo")
+            serve_http(gateway, checker, args.host, args.port, demo=args.demo)
         finally:
             _close(gateway)
         return
@@ -898,7 +938,7 @@ def main(argv: list[str] | None = None) -> None:
     from .server import build_server
 
     try:
-        build_server(gateway, demo=source is not None and source.kind == "demo").run("stdio")
+        build_server(gateway, demo=args.demo).run("stdio")
     finally:
         if gateway is not None:
             _close(gateway)

@@ -733,7 +733,7 @@ An option on the command line wins over the variable.
 
 | `PSEUDOGATE_SOURCE` | Serves |
 | --- | --- |
-| `demo` | The made-up demo shop |
+| `demo` | The made-up demo shop (the clinic needs `--demo clinic`) |
 | `duckdb:PATH` | A DuckDB file, opened read-only |
 | `bigquery:PROJECT` | BigQuery, running queries in `PROJECT` |
 | `postgresql://USER@HOST:PORT/DATABASE`, or `host=HOST dbname=DATABASE user=USER` | Postgres |
@@ -778,6 +778,9 @@ ready: an MCP client can start pseudogate with these settings
 `--json` prints the same lines as JSON, with the column, kind and how for each token. It
 exits with 0 when ready, 1 when a line says `problem`, and 2 on a usage error. It does not
 save what value detection finds, so `pseudogate.detected.yaml` stays as the server wrote it.
+In PHI mode (`--phi`, `phi: safe_harbor` or `--demo clinic`), a `phi` line for each column
+says what it comes back as, and columns listed under `public:` are warnings; PHI mode draws
+its own key for each run, so the key line says `PSEUDOGATE_TOKEN_KEY` is not used.
 
 When the server cannot open its database, it prints one line with the cause and the fix,
 and exits with 2:

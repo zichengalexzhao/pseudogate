@@ -87,7 +87,7 @@ def test_postgres_from_libpq_variables_gives_the_same_tokens_as_the_option(monke
 @pytest.mark.parametrize(
     "text, expected",
     [
-        ("demo", Source("demo")),
+        ("demo", Source("demo", "shop")),
         ("duckdb:/data/shop.duckdb", Source("duckdb", "/data/shop.duckdb")),
         ("bigquery:my-project", Source("bigquery", "my-project")),
         ("postgresql://reader@db.internal:5432/shop", Source("postgres", "postgresql://reader@db.internal:5432/shop")),

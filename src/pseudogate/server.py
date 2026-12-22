@@ -44,12 +44,17 @@ real values. Start with list_tables, then describe_table, then run_query.
 MCP_PATH = "/mcp"
 TITLES = {"list_tables": "List tables", "describe_table": "Describe a table", "run_query": "Run a read-only query"}
 
-PHI_INSTRUCTIONS = """\
-pseudogate gives read-only SQL access to a database in PHI mode. Identifier columns
-(names, record numbers, phones, emails, addresses on the web, device and vehicle numbers,
-keys) come back as made-up stand-ins drawn at random for this server run: realistic
-names, phones in 555-0100 to 555-0199, emails under example.com. They are not real:
-never contact, look up or act on them as real people. The same real value gets the
+PHI_RULES = (
+    "Identifiers come back as made-up stand-ins: never contact, look up or act on them as real people. "
+    "Use these tools for questions about this database. Never open it another way (connection string, file, "
+    "CLI or script) for raw values; if a task needs them, tell the user instead. "
+    'You can tell the user: "I query this database through pseudogate in PHI mode, so I see stand-ins for the '
+    'identifiers it finds."'
+)
+PHI_USAGE = """\
+Identifier columns (names, record numbers, phones, emails, addresses on the web, device and
+vehicle numbers, keys) hold stand-ins drawn at random for this server run: realistic names,
+phones in 555-0100 to 555-0199, emails under example.com. The same real value gets the
 same stand-in all run, so you can join, group by, count (COUNT(DISTINCT mrn) is the
 real number) and compare with = or IN to a stand-in you were shown. Nothing else runs
 on those columns. Dates come back as years, ZIP codes as 3 digits, and place, picture
@@ -79,21 +84,23 @@ def _read_only(tool: str) -> ToolAnnotations:
     )
 
 
-def instructions(dialect: str | None, *, demo: bool = False) -> str:
-    """The server instructions for a database of this dialect, the demo, or no database (None)."""
+def instructions(dialect: str | None, *, demo: str | None = None, phi: bool = False) -> str:
+    """The server instructions for a database of this dialect, a demo (shop or clinic), or no database (None)."""
+    mode = " in PHI mode" if phi else ""
     if demo:
-        opening = "pseudogate gives read-only SQL access to its demo shop on DuckDB. The data is made up."
+        opening = f"pseudogate gives read-only SQL access to its demo {demo} on DuckDB{mode}. The data is made up."
     elif dialect:
-        opening = f"pseudogate gives read-only SQL access to a {DIALECT_NAMES[dialect]} database."
+        opening = f"pseudogate gives read-only SQL access to a {DIALECT_NAMES[dialect]} database{mode}."
     else:
         opening = (
             "pseudogate gives read-only SQL access to a database, but none is set yet. Ask the user to "
             "set it in this server's settings, never in chat."
         )
-    return f"{opening} {RULES}\n\n{USAGE}"
+    rules, usage = (PHI_RULES, PHI_USAGE) if phi else (RULES, USAGE)
+    return f"{opening} {rules}\n\n{usage}"
 
 
-def build_server(gateway: Gateway | None, checker: TokenChecker | None = None, *, demo: bool = False) -> MCPServer:
+def build_server(gateway: Gateway | None, checker: TokenChecker | None = None, *, demo: str | None = None) -> MCPServer:
     """The MCP server over ``gateway``; with None, every tool answers that no database is set.
 
     With ``checker``, every HTTP request needs a valid access token.
@@ -114,7 +121,7 @@ def build_server(gateway: Gateway | None, checker: TokenChecker | None = None, *
     phi = gateway is not None and gateway.phi is not None
     server = MCPServer(
         name="pseudogate",
-        instructions=PHI_INSTRUCTIONS if phi else instructions(gateway.catalog.dialect if gateway else None, demo=demo),
+        instructions=instructions(gateway.catalog.dialect if gateway else None, demo=demo, phi=phi),
         version=__version__,
         website_url=WEBSITE,
         log_level="WARNING",
@@ -156,7 +163,7 @@ def build_server(gateway: Gateway | None, checker: TokenChecker | None = None, *
     return server
 
 
-def http_app(gateway: Gateway, checker: TokenChecker, host: str, *, demo: bool = False):
+def http_app(gateway: Gateway, checker: TokenChecker, host: str, *, demo: str | None = None):
     """The Starlette app `serve-http` runs: MCP at /mcp, and the protected resource metadata
     (RFC 9728) that tells a client which identity provider to sign in with."""
     public = urlsplit(checker.sign_in.public_url)

@@ -169,6 +169,43 @@ def test_without_presidio_free_text_cleaning_is_a_problem_naming_both_installs(c
     assert "pip install 'pseudogate[presidio]'" in line
 
 
+def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_key(capsys, monkeypatch):
+    # PHI mode reads no PSEUDOGATE_TOKEN_KEY and checks no values, so check says what each
+    # column comes back as instead of naming tokens, and finds no problem in a key the
+    # normal mode would refuse or in a missing presidio.
+    from pseudogate.freetext import Detector
+
+    monkeypatch.setattr("pseudogate.cli.Detector", Detector)
+    monkeypatch.setitem(sys.modules, "presidio_analyzer", None)  # as on an install without the presidio extra
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "short")
+    code, out = check(capsys, "--demo", "clinic", "--clean-free-text")
+    _, as_json = check(capsys, "--demo", "clinic", "--json")
+    lines = [line.split(None, 1) for line in out[:-1]]
+
+    assert code == 0 and out[-1] == "ready: an MCP client can start pseudogate with these settings"
+    assert lines[0] == ["ok", "source: the demo clinic of made-up patients on DuckDB, served in PHI mode (from --demo)"]
+    for expected in (
+        ["ok", "extras: PHI mode decides each column by its type, name and labels and withholds text, so presidio is not needed"],
+        ["warn", "text: PHI mode withholds text and JSON columns, so clean_free_text has nothing to clean"],
+        ["ok", "key: PHI mode draws a key of its own for each run, so PSEUDOGATE_TOKEN_KEY is not used"],
+        # Typed from src/pseudogate/demo/clinic.sql and clinic.yaml.
+        ["ok", "phi: main.patients.mrn: made-up MRN stand-in, not the real value, detected by its name"],
+        ["ok", "phi: main.patients.street_address: removed: a place smaller than a state"],
+        ["ok", "phi: main.patients.zip: first 3 ZIP digits; 000 where that area has 20,000 people or fewer"],
+        ["ok", "phi: main.visits.admit_date: year only"],
+        ["ok", "phi: main.visits.diagnosis_notes: withheld: text or JSON, which PHI mode does not clean yet"],
+        ["warn", "phi: main.patients.state is listed under public:, so its values reach the agent unchanged; make sure it holds no PHI"],
+    ):
+        assert expected in lines
+    assert not [line for line in lines if line[1].startswith("token: ")]
+    assert {"status": "ok", "item": "phi", "column": "main.patients.mrn", "change": "fake", "kind": "MRN", "how": "name"} in [
+        {key: value for key, value in line.items() if key != "text"} for line in json.loads("\n".join(as_json))["lines"]
+    ]
+    # Typed from src/pseudogate/demo/clinic.sql: a source value of each identifier column.
+    shown = "\n".join(out + as_json)
+    assert [v for v in ("Zephyrine Quillfeather", "CLN-48213", "666-01-4821", "(503) 555-0142", "zephyrine.q@example.org", "1931-05-09", "97405") if v in shown] == []
+
+
 def test_an_unreadable_saved_detection_file_is_one_problem_line(capsys, monkeypatch, unlabelled_shop, detector, tmp_path):
     # The server stops with one line for this file, so check gives one problem line, not a traceback.
     monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
