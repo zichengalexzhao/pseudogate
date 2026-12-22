@@ -773,18 +773,30 @@ def prepare_sign_in(args: argparse.Namespace):
     return TokenChecker(sign_in, Keys(metadata["jwks_uri"]))
 
 
-def serve_http(gateway: Gateway, checker, host: str, port: int) -> None:
+def serve_http(gateway: Gateway, checker, host: str, port: int, *, demo: bool = False) -> None:
     import uvicorn
 
     from .oauth import is_loopback
     from .server import http_app
 
-    app = http_app(gateway, checker, host)
+    app = http_app(gateway, checker, host, demo=demo)
     sign_in = checker.sign_in
     logger.info("serving MCP at %s through http://%s:%d; sign-in through %s", sign_in.public_url, host, port, sign_in.issuer)
     if not is_loopback(host):
         logger.warning("listening on %s without TLS; let only a reverse proxy that terminates TLS reach this port", host)
     uvicorn.run(app, host=host, port=port, log_config=None, access_log=False, server_header=False)
+
+
+def _open_gateway(args: argparse.Namespace, source: Source) -> Gateway:
+    """The gateway over ``source``, or exit 2 after the one line that says what failed and how to fix it."""
+    try:
+        return build_gateway(args)
+    except Exception as error:
+        message = startup_failure(error, source, args)
+        if message is None:
+            raise
+        logger.error("%s", message)
+        raise SystemExit(2) from None
 
 
 def _close(gateway: Gateway) -> None:
@@ -857,12 +869,17 @@ def main(argv: list[str] | None = None) -> None:
         try:
             # The identity provider is read first, so a wrong --issuer fails before the database opens.
             checker = prepare_sign_in(args)
-            gateway = build_gateway(args)
+            # Unlike stdio, serve-http does not start without a database: the person who runs
+            # it sees this line, and no agent installs it.
+            source = apply_source(args, os.environ)
+            if source is None:
+                raise ValueError(f"no database is set: pass {SOURCE_OPTIONS}, or set {SOURCE_ENV}")
         except (ValueError, RuntimeError, OSError, SignInError) as error:
             logger.error("%s", error)
             raise SystemExit(2) from None
+        gateway = _open_gateway(args, source)
         try:
-            serve_http(gateway, checker, args.host, args.port)
+            serve_http(gateway, checker, args.host, args.port, demo=source.kind == "demo")
         finally:
             _close(gateway)
         return
@@ -877,14 +894,7 @@ def main(argv: list[str] | None = None) -> None:
         # An agent cannot see a server that exits, but it reads what the tools answer.
         logger.warning("%s", NO_DATABASE_LOG)
     else:
-        try:
-            gateway = build_gateway(args)
-        except Exception as error:
-            message = startup_failure(error, source, args)
-            if message is None:
-                raise
-            logger.error("%s", message)
-            raise SystemExit(2) from None
+        gateway = _open_gateway(args, source)
     from .server import build_server
 
     try:

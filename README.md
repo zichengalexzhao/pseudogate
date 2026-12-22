@@ -749,6 +749,7 @@ claude mcp add --scope user pseudogate-postgres \
 With no database set, the server still starts and logs a line saying so. Every tool then
 answers that no database is set and that the user should set one in this server's settings,
 not in the chat, so an agent that installed pseudogate by itself knows what to ask for.
+`serve-http` reads the variable too, but stops with that line when no database is set.
 
 ## Checking a setup
 
