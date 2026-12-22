@@ -1,4 +1,14 @@
-# pseudogate
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/docs/brand/wordmark-dark.svg">
+    <img alt="pseudogate" src="https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/docs/brand/wordmark-light.svg" width="312" height="60">
+  </picture>
+</h1>
+
+[![PyPI version](https://img.shields.io/pypi/v/pseudogate)](https://pypi.org/project/pseudogate/)
+[![Supported Python versions](https://img.shields.io/pypi/pyversions/pseudogate)](https://pypi.org/project/pseudogate/)
+[![CI status](https://github.com/zichengalexzhao/pseudogate/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zichengalexzhao/pseudogate/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/pypi/l/pseudogate)](https://github.com/zichengalexzhao/pseudogate/blob/main/LICENSE)
 
 **Agent data gateway.**
 
@@ -12,13 +22,11 @@ numbers never leave it, and the agent can still join, group and count on them.
 It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
 whatever language the agent or the client is written in.
 
-```
-| full_name               | email                  | orders |
-| ----------------------- | ---------------------- | ------ |
-| PERSON_afd1c68414659734 | EMAIL_ede6d8b11ab23e6d | 12     |
-| PERSON_69474da55045901d | EMAIL_04066821811334fb | 10     |
-| PERSON_ed00f4473baf9592 | EMAIL_59e00f8149655aec | 9      |
-```
+| full_name                 | email                    | orders |
+| ------------------------- | ------------------------ | ------ |
+| `PERSON_afd1c68414659734` | `EMAIL_ede6d8b11ab23e6d` | 12     |
+| `PERSON_69474da55045901d` | `EMAIL_04066821811334fb` | 10     |
+| `PERSON_ed00f4473baf9592` | `EMAIL_59e00f8149655aec` | 9      |
 
 It works with DuckDB, Postgres and BigQuery, and it is read-only. Names, emails, phone
 numbers, addresses, card numbers, IP addresses and secrets inside free-text cells, such as
@@ -798,7 +806,7 @@ proxy works the same way when it passes the `Host` header on.
   `pg_write_server_files`, roles that can run programs or read files on the server.
 - Every query is checked before it is sent: one statement, `SELECT` only, no write,
   `SET` or `COPY` inside it, only known pure functions, and only the tables pseudogate
-  serves. [docs/read-only-bypass-tests.md](docs/read-only-bypass-tests.md) lists the
+  serves. [docs/read-only-bypass-tests.md](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/read-only-bypass-tests.md) lists the
   attempts to get around this that the tests send, such as `COMMIT; DROP TABLE`, a
   `DELETE` inside `WITH`, `set_config`, `COPY ... TO PROGRAM`, `pg_read_file`, large
   objects and `dblink`, and what pseudogate answers on DuckDB and Postgres.
@@ -924,6 +932,9 @@ Optional suites:
 `src/pseudogate/demo/manifest.json` comes from the dbt project in
 `examples/shop_dbt`: run `dbt parse` there with a `shop_demo` profile for
 dbt-duckdb, then copy `target/manifest.json` and trim it to the three sources.
+
+`scripts/build_brand.py` rebuilds the mark, wordmarks, icons and link-preview picture in
+`docs/brand`; its first lines name the two open fonts it needs.
 
 ## Contributing and security
 

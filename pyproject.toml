@@ -26,6 +26,10 @@ keywords = ["mcp", "sql", "privacy", "pii", "duckdb", "postgres", "bigquery", "d
 classifiers = [
     "Development Status :: 4 - Beta",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Database",
     "Topic :: Security",
 ]
@@ -37,9 +41,11 @@ presidio = ["presidio-analyzer>=2.2"]
 
 [project.urls]
 Homepage = "https://github.com/zichengalexzhao/pseudogate"
+Documentation = "https://github.com/zichengalexzhao/pseudogate#readme"
 Repository = "https://github.com/zichengalexzhao/pseudogate"
 Issues = "https://github.com/zichengalexzhao/pseudogate/issues"
 Changelog = "https://github.com/zichengalexzhao/pseudogate/blob/main/CHANGELOG.md"
+"Release notes" = "https://github.com/zichengalexzhao/pseudogate/releases"
 Security = "https://github.com/zichengalexzhao/pseudogate/security"
 
 [project.scripts]
@@ -55,6 +61,7 @@ dev = [
     "en-core-web-lg",
     "httpx2>=2.10",
     "starlette>=0.27",
+    "markdown-it-py>=3",
 ]
 
 [tool.uv.sources]

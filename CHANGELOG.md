@@ -27,12 +27,22 @@ All notable changes to pseudogate are listed here. The format follows
   back grouped; places, pictures and binary data are removed and text is withheld. Anything
   but `=`, `IN`, joins, grouping and counting on an identifier is refused. `--demo clinic`
   serves a made-up clinic in PHI mode.
+- pseudogate has a mark: a yellow `p_` on a dark tile, kept in `docs/brand` with light
+  and dark wordmarks, 512 and 400 px icons and a 1280×640 link-preview picture. The MCP
+  registry entry names the icon, and the README opens with the wordmark and four badges.
+
+### Changed
+
+- The README's opening token table is a Markdown table, which screen readers read by row
+  and column, and the demo recording plays once and stops on its answer instead of
+  looping.
 
 ### Fixed
 
 - On Python 3.10, a query that returns a timestamp with time zone no longer fails with
   "Required module 'pytz' failed to import". DuckDB 1.x, the newest DuckDB for Python
   3.10, needs pytz for that type, so pseudogate now installs it there.
+- The README's link to the read-only bypass tests works on PyPI, where it led nowhere.
 - On Postgres, a connection the server closed, after a restart or a failover, is opened
   again: the query that finds it closed fails and the next one connects.
 
