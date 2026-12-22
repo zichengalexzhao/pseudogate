@@ -131,7 +131,7 @@ def svg(width: float, height: float, body: list[str], *, inter: bool = False) ->
 
 
 def mark(faces: dict[str, Face]) -> str:
-    # Proportions of the plan's 72 px drawing: a 15 px corner and a 34 px p_.
+    # Drawn on a 72 px grid, a 15 px corner and a 34 px p_, then scaled to the side.
     side = 512
     return svg(side, side, [
         f'<rect width="{side}" height="{side}" rx="{number(side * 15 / 72)}" fill="{TILE}"/>',
@@ -140,7 +140,6 @@ def mark(faces: dict[str, Face]) -> str:
 
 
 def wordmark(faces: dict[str, Face], *, dark: bool) -> str:
-    # The plan's drawing: a 40 px tile, then the name at 26 px from x 52 on baseline 29.
     name, (_, _, right, _) = faces["mono-semibold"].outline("pseudogate", 26, 52, 29)
     width = math.ceil(right) + 2
     if dark:
