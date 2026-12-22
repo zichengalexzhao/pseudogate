@@ -118,7 +118,7 @@ IDENTIFIER_RULES: list[tuple[str, tuple[str, ...]]] = [
     )),
     ("ID", ("national_id", "nationalid", "passport", "passport_number", "tax_id", "taxid", "ein", "itin")),
     # Initials (first_initial, last_initial, initials) are named here because the text cleaner
-    # keeps a cell of one letter, or of two letters in one case such as JS, as it is.
+    # keeps a cell of one letter, or of two or three letters in one case such as JS or JFK, as it is.
     ("FIRST_NAME", (
         "first_name", "firstname", "given_name", "givenname", "fname", "middle_name", "nickname",
         "first_initial", "middle_initial",

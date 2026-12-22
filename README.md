@@ -770,13 +770,18 @@ The finder is [OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1](https://huggingfa
 through transformers as a Presidio recognizer, plus Presidio's pattern recognizers, plus four
 rules: a word with 5 or more digits, or 3 or more digits and a letter, except a year or a unit;
 a date kept as its year; an age over 89 kept as `90 or older`; a cell or JSON string that is a
-short code alone, kept as it is. A short code is one letter, such as a sex code `F`, or two
-letters in one case, such as a state code `DC` or `wa` or a blood type `AB`; with no words around
-it, the model reads any lone letter, and many such codes, as a first name or an ID. Two letters
-in title case, such as `Al` or `Jo`, are written as a name and still go to the model, and a code
-inside longer text is still cleaned. A column named for initials, such as `initials` or
-`middle_initial`, is a name stand-in; one of initials under another name, such as `signed_by`,
-comes back as written unless you label it. Strings are sent to the model in batches.
+short code alone, kept as it is. A short code is one letter, such as a sex code `F`; two
+letters in one case, such as a state code `DC` or `wa` or a blood type `AB`; or three ASCII
+letters in one case, such as a currency `USD`, an airport `SFO` or a unit `mcg`, unless they
+spell one of the 973 first names and surnames of three letters in the 1990 Census lists, such
+as `BOB`, `ANN` or `LEE`. With no words around it, the model reads any lone letter, and many
+such codes, as a first name, a place or an ID. A three-letter code that is also a Census name,
+such as `KEN`, `SEA`, `MIA` or `AUD`, still goes to the model and may be replaced; list its
+column under `public:` to keep it. Letters in title case, such as `Al` or `Tom`, are written as a
+name and still go to the model, and a code inside longer text is still cleaned. A column named
+for initials, such as `initials` or `middle_initial`, is a name stand-in. Initials under another
+name, such as `signed_by`, and a three-letter name missing from the Census lists come back as
+written unless you label the column. Strings are sent to the model in batches.
 
 The server loads the model before it answers its MCP client: about 2 seconds on a laptop once
 the model is on disk. The first start also downloads it, about 580 MB, which can take longer

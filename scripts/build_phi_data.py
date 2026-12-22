@@ -2,7 +2,7 @@
 
     python scripts/build_phi_data.py
 
-It writes three files into src/pseudogate/data:
+It writes four files into src/pseudogate/data:
 
 - zip3_2020.csv: the 2020 Census population of each 3-digit ZIP area, summed from the
   ZIP Code Tabulation Areas (ZCTAs) of the 2020 Demographic and Housing Characteristics
@@ -10,6 +10,9 @@ It writes three files into src/pseudogate/data:
   20,000 people (45 CFR 164.514(b)(2)(i)(B); HHS de-identification guidance, question 3.1).
 - first_names.txt and last_names.txt: the first names and the 5,000 most common surnames
   from the 1990 Census name frequency lists, which PHI mode draws made-up names from.
+- three_letter_names.txt: every first name and surname of three letters in those lists. PHI
+  mode's text cleaner keeps a cell of three letters in one case, such as USD or SFO, as a
+  code unless it is one of these names, such as BOB or LEE.
 
 The Census data API needs a key, so this reads the published files instead. Only the
 geography file of the national DHC archive is fetched, with HTTP range requests, because
@@ -22,6 +25,7 @@ from __future__ import annotations
 
 import collections
 import datetime
+import functools
 import hashlib
 import io
 import urllib.request
@@ -37,6 +41,19 @@ NAMES_1990 = "https://www2.census.gov/topics/genealogy/1990surnames/"
 FIRST_NAME_FILES = ("dist.female.first", "dist.male.first")
 LAST_NAME_FILE = "dist.all.last"
 LAST_NAMES_KEPT = 5_000
+# Each name file: its name, the lists it reads, how many names it keeps from the top of each
+# list (None for all), the length of name it keeps (None for any) and what it holds.
+NAME_FILES = (
+    ("first_names.txt", FIRST_NAME_FILES, None, None, "Names PHI mode draws made-up stand-ins from: every first name"),
+    (
+        "last_names.txt", (LAST_NAME_FILE,), LAST_NAMES_KEPT, None,
+        f"Names PHI mode draws made-up stand-ins from: the {LAST_NAMES_KEPT:,} most common surnames",
+    ),
+    (
+        "three_letter_names.txt", FIRST_NAME_FILES + (LAST_NAME_FILE,), None, 3,
+        "Names PHI mode's text cleaner does not keep as a code: every first name and surname of three letters",
+    ),
+)
 # The census.gov servers turn away requests without a browser-like user agent.
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; pseudogate-data-build)"}
 OUT = Path(__file__).resolve().parent.parent / "src" / "pseudogate" / "data"
@@ -79,6 +96,7 @@ class _HttpFile(io.RawIOBase):
         return len(data)
 
 
+@functools.lru_cache(maxsize=None)
 def _download(url: str) -> bytes:
     with urllib.request.urlopen(urllib.request.Request(url, headers=HEADERS)) as reply:
         return reply.read()
@@ -120,6 +138,19 @@ def name_list(files: tuple[str, ...], keep: int | None) -> tuple[list[str], dict
     return sorted(set(names)), digests
 
 
+def write_names(file_name: str, files: tuple[str, ...], keep: int | None, length: int | None, what: str, today: str) -> None:
+    names, digests = name_list(files, keep)
+    if length is not None:
+        names = [name for name in names if len(name) == length]
+    header = [
+        f"# {what} in the 1990 Census name frequency lists.",
+        f"# Source: US Census Bureau, {', '.join(NAMES_1990 + f for f in files)}",
+        f"# Read {today}; SHA-256: " + ", ".join(f"{f} {d}" for f, d in digests.items()),
+        "# Rebuild with: python scripts/build_phi_data.py",
+    ]
+    (OUT / file_name).write_text("\n".join(header + names) + "\n", encoding="utf-8")
+
+
 def main() -> None:
     today = datetime.date.today().isoformat()
     populations, geo_digest = zip3_populations()
@@ -133,18 +164,8 @@ def main() -> None:
     ] + [f"{prefix},{count}" for prefix, count in populations.items()]
     (OUT / "zip3_2020.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    for file_name, files, keep, what in (
-        ("first_names.txt", FIRST_NAME_FILES, None, "every first name"),
-        ("last_names.txt", (LAST_NAME_FILE,), LAST_NAMES_KEPT, f"the {LAST_NAMES_KEPT:,} most common surnames"),
-    ):
-        names, digests = name_list(files, keep)
-        header = [
-            f"# Names PHI mode draws made-up stand-ins from: {what} in the 1990 Census name frequency lists.",
-            f"# Source: US Census Bureau, {', '.join(NAMES_1990 + f for f in files)}",
-            f"# Read {today}; SHA-256: " + ", ".join(f"{f} {d}" for f, d in digests.items()),
-            "# Rebuild with: python scripts/build_phi_data.py",
-        ]
-        (OUT / file_name).write_text("\n".join(header + names) + "\n", encoding="utf-8")
+    for name_file in NAME_FILES:
+        write_names(*name_file, today)
     small = [p for p, n in populations.items() if n <= 20_000]
     print(f"{len(populations)} 3-digit ZIP areas, {len(small)} with 20,000 people or fewer: {', '.join(small)}")
 
