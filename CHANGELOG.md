@@ -5,6 +5,8 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Changed
 
 - **Breaking:** pseudogate needs Python 3.11 or newer. Python 3.10 reached end of life on
