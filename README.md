@@ -932,6 +932,11 @@ Optional suites:
   (default `pseudogate_demo`). They use Application Default Credentials, or an access
   token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
 
+The PHI accuracy bench measures, for each of the 18 Safe Harbor identifier kinds, how many
+identifiers free-text cleaning leaves raw in text and JSON, on public synthetic health records
+and made-up agent traces: `uv run python -m bench.phi`. It downloads its public data set when
+it runs. See [bench/README.md](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md).
+
 `src/pseudogate/demo/manifest.json` comes from the dbt project in
 `examples/shop_dbt`: run `dbt parse` there with a `shop_demo` profile for
 dbt-duckdb, then copy `target/manifest.json` and trim it to the three sources.

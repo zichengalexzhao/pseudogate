@@ -10,6 +10,11 @@ All notable changes to pseudogate are listed here. The format follows
 - Each version tag publishes a GitHub release page with that version's section of this
   changelog and the built files.
 - `ROADMAP.md` lists the project's goals, how each is checked and what comes next.
+- A PHI accuracy bench, `uv run python -m bench.phi`, counts for each of the 18 Safe Harbor
+  identifier kinds how many identifiers free-text cleaning leaves raw, on public synthetic
+  health records and made-up agent traces. It runs on pull requests that change the finder
+  or its model pins and before each release, and fails when more are left raw than
+  `bench/phi/baseline.json` allows. See `bench/README.md`.
 - `pseudogate serve-http` serves the three tools over MCP Streamable HTTP at `/mcp`, for
   clients that reach a server by URL, such as claude.ai custom connectors and ChatGPT
   developer mode. Every request needs an OAuth access token from your own identity

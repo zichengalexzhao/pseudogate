@@ -7,7 +7,11 @@ on:
 permissions:
   contents: read
 jobs:
+  bench:
+    # A release may not leave more identifiers raw in free text than the committed baseline.
+    uses: ./.github/workflows/phi-bench.yml
   build:
+    needs: bench
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

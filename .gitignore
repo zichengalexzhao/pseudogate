@@ -10,3 +10,4 @@ build/
 target/
 logs/
 _site/
+bench-results/

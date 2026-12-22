@@ -38,6 +38,11 @@ projects.
 - Use a title like `feat: ...`, `fix: ...`, `docs: ...` or `chore: ...`.
 - Run `uv run pytest` before you push. A pull request runs the same tests on Python 3.10,
   3.12 and 3.13.
+- A pull request that changes free-text finding or its model pins also runs the PHI accuracy
+  bench, which fails when more identifiers are left raw than `bench/phi/baseline.json`
+  allows. When fewer are, write the new counts with
+  `uv run python -m bench.phi --write-baseline bench/phi/baseline.json` in the same pull
+  request. See [bench/README.md](bench/README.md).
 
 ## Design rules
 
