@@ -5,6 +5,23 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- In PHI mode, text, JSON and checkpoint blobs are cleaned in this process when
+  `pseudogate[phi]` is installed; without it, text and JSON are withheld with the install
+  command and checkpoint blobs removed. JSON keys are cleaned too. The finder can miss
+  identifiers in text. SQL can only select, group, count and test cleaned text for NULL, and
+  read a long cell in pieces with `substr`, cut from the cleaned text.
+
+### Fixed
+
+- Free-text cleaning keeps every entry of a JSON object, map or struct whose keys clean to
+  the same text, such as a name and its token: the later key is numbered, as in
+  `PERSON_3f9a0c51d2e8b7a4 (2)`, where one entry was dropped before.
+- A cell longer than 200 characters that holds backslashes or pipes shows its first 197
+  characters. Before, the reply's escape characters counted toward the 200, so it showed
+  fewer.
+
 ## [0.2.1] - 2026-12-22
 
 ### Added
@@ -31,13 +48,9 @@ All notable changes to pseudogate are listed here. The format follows
   change inside the database. Identifiers come back as realistic made-up stand-ins drawn at
   random for the server run, dates as years, ZIP codes as 3 digits (or 000 for areas of
   20,000 people or fewer in the 2020 Census), ages over 89 and birth years 90 or more years
-  back grouped; places and pictures are removed. Text, JSON and checkpoint blobs are cleaned
-  in this process when `pseudogate[phi]` is installed; without it, text and JSON are
-  withheld with the install command and checkpoint blobs removed. JSON keys are cleaned too.
-  The finder can miss identifiers in text. SQL can only select, group, count and test
-  cleaned text for NULL, and read a long cell in pieces with `substr`, cut from the cleaned
-  text. Anything but `=`, `IN`, joins, grouping and counting on an identifier is refused.
-  `--demo clinic` serves a made-up clinic in PHI mode.
+  back grouped; places, pictures and binary data are removed and text is withheld. Anything
+  but `=`, `IN`, joins, grouping and counting on an identifier is refused. `--demo clinic`
+  serves a made-up clinic in PHI mode.
 - pseudogate has a mark: a yellow `p_` on a dark tile, kept in `docs/brand` with light
   and dark wordmarks, 512 and 400 px icons and a 1280×640 link-preview picture. The MCP
   registry entry names the icon, and the README opens with the wordmark and five badges.
@@ -99,12 +112,6 @@ All notable changes to pseudogate are listed here. The format follows
 - The README's link to the read-only bypass tests works on PyPI, where it led nowhere.
 - On Postgres, a connection the server closed, after a restart or a failover, is opened
   again: the query that finds it closed fails and the next one connects.
-- Free-text cleaning keeps every entry of a JSON object, map or struct whose keys clean to
-  the same text, such as a name and its token: the later key is numbered, as in
-  `PERSON_3f9a0c51d2e8b7a4 (2)`, where one entry was dropped before.
-- A cell longer than 200 characters that holds backslashes or pipes shows its first 197
-  characters. Before, the reply's escape characters counted toward the 200, so it showed
-  fewer.
 
 ## [0.2.0] - 2026-12-21
 
