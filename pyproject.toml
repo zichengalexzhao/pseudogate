@@ -45,6 +45,7 @@ classifiers = [
 postgres = ["psycopg[binary]>=3.2"]
 bigquery = ["google-cloud-bigquery>=3.20"]
 presidio = ["presidio-analyzer>=2.2"]
+phi = ["presidio-analyzer>=2.2", "transformers>=4.40", "torch>=2.2"]
 
 [project.urls]
 Homepage = "https://github.com/zichengalexzhao/pseudogate"
@@ -73,6 +74,14 @@ dev = [
 
 [tool.uv.sources]
 en-core-web-lg = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl" }
+# The phi extra runs its model on the CPU. On Linux and Windows the default torch wheels carry
+# CUDA, gigabytes the finder never uses, so a uv checkout takes torch's CPU-only build there.
+torch = [{ index = "pytorch-cpu", marker = "sys_platform != 'darwin'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pseudogate"]

@@ -174,7 +174,7 @@ def _report(leaked: int, identifiers: int = 5960) -> dict:
 
 def test_a_run_leaking_more_than_the_baseline_fails_and_fewer_is_reported():
     baseline = run.baseline_of(_report(2860))
-    assert baseline["leaked"] == {"pseudogate": {"nemotron": 2860}}  # only pseudogate is held to it
+    assert baseline["leaked"] == {"pseudogate": {"nemotron": 2860}}  # the presidio-all reference is not held to it
     assert run.compare(_report(2860), baseline) == ([], [])
     problems, _ = run.compare(_report(2861), baseline)
     assert problems == ["pseudogate on nemotron: 2861 identifiers left raw, more than the baseline's 2860"]

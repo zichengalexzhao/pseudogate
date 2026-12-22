@@ -62,9 +62,12 @@ vehicle numbers, keys) hold stand-ins drawn at random for this server run: reali
 phones in 555-0100 to 555-0199, emails under example.com. The same real value gets the
 same stand-in all run, so you can join, group by, count (COUNT(DISTINCT mrn) is the
 real number) and compare with = or IN to a stand-in you were shown. Nothing else runs
-on those columns. Dates come back as years, ZIP codes as 3 digits, and place, picture
-and text columns are removed or withheld. Start with list_tables, then describe_table,
-then run_query.
+on those columns. Dates come back as years, ZIP codes as 3 digits, and place and picture
+columns are removed. Text and JSON are cleaned in this process by a finder that can miss
+identifiers when the phi extra is installed, and withheld otherwise; you can select, group
+by, count and test them for NULL, and read a long cell in pieces with substr(column, 198,
+200) in the outermost select list, nothing else. A reply holds made-up values, not real ones.
+Start with list_tables, then describe_table, then run_query.
 """
 
 # tools/list carries these in each tool's input schema, where clients and tool scorers such as
@@ -119,7 +122,10 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
             f"and up to {SAMPLE_ROWS} sample rows with those changes applied; the stand-ins in them are made up, "
             "not real values. " + DESCRIBE_TABLE_ROUTES,
             "run_query": f"{query} PHI mode is on: identifier columns come back as made-up stand-ins and can only "
-            "be selected, compared with = or IN, joined, grouped and counted; dates come back as years. "
+            "be selected, compared with = or IN, joined, grouped and counted; text and JSON columns can only be "
+            "selected, grouped, counted and tested for NULL, and a cell longer than 200 characters shows its first "
+            "197: read on with substr(column, 198, 200) as an item of the outermost select list, which PHI mode "
+            "cuts from the cleaned text; dates come back as years. "
             f"{REFUSALS} Table names come from list_tables, and column names and what each comes back as from "
             "describe_table.",
         }

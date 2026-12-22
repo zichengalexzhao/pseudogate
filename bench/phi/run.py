@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import platform
+import random
 import subprocess
 import sys
 import tempfile
@@ -22,12 +23,15 @@ from .kinds import KINDS
 from .score import Tally, leaks
 
 SETS = ("nemotron", "traces")
-SYSTEMS = ("none", "pseudogate", "presidio-all")
+SYSTEMS = ("none", "pseudogate", "presidio-all", "phi")
 SYSTEM_NOTES = {
     "none": "no cleaning: the reply as stored, which shows the oracle finds every identifier",
     "pseudogate": "pseudogate's free-text cleaning (clean_free_text: true), as it ships",
     "presidio-all": "reference: every Presidio entity at score 0.35 or more, JSON walked, replaced by [X]",
+    "phi": "PHI mode: the pinned OpenMed finder, Presidio pattern recognizers, and the code, date and age rules",
 }
+# Systems a baseline holds to their counts. "none" and "presidio-all" are references.
+HELD = ("pseudogate", "phi")
 SET_TITLES = {"nemotron": "Nemotron-PII US health records", "traces": "Made-up agent traces"}
 BASELINE = Path(__file__).with_name("baseline.json")
 REPORT = "phi-bench"
@@ -68,7 +72,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "in text and JSON, how many other characters it removes, and its time per 1,000 characters.",
     )
     parser.add_argument("--sets", nargs="+", choices=SETS, default=list(SETS), help="data sets to run (default: both)")
-    parser.add_argument("--systems", nargs="+", choices=SYSTEMS, default=list(SYSTEMS), help="systems to measure (default: all)")
+    parser.add_argument(
+        "--systems", nargs="+", choices=SYSTEMS, default=["none", "pseudogate", "presidio-all"],
+        help="systems to measure (default: none, pseudogate, presidio-all; phi needs the phi extra)",
+    )
     parser.add_argument("--records", type=int, default=nemotron.RECORDS, help=f"Nemotron-PII records (default {nemotron.RECORDS})")
     parser.add_argument("--traces", type=int, default=traces.TRACES, help=f"made-up traces (default {traces.TRACES})")
     parser.add_argument("--seed", type=int, default=traces.SEED, help=f"seed for the record sample and the traces (default {traces.SEED})")
@@ -79,8 +86,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.records < 1 or args.traces < 1:
         parser.error("--records and --traces must be at least 1")
-    if args.write_baseline and "pseudogate" not in args.systems:
-        parser.error("--write-baseline needs the pseudogate system")
+    if args.write_baseline and not set(args.systems) & set(HELD):
+        parser.error("--write-baseline needs the pseudogate or phi system")
     return args
 
 
@@ -96,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="phi-bench-") as folder:
             database = Path(folder) / "bench.duckdb"
             write_duckdb(database, datasets)
-            results = measure(database, datasets, args.systems)
+            results = measure(database, datasets, args.systems, seed=args.seed)
     finally:
         quiet.setLevel(level)
     report = build_report(args, datasets, results)
@@ -254,8 +261,18 @@ def _json_container(text: str):
     return parsed if isinstance(parsed, (dict, list)) else None
 
 
-def measure(database: Path, datasets: list[Dataset], systems: list[str]) -> dict[str, dict[str, dict]]:
-    """Each system's tallies, per set, from replies read through one pseudogate gateway."""
+def measure(database: Path, datasets: list[Dataset], systems: list[str], seed: int = traces.SEED) -> dict[str, dict[str, dict]]:
+    """Each system's tallies, per set, from replies read through pseudogate's gateway."""
+    results: dict[str, dict[str, dict]] = {}
+    text_systems = [system for system in systems if system != "phi"]
+    if text_systems:
+        results.update(_measure_text(database, datasets, text_systems))
+    if "phi" in systems:
+        results.update(_measure_phi(database, datasets, seed))
+    return results
+
+
+def _measure_text(database: Path, datasets: list[Dataset], systems: list[str]) -> dict[str, dict[str, dict]]:
     from pseudogate.cli import build_gateway, parse_args as gateway_args
     from pseudogate.freetext import MIN_SCORE
     from pseudogate.tokens import KEY_ENV
@@ -280,12 +297,41 @@ def measure(database: Path, datasets: list[Dataset], systems: list[str]) -> dict
         "presidio-all": PresidioAll(shipped.detector._analyzer, MIN_SCORE),
     }
     gateway.column_cleaner = None
+    return _run_systems(gateway, datasets, systems, cleaners)
+
+
+def _measure_phi(database: Path, datasets: list[Dataset], seed: int) -> dict[str, dict[str, dict]]:
+    from pseudogate.cli import build_gateway, parse_args as gateway_args
+    from pseudogate.fakes import Fakes
+
+    config = database.with_name("phi.yaml")
+    rows = sum(len(r) for d in datasets for r in d.tables.values())
+    config.write_text(f"detect: \"off\"\nmax_rows: {max(rows, 1)}\n", encoding="utf-8")
+    gateway = build_gateway(gateway_args(["--duckdb", str(database), "--config", str(config), "--phi"]))
+    if gateway.phi_cleaner is None:
+        gateway.backend.close()
+        raise RuntimeError("the phi system needs the phi extra: pip install 'pseudogate[phi]'")
+    # A fake can share a word with the value it replaces, such as a common first name, and the
+    # oracle counts that word as left raw. Drawing fakes from the seed makes the count repeatable.
+    fakes = Fakes(gateway.key, random.Random(seed))
+    gateway.phi.fakes = gateway.phi_cleaner.fakes = fakes
+    timed = _Timed(gateway.phi_cleaner)
+    gateway.phi_cleaner = timed
+    return _run_systems(gateway, datasets, ["phi"], {"phi": timed})
+
+
+def _run_systems(gateway, datasets, systems, cleaners) -> dict[str, dict[str, dict]]:
     results: dict[str, dict[str, dict]] = {}
     try:
         for system in systems:
             for dataset in datasets:
-                timed = _Timed(cleaners[system]) if cleaners[system] else None
-                gateway.cleaner = timed
+                if system == "phi":
+                    # The phi cleaner sits inside the gateway for the whole run; time each set alone.
+                    timed = cleaners[system]
+                    timed.seconds = 0.0
+                else:
+                    timed = _Timed(cleaners[system]) if cleaners[system] else None
+                    gateway.cleaner = timed
                 replies = {}
                 for table in dataset.tables:
                     result = gateway._run(f"SELECT * FROM {table} ORDER BY bench_row", "run_query", "phi-bench")
@@ -359,14 +405,14 @@ def _versions() -> dict:
 
 
 def baseline_of(report: dict) -> dict:
-    """The counts a later run may not exceed: pseudogate's leaks per set, with what each set was."""
+    """The counts a later run may not exceed: each held system's leaks per set, with what each set was."""
     keep = ("seed", "records", "traces", "revision", "digest", "identifiers")
     return {
         "sets": {name: {k: v for k, v in about.items() if k in keep} for name, about in report["sets"].items()},
         "leaked": {
             system: {name: result["leaked"] for name, result in sets.items()}
             for system, sets in report["results"].items()
-            if system == "pseudogate"
+            if system in HELD
         },
     }
 

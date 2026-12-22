@@ -21,7 +21,7 @@ from .backends import DatabaseError
 from .check import HOW, Report, tables_text
 from .config import DEFAULT_MAX_ROWS, Settings, load_settings, positive_int
 from .detect import NO_PERSONAL_WARNING, detect_columns
-from .extras import MissingExtra
+from .extras import MissingExtra, install_fix
 from .fakes import Fakes
 from .freetext import Cleaner, Detector
 from .gateway import Gateway
@@ -33,10 +33,8 @@ from .tokens import KEY_ENV, TokenKey
 from .valuescan import SAVED_FILE, ValueScan
 
 logger = logging.getLogger("pseudogate")
-PHI_NEEDS_NO_PRESIDIO = (
-    "PHI mode decides each column by its type, name and labels and withholds text, so presidio is not needed"
-)
 PHI_CLEANS_NO_TEXT = "PHI mode withholds text and JSON columns, so clean_free_text has nothing to clean"
+PHI_CLEANS_TEXT_ITSELF = "PHI mode cleans text itself, so clean_free_text has nothing to clean"
 
 
 def _add_source_options(parser: argparse.ArgumentParser) -> None:
@@ -81,7 +79,8 @@ def _add_gateway_options(parser: argparse.ArgumentParser) -> None:
         "--phi",
         action="store_true",
         help="PHI mode: give every column a Safe Harbor change inside the database (identifiers become made-up "
-        "stand-ins, dates become years, ZIP codes 3 digits, places and pictures are removed, text is withheld); "
+        "stand-ins, dates become years, ZIP codes 3 digits, places and pictures are removed, text and JSON are "
+        "cleaned in this process with the phi extra and withheld without it); "
         "the same as phi: safe_harbor in the config file",
     )
     parser.add_argument(
@@ -246,7 +245,7 @@ def startup_failure(error: BaseException, source: Source, args: argparse.Namespa
 
 def _extras_in_use(args: argparse.Namespace) -> set[str]:
     """The extras this command uses: its database's, and presidio when it is asked for or installed,
-    except in PHI mode, which never loads presidio.
+    except in PHI mode, which uses the phi extra when it is installed and never the presidio one.
 
     A missing extra's fix names them all; naming one alone would drop another, such as
     presidio for a server that checks values without being asked to.
@@ -254,7 +253,9 @@ def _extras_in_use(args: argparse.Namespace) -> set[str]:
     extras = {kind for kind in ("postgres", "bigquery") if getattr(args, kind, None) is not None}
     readable = _readable_settings(args)
     if _phi_mode(args, readable):
-        return extras
+        from . import phitext
+
+        return extras | {"phi"} if phitext.available() else extras
     settings = readable or Settings()
     asked = getattr(args, "clean_free_text", False) or settings.clean_free_text or settings.detect == "values"
     if asked or importlib.util.find_spec("presidio_analyzer") is not None:
@@ -328,7 +329,7 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
             # the server would stop without presidio.
             readable = _readable_settings(args)
             if _phi_mode(args, readable):
-                report.add("ok", "extras", PHI_NEEDS_NO_PRESIDIO)
+                _check_phi_extra(report, args)
             else:
                 _check_value_extras(report, args, readable, args.clean_free_text or bool(readable and readable.clean_free_text))
         if _phi_mode(args, settings if settings is not None else _readable_settings(args)):
@@ -355,23 +356,11 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
                tables=names)
     wanted = args.clean_free_text or settings.clean_free_text
     if _phi_mode(args, settings):
-        _check_phi(report, settings, backend, catalog, wanted)
+        _check_phi(report, args, settings, backend, catalog, wanted)
         return
     detector = _check_value_extras(report, args, settings, wanted)
-    scan = None
     if detector is not None and settings.detect not in ("off", "names"):
-        saved = _detected_path(args)
-        try:
-            scan = ValueScan(backend, catalog, detector, _public_labels(settings), saved, rescan=args.rescan, save=False)
-        except (ValueError, OSError) as error:
-            report.add("problem", "detected", str(error), path=str(saved))
-    if scan is not None:
-        scan.start()
-        scan.join()
-        for name in sorted(scan.waiting()):
-            report.add("warn", "tables", f"{name} could not be checked for personal data, so the server closes it", table=name)
-        for name in sorted(scan.unreadable):
-            report.add("warn", "tables", f"{name}'s rows could not be read, so it is served on column names alone", table=name)
+        _check_scan(report, args, settings, backend, catalog, detector)
     for table in catalog.tables:
         for column in table.columns:
             how = column.labelled or column.detected
@@ -387,14 +376,59 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
         report.add("warn", "token", NO_PERSONAL_WARNING)
 
 
-def _check_phi(report: Report, settings: Settings, backend, catalog: Catalog, wanted: bool) -> None:
+def _check_scan(report: Report, args, settings: Settings, backend, catalog: Catalog, detector, on_kind=None) -> None:
+    """Run value detection as at startup, reading the saved file but never writing it."""
+    saved = _detected_path(args)
+    try:
+        scan = ValueScan(
+            backend, catalog, detector, _public_labels(settings), saved, rescan=args.rescan, save=False, on_kind=on_kind
+        )
+    except (ValueError, OSError) as error:
+        report.add("problem", "detected", str(error), path=str(saved))
+        return
+    scan.start()
+    scan.join()
+    for name in sorted(scan.waiting()):
+        report.add("warn", "tables", f"{name} could not be checked for personal data, so the server closes it", table=name)
+    for name in sorted(scan.unreadable):
+        report.add("warn", "tables", f"{name}'s rows could not be read, so it is served on column names alone", table=name)
+
+
+def _check_phi_extra(report: Report, args) -> bool:
+    """Add the line about the phi extra; return whether PHI mode would clean text and JSON."""
+    from . import phitext
+
+    if phitext.available():
+        report.add("ok", "extras", "the phi extra is installed, so PHI mode cleans text and JSON in this process")
+        return True
+    report.add(
+        "warn",
+        "extras",
+        f"PHI mode withholds text and JSON columns without the phi extra; to clean them, {install_fix({'phi', *_extras_in_use(args)})}",
+        missing="phi",
+    )
+    return False
+
+
+def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catalog, wanted: bool) -> None:
     """One line per column PHI mode changes or passes as public, decided as at startup."""
-    report.add("ok", "extras", PHI_NEEDS_NO_PRESIDIO)
+    clean_text = _check_phi_extra(report, args)
     if wanted:
-        report.add("warn", "text", PHI_CLEANS_NO_TEXT)
-    report.add("ok", "phi", phi.NOTICE)
+        report.add("warn", "text", PHI_CLEANS_TEXT_ITSELF if clean_text else PHI_CLEANS_NO_TEXT)
+    report.add("ok", "phi", phi.NOTICE_CLEAN if clean_text else phi.NOTICE)
     backend.load_keys(catalog)
-    phi.classify(catalog.tables, _public_labels(settings))
+    phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text)
+    if clean_text:
+        # Loaded as at startup, where a model that cannot load stops the server.
+        from . import phitext
+
+        try:
+            finder = phitext.load_finder()
+        except RuntimeError as error:
+            report.add("problem", "extras", str(error), missing="phi")
+        else:
+            if settings.detect not in ("off", "names"):
+                _check_scan(report, args, settings, backend, catalog, phitext.AsDetector(finder), phitext.apply_detected)
     cutoff = phi.birth_cutoff()
     for table in catalog.tables:
         for column in table.columns:
@@ -700,15 +734,38 @@ def _build_phi_gateway(args: argparse.Namespace, settings: Settings, backend, ca
     """A gateway in PHI mode: every column gets its Safe Harbor change (phi.py).
 
     ``key`` is drawn for this run alone: stand-ins are drawn anew each run, so keyed tokens never
-    need to stay the same across restarts. Text and JSON are withheld, so free-text cleaning and
-    the value scan have nothing to do.
+    need to stay the same across restarts. Text and JSON are cleaned in this process when the
+    phi extra is installed, and withheld otherwise.
     """
-    logger.warning(phi.NOTICE)
+    from . import phitext
+
+    clean_text = phitext.available()
+    logger.warning(phi.NOTICE_CLEAN if clean_text else phi.NOTICE)
     if args.clean_free_text or settings.clean_free_text:
-        logger.warning(PHI_CLEANS_NO_TEXT)
+        logger.warning(PHI_CLEANS_TEXT_ITSELF if clean_text else PHI_CLEANS_NO_TEXT)
     backend.load_keys(catalog)
-    phi.classify(catalog.tables, _public_labels(settings))
+    phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text)
     phi.log_changes(catalog.tables)
+    fakes = Fakes(key)
+    mode = phi.Mode(fakes)
+    finder = phitext.load_finder() if clean_text else None
+    cleaner = phitext.Cleaner(fakes, finder, cutoff=mode.cutoff()) if finder else None
+    scan = None
+    if finder is not None and settings.detect not in ("off", "names"):
+        try:
+            scan = ValueScan(
+                backend,
+                catalog,
+                phitext.AsDetector(finder),
+                _public_labels(settings),
+                _detected_path(args),
+                rescan=args.rescan,
+                on_kind=phitext.apply_detected,
+            )
+            scan.start()
+        except (ValueError, OSError):
+            backend.close()
+            raise
     _warn_about_credentials(args)
     logger.info("serving %d tables in PHI mode from %s", len(catalog.tables), backend.dialect)
     return Gateway(
@@ -718,7 +775,9 @@ def _build_phi_gateway(args: argparse.Namespace, settings: Settings, backend, ca
         max_rows=settings.max_rows,
         allow_functions=settings.allow_functions,
         audit=_open_audit(args, settings),
-        phi=phi.Mode(Fakes(key)),
+        phi=mode,
+        phi_cleaner=cleaner,
+        scan=scan,
     )
 
 
@@ -868,6 +927,9 @@ def main(argv: list[str] | None = None) -> None:
     logging.getLogger("google").setLevel(logging.ERROR)
     # Presidio warns about every language-specific recognizer it skips.
     logging.getLogger("presidio-analyzer").setLevel(logging.ERROR)
+    # With the phi extra installed, importing presidio imports torch, which on macOS warns that it
+    # cannot redirect a child process's output, a line that has nothing to do with pseudogate.
+    logging.getLogger("torch.distributed.elastic.multiprocessing.redirects").setLevel(logging.ERROR)
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "check":
         args = parse_args(argv[1:], check=True)

@@ -257,6 +257,23 @@ def test_how_names_columns_found_by_value(tmp_path, monkeypatch, detector):
     ]
 
 
+def test_a_struct_field_read_counts_its_column(tmp_path, monkeypatch):
+    # Review of the PHI text change found intake.name, which sqlglot reads as a column named
+    # name qualified by intake, left intake out of the columns read.
+    database = tmp_path / "intake.duckdb"
+    with duckdb.connect(str(database)) as con:
+        con.execute("CREATE TABLE visits (id INTEGER, intake STRUCT(name VARCHAR, reason VARCHAR))")
+        con.execute("INSERT INTO visits VALUES (1, {'name': 'Zebadiah Quux', 'reason': 'Walks with a cane'})")
+    gateway = start(database, write_config(tmp_path, 'detect: "off"\n'), monkeypatch)
+    try:
+        assert read_columns(gateway, "SELECT intake.name FROM visits") == [column("main.visits", "intake")]
+        assert read_columns(gateway, "SELECT v.intake.reason FROM visits v") == [column("main.visits", "intake")]
+        assert read_columns(gateway, "SELECT visits.id FROM visits") == [column("main.visits", "id")]
+    finally:
+        gateway.backend.close()
+        gateway.audit.close()
+
+
 def test_a_result_is_withheld_when_its_line_cannot_be_written(audited):
     gateway, log, _ = audited
     gateway.audit._file.close()  # as when the disk holding the log goes away

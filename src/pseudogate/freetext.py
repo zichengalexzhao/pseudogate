@@ -82,6 +82,9 @@ class Detector:
             kept.append(span)
         return kept
 
+    def find_all(self, texts: list[str]) -> list[list[Span]]:
+        return [self.find(text) for text in texts]
+
 
 def _load_analyzer():
     try:
@@ -317,6 +320,87 @@ def _text_size(value) -> int:
     return 0
 
 
+# What a ``keyed`` hook returns to have a field's value walked like any other value.
+WALK_ON = object()
+
+
+def walk(value, clean, keyed=None, *, every_key: bool = False, keep_key=None):
+    """``value`` with each string in it passed through ``clean(text, secret)``.
+
+    Lists, tuples and dicts are walked, and a string that holds a JSON object or array is
+    parsed and walked too, such as a tool call's arguments. Inside JSON a key that looks like
+    a field name is kept and any other key, such as a person's name used as a key, is cleaned;
+    with ``every_key`` every key is cleaned, as an ID shaped like a field name can be a key. A
+    key ``keep_key(key)`` accepts is kept in either case, in a dict cell too. A key that cleans
+    to the same text as another is numbered rather than dropped. A secret field's whole string
+    value is cleaned as a secret. ``keyed(key, value)``, when given, sees each field first, by
+    its stored key, and returns its value, or WALK_ON.
+    """
+    return _Walk(clean, keyed, every_key, keep_key).cell(value)
+
+
+def _entries(pairs) -> dict:
+    out: dict = {}
+    for key, value in pairs:
+        unique, number = key, 2
+        while unique in out:
+            unique, number = f"{key} ({number})", number + 1
+        out[unique] = value
+    return out
+
+
+class _Walk:
+    def __init__(self, clean, keyed, every_key: bool = False, keep_key=None):
+        self.clean = clean
+        self.keyed = keyed
+        self.every_key = every_key
+        self.keep_key = keep_key
+
+    def kept(self, key) -> bool:
+        return self.keep_key is not None and isinstance(key, str) and bool(self.keep_key(key))
+
+    def cell(self, value):
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, (list, tuple)):
+            return type(value)(self.cell(v) for v in value)
+        if isinstance(value, dict):
+            return _entries((k if self.kept(k) else self.cell(k), self.field(k, v, self.cell)) for k, v in value.items())
+        return value
+
+    def text(self, text: str) -> str:
+        parsed = _json_container(text)
+        if parsed is None:
+            return self.clean(text, False)
+        cleaned = self.parsed(parsed)
+        # Unchanged JSON keeps its own spacing; changed JSON is written again, still valid JSON.
+        return text if cleaned == parsed else json.dumps(cleaned, ensure_ascii=False)
+
+    def parsed(self, value):
+        if isinstance(value, str):
+            return self.text(value)  # JSON inside a string, such as a tool call's arguments
+        if isinstance(value, list):
+            return [self.parsed(v) for v in value]
+        if isinstance(value, dict):
+            return _entries(
+                (
+                    k if (not self.every_key and _FIELD_NAME.fullmatch(k)) or self.kept(k) else self.clean(k, False),
+                    self.field(k, v, self.parsed),
+                )
+                for k, v in value.items()
+            )
+        return value
+
+    def field(self, key, value, walk_value):
+        if self.keyed is not None:
+            found = self.keyed(key, value)
+            if found is not WALK_ON:
+                return found
+        if _is_secret_field(key) and isinstance(value, str) and value.strip():
+            return self.clean(value, True)
+        return walk_value(value)
+
+
 class Cleaner:
     """Replaces personal data inside text cells with tokens from the server's key."""
 
@@ -354,8 +438,8 @@ class Cleaner:
                 return self.key.token("SECRET", text)
             return self._replace(text, found[text], names)
 
-        self._walk(value, collect)
-        return self._walk(value, replace)
+        walk(value, collect)
+        return walk(value, replace)
 
     def clean(self, result: Result, only: frozenset[int] | None = None) -> Result:
         """Clean every column, or only the columns at the positions in ``only``."""
@@ -364,41 +448,6 @@ class Cleaner:
             for row in result.rows
         ]
         return Result(result.columns, rows, result.truncated, result.bytes_scanned)
-
-    def _walk(self, value, clean):
-        if isinstance(value, str):
-            return self._walk_text(value, clean)
-        if isinstance(value, (list, tuple)):
-            return type(value)(self._walk(v, clean) for v in value)
-        if isinstance(value, dict):
-            return {self._walk(k, clean): self._field(k, v, clean, self._walk) for k, v in value.items()}
-        return value
-
-    def _walk_text(self, text: str, clean) -> str:
-        parsed = _json_container(text)
-        if parsed is None:
-            return clean(text, False)
-        cleaned = self._walk_json(parsed, clean)
-        # Unchanged JSON keeps its own spacing; changed JSON is written again, still valid JSON.
-        return text if cleaned == parsed else json.dumps(cleaned, ensure_ascii=False)
-
-    def _walk_json(self, value, clean):
-        if isinstance(value, str):
-            return self._walk_text(value, clean)  # JSON inside a string, such as a tool call's arguments
-        if isinstance(value, list):
-            return [self._walk_json(v, clean) for v in value]
-        if isinstance(value, dict):
-            return {
-                (k if _FIELD_NAME.fullmatch(k) else clean(k, False)): self._field(k, v, clean, self._walk_json)
-                for k, v in value.items()
-            }
-        return value
-
-    @staticmethod
-    def _field(key, value, clean, walk):
-        if _is_secret_field(key) and isinstance(value, str) and value.strip():
-            return clean(value, True)
-        return walk(value, clean)
 
     def _spans(self, text: str) -> tuple[Span, ...]:
         if not text.strip():

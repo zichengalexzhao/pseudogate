@@ -1,0 +1,811 @@
+"""PHI mode cleans text, JSON and checkpoint blobs in this process before a reply.
+
+Intent: PHI mode with the phi extra installed finds Safe Harbor identifiers in text and JSON
+cells with a pinned model, Presidio's pattern recognizers and our rules (a code rule, dates kept
+as their year, ages over 89 as "90 or older"), and swaps each for a fake from the table columns
+use, so one real value gets one fake for the run. JSON keys named like identifier columns get
+that column's change. LangGraph msgpack checkpoint blobs are decoded without importing classes;
+pickle, unknown bytes and base64 pictures and sounds are removed. SQL may not compute on a text
+column, because the database holds its raw text. Without the extra, text stays withheld and the
+reply says what to install. Each rule's test fails with that rule off.
+
+The model is not loaded here: stub finders stand in for it, and the rules run themselves.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import json
+import pickle
+import random
+import sys
+from pathlib import Path
+
+import duckdb
+import pytest
+from conftest import TEST_KEY, table_rows
+
+from bench.phi.traces import packb, packed_message
+from pseudogate import phitext
+from pseudogate.backends import Result
+from pseudogate.catalog import Column
+from pseudogate.cli import build_gateway, parse_args
+from pseudogate.demo import CLINIC_CONFIG, build_demo_duckdb
+from pseudogate.fakes import Fakes
+from pseudogate.gateway import GatewayError
+from pseudogate.phi import CLEAN, FAKE, REMOVED, ZIP3
+from pseudogate.phitext import WINDOW_CHARS, WINDOW_STEP, Cleaner, PhiFinder, Span, unpack_msgpack
+from pseudogate.tokens import TokenKey
+
+ROOT = Path(__file__).resolve().parent.parent
+KEY = TokenKey(TEST_KEY.encode())
+
+
+def fakes(seed: int = 1) -> Fakes:
+    return Fakes(KEY, random.Random(seed))
+
+
+def cleaner(finder=None, seed: int = 1) -> Cleaner:
+    return Cleaner(fakes(seed), finder)
+
+
+class Marks:
+    """A stand-in for the model: marks each listed word wherever it appears, with its label's kind."""
+
+    def __init__(self, **kinds: str):
+        self.kinds = kinds
+        self.calls: list[list[str]] = []
+
+    def find_batch(self, texts):
+        self.calls.append(list(texts))
+        found = []
+        for text in texts:
+            spans = []
+            for word, kind in self.kinds.items():
+                at = text.find(word)
+                while at >= 0:
+                    spans.append(Span(at, at + len(word), kind))
+                    at = text.find(word, at + 1)
+            found.append(spans)
+        return found
+
+
+# --- our rules -----------------------------------------------------------------------------
+
+
+def test_code_rule_replaces_a_word_of_digits_and_keeps_years_and_units():
+    text = cleaner().clean_text("Code AB12C99 and 84729103, year 2024, dose 10mg.")
+    assert "AB12C99" not in text
+    assert "84729103" not in text
+    assert "2024" in text
+    assert "10mg" in text
+
+
+def test_dates_are_kept_as_their_year():
+    text = cleaner().clean_text("Seen on March 12, 2019, on 2019-03-12, and in 2019.")
+    assert text == "Seen on 2019, on 2019, and in 2019."
+
+
+def test_ages_over_89_become_90_or_older():
+    text = cleaner().clean_text("Patient is 94 years old (age 93). Neighbour is 40 years old, aged 45.")
+    assert text == "Patient is 90 or older (90 or older). Neighbour is 40 years old, aged 45."
+
+
+# --- fakes shared with columns -------------------------------------------------------------
+
+
+def test_same_value_gets_the_same_fake_in_text_and_a_column():
+    shared = fakes()
+    text = Cleaner(shared, Marks(**{"Zebadiah Quux": "PERSON"})).clean_text("Seen Zebadiah Quux today")
+    column = shared.for_token(KEY.token("PERSON", "Zebadiah Quux"))
+    assert text == f"Seen {column} today"
+
+
+def test_a_first_and_last_name_together_take_the_full_name_columns_fake():
+    shared = fakes()
+    text = Cleaner(shared, Marks(Zebadiah="FIRST_NAME", Quux="LAST_NAME")).clean_text("Seen Zebadiah Quux today")
+    assert text == f"Seen {shared.for_token(KEY.token('PERSON', 'Zebadiah Quux'))} today"
+
+
+def test_a_fake_is_not_computed_from_the_value():
+    first = Fakes(KEY, random.Random(1)).for_value("PERSON", "Zebadiah Quux")
+    second = Fakes(KEY, random.Random(1)).for_value("PERSON", "Completely Different Name")
+    assert first == second
+
+
+# --- JSON, structs and blobs ---------------------------------------------------------------
+
+
+def test_json_keys_get_the_column_change_and_stay_valid_json():
+    # A fixed cutoff, as if run in 2026: birth years 1936 and earlier are grouped.
+    made = Cleaner(fakes(), cutoff=1936)
+    raw = json.dumps(
+        {
+            "patient_name": "Ada Lovelace",
+            "mrn": "84729103",
+            "ssn": "123-45-6789",
+            "email": "ada@hospital.test",
+            "dob": "1984-03-12",
+            "birth_date": "1931-05-09",
+            "note": "seen on March 12, 2019",
+            "extra": json.dumps({"ssn": "999-88-7777"}),
+        }
+    )
+    parsed = json.loads(made.clean_text(raw))
+    assert parsed["patient_name"] == made.fakes.for_token(KEY.token("PERSON", "Ada Lovelace"))
+    assert parsed["mrn"] == made.fakes.for_token(KEY.token("MRN", "84729103"))
+    assert parsed["ssn"] == made.fakes.for_token(KEY.token("SSN", "123-45-6789"))
+    assert parsed["email"].endswith("@example.com")
+    assert parsed["dob"] == "1984"
+    assert parsed["birth_date"] == "1936 or earlier"
+    assert parsed["note"] == "seen on 2019"
+    assert json.loads(parsed["extra"])["ssn"] == made.fakes.for_token(KEY.token("SSN", "999-88-7777"))
+
+
+def test_json_keys_go_through_the_finder_and_rules_and_no_entry_is_lost():
+    # Asked in review and answered: keys go through the same finder and rules as values, since
+    # a patient ID or a name can be a key.
+    made = cleaner(Marks(Ruiz="LAST_NAME"))
+    raw = json.dumps(
+        {
+            "PT-001234": {"status": "active"},
+            "MRN84729103": "seen",
+            "Ruiz": "family",
+            "2019-03-12": "first visit",
+            "2019-05-01": "second visit",
+            "status": "plain",
+        }
+    )
+    parsed = json.loads(made.clean_text(raw))
+    patient = made.fakes.for_token(KEY.token("ID", "PT-001234"))
+    record = made.fakes.for_token(KEY.token("ID", "MRN84729103"))
+    family = made.fakes.for_token(KEY.token("LAST_NAME", "Ruiz"))
+    assert parsed == {
+        patient: {"status": "active"},
+        record: "seen",
+        family: "family",
+        "2019": "first visit",
+        "2019 (2)": "second visit",
+        "status": "plain",
+    }
+
+
+def test_a_key_that_is_one_field_word_stays_as_written():
+    # The first live run with the model renamed the keys dob and mrn to fakes, though their
+    # values took the field's change. A key of more words still goes through the finder.
+    made = cleaner(Marks(dob="ACCOUNT", mrn="LICENSE"))
+    raw = json.dumps({"dob": "1951-04-17", "mrn": "MRN84729103", "patient_dob": "1951-04-17"})
+    parsed = json.loads(made.clean_text(raw))
+    renamed = "patient_" + made.fakes.for_token(KEY.token("ACCOUNT", "dob"))
+    assert parsed == {
+        "dob": "1951",
+        "mrn": made.fakes.for_token(KEY.token("MRN", "MRN84729103")),
+        renamed: "1951",
+    }
+
+
+def test_an_age_key_groups_a_number_and_cleans_any_other_value():
+    # Review of this change found an age key returned words beside a young age raw.
+    made = cleaner(Marks(**{"Mary Jones": "PERSON"}))
+    cell = {
+        "age": 95,
+        "patient_age": "93",
+        "child_age": 45,
+        "age_note": "45, daughter Mary Jones",
+        "age_detail": {"told_by": "Mary Jones"},
+    }
+    parsed = json.loads(made.clean_value(json.dumps(cell)))
+    stand_in = made.fakes.for_token(KEY.token("PERSON", "Mary Jones"))
+    assert parsed == {
+        "age": "90 or older",
+        "patient_age": "90 or older",
+        "child_age": 45,
+        "age_note": f"45, daughter {stand_in}",
+        "age_detail": {"told_by": stand_in},
+    }
+
+
+def test_a_struct_cell_comes_back_as_json_with_dates_as_years_and_pictures_and_pickle_removed():
+    # Field names no JSON key rule matches, so the values themselves decide.
+    cell = {
+        "seen": datetime.date(2019, 3, 12),
+        "began": datetime.datetime(2019, 3, 12, 9, 30, tzinfo=datetime.timezone.utc),
+        "slot": datetime.time(9, 30),
+        "attachment": b"\x89PNG\r\n\x1a\n" + b"\x00" * 16,
+        # Pickle protocol 0 is plain ASCII, so it would read as text if it were not caught.
+        "cache": pickle.dumps({"note": "Ada Lovelace"}, protocol=0),
+        "note": "MRN 84729103",
+    }
+    row = cleaner().clean(Result(["visit"], [(cell,)], False)).rows[0]
+    parsed = json.loads(row[0])
+    assert parsed["seen"] == "2019"
+    assert parsed["began"] == "2019"
+    assert parsed["slot"] is None
+    assert parsed["attachment"] is None
+    assert parsed["cache"] is None
+    assert "84729103" not in parsed["note"]
+
+
+def test_msgpack_blob_is_decoded_without_importing_classes():
+    blob = packb([packed_message({"type": "human", "content": "MRN 84729103"}), {"patient_name": "Ada Lovelace"}])
+    module = "langchain_core.messages.human"
+    assert module not in sys.modules
+    made = cleaner()
+    result = made.clean(Result(["type", "blob"], [("msgpack", blob)], False))
+    assert module not in sys.modules
+    parsed = json.loads(result.rows[0][1])
+    assert parsed[0]["type"] == "human"
+    assert parsed[0]["content"].startswith("MRN ")
+    assert "84729103" not in parsed[0]["content"]
+    assert parsed[1]["patient_name"] == made.fakes.for_token(KEY.token("PERSON", "Ada Lovelace"))
+
+
+def test_pickle_and_unknown_bytes_are_removed():
+    pickled = pickle.dumps({"ssn": "123-45-6789"})
+    unknown = b"\x00\x01not-msgpack"
+    result = cleaner().clean(Result(["type", "blob"], [("pickle", pickled), ("msgpack", unknown), ("msgpack", pickled)], False))
+    assert [row[1] for row in result.rows] == [None, None, None]
+
+
+def test_unpack_rejects_an_unknown_extension():
+    # fixext 1, type 9, one data byte: not a LangGraph message and not a timestamp.
+    with pytest.raises(ValueError):
+        unpack_msgpack(bytes([0xD4, 9, 0]))
+
+
+def test_base64_image_and_audio_are_removed():
+    png = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"x" * 40).decode()
+    wav = "data:audio/wav;base64," + base64.b64encode(b"RIFF\x00\x00\x00\x00WAVE" + b"y" * 20).decode()
+    bare = base64.b64encode(b"\xff\xd8\xff\xe0" + b"z" * 80).decode()
+    text = cleaner().clean_text(f"Photo {png} clip {wav} scan {bare} done")
+    assert text == "Photo  clip  scan  done"
+
+
+# --- batching ------------------------------------------------------------------------------
+
+
+def test_strings_are_batched_into_one_finder_call():
+    finder = Marks()
+    cells = ("one", json.dumps({"note": "two"}), "three", "one")
+    Cleaner(fakes(), finder).clean(Result(["a", "b", "c", "d"], [cells], False))
+    # The JSON key goes in the same batch as the values.
+    assert finder.calls == [["one", "note", "two", "three"]]
+
+
+def test_model_windows_are_one_call_and_spans_land_in_place():
+    name = "Zebadiah"
+    text = "x" * (WINDOW_STEP + 9) + " " + name + " " + "y" * WINDOW_CHARS
+
+    class Pipe:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, pieces, batch_size=16):
+            self.calls.append(list(pieces))
+            # Token classifiers count the space before a word as part of it; spans are trimmed.
+            return [
+                [{"entity_group": "first_name", "start": piece.find(name) - 1, "end": piece.find(name) + len(name)}]
+                if name in piece else []
+                for piece in pieces
+            ]
+
+    pipe = Pipe()
+    spans = PhiFinder(pipe=pipe, recognizers=[]).find_batch(["alpha", text])
+    assert len(pipe.calls) == 1
+    assert pipe.calls[0][0] == "alpha"
+    assert len(pipe.calls[0]) == 1 + 3  # the long text in windows that overlap
+    # The name sits in the first two windows; each finds it at the same place in the text.
+    assert {(s.start, s.end, s.kind) for s in spans[1]} == {(WINDOW_STEP + 10, WINDOW_STEP + 10 + len(name), "FIRST_NAME")}
+
+
+def test_a_model_span_widens_to_its_whole_word_without_the_space_before():
+    class Pipe:
+        def __call__(self, pieces, batch_size=16):
+            # The model labelled only the piece " Sam" of "Sammons", space included.
+            return [[{"entity_group": "last_name", "start": 4, "end": 8}] for _ in pieces]
+
+    text = "Seen Sammons. Then home."
+    spans = PhiFinder(pipe=Pipe(), recognizers=[]).find_batch([text])[0]
+    assert [text[s.start : s.end] for s in spans] == ["Sammons"]
+
+
+def test_pieces_of_one_word_are_replaced_as_one():
+    class Pipe:
+        def __call__(self, pieces, batch_size=16):
+            # The model labelled the VIN in two pieces, "PTT" and "PFDA4FBNDSCWDP".
+            return [[{"entity_group": "vehicle_identifier", "start": s, "end": e} for s, e in ((4, 7), (7, 21))] for _ in pieces]
+
+    made = cleaner(PhiFinder(pipe=Pipe(), recognizers=[]))
+    text = made.clean_text("VIN PTTPFDA4FBNDSCWDP.")
+    # The whole word takes the one fake the whole value gets, as it would in a VIN column.
+    assert text == "VIN " + made.fakes.for_value("VIN", "PTTPFDA4FBNDSCWDP") + "."
+
+
+def test_a_phone_the_code_rule_misses_is_still_found():
+    # 415-555-0134 is three short words, so the code rule does not cover it.
+    text = "Call 415-555-0134 today"
+    spans = PhiFinder(pipe=None, recognizers=phitext._pattern_recognizers()).find_batch([text])[0]
+    assert ("415-555-0134", "PHONE") in {(text[s.start : s.end], s.kind) for s in spans}
+
+
+# --- value detection -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("change", "kind", "becomes"),
+    [
+        (CLEAN, "MRN", FAKE),
+        (CLEAN, "ADDRESS", REMOVED),
+        (CLEAN, "DATE", CLEAN),
+        (REMOVED, "MRN", REMOVED),
+        (ZIP3, "PHONE", ZIP3),
+    ],
+)
+def test_value_detection_changes_only_a_cleaned_text_column(change, kind, becomes):
+    column = Column("c", "VARCHAR")
+    column.change = change
+    phitext.apply_detected(column, kind)
+    assert column.change == becomes
+
+
+def test_value_detection_marks_a_text_column(tmp_path, monkeypatch):
+    db = tmp_path / "ids.duckdb"
+    con = duckdb.connect(str(db))
+    con.execute("CREATE TABLE records (body VARCHAR)")
+    con.executemany("INSERT INTO records VALUES (?)", [("84729103",), ("10293847",), ("56473829",), ("91827364",)])
+    con.close()
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "values"\n')
+    gateway = _phi_gateway(db, config, Marks(), tmp_path / "detected.yaml", monkeypatch)
+    try:
+        gateway.scan.join()
+        listed = gateway.describe_table("records")
+        text = gateway.run_query("SELECT body FROM records")
+    finally:
+        gateway.backend.close()
+    # The code rule marks each value whole as an ID, so the column becomes an ID column.
+    assert "made-up ID stand-in" in listed
+    assert not any(value in text for value in ("84729103", "10293847", "56473829", "91827364"))
+
+
+def test_value_detection_reads_a_column_without_its_base64_media(tmp_path, monkeypatch):
+    # The first live run made a notes column a stand-in, because the model read one of its two
+    # samples, mostly a base64 picture, as a secret. The cleaner removes the picture anyway.
+    picture = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 2).decode()
+    db = tmp_path / "notes.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE notes (body VARCHAR)")
+        con.executemany(
+            "INSERT INTO notes VALUES (?)",
+            [(f"Photo of the rash: data:image/png;base64,{picture}",), ("Walks with a cane",)],
+        )
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "values"\n')
+    gateway = _phi_gateway(db, config, Marks(**{picture: "SECRET"}), tmp_path / "detected.yaml", monkeypatch)
+    try:
+        gateway.scan.join()
+        listed = gateway.describe_table("notes")
+        rows = table_rows(gateway.run_query("SELECT body FROM notes"))
+    finally:
+        gateway.backend.close()
+    assert "made-up SECRET stand-in" not in listed
+    assert sorted(rows) == [["Photo of the rash:"], ["Walks with a cane"]]
+
+
+def test_value_detection_reads_each_columns_samples_in_one_finder_call(tmp_path, monkeypatch):
+    # The goal asks to batch strings into model calls; review found value detection made one
+    # call per sampled value.
+    db = tmp_path / "ids.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE records (body VARCHAR, note VARCHAR)")
+        con.executemany(
+            "INSERT INTO records VALUES (?, ?)",
+            [("84729103", "Walks with a cane"), ("10293847", "Uses a hearing aid"), ("56473829", "Lives alone")],
+        )
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "values"\n')
+    finder = Marks()
+    gateway = _phi_gateway(db, config, finder, tmp_path / "detected.yaml", monkeypatch)
+    try:
+        gateway.scan.join()
+    finally:
+        gateway.backend.close()
+    assert sorted(sorted(call) for call in finder.calls) == [
+        ["10293847", "56473829", "84729103"],
+        ["Lives alone", "Uses a hearing aid", "Walks with a cane"],
+    ]
+
+
+# --- through the gateway -------------------------------------------------------------------
+
+
+def _phi_gateway(db: Path, config: Path, finder, detected: Path, monkeypatch, *, extra: bool = True):
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    monkeypatch.setattr("pseudogate.phitext.available", lambda: extra)
+    monkeypatch.setattr("pseudogate.phitext.load_finder", lambda: finder)
+    return build_gateway(
+        parse_args(["--duckdb", str(db), "--config", str(config), "--phi", "--detected-file", str(detected)])
+    )
+
+
+@pytest.fixture
+def notes_db(tmp_path):
+    db = tmp_path / "notes.duckdb"
+    con = duckdb.connect(str(db))
+    con.execute("CREATE TABLE notes (body VARCHAR, code VARCHAR)")
+    con.execute("INSERT INTO notes VALUES ('Patient Ada Lovelace, MRN 84729103', 'AB12345')")
+    con.close()
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\npublic:\n  - notes.code\n')
+    return db, config
+
+
+def test_gateway_cleans_text_before_the_reply(notes_db, tmp_path, monkeypatch):
+    gateway = _phi_gateway(*notes_db, Marks(**{"Ada Lovelace": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    try:
+        rows = table_rows(gateway.run_query("SELECT body, code FROM notes"))
+        stand_in = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Ada Lovelace"))
+    finally:
+        gateway.backend.close()
+    assert rows[0][0].startswith(f"Patient {stand_in}, MRN ")
+    assert "84729103" not in rows[0][0]
+    # A column listed as public comes back as stored, though the code rule would match it.
+    assert rows[0][1] == "AB12345"
+
+
+def test_a_fake_in_text_never_equals_a_value_whose_token_is_in_the_same_reply(tmp_path, monkeypatch):
+    # Review of this change found the cleaner drew fakes for text before the reply's keyed
+    # tokens were marked read. The same draw gives `drawn` again, and `drawn` is a real name here.
+    drawn = Fakes(KEY, random.Random(5)).for_value("PERSON", "Zebadiah Quux")
+    db = tmp_path / "people.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE people (full_name VARCHAR, note VARCHAR)")
+        con.execute("INSERT INTO people VALUES (?, 'Seen Zebadiah Quux')", [drawn])
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\n')
+    monkeypatch.setattr("pseudogate.cli.Fakes", lambda key: Fakes(key, random.Random(5)))
+    gateway = _phi_gateway(db, config, Marks(**{"Zebadiah Quux": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    try:
+        rows = table_rows(gateway.run_query("SELECT full_name, note FROM people"))
+    finally:
+        gateway.backend.close()
+    assert rows[0][1].startswith("Seen ")
+    assert drawn not in rows[0][1]
+    assert "Zebadiah Quux" not in rows[0][1]
+
+
+def test_naming_text_like_a_public_column_does_not_skip_cleaning(notes_db, tmp_path, monkeypatch):
+    gateway = _phi_gateway(*notes_db, Marks(**{"Ada Lovelace": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    try:
+        queries = (
+            "SELECT body AS code FROM notes",
+            "SELECT (SELECT body FROM notes) AS code",
+            "SELECT code FROM notes UNION ALL SELECT body FROM notes",
+            "WITH notes2 AS (SELECT body AS code FROM notes) SELECT code FROM notes2",
+        )
+        replies = [gateway.run_query(sql) for sql in queries]
+    finally:
+        gateway.backend.close()
+    for sql, reply in zip(queries, replies):
+        assert "Ada Lovelace" not in reply, sql
+        assert "84729103" not in reply, sql
+
+
+@pytest.fixture
+def changed_columns_db(tmp_path):
+    db = tmp_path / "patients.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE patients (birth_date DATE, zip VARCHAR, age INTEGER, note VARCHAR)")
+        con.execute("INSERT INTO patients VALUES (DATE '1951-04-17', '94110', 94, 'Ada Lovelace called back')")
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\n')
+    return db, config
+
+
+@pytest.mark.parametrize(
+    "sql", ["SELECT * FROM patients", "SELECT p.* FROM patients p", "SELECT birth_date, zip, age, note FROM patients"]
+)
+def test_columns_the_database_changed_are_not_cleaned_again(changed_columns_db, tmp_path, monkeypatch, sql):
+    # The first live run with the model showed a 1951 birth year as '90 or older', ZIP3 941 as a
+    # fake and '90 or older' as '90 or older or older': it read the database's changed values.
+    finder = Marks(**{"1951": "AGE", "941": "ID", "90": "AGE", "Ada Lovelace": "PERSON"})
+    gateway = _phi_gateway(*changed_columns_db, finder, tmp_path / "none.yaml", monkeypatch)
+    try:
+        rows = table_rows(gateway.run_query(sql))
+        sample = gateway.describe_table("patients")
+        stand_in = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Ada Lovelace"))
+    finally:
+        gateway.backend.close()
+    assert rows == [["1951", "941", "90 or older", f"{stand_in} called back"]]
+    assert f"| 1951 | 941 | 90 or older | {stand_in} called back |" in sample
+
+
+@pytest.mark.parametrize(
+    "sql", ["SELECT * REPLACE (note AS zip) FROM patients", "SELECT p.* REPLACE (p.note AS zip) FROM patients p"]
+)
+def test_a_star_that_replaces_a_changed_column_with_text_still_cleans_it(changed_columns_db, tmp_path, monkeypatch, sql):
+    # Review of this change found that REPLACE keeps the star's column names and count, so only
+    # tracing a star with modifiers to "clean everything" keeps the raw note out of zip.
+    finder = Marks(**{"Ada Lovelace": "PERSON"})
+    gateway = _phi_gateway(*changed_columns_db, finder, tmp_path / "none.yaml", monkeypatch)
+    try:
+        reply = gateway.run_query(sql)
+        rows = table_rows(reply)
+        stand_in = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Ada Lovelace"))
+    finally:
+        gateway.backend.close()
+    assert "Ada Lovelace" not in reply
+    assert rows[0][1] == f"{stand_in} called back"
+
+
+REFUSED_ON_TEXT = [
+    ("SELECT count(*) FROM patients WHERE notes LIKE '%Tybalt%'", "phi-text"),
+    ("SELECT length(notes) FROM patients", "phi-text"),
+    ("SELECT CAST(substr(notes, 1, 1) AS INT) FROM patients", "phi-text"),
+    ("SELECT intake->>'allergies' FROM patients", "phi-text"),
+    ("SELECT id FROM patients WHERE notes = 'Walks with a cane'", "phi-text"),
+    ("SELECT notes FROM patients ORDER BY notes", "phi-order"),
+    ("SELECT notes, age FROM patients ORDER BY 1", "phi-order"),
+    ("SELECT lower(n) FROM (SELECT notes AS n FROM patients) s", "phi-text"),
+    ("WITH x AS (SELECT 'Walks with a cane' AS notes) SELECT count(*) FROM patients JOIN x USING (notes)", "phi-text"),
+    ("SELECT count(*) FROM patients NATURAL JOIN visits", "phi-text"),
+    ("SELECT count(*) FROM patients WHERE 'Walks with a cane' IN (SELECT notes FROM patients)", "phi-subquery"),
+]
+
+
+@pytest.fixture
+def clinic_with_extra(tmp_path, monkeypatch):
+    db = build_demo_duckdb(tmp_path / "clinic.duckdb", "clinic")
+    gateway = _phi_gateway(db, CLINIC_CONFIG, Marks(), tmp_path / "none.yaml", monkeypatch)
+    if gateway.scan:
+        gateway.scan.join()
+    yield gateway
+    gateway.backend.close()
+
+
+@pytest.mark.parametrize(("sql", "reason"), REFUSED_ON_TEXT)
+def test_sql_that_would_read_raw_text_is_refused(clinic_with_extra, sql, reason):
+    with pytest.raises(GatewayError) as refused:
+        clinic_with_extra.run_query(sql)
+    assert refused.value.reason == reason
+
+
+ALLOWED_ON_TEXT = [
+    "SELECT notes, intake FROM patients",
+    "SELECT count(notes), count(DISTINCT notes) FROM patients WHERE notes IS NOT NULL",
+    "SELECT notes, count(*) FROM patients GROUP BY notes",
+    "SELECT n.notes FROM (SELECT notes FROM patients) n",
+]
+
+
+@pytest.mark.parametrize("sql", ALLOWED_ON_TEXT)
+def test_selecting_grouping_and_counting_text_run(clinic_with_extra, sql):
+    assert table_rows(clinic_with_extra.run_query(sql))
+
+
+@pytest.fixture
+def intake_gateway(tmp_path, monkeypatch):
+    db = tmp_path / "intake.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE visits (id INTEGER, intake STRUCT(name VARCHAR, reason VARCHAR))")
+        con.execute("INSERT INTO visits VALUES (1, {'name': 'Zebadiah Quux', 'reason': 'Walks with a cane'})")
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\n')
+    gateway = _phi_gateway(db, config, Marks(**{"Zebadiah Quux": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    yield gateway
+    gateway.backend.close()
+
+
+# Review of this change found that sqlglot reads intake.name as a column named name qualified
+# by intake, so a struct field escaped the checks on cleaned text and was read raw in SQL.
+REFUSED_ON_STRUCT = [
+    "SELECT count(*) FROM visits WHERE intake.name LIKE 'Z%'",
+    "SELECT substr(intake.name, 1, 3) FROM visits",
+    "SELECT visits.intake.name FROM visits",
+    "SELECT v.intake.reason FROM visits v",
+    "SELECT intake.* FROM visits",
+    "SELECT i.name FROM (SELECT intake AS i FROM visits) s",
+    # The database falls back to the struct's field when a subquery or CTE named intake lacks
+    # the column, so these read it raw; an alias of the field's name elsewhere changes nothing.
+    "SELECT 1 AS reason, count(*) FROM (SELECT * FROM visits) intake WHERE intake.reason LIKE '%cane%'",
+    "WITH intake AS (SELECT * FROM visits) SELECT 1 AS reason, intake.reason FROM intake",
+    "WITH c AS (SELECT * FROM visits) SELECT 1 AS name, intake.name FROM c AS intake",
+]
+# A table named intake counts only in the SELECT whose FROM names it, and only as the first
+# part: elsewhere the database reads intake.reason as the field of visits' intake struct.
+REFUSED_ON_STRUCT_BESIDE_A_TABLE = [
+    "SELECT intake.reason FROM visits WHERE EXISTS (SELECT 1 FROM intake)",
+    "SELECT (SELECT intake.reason FROM visits LIMIT 1) FROM intake",
+    # v.intake.zip is the field zip of v's struct, not the intake table's zip column, which
+    # PHI mode would have cut to 3 digits.
+    "SELECT count(*) FROM visits v, intake WHERE v.intake.zip = '94110'",
+    "SELECT v.intake.zip FROM visits v, intake",
+]
+
+
+@pytest.mark.parametrize("sql", REFUSED_ON_STRUCT)
+def test_reading_a_field_of_a_cleaned_struct_is_refused(intake_gateway, sql):
+    with pytest.raises(GatewayError) as refused:
+        intake_gateway.run_query(sql)
+    assert refused.value.reason == "phi-text"
+
+
+def test_a_cleaned_struct_selected_whole_comes_back_cleaned(intake_gateway):
+    rows = table_rows(intake_gateway.run_query("SELECT v.intake FROM visits v"))
+    stand_in = intake_gateway.phi.fakes.for_token(intake_gateway.key.token("PERSON", "Zebadiah Quux"))
+    assert json.loads(rows[0][0]) == {"name": stand_in, "reason": "Walks with a cane"}
+
+
+LONG_NOTE = "Walks with a cane. " * 20 + "Seen by Zebadiah Quux, MRN 84729103. " + "Lives alone. " * 10
+
+
+@pytest.fixture
+def long_note_gateway(tmp_path, monkeypatch):
+    db = tmp_path / "long.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE notes (id INTEGER, body VARCHAR)")
+        con.execute("INSERT INTO notes VALUES (1, ?)", [LONG_NOTE])
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\n')
+    gateway = _phi_gateway(db, config, Marks(**{"Zebadiah Quux": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    yield gateway
+    gateway.backend.close()
+
+
+def test_a_long_cell_is_read_in_pieces_cut_from_the_cleaned_text(long_note_gateway):
+    # Asked in review and answered: an agent can read a cleaned cell past the 200 characters a
+    # reply shows, in pieces cut from the cleaned text after the query runs.
+    gateway = long_note_gateway
+    reply = gateway.run_query("SELECT substr(body, 381, 60) AS piece, substr(body, 1, 5) FROM notes")
+    person = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Zebadiah Quux"))
+    record = gateway.phi.fakes.for_token(gateway.key.token("ID", "84729103"))
+    cleaned = LONG_NOTE.replace("Zebadiah Quux", person).replace("84729103", record)
+    assert "| piece | substr(body, 1, 5) |" in reply
+    # The raw row, not table_rows, which strips a cell: fakes are drawn at random, so the piece
+    # can end in a space.
+    assert f"| {cleaned[380:440]} | Walks |" in reply
+    assert "Zebadiah" not in reply and "84729103" not in reply
+
+
+def test_a_piece_holds_200_of_the_cells_own_characters_when_the_reply_escapes_some(tmp_path, monkeypatch):
+    # The live run read JSON whose nested strings hold backslashes. A reply writes each
+    # backslash and pipe as two characters, and counting those cut the first 197 characters
+    # short, so reading on from 198 skipped text.
+    note = "Path C:\\scans\\ward | bed 4. " * 10 + "Seen by Zebadiah Quux. " + "Lives alone. " * 10
+    db = tmp_path / "escaped.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE notes (body VARCHAR)")
+        con.execute("INSERT INTO notes VALUES (?)", [note])
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\n')
+    gateway = _phi_gateway(db, config, Marks(**{"Zebadiah Quux": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    try:
+        first = gateway.run_query("SELECT body FROM notes")
+        second = gateway.run_query("SELECT substr(body, 198, 200) FROM notes")
+        person = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Zebadiah Quux"))
+    finally:
+        gateway.backend.close()
+    cleaned = note.replace("Zebadiah Quux", person)
+
+    def written(text):
+        return text.replace("\\", "\\\\").replace("|", "\\|")
+
+    assert f"| {written(cleaned[:197])}... |" in first
+    assert f"| {written(cleaned[197:397])} |" in second
+
+
+def test_the_rest_of_a_cell_and_a_group_by_the_whole_column_run(long_note_gateway):
+    gateway = long_note_gateway
+    gateway.run_query("SELECT body FROM notes")
+    person = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Zebadiah Quux"))
+    record = gateway.phi.fakes.for_token(gateway.key.token("ID", "84729103"))
+    cleaned = LONG_NOTE.replace("Zebadiah Quux", person).replace("84729103", record)
+    start = len(cleaned) - 64
+    rows = table_rows(gateway.run_query(f"SELECT substr(body, {start}) AS rest, count(*) AS n FROM notes GROUP BY body"))
+    assert rows == [[cleaned[start - 1 :].strip(), "1"]]
+
+
+REFUSED_PIECES = [
+    ("SELECT id FROM notes WHERE substr(body, 1, 5) = 'Walks'", "phi-text"),
+    ("SELECT p FROM (SELECT substr(body, 1, 5) AS p FROM notes) s", "phi-text"),
+    ("SELECT substr(body, 0, 5) FROM notes", "phi-text"),
+    ("SELECT substr(body, -5, 5) FROM notes", "phi-text"),
+    ("SELECT substr(body, 2 - 1, 5) FROM notes", "phi-text"),
+    ("SELECT DISTINCT substr(body, 1, 5) FROM notes", "phi-text"),
+    ("SELECT substr(body, 1, 5) FROM notes GROUP BY 1", "phi-text"),
+    ("SELECT substr(body, 1, 5) AS p FROM notes ORDER BY p", "phi-text"),
+    ("SELECT substr(body, 1, 5) FROM notes ORDER BY 1", "phi-order"),
+]
+
+
+@pytest.mark.parametrize(("sql", "reason"), REFUSED_PIECES)
+def test_a_piece_that_cannot_be_cut_after_the_query_is_refused(long_note_gateway, sql, reason):
+    with pytest.raises(GatewayError) as refused:
+        long_note_gateway.run_query(sql)
+    assert refused.value.reason == reason
+
+
+def test_a_piece_beside_a_star_is_refused_before_the_query_runs(long_note_gateway, monkeypatch):
+    # With *, the reply's columns no longer line up with the select list the piece was found in.
+    sent = []
+    monkeypatch.setattr(long_note_gateway.backend, "execute", lambda *args: sent.append(args))
+    with pytest.raises(GatewayError) as refused:
+        long_note_gateway.run_query("SELECT *, substr(body, 1, 5) FROM notes")
+    assert refused.value.reason == "phi-text"
+    assert sent == []
+
+
+def test_a_piece_the_reply_does_not_line_up_with_is_refused(tmp_path, monkeypatch):
+    # unnest of a struct returns one column per field, so the reply's columns pass the pieces.
+    db = tmp_path / "long.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE notes (body VARCHAR, counts STRUCT(visits INTEGER, calls INTEGER))")
+        con.execute("INSERT INTO notes VALUES (?, {'visits': 2, 'calls': 3})", [LONG_NOTE])
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\npublic:\n  - notes.counts\n')
+    gateway = _phi_gateway(db, config, Marks(), tmp_path / "none.yaml", monkeypatch)
+    try:
+        with pytest.raises(GatewayError) as refused:
+            gateway.run_query("SELECT unnest(counts), substr(body, 1, 5) FROM notes")
+    finally:
+        gateway.backend.close()
+    assert refused.value.reason == "phi-text"
+
+
+@pytest.fixture
+def intake_tables_gateway(tmp_path, monkeypatch):
+    db = tmp_path / "intake.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE visits (id INTEGER, intake STRUCT(name VARCHAR, reason VARCHAR, zip VARCHAR))")
+        con.execute("INSERT INTO visits VALUES (1, {'name': 'Zebadiah Quux', 'reason': 'Walks with a cane', 'zip': '94110'})")
+        con.execute("CREATE TABLE intake (visit_id INTEGER, reason VARCHAR, zip VARCHAR)")
+        con.execute("INSERT INTO intake VALUES (1, 'Arrived by bus', '10001')")
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "off"\n')
+    gateway = _phi_gateway(db, config, Marks(), tmp_path / "none.yaml", monkeypatch)
+    yield gateway
+    gateway.backend.close()
+
+
+def test_a_table_named_like_a_cleaned_column_is_still_read_as_a_table(intake_tables_gateway):
+    # intake is a table here and a struct column of visits: intake.reason names the table's column.
+    reply = intake_tables_gateway.run_query("SELECT intake.reason FROM intake JOIN visits ON intake.visit_id = visits.id")
+    assert table_rows(reply) == [["Arrived by bus"]]
+
+
+@pytest.mark.parametrize("sql", REFUSED_ON_STRUCT_BESIDE_A_TABLE)
+def test_a_field_read_beside_a_table_named_like_the_column_is_refused(intake_tables_gateway, sql):
+    with pytest.raises(GatewayError) as refused:
+        intake_tables_gateway.run_query(sql)
+    assert refused.value.reason == "phi-text"
+
+
+def test_without_the_extra_text_is_withheld_and_the_reply_names_the_install(notes_db, tmp_path, monkeypatch):
+    gateway = _phi_gateway(*notes_db, None, tmp_path / "none.yaml", monkeypatch, extra=False)
+    try:
+        listed = gateway.describe_table("notes")
+        with pytest.raises(GatewayError) as refused:
+            gateway.run_query("SELECT body FROM notes")
+    finally:
+        gateway.backend.close()
+    assert "pip install 'pseudogate[phi]'" in listed
+    assert "pip install 'pseudogate[phi]'" in str(refused.value)
+
+
+# --- the README ----------------------------------------------------------------------------
+
+
+def test_readme_phi_section_opens_with_the_disclaimer():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    section = " ".join(readme.split("## PHI mode", 1)[1].split("\n## ", 1)[0].split())
+    opening = section.split("PHI mode gives every column", 1)[0]
+    assert "can miss PHI in text" in opening
+    assert "does not de-identify data under HIPAA" in opening
+    assert "not legal advice" in opening
+    assert "business associate agreement" in opening
+    assert "expert" in opening
+    ceiling = json.loads((ROOT / "bench" / "phi" / "phi-ceiling.json").read_text(encoding="utf-8"))
+    assert f"{ceiling['leaked']['phi']['nemotron']:,} of {ceiling['sets']['nemotron']['identifiers']:,}" in section
+    assert "cannot tell from real" in section
+    assert "hard to spot" in section

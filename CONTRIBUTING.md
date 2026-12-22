@@ -42,7 +42,9 @@ projects.
   bench, which fails when more identifiers are left raw than `bench/phi/baseline.json`
   allows. When fewer are, write the new counts with
   `uv run python -m bench.phi --write-baseline bench/phi/baseline.json` in the same pull
-  request. See [bench/README.md](bench/README.md).
+  request. A change to PHI mode's text finding also runs `--systems phi` against
+  `bench/phi/phi-ceiling.json`, which needs `uv sync --extra phi`; write its new counts with
+  `--systems phi --write-baseline bench/phi/phi-ceiling.json`. See [bench/README.md](bench/README.md).
 
 ## Design rules
 
@@ -50,9 +52,12 @@ Changes must keep these, or say why they change them in the pull request:
 
 - The gateway stays read-only and serves one `SELECT` at a time.
 - A personal value comes back only as a token, computed in the database. In PHI mode the
-  database still computes the change (the keyed token, the year, the 3-digit ZIP), and an
-  identifier's keyed token is then swapped in memory for a made-up stand-in that never
-  leaves with its token.
+  database still computes each column's change (the keyed token, the year, the 3-digit ZIP),
+  and an identifier's keyed token is then swapped in memory for a made-up stand-in that never
+  leaves with its token. Text, JSON and binary columns are the one exception: PHI mode reads
+  them raw and cleans them in pseudogate's process before any reply, because its finder is a
+  model no database runs. SQL can only select, group, count and test them for `NULL` there,
+  and `substr` is cut from the cleaned text, so no filter, sort or function reads raw text.
 - The token key never appears in a query, a reply or a log line.
 - PHI mode is never described as compliant, certified or guaranteed, not even to deny
   it. Say what it does and that it can miss PHI.

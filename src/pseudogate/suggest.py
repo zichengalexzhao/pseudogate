@@ -42,8 +42,7 @@ def classify_values(detector: Detector, values: list[str]) -> tuple[str | None, 
     """
     whole: dict[str, int] = {}
     inside = 0
-    for value in values:
-        spans = detector.find(value)
+    for value, spans in zip(values, detector.find_all(values)):
         if not spans:
             continue
         inside += 1

@@ -5,6 +5,23 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- In PHI mode, text, JSON and checkpoint blobs are cleaned in this process when
+  `pseudogate[phi]` is installed; without it, text and JSON are withheld with the install
+  command and checkpoint blobs removed. JSON keys are cleaned too. The finder can miss
+  identifiers in text. SQL can only select, group, count and test cleaned text for NULL, and
+  read a long cell in pieces with `substr`, cut from the cleaned text.
+
+### Fixed
+
+- Free-text cleaning keeps every entry of a JSON object, map or struct whose keys clean to
+  the same text, such as a name and its token: the later key is numbered, as in
+  `PERSON_3f9a0c51d2e8b7a4 (2)`, where one entry was dropped before.
+- A cell longer than 200 characters that holds backslashes or pipes shows its first 197
+  characters. Before, the reply's escape characters counted toward the 200, so it showed
+  fewer.
+
 ## [0.2.1] - 2026-12-22
 
 ### Added

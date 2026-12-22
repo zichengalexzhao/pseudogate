@@ -11,9 +11,10 @@ from dataclasses import replace
 from . import phi as phi_rules
 from .audit import AuditLog, Entry, token_kinds
 from .backends import DatabaseError, Result, human_bytes
-from .catalog import Catalog, Column
+from .catalog import Catalog, Column, ascii_lower
 from .config import DEFAULT_MAX_ROWS
 from .fakes import has_token
+from .freetext import WITHHELD as TEXT_WITHHELD
 from .refusal import Refused
 from .rewrite import DIALECT_NAMES, rewrite
 from .tokens import RANDOM_KEY_NOTE, TokenKey
@@ -51,6 +52,7 @@ class Gateway:
         audit: AuditLog | None = None,
         phi: phi_rules.Mode | None = None,
         random_key: bool = False,
+        phi_cleaner=None,
     ):
         self.backend = backend
         self.catalog = catalog
@@ -63,6 +65,7 @@ class Gateway:
         self.audit = audit
         self.phi = phi  # PHI mode: every column gets its Safe Harbor change, identifiers come back as stand-ins
         self.random_key = random_key  # PSEUDOGATE_TOKEN_KEY is unset: tokens last only until a restart
+        self.phi_cleaner = phi_cleaner  # cleans text, JSON and msgpack in this process before the reply
 
     def list_tables(self) -> str:
         if self.phi:
@@ -123,7 +126,14 @@ class Gateway:
             "555-0100 to 555-0199 and email addresses under example.com. They are not real people, numbers or "
             "addresses: never act on them as real. The same real value gets the same stand-in all run, so "
             "you can join, group and count on them, and compare them with = or IN to stand-ins you were shown. "
-            "Dates come back as years, ZIP codes as 3 digits, and some columns are removed or withheld."
+            "Dates come back as years, ZIP codes as 3 digits, and some columns are removed or withheld. "
+            + (
+                "Text and JSON are cleaned in this process after the query runs, by a finder that can miss "
+                "identifiers; SQL can select, group, count and test them for NULL, and read a long cell in "
+                "pieces with substr in the outermost select list, nothing else."
+                if self.phi_cleaner
+                else f"Text and JSON are withheld; to clean them, {phi_rules.PHI_EXTRA}."
+            )
         ]
         groups = (
             (phi_rules.FAKE, "made-up stand-ins", lambda c: f"{c.name} ({c.kind})"),
@@ -134,13 +144,17 @@ class Gateway:
             (phi_rules.PUBLIC, "unchanged, listed as public", lambda c: c.name),
             (phi_rules.REMOVED, "removed", lambda c: f"{c.name} ({c.why})"),
             (phi_rules.WITHHELD, "withheld", lambda c: f"{c.name} ({c.why})"),
+            (phi_rules.CLEAN, "cleaned in this process, the finder can miss some", lambda c: c.name),
         )
+        waiting = self.scan.waiting() if self.scan else frozenset()
         for table in self.catalog.tables:
             line = f"- {table.display_name} ({len(table.columns)} columns)"
             for change, words, shown in groups:
                 found = [shown(c) for c in table.columns if c.change == change]
                 if found:
                     line += f"; {words}: " + ", ".join(found)
+            if waiting and table.display_name in waiting:
+                line += "; " + self.scan.refusal(table).rstrip(".").replace("Still checking", "still checking")
             if table.description:
                 line += f". {table.description}"
             lines.append(line)
@@ -205,8 +219,17 @@ class Gateway:
             result = self.backend.execute(query, self.key, self.max_rows)
             if self.phi:
                 entry.kinds = token_kinds(result.rows)
+                if self.phi_cleaner:
+                    # Clean before the swap, and leave keyed tokens alone, so a value found in
+                    # text takes the same fake the column of that kind gets. The reply's tokens
+                    # are marked read first, so no fake drawn for text equals a value among them.
+                    entry.outcome = "withheld"
+                    self.phi.fakes.note_tokens([*result.columns, *(cell for row in result.rows for cell in row)])
+                    result = self._clean(result, self.phi_cleaner, _phi_clean_positions(query.settled_outputs, result.columns))
                 columns, rows = self.phi.fakes.swap_rows(result.columns, result.rows)
                 result = replace(result, columns=columns, rows=rows)
+                if query.text_pieces is not None:
+                    result = _cut_pieces(result, query.text_pieces)
             elif cleaner:
                 entry.outcome = "withheld"  # until cleaning succeeds
                 result = self._clean(result, cleaner, only)
@@ -222,7 +245,13 @@ class Gateway:
                 raise GatewayError(self._checked(token_type_error(entry.query.typed_tokens))) from None
             message = str(error)
             if self.phi:
-                # The database can quote the SQL it ran, which holds keyed tokens.
+                # The database can quote the SQL it ran, which holds keyed tokens, or a text cell.
+                if self.phi_cleaner:
+                    self.phi.fakes.note_tokens([message])
+                    try:
+                        message = self.phi_cleaner.clean_text(message)
+                    except Exception:
+                        message = "(details withheld because pseudogate could not clean the free text in them)"
                 message = self.phi.fakes.swap_text(message)
             else:
                 message = self._clean_error(message, cleaner)
@@ -300,6 +329,39 @@ def token_type_error(columns: list[Column]) -> str:
     return f"The database rejected the query. {facts}"
 
 
+def _phi_clean_positions(settled: tuple[str | None, ...] | None, columns: list[str]) -> frozenset[int] | None:
+    """The output positions PHI mode cleans: all but a column whose change the database made,
+    and all of them when the reply's columns do not line up with the traced outputs by count and
+    name, as when the database names two columns of a star alike."""
+    if settled is None or len(settled) != len(columns):
+        return None
+    if any(name is not None and ascii_lower(name) != ascii_lower(column) for name, column in zip(settled, columns)):
+        return None
+    return frozenset(i for i, name in enumerate(settled) if name is None)
+
+
+def _cut_pieces(result: Result, pieces: tuple[phi_rules.Piece | None, ...]) -> Result:
+    """Each piece of cleaned text cut from its whole cell, as substr(column, start, length) would."""
+    if len(pieces) != len(result.columns) or any(
+        piece is not None and ascii_lower(piece.name) != ascii_lower(column) for piece, column in zip(pieces, result.columns)
+    ):
+        raise Refused(
+            "phi-text",
+            "PHI mode could not line up each substr on text with a column of the reply; select each piece "
+            "as its own column, without table functions that return several columns.",
+        )
+    rows = [tuple(cell if piece is None else _piece(cell, piece) for cell, piece in zip(row, pieces)) for row in result.rows]
+    return replace(result, rows=rows)
+
+
+def _piece(cell, piece: phi_rules.Piece):
+    # A cell too long to clean keeps its notice whole rather than a cut of it.
+    if not isinstance(cell, str) or cell == TEXT_WITHHELD:
+        return cell
+    begin = piece.start - 1
+    return cell[begin:] if piece.length is None else cell[begin : begin + piece.length]
+
+
 def _listed(column) -> str:
     how = {
         "name": ", detected by name",
@@ -320,8 +382,12 @@ def _cell(value) -> str:
         text = "0x" + bytes(value).hex()
     else:
         text = str(value)
-    text = text.replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
-    return text if len(text) <= MAX_CELL_CHARS else text[: MAX_CELL_CHARS - 3] + "..."
+    text = text.replace("\r", " ").replace("\n", " ")
+    # Cut before escaping: the 197 characters shown are the cell's own, so a piece read on with
+    # substr(column, 198, 200) starts right after them however many backslashes or pipes they hold.
+    if len(text) > MAX_CELL_CHARS:
+        text = text[: MAX_CELL_CHARS - 3] + "..."
+    return text.replace("\\", "\\\\").replace("|", "\\|")
 
 
 def _table(result: Result) -> str:

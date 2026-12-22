@@ -170,13 +170,13 @@ def test_without_presidio_free_text_cleaning_is_a_problem_naming_both_installs(c
 
 
 def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_key(capsys, monkeypatch):
-    # PHI mode reads no PSEUDOGATE_TOKEN_KEY and checks no values, so check says what each
-    # column comes back as instead of naming tokens, and finds no problem in a key the
-    # normal mode would refuse or in a missing presidio.
+    # PHI mode reads no PSEUDOGATE_TOKEN_KEY and, without the phi extra, checks no values, so
+    # check says what each column comes back as instead of naming tokens, and finds no problem
+    # in a key the normal mode would refuse or in a missing presidio.
     from pseudogate.freetext import Detector
 
     monkeypatch.setattr("pseudogate.cli.Detector", Detector)
-    monkeypatch.setitem(sys.modules, "presidio_analyzer", None)  # as on an install without the presidio extra
+    monkeypatch.setitem(sys.modules, "presidio_analyzer", None)  # as on an install without the presidio or phi extra
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "short")
     code, out = check(capsys, "--demo", "clinic", "--clean-free-text")
     _, as_json = check(capsys, "--demo", "clinic", "--json")
@@ -185,7 +185,8 @@ def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_k
     assert code == 0 and out[-1] == "ready: an MCP client can start pseudogate with these settings"
     assert lines[0] == ["ok", "source: the demo clinic of made-up patients on DuckDB, served in PHI mode (from --demo)"]
     for expected in (
-        ["ok", "extras: PHI mode decides each column by its type, name and labels and withholds text, so presidio is not needed"],
+        ["warn", "extras: PHI mode withholds text and JSON columns without the phi extra; to clean them, start pseudogate "
+         "with uvx --from 'pseudogate[phi]' pseudogate, or pip install 'pseudogate[phi]'"],
         ["warn", "text: PHI mode withholds text and JSON columns, so clean_free_text has nothing to clean"],
         ["ok", "key: PHI mode draws a key of its own for each run, so PSEUDOGATE_TOKEN_KEY is not used"],
         # Typed from src/pseudogate/demo/clinic.sql and clinic.yaml.
@@ -193,7 +194,8 @@ def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_k
         ["ok", "phi: main.patients.street_address: removed: a place smaller than a state"],
         ["ok", "phi: main.patients.zip: first 3 ZIP digits; 000 where that area has 20,000 people or fewer"],
         ["ok", "phi: main.visits.admit_date: year only"],
-        ["ok", "phi: main.visits.diagnosis_notes: withheld: text or JSON, which PHI mode does not clean yet"],
+        ["ok", "phi: main.visits.diagnosis_notes: withheld: text or JSON, which needs the phi extra: start pseudogate "
+         "with uvx --from 'pseudogate[phi]' pseudogate, or pip install 'pseudogate[phi]'"],
         ["warn", "phi: main.patients.state is listed under public:, so its values reach the agent unchanged; make sure it holds no PHI"],
     ):
         assert expected in lines
@@ -204,6 +206,65 @@ def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_k
     # Typed from src/pseudogate/demo/clinic.sql: a source value of each identifier column.
     shown = "\n".join(out + as_json)
     assert [v for v in ("Zephyrine Quillfeather", "CLN-48213", "666-01-4821", "(503) 555-0142", "zephyrine.q@example.org", "1931-05-09", "97405") if v in shown] == []
+
+
+@pytest.fixture
+def made_up_records(tmp_path):
+    """A text column of made-up record numbers and one of made-up prose without identifiers."""
+    db = tmp_path / "records.duckdb"
+    con = duckdb.connect(str(db))
+    con.execute("CREATE TABLE records (body VARCHAR, note VARCHAR)")
+    con.executemany(
+        "INSERT INTO records VALUES (?, ?)",
+        [("84729103", "seen and sent home"), ("10293847", "follow up in spring"), ("56473829", "no change"), ("91827364", "doing well")],
+    )
+    con.close()
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text('detect: "values"\n', encoding="utf-8")
+    return db, config
+
+
+def test_phi_mode_with_the_phi_extra_says_text_is_cleaned_and_detects_by_values(capsys, monkeypatch, made_up_records, tmp_path):
+    # Intent: check runs the server's startup steps, so with the phi extra it says text is
+    # cleaned and runs value detection with PHI mode's finder, without writing the saved file.
+    from pseudogate import phitext
+
+    monkeypatch.setattr("pseudogate.phitext.available", lambda: True)
+    # The finder's rules without its model: the code rule marks each record number whole.
+    monkeypatch.setattr("pseudogate.phitext.load_finder", lambda: phitext.PhiFinder(pipe=None, recognizers=[]))
+    db, config = made_up_records
+    saved = tmp_path / "pseudogate.detected.yaml"
+    code, out = check(capsys, "--duckdb", str(db), "--config", str(config), "--phi", "--detected-file", str(saved))
+    lines = [line.split(None, 1) for line in out[:-1]]
+
+    assert code == 0
+    for expected in (
+        ["ok", "extras: the phi extra is installed, so PHI mode cleans text and JSON in this process"],
+        ["ok", "phi: main.records.body: made-up ID stand-in, not the real value, detected by its values"],
+        ["ok", "phi: main.records.note: cleaned after the query by a finder that can miss identifiers; select, group by, "
+         "count, test for NULL, or read a piece with substr in the outermost select list"],
+    ):
+        assert expected in lines
+    assert not saved.exists()
+    assert [v for v in ("84729103", "10293847", "56473829", "91827364") if v in "\n".join(out)] == []
+
+
+def test_phi_mode_finder_that_cannot_load_is_one_problem_line(capsys, monkeypatch, made_up_records):
+    # Intent: the server stops with one line when its model cannot load, as on a first start
+    # with no network, so check gives that one line as a problem, not a traceback.
+    def offline():
+        raise OSError("We couldn't connect to 'https://huggingface.co' to load this file.\nCheck your connection.")
+
+    monkeypatch.setattr("pseudogate.phitext.available", lambda: True)
+    monkeypatch.setattr("pseudogate.phitext._openmed_recognizer", offline)
+    db, config = made_up_records
+    code, out = check(capsys, "--duckdb", str(db), "--config", str(config), "--phi")
+
+    assert code == 1
+    assert (
+        "problem extras: PHI mode could not load its text finder OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1: "
+        "OSError: We couldn't connect to 'https://huggingface.co' to load this file."
+    ) in [" ".join(line.split(None, 1)) for line in out]
 
 
 def test_an_unreadable_saved_detection_file_is_one_problem_line(capsys, monkeypatch, unlabelled_shop, detector, tmp_path):

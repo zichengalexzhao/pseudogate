@@ -6,7 +6,7 @@ made-up stand-ins drawn at random for the run (the same value gets the same stan
 and counts work, and a stand-in in the agent's SQL is swapped back); dates become years; birth
 years 90 or more years back and ages over 89 are grouped; ZIP codes keep 3 digits, or 000 where
 the area had 20,000 people or fewer in the 2020 Census; places, pictures and binary data are
-removed; text and JSON are withheld. Anything but =, IN, joins, grouping and counting on an
+removed; without the phi extra, text and JSON are withheld. Anything but =, IN, joins, grouping and counting on an
 identifier is refused. A fixed query set returns no source value of any identifier column.
 """
 
@@ -88,6 +88,8 @@ def clinic_source(request, clinic_duckdb):
 
 def open_clinic(backend: str, source: str, *extra: str, monkeypatch, config=CLINIC_CONFIG):
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    # These tests cover PHI mode without the phi extra. Text stays withheld either way.
+    monkeypatch.setattr("pseudogate.phitext.available", lambda: False)
     args = [f"--{backend}", source, *extra]
     if config:
         args += ["--config", str(config)]
@@ -528,7 +530,7 @@ def test_list_and_describe_say_what_each_column_becomes(duckdb_clinic):
     assert rows["age"] == "age; over 89 shown as '90 or older'"
     assert rows["zip"] == "first 3 ZIP digits; 000 where that area has 20,000 people or fewer"
     assert rows["photo"] == "removed: binary data"
-    assert rows["intake"] == "withheld: text or JSON, which PHI mode does not clean yet"
+    assert rows["intake"] == f"withheld: {phi.TEXT}"
     assert rows["state"] == "value, listed under public: and served unchanged"
 
 

@@ -181,6 +181,14 @@ def test_names_inside_dict_keys_are_cleaned(detector):
     assert result.rows == [({ANA: 2, "late parcel": 1},)]
 
 
+def test_keys_that_clean_to_the_same_token_keep_both_entries(detector):
+    # A key that is already Ana's token and her raw name clean to one key; the second is
+    # numbered rather than dropped, so the reply holds every entry the database returned.
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), detector)
+    result = cleaner.clean(Result(["j"], [({"Ana Farah": 2, ANA: 3},)], truncated=False))
+    assert result.rows == [({ANA: 2, f"{ANA} (2)": 3},)]
+
+
 def test_a_nested_cell_over_the_size_limit_is_withheld_whole():
     class Counting:
         calls = 0
