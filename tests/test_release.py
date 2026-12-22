@@ -107,8 +107,7 @@ def _load_extractor():
 def test_changelog_has_a_dated_section_for_the_project_version():
     # Intent: each version tag publishes a GitHub release page with its CHANGELOG notes,
     # and the release workflow stops before any upload when the section is missing.
-    heading = rf"^## \[{re.escape(PROJECT['version'])}\] - \d{{4}}-\d{{2}}-\d{{2}}$"
-    assert re.search(heading, CHANGELOG, re.MULTILINE)
+    assert _load_extractor().notes(CHANGELOG, PROJECT["version"]).strip()
 
 
 def test_extractor_returns_exactly_the_0_2_0_section():

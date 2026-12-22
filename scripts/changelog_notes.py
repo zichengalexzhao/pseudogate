@@ -1,6 +1,6 @@
 """Print the CHANGELOG.md section for one version, for a GitHub release page.
 
-Usage: python scripts/changelog_notes.py 0.2.0 [CHANGELOG.md]
+Usage: python scripts/changelog_notes.py 0.2.0 (run from the repository root)
 Exits 1 with a message on stderr when the version has no dated section.
 """
 
@@ -21,9 +21,9 @@ def notes(changelog: str, version: str) -> str:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3):
+    if len(sys.argv) != 2:
         sys.exit(__doc__)
-    path = Path(sys.argv[2] if len(sys.argv) == 3 else "CHANGELOG.md")
+    path = Path("CHANGELOG.md")
     try:
         sys.stdout.write(notes(path.read_text(encoding="utf-8"), sys.argv[1]))
     except ValueError as error:
