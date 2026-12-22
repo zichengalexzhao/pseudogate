@@ -159,6 +159,20 @@ def _is_duckdb_error(error: BaseException) -> bool:
     return isinstance(error, duckdb.Error)
 
 
+def hide_secrets(text: str, source: Source, environ: Mapping[str, str]) -> str:
+    """``text`` with the source's connection string and every password it can carry replaced by [hidden].
+
+    A driver's error can quote the string it was given, so a line built from an error passes
+    through here before it is logged.
+    """
+    secrets = [environ.get("PGPASSWORD")]
+    if source.kind == "postgres":
+        secrets += [source.target, (parse_conninfo(source.target) or {}).get("password")]
+    for secret in sorted(filter(None, secrets), key=len, reverse=True):
+        text = text.replace(secret, "[hidden]")
+    return text
+
+
 def _first_line(text: str) -> str:
     return next((line.strip() for line in str(text).splitlines() if line.strip()), "")
 
@@ -192,9 +206,7 @@ def _postgres(error: BaseException, source: Source, environ: Mapping[str, str]) 
                 f"cannot reach Postgres at {server} ({cause.lower()}); start the database server, "
                 f"or fix the host and port in {source.origin}"
             )
-    detail = _first_line(text.rpartition(" failed: ")[2] if " failed: " in text else text)
-    for secret in filter(None, (source.target, (parse_conninfo(source.target) or {}).get("password"))):
-        detail = detail.replace(secret, "[hidden]")
+    detail = hide_secrets(_first_line(text.rpartition(" failed: ")[2] if " failed: " in text else text), source, environ)
     return f"Postgres at {server} as role {user} failed: {detail}"
 
 

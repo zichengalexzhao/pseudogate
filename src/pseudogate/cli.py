@@ -28,7 +28,7 @@ from .gateway import Gateway
 from .catalog import Catalog
 from .labels import apply_labels, labels_from_config, read_dbt_manifest
 from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, PgServer, open_tls
-from .source import NO_DATABASE_LOG, SOURCE_ENV, SOURCE_FORMS, SOURCE_OPTIONS, Source, describe, explain, from_args, postgres_target
+from .source import NO_DATABASE_LOG, SOURCE_ENV, SOURCE_FORMS, SOURCE_OPTIONS, Source, describe, explain, from_args, hide_secrets, postgres_target
 from .suggest import DEFAULT_SAMPLE_ROWS, render, suggest
 from .tokens import KEY_ENV, TokenKey
 from .valuescan import SAVED_FILE, ValueScan
@@ -264,7 +264,7 @@ def startup_failure(error: BaseException, source: Source, args: argparse.Namespa
     message = explain(error, source, os.environ)
     if message is None and isinstance(error, (ValueError, RuntimeError, OSError, DatabaseError)):
         message = str(error)
-    return message
+    return None if message is None else hide_secrets(message, source, os.environ)
 
 
 def _extras_in_use(args: argparse.Namespace) -> set[str]:

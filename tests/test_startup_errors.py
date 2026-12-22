@@ -211,3 +211,18 @@ def test_suggest_still_stops_with_the_line(tmp_path, monkeypatch, caplog):
     assert stop.value.code == 2
     (record,) = [r for r in caplog.records if r.name == "pseudogate" and r.levelno >= logging.ERROR]
     assert record.getMessage().startswith(f"the DuckDB file {tmp_path / 'data' / 'shop.duckdb'} does not exist")
+
+
+def test_a_startup_error_that_quotes_the_connection_string_is_logged_without_its_password(monkeypatch):
+    from pseudogate.cli import parse_args, startup_failure
+    from pseudogate.source import from_args
+
+    dsn = "postgresql://reader:s3cret-made-up@127.0.0.1:1/shop"
+    args = parse_args(["--postgres", dsn])
+    monkeypatch.setenv("PGPASSWORD", "env-made-up")
+    for error in (ValueError(f"bad value in {dsn}"), OSError("failed with password=s3cret-made-up and env-made-up")):
+        message = startup_failure(error, from_args(args, {}), args)
+        assert message is not None
+        assert "s3cret-made-up" not in message
+        assert "env-made-up" not in message
+        assert "[hidden]" in message
