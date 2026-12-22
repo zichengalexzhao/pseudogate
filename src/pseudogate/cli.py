@@ -16,7 +16,8 @@ from pathlib import Path
 
 from . import __version__, credentials, phi
 from .audit import AuditLog
-from .backends import DatabaseError
+from .backends import DatabaseError, MissingExtra
+from .check import HOW, Report, tables_text
 from .config import Settings, load_settings, positive_int
 from .detect import NO_PERSONAL_WARNING, detect_columns
 from .fakes import Fakes
@@ -24,6 +25,7 @@ from .freetext import Cleaner, Detector
 from .gateway import Gateway
 from .catalog import Catalog
 from .labels import apply_labels, labels_from_config, read_dbt_manifest
+from .source import NO_DATABASE_LOG, SOURCE_ENV, SOURCE_FORMS, SOURCE_OPTIONS, Source, describe, explain, from_args, postgres_target
 from .suggest import DEFAULT_SAMPLE_ROWS, render, suggest
 from .tokens import KEY_ENV, TokenKey
 from .valuescan import SAVED_FILE, ValueScan
@@ -32,7 +34,8 @@ logger = logging.getLogger("pseudogate")
 
 
 def _add_source_options(parser: argparse.ArgumentParser) -> None:
-    source = parser.add_mutually_exclusive_group(required=True)
+    # Not required: without one, the database comes from PSEUDOGATE_SOURCE.
+    source = parser.add_mutually_exclusive_group()
     source.add_argument("--duckdb", metavar="PATH", help="DuckDB database file (opened read-only)")
     source.add_argument(
         "--postgres",
@@ -92,17 +95,30 @@ def _add_gateway_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog="pseudogate",
-        description="MCP server that gives AI agents read-only SQL access with personal data "
-        "returned as stable tokens computed in the database. "
-        "Run `pseudogate serve-http --help` to serve it over HTTP with sign-in, "
-        "`pseudogate suggest --help` for the label suggestion command, "
-        "`pseudogate flow --help` for the dbt check "
-        "and `pseudogate check-env --help` for the credential check.",
-    )
+def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Namespace:
+    if check:
+        parser = argparse.ArgumentParser(
+            prog="pseudogate check",
+            description="Run pseudogate's startup with the server's options and environment, without serving, and "
+            "print one line per fact: the database, the tables served, each column that becomes a token and how it "
+            "was labelled or detected, whether the token key is set, missing extras, and credentials an agent could "
+            "read. It never prints a value, a password or the key. Exit code 0 means ready, 1 a problem, 2 a usage error.",
+        )
+    else:
+        parser = argparse.ArgumentParser(
+            prog="pseudogate",
+            description="MCP server that gives AI agents read-only SQL access with personal data "
+            "returned as stable tokens computed in the database. "
+            f"Without a database option it reads {SOURCE_ENV}: {SOURCE_FORMS}. "
+            "Run `pseudogate check --help` to check a setup, "
+            "`pseudogate serve-http --help` to serve it over HTTP with sign-in, "
+            "`pseudogate suggest --help` for the label suggestion command, "
+            "`pseudogate flow --help` for the dbt check "
+            "and `pseudogate check-env --help` for the credential check.",
+        )
     _add_gateway_options(parser)
+    if check:
+        parser.add_argument("--json", action="store_true", help="print the lines as JSON")
     parser.add_argument("--version", action="version", version=f"pseudogate {__version__}")
     return parser.parse_args(argv)
 
@@ -189,9 +205,35 @@ def parse_check_env_args(argv: list[str]) -> argparse.Namespace:
 
 def _source(args: argparse.Namespace) -> tuple[str | None, str | None]:
     for name in ("duckdb", "postgres", "bigquery"):
-        if getattr(args, name, None):
+        # An empty --postgres connects with libpq's variables alone.
+        if getattr(args, name, None) is not None:
             return name, getattr(args, name)
     return None, None
+
+
+def apply_source(args: argparse.Namespace, environ) -> Source | None:
+    """Set ``args.source``, and the option it stands for, from the options or else PSEUDOGATE_SOURCE.
+
+    Raises ValueError when PSEUDOGATE_SOURCE is set but unreadable.
+    """
+    source = from_args(args, environ)
+    args.source = source
+    if source is not None and source.origin == SOURCE_ENV:
+        if source.kind == "demo":
+            args.demo = True
+        else:
+            setattr(args, source.kind, source.target)
+    elif source is not None and environ.get(SOURCE_ENV, "").strip():
+        logger.info("%s is set but %s names the database, so it is ignored", SOURCE_ENV, source.origin)
+    return source
+
+
+def startup_failure(error: BaseException, source: Source) -> str | None:
+    """The one line to print for an error found while opening the source, or None for an unexpected one."""
+    message = explain(error, source, os.environ)
+    if message is None and isinstance(error, (ValueError, RuntimeError, OSError, DatabaseError)):
+        message = str(error)
+    return message
 
 
 def run_check_env(args: argparse.Namespace) -> tuple[str, int]:
@@ -202,6 +244,150 @@ def run_check_env(args: argparse.Namespace) -> tuple[str, int]:
     source, target = _source(args)
     found = credentials.check(source, target, os.environ, folder, Path.home(), agent_shell=True)
     return credentials.report(found, folder.resolve(), source), int(bool(found))
+
+
+def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Report:
+    """What the server would do with these options and this environment, as report lines.
+
+    It runs the server's own startup steps, so a failure here is the one the server would
+    print, and it serves nothing. Value detection runs as at startup, but the saved file is
+    only read, never written.
+    """
+    report = Report()
+    try:
+        source = apply_source(args, environ)
+    except ValueError as error:
+        report.add("problem", "source", str(error))
+        source = None
+    else:
+        if source is None:
+            report.add(
+                "problem", "source",
+                f"no database is set; set {SOURCE_ENV} in this server's settings to {SOURCE_FORMS}, or pass {SOURCE_OPTIONS}",
+            )
+        else:
+            report.add("ok", "source", describe(source, environ), backend=source.kind, origin=source.origin)
+
+    settings = backend = catalog = None
+    if source is not None:
+        try:
+            settings, backend, catalog = _prepare(args)
+        except Exception as error:
+            message = startup_failure(error, source)
+            if message is None:
+                raise
+            if isinstance(error, MissingExtra):
+                report.add("problem", "extras", message, missing=error.extra)
+            elif isinstance(error, RuntimeError) or explain(error, source, environ) is not None:
+                report.add("problem", "database", message)
+            else:
+                report.add("problem", "config", message)
+    try:
+        if catalog is not None:
+            _check_tables(report, args, settings, backend, catalog)
+        else:
+            _check_value_extras(report, settings, args.clean_free_text or bool(settings and settings.clean_free_text))
+        _check_key(report, environ)
+        if settings is not None:
+            _check_audit(report, args, settings)
+        if source is not None:
+            _check_credentials(report, args, source, environ, folder, home)
+    finally:
+        if backend is not None:
+            backend.close()
+    return report
+
+
+def _check_tables(report: Report, args, settings: Settings, backend, catalog: Catalog) -> None:
+    names = [t.display_name for t in catalog.tables]
+    report.add("ok" if names else "problem", "tables",
+               tables_text(names, catalog.search_schemas) if names else
+               f"none served from {', '.join(catalog.search_schemas) or 'the default schema'}; check --schema or schemas "
+               "in the config, and that pseudogate's role can read the tables",
+               tables=names)
+    wanted = args.clean_free_text or settings.clean_free_text
+    detector = _check_value_extras(report, settings, wanted)
+    if detector is not None and settings.detect not in ("off", "names"):
+        scan = ValueScan(backend, catalog, detector, _public_labels(settings), _detected_path(args), rescan=args.rescan, save=False)
+        scan.start()
+        scan.join()
+        for name in sorted(scan.waiting()):
+            report.add("warn", "tables", f"{name} could not be checked for personal data, so the server closes it", table=name)
+        for name in sorted(scan.unreadable):
+            report.add("warn", "tables", f"{name}'s rows could not be read, so it is served on column names alone", table=name)
+    for table in catalog.tables:
+        for column in table.columns:
+            how = column.labelled or column.detected
+            if column.kind:
+                report.add("ok", "token", f"{table.display_name}.{column.name} becomes {column.kind} tokens, {HOW.get(how, how)}",
+                           column=f"{table.display_name}.{column.name}", kind=column.kind, how=how)
+            elif column.clean_text:
+                report.add("ok", "text", f"{table.display_name}.{column.name}: personal data inside the text becomes tokens, {HOW['values']}",
+                           column=f"{table.display_name}.{column.name}", how=how)
+    if wanted and detector is not None:
+        report.add("ok", "text", "personal data inside every text cell becomes tokens (free-text cleaning is on)")
+    if not any(c.kind or c.clean_text for t in catalog.tables for c in t.columns):
+        report.add("warn", "token", NO_PERSONAL_WARNING)
+
+
+def _check_value_extras(report: Report, settings: Settings | None, wanted: bool):
+    """Add the line about Presidio and its spaCy model; return a detector when the server would use one."""
+    detect = settings.detect if settings is not None else None
+    if detect in ("off", "names") and not wanted:
+        report.add("ok", "extras", f"value detection is {detect} in the config, so presidio is not needed")
+        return None
+    try:
+        detector = Detector()
+    except RuntimeError as error:
+        if wanted or detect == "values":
+            report.add("problem", "extras", str(error), missing="presidio")
+        else:
+            report.add("warn", "extras", f"columns are checked by name only, not by their values; {error}", missing="presidio")
+        return None
+    report.add("ok", "extras", "presidio and its spaCy model are installed, so column values are checked too")
+    return detector
+
+
+def _check_key(report: Report, environ) -> None:
+    try:
+        _, generated = TokenKey.from_env(environ)
+    except ValueError as error:
+        report.add("problem", "key", str(error), set=True)
+        return
+    if generated:
+        report.add(
+            "warn", "key",
+            f"{KEY_ENV} is not set, so tokens change each time the server restarts; set it in this server's settings "
+            "to a secret of at least 16 bytes, marked secret",
+            set=False,
+        )
+    else:
+        report.add("ok", "key", f"{KEY_ENV} is set", set=True)
+
+
+def _check_audit(report: Report, args, settings: Settings) -> None:
+    path = Path(args.audit_log) if args.audit_log else settings.audit_log
+    if not path:
+        return
+    folder = path.parent if str(path.parent) else Path(".")
+    writable = os.access(path, os.W_OK) if path.exists() else folder.is_dir() and os.access(folder, os.W_OK)
+    if writable:
+        report.add("ok", "audit", f"one line per query goes to {path}", path=str(path))
+    else:
+        report.add("problem", "audit", f"cannot write the audit log {path}; give a path in a folder pseudogate can write", path=str(path))
+
+
+def _check_credentials(report: Report, args, source: Source, environ, folder: Path, home: Path) -> None:
+    kind, target = _source(args)
+    found = credentials.check(kind, target, environ, folder, home, agent_shell=False)
+    for finding in found:
+        report.add("problem", "credentials",
+                   f"{finding.where}: {finding.what}; an agent that reads it can reach the database without pseudogate",
+                   where=finding.where)
+    if not found:
+        report.add("ok", "credentials",
+                   "none found in this folder's .env files, ~/.pgpass or gcloud's folder; run pseudogate check-env "
+                   "in the agent's shell to check its environment too")
 
 
 def _warn_about_credentials(args: argparse.Namespace) -> None:
@@ -266,6 +452,8 @@ def _prepare(
         if demo_labels:
             args.config = args.config or str(DEMO_CONFIGS[args.demo])
 
+    if _source(args) == (None, None):
+        raise ValueError(f"no database is set: pass {SOURCE_OPTIONS}, or set {SOURCE_ENV}")
     settings: Settings = load_settings(args.config)
     if args.max_rows is not None:
         settings.max_rows = positive_int(args.max_rows, "--max-rows")
@@ -273,11 +461,11 @@ def _prepare(
         settings.max_bytes = positive_int(args.max_bytes, "--max-bytes")
     schemas = args.schema or settings.schemas
 
-    if args.duckdb:
+    if args.duckdb is not None:
         from .backends import DuckDBBackend
 
         backend = DuckDBBackend(args.duckdb)
-    elif args.postgres:
+    elif args.postgres is not None:
         from .backends import PostgresBackend
 
         backend = PostgresBackend(args.postgres)
@@ -300,14 +488,18 @@ def _prepare(
             )
         )
 
-    catalog = backend.load_catalog(schemas)
-    labels = labels_from_config(settings.personal)
-    docs = None
-    manifest = args.dbt_manifest or settings.dbt_manifest
-    if manifest:
-        docs = read_dbt_manifest(manifest)
-        labels += docs.labels
-    apply_labels(catalog.tables, labels, docs)
+    try:
+        catalog = backend.load_catalog(schemas)
+        labels = labels_from_config(settings.personal)
+        docs = None
+        manifest = args.dbt_manifest or settings.dbt_manifest
+        if manifest:
+            docs = read_dbt_manifest(manifest)
+            labels += docs.labels
+        apply_labels(catalog.tables, labels, docs)
+    except BaseException:
+        backend.close()
+        raise
     if detect:
         detect_columns(catalog.tables, _public_labels(settings), settings.detect or "names", settings.strict)
     return settings, backend, catalog
@@ -359,12 +551,7 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         if wanted:
             cleaner = column_cleaner
     if detector is not None and settings.detect != "off" and settings.detect != "names":
-        if args.detected_file:
-            saved = Path(args.detected_file)
-        elif args.demo:
-            saved = Path(args.duckdb).parent / SAVED_FILE  # the demo's scratch folder, removed at exit
-        else:
-            saved = Path(args.config).parent / SAVED_FILE if args.config else _default_detected_file(args)
+        saved = _detected_path(args)
         try:
             scan = ValueScan(backend, catalog, detector, _public_labels(settings), saved, rescan=args.rescan)
             scan.start()
@@ -449,6 +636,14 @@ def _cache_folder() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pseudogate"
 
 
+def _detected_path(args: argparse.Namespace) -> Path:
+    if args.detected_file:
+        return Path(args.detected_file)
+    if args.demo:
+        return Path(args.duckdb).parent / SAVED_FILE  # the demo's scratch folder, removed at exit
+    return Path(args.config).parent / SAVED_FILE if args.config else _default_detected_file(args)
+
+
 def _default_detected_file(args: argparse.Namespace) -> Path:
     """The current folder's file, else a per-database file in the user's cache folder.
 
@@ -459,7 +654,14 @@ def _default_detected_file(args: argparse.Namespace) -> Path:
     here = Path.cwd() / SAVED_FILE
     if here.exists() or os.access(here.parent, os.W_OK):
         return here
-    source = str(Path(args.duckdb).resolve()) if args.duckdb else args.postgres or f"bigquery:{args.bigquery}"
+    if args.duckdb is not None:
+        source = str(Path(args.duckdb).resolve())
+    elif args.postgres is not None:
+        # Connecting with libpq's variables alone: they say which database it is.
+        target = postgres_target(args.postgres, os.environ)
+        source = args.postgres or f"postgres:{target.user}@{target.server}/{target.dbname}"
+    else:
+        source = f"bigquery:{args.bigquery}"
     folder = _cache_folder()
     try:
         folder.mkdir(parents=True, exist_ok=True)
@@ -545,16 +747,40 @@ def _close(gateway: Gateway) -> None:
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="pseudogate: %(message)s")
     # Library loggers can echo SQL or tool messages; pseudogate logs only what it chooses.
-    for name in ("sqlglot", "mcp", "httpx", "google", "uvicorn"):
+    for name in ("sqlglot", "mcp", "httpx", "uvicorn"):
         logging.getLogger(name).setLevel(logging.WARNING)
+    # google.auth warns once per sign-in method it tries before failing; pseudogate's own line
+    # for the failure says what to do.
+    logging.getLogger("google").setLevel(logging.ERROR)
     # Presidio warns about every language-specific recognizer it skips.
     logging.getLogger("presidio-analyzer").setLevel(logging.ERROR)
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] == "suggest":
+    if argv and argv[0] == "check":
+        args = parse_args(argv[1:], check=True)
+        # The report holds what the startup log would say; the log would only repeat it.
+        level = logger.level
+        logger.setLevel(logging.ERROR)
         try:
-            print(run_suggest(parse_suggest_args(argv[1:])))
-        except (ValueError, RuntimeError, OSError, DatabaseError) as error:
+            report = run_check(args, os.environ, Path.cwd(), Path.home())
+        finally:
+            logger.setLevel(level)
+        print(report.json() if args.json else report.text())
+        raise SystemExit(0 if report.ready else 1)
+    if argv and argv[0] == "suggest":
+        args = parse_suggest_args(argv[1:])
+        try:
+            if apply_source(args, os.environ) is None:
+                raise ValueError(f"no database is set: pass {SOURCE_OPTIONS}, or set {SOURCE_ENV}")
+        except ValueError as error:
             logger.error("%s", error)
+            raise SystemExit(2) from None
+        try:
+            print(run_suggest(args))
+        except Exception as error:
+            message = startup_failure(error, args.source)
+            if message is None:
+                raise
+            logger.error("%s", message)
             raise SystemExit(2) from None
         return
     if argv and argv[0] == "check-env":
@@ -593,13 +819,27 @@ def main(argv: list[str] | None = None) -> None:
         return
     args = parse_args(argv)
     try:
-        gateway = build_gateway(args)
-    except (ValueError, RuntimeError, OSError) as error:
+        source = apply_source(args, os.environ)
+    except ValueError as error:
         logger.error("%s", error)
         raise SystemExit(2) from None
+    gateway = None
+    if source is None:
+        # An agent cannot see a server that exits, but it reads what the tools answer.
+        logger.warning("%s", NO_DATABASE_LOG)
+    else:
+        try:
+            gateway = build_gateway(args)
+        except Exception as error:
+            message = startup_failure(error, source)
+            if message is None:
+                raise
+            logger.error("%s", message)
+            raise SystemExit(2) from None
     from .server import build_server
 
     try:
-        build_server(gateway).run("stdio")
+        build_server(gateway, demo=source is not None and source.kind == "demo").run("stdio")
     finally:
-        _close(gateway)
+        if gateway is not None:
+            _close(gateway)

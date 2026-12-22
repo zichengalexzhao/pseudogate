@@ -96,6 +96,17 @@ def test_check_env_finds_the_password_in_the_shell(shell, folder, capsys, monkey
     assert PLANTED_PASSWORD not in "\n".join(out)
 
 
+def test_the_source_variable_counts_in_the_agents_shell_and_not_at_startup(shell, folder):
+    # Intent (agent-ready plan): PSEUDOGATE_SOURCE can hold the Postgres password. An MCP
+    # client sets it for pseudogate alone, so startup and `pseudogate check` leave it out,
+    # but in the agent's shell it is a password the agent can read.
+    environ = {"PSEUDOGATE_SOURCE": GATEWAY_URL}
+    assert credentials.check("postgres", GATEWAY_URL, environ, folder, shell, agent_shell=False) == []
+    (found,) = credentials.check("postgres", GATEWAY_URL, environ, folder, shell, agent_shell=True)
+    assert found.where == "environment variable PSEUDOGATE_SOURCE"
+    assert PLANTED_PASSWORD not in found.what
+
+
 def test_check_env_finds_the_gateways_entry_in_pgpass(shell, folder, capsys):
     (shell / ".pgpass").write_text(
         f"warehouse.internal:5432:events:reporting:{PLANTED_PASSWORD}\n"

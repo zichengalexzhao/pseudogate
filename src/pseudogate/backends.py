@@ -29,8 +29,22 @@ class Result:
     bytes_scanned: int | None = None
 
 
-def _missing_driver(extra: str) -> RuntimeError:
-    return RuntimeError(f"this backend needs the {extra} extra: pip install 'pseudogate[{extra}]'")
+class MissingExtra(RuntimeError):
+    """An optional extra pseudogate needs is not installed; the message gives the uvx and pip fixes."""
+
+    def __init__(self, extra: str, message: str):
+        super().__init__(message)
+        self.extra = extra
+
+
+def _missing_driver(extra: str, database: str) -> MissingExtra:
+    # uvx builds a fresh environment from its arguments on every start, so pip install alone
+    # does not fix a server an MCP client starts with uvx.
+    return MissingExtra(
+        extra,
+        f"connecting to {database} needs the {extra} extra: start pseudogate with "
+        f"uvx --from 'pseudogate[{extra}]' pseudogate, or install it with pip install 'pseudogate[{extra}]'",
+    )
 
 
 def _group_tables(rows, database: str = "") -> list[Table]:
@@ -164,7 +178,7 @@ class PostgresBackend:
             import psycopg
             from psycopg.conninfo import conninfo_to_dict, make_conninfo
         except ImportError:
-            raise _missing_driver("postgres") from None
+            raise _missing_driver("postgres", "Postgres") from None
         self._psycopg = psycopg
         options = conninfo_to_dict(dsn).get("options") or ""
         # DateStyle fixes the text form a date is hashed from, so a date gets the same
@@ -343,7 +357,7 @@ class BigQueryBackend:
         try:
             from google.cloud import bigquery
         except ImportError:
-            raise _missing_driver("bigquery") from None
+            raise _missing_driver("bigquery", "BigQuery") from None
         self._bigquery = bigquery
         self.settings = settings
         self._client = client or bigquery.Client(project=settings.project, location=settings.location)

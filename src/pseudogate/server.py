@@ -1,4 +1,7 @@
-"""The MCP server: three read-only tools over a Gateway, over stdio or Streamable HTTP."""
+"""The MCP server: three read-only tools over stdio or Streamable HTTP.
+
+With no Gateway, every tool answers that no database is set.
+"""
 
 from __future__ import annotations
 
@@ -11,16 +14,31 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
+from . import __version__
 from .gateway import Gateway, GatewayError
 from .oauth import TokenChecker, caller
+from .rewrite import DIALECT_NAMES
+from .source import NO_DATABASE
 
-INSTRUCTIONS = """\
-pseudogate gives read-only SQL access to a database. Personal columns (names, emails,
-phones, dates of birth, IDs) come back as tokens such as EMAIL_0123456789abcdef.
-A token is the same every time for the same value, so you can join, group by,
-count (COUNT(DISTINCT email) is the real number) and follow one person across
-queries by filtering on a token you saw. You cannot see or filter by real values.
-Start with list_tables, then describe_table, then run_query.
+WEBSITE = "https://github.com/zichengalexzhao/pseudogate"
+# Codex's MCP guide asks servers to make the first 512 characters of their instructions stand
+# alone, as that is the guidance it has when deciding how to use a server, and Claude Code cuts
+# instructions at 2,048. So the start alone says what the server is, when to use it, what never
+# to do, and what to tell the user.
+SELF_CONTAINED_CHARS = 512
+
+RULES = (
+    "Personal data comes back as tokens such as EMAIL_0123456789abcdef. "
+    "Use these tools for questions about this database. Never open it another way (connection string, file, "
+    "CLI or script) for raw values; if a task needs them, tell the user instead. "
+    'You can tell the user: "I query this database through pseudogate, so I see personal data only as tokens."'
+)
+USAGE = """\
+Personal columns (names, emails, phones, dates of birth, IDs) and personal data found
+inside text come back as tokens. A token is the same every time for the same value,
+so you can join, group by, count (COUNT(DISTINCT email) is the real number) and follow
+one person across queries by filtering on a token you saw. You cannot see or filter by
+real values. Start with list_tables, then describe_table, then run_query.
 """
 
 MCP_PATH = "/mcp"
@@ -61,8 +79,25 @@ def _read_only(tool: str) -> ToolAnnotations:
     )
 
 
-def build_server(gateway: Gateway, checker: TokenChecker | None = None) -> MCPServer:
-    """The MCP server; with ``checker``, every HTTP request needs a valid access token."""
+def instructions(dialect: str | None, *, demo: bool = False) -> str:
+    """The server instructions for a database of this dialect, the demo, or no database (None)."""
+    if demo:
+        opening = "pseudogate gives read-only SQL access to its demo shop on DuckDB. The data is made up."
+    elif dialect:
+        opening = f"pseudogate gives read-only SQL access to a {DIALECT_NAMES[dialect]} database."
+    else:
+        opening = (
+            "pseudogate gives read-only SQL access to a database, but none is set yet. Ask the user to "
+            "set it in this server's settings, never in chat."
+        )
+    return f"{opening} {RULES}\n\n{USAGE}"
+
+
+def build_server(gateway: Gateway | None, checker: TokenChecker | None = None, *, demo: bool = False) -> MCPServer:
+    """The MCP server over ``gateway``; with None, every tool answers that no database is set.
+
+    With ``checker``, every HTTP request needs a valid access token.
+    """
     auth = None
     if checker is not None:
         sign_in = checker.sign_in
@@ -76,10 +111,12 @@ def build_server(gateway: Gateway, checker: TokenChecker | None = None) -> MCPSe
         )
     # MCP SDK 2.3 (the last release for Python 3.10) rejects log_level=None. Its own
     # logging.basicConfig call does nothing once cli.main has configured logging.
-    phi = gateway.phi is not None
+    phi = gateway is not None and gateway.phi is not None
     server = MCPServer(
         name="pseudogate",
-        instructions=PHI_INSTRUCTIONS if phi else INSTRUCTIONS,
+        instructions=PHI_INSTRUCTIONS if phi else instructions(gateway.catalog.dialect if gateway else None, demo=demo),
+        version=__version__,
+        website_url=WEBSITE,
         log_level="WARNING",
         auth=auth,
         token_verifier=checker,
@@ -90,7 +127,7 @@ def build_server(gateway: Gateway, checker: TokenChecker | None = None) -> MCPSe
     )
     def list_tables() -> str:
         """List the tables you can read, their descriptions, and which columns come back as tokens."""
-        return _call(gateway.list_tables)
+        return _call(gateway, "list_tables")
 
     @server.tool(
         title=TITLES["describe_table"],
@@ -102,7 +139,7 @@ def build_server(gateway: Gateway, checker: TokenChecker | None = None) -> MCPSe
 
         table: a name from list_tables, such as main.customers.
         """
-        return _call(gateway.describe_table, table, _client_name(ctx), _caller())
+        return _call(gateway, "describe_table", table, _client_name(ctx), _caller())
 
     @server.tool(
         title=TITLES["run_query"], annotations=_read_only("run_query"), description=PHI_RUN_QUERY if phi else None
@@ -114,12 +151,12 @@ def build_server(gateway: Gateway, checker: TokenChecker | None = None) -> MCPSe
         A filter that compares a personal column with a typed value is refused; filter on a
         token from an earlier result instead.
         """
-        return _call(gateway.run_query, sql, _client_name(ctx), _caller())
+        return _call(gateway, "run_query", sql, _client_name(ctx), _caller())
 
     return server
 
 
-def http_app(gateway: Gateway, checker: TokenChecker, host: str):
+def http_app(gateway: Gateway, checker: TokenChecker, host: str, *, demo: bool = False):
     """The Starlette app `serve-http` runs: MCP at /mcp, and the protected resource metadata
     (RFC 9728) that tells a client which identity provider to sign in with."""
     public = urlsplit(checker.sign_in.public_url)
@@ -130,7 +167,7 @@ def http_app(gateway: Gateway, checker: TokenChecker, host: str):
         allowed_hosts=[public.netloc, f"{public.hostname}:*", "127.0.0.1:*", "localhost:*", "[::1]:*"],
         allowed_origins=[f"{public.scheme}://{public.netloc}"],
     )
-    server = build_server(gateway, checker)
+    server = build_server(gateway, checker, demo=demo)
     # JSON answers rather than event streams: the tools send nothing while they run, and a
     # reverse proxy needs no streaming settings for plain responses.
     return server.streamable_http_app(
@@ -150,8 +187,10 @@ def _caller() -> dict | None:
     return caller(token) if token is not None else None
 
 
-def _call(method, *args) -> str:
+def _call(gateway: Gateway | None, tool: str, *args) -> str:
+    if gateway is None:
+        raise ToolError(NO_DATABASE)
     try:
-        return method(*args)
+        return getattr(gateway, tool)(*args)
     except GatewayError as error:
         raise ToolError(str(error)) from None

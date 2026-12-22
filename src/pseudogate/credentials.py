@@ -22,7 +22,7 @@ from urllib.parse import parse_qsl, unquote
 OWN_VARIABLES = frozenset({
     "PGPASSWORD", "PGPASSFILE", "PGHOST", "PGHOSTADDR", "PGPORT", "PGUSER", "PGDATABASE",
     "PGSERVICE", "PGSERVICEFILE", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
-    "PSEUDOGATE_TOKEN_KEY",
+    "PSEUDOGATE_TOKEN_KEY", "PSEUDOGATE_SOURCE",
 })
 ENV_FILE_NAME = re.compile(r"^(\.env(\..+)?|.+\.env|\.envrc)$")
 # Folders of installed packages and build output; their .env files belong to other projects.

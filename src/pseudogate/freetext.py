@@ -16,10 +16,16 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 
-from .backends import Result
+from .backends import MissingExtra, Result
 from .tokens import TOKEN_IN_TEXT, TokenKey
 
 NLP_MODEL = "en_core_web_lg"
+# The model is not on PyPI, and `spacy download` needs pip, which a uvx environment lacks, so
+# under uvx it is added by its release URL. The version must match the spaCy that presidio installs.
+NLP_MODEL_URL = (
+    "https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl"
+)
+UVX_WITH_MODEL = f"uvx --from 'pseudogate[presidio]' --with 'en-core-web-lg @ {NLP_MODEL_URL}' pseudogate"
 # Presidio entity name -> token kind: what suggest and value detection look for.
 ENTITY_KINDS = {"PERSON": "PERSON", "EMAIL_ADDRESS": "EMAIL", "PHONE_NUMBER": "PHONE"}
 # Names in chat text that the model's entity tagger misses, found by chatnames.ChatNameRecognizer.
@@ -88,16 +94,20 @@ def _load_analyzer():
         from presidio_analyzer import AnalyzerEngine
         from presidio_analyzer.nlp_engine import NlpEngineProvider
     except ImportError:
-        raise RuntimeError(
-            "free-text cleaning needs the presidio extra: pip install 'pseudogate[presidio]' "
-            f"and python -m spacy download {NLP_MODEL}"
+        raise MissingExtra(
+            "presidio",
+            f"checking values and cleaning free text need the presidio extra and the spaCy model {NLP_MODEL}: "
+            f"start pseudogate with {UVX_WITH_MODEL}, or pip install 'pseudogate[presidio]' "
+            f"and python -m spacy download {NLP_MODEL}",
         ) from None
     import spacy.util
 
     if not spacy.util.is_package(NLP_MODEL):
         # Presidio would download the model itself, writing pip output to the MCP channel.
-        raise RuntimeError(
-            f"the spaCy model {NLP_MODEL} is not installed: python -m spacy download {NLP_MODEL}"
+        raise MissingExtra(
+            "presidio",
+            f"the spaCy model {NLP_MODEL} is not installed: start pseudogate with {UVX_WITH_MODEL}, "
+            f"or run python -m spacy download {NLP_MODEL}",
         )
     configuration = {
         "nlp_engine_name": "spacy",

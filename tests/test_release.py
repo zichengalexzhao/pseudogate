@@ -61,6 +61,36 @@ def test_registry_entry_names_the_pypi_package_at_this_version():
     assert package["registryType"] == "pypi"
 
 
+def test_registry_entry_starts_without_arguments_and_keeps_passwords_in_secret_variables():
+    # Intent (agent-ready plan): a client installs from the registry with no required
+    # argument, the database comes from PSEUDOGATE_SOURCE, and every variable that can hold
+    # a password is marked secret so the client keeps it out of plain settings.
+    from pseudogate.source import SOURCE_ENV
+    from pseudogate.tokens import KEY_ENV
+
+    (package,) = SERVER["packages"]
+    assert [a for a in package.get("packageArguments", []) if a.get("isRequired")] == []
+    variables = {v["name"]: v for v in package["environmentVariables"]}
+    assert {name for name, v in variables.items() if v.get("isSecret")} == {SOURCE_ENV, "PGPASSWORD", KEY_ENV}
+    assert not any(v.get("isRequired") for v in variables.values())
+
+
+def test_registry_description_names_all_three_databases_within_the_limit():
+    # The registry schema caps description at 100 characters.
+    description = SERVER["description"]
+    assert len(description) <= 100
+    assert all(name in description for name in ("Postgres", "BigQuery", "DuckDB"))
+
+
+def test_the_uvx_line_for_the_spacy_model_names_the_model_the_project_installs():
+    # The model is not on PyPI, so the line pseudogate prints carries its URL; it must stay
+    # the one the project's own environment is built and tested with.
+    from pseudogate.freetext import NLP_MODEL_URL
+
+    sources = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]["sources"]
+    assert NLP_MODEL_URL == sources["en-core-web-lg"]["url"]
+
+
 def test_readme_carries_the_registry_ownership_line_for_the_server_name():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert re.search(rf"mcp-name: {re.escape(SERVER['name'])}(\s|-->)", readme)
