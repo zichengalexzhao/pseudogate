@@ -46,7 +46,7 @@ Every way to connect, each with an install form and the one setting that names t
 
 - **When to use it.** Your user wants answers from a Postgres, BigQuery or DuckDB database, and names, emails or phone numbers must not reach the model. You send one read-only `SELECT` at a time; personal columns come back as tokens you can still join, group and count on.
 - **A masked, SELECT-only database role** fits when the database itself should enforce the masking for every client. To combine both, connect pseudogate as that role: the role limits what the database returns, and pseudogate limits what you can send.
-- **Tokens are made in the database** by a keyed hash (`PSEUDOGATE_TOKEN_KEY`). Raw values of tokenized columns never reach the agent. Columns tokenized by name or label never leave the database; value detection and free-text cleaning, with the presidio extra, read text inside pseudogate's own process.
+- **Tokens are made in the database** by a keyed hash (`PSEUDOGATE_TOKEN_KEY`). Raw values of tokenized columns never reach the agent. Columns tokenized by name or label never leave the database; value detection and free-text cleaning, with the presidio extra, and PHI mode's cleaning of text, JSON and binary columns, with the phi extra, read raw values inside pseudogate's own process.
 - **Read-only is tested:** [35 bypass cases](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/read-only-bypass-tests.md), each refused before the database is called.
 - **Install** (the made-up demo shop; the table above has the other databases):
 
