@@ -83,6 +83,8 @@ or add the same `mcpServers` entry as Claude Desktop to `~/.cursor/mcp.json`.
 code --add-mcp '{"name":"pseudogate","command":"uvx","args":["pseudogate","--demo"]}'
 ```
 
+A Glama deploy serves the made-up demo shop only and does not take a database password.
+
 ## Try it
 
 These steps work on a scratch database. Run them from a clone of this repository, so the
