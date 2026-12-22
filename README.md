@@ -220,6 +220,11 @@ pseudogate refuses, with a message saying what to do instead:
   the like); add more with `allow_functions`
 - query parameters
 
+When the database rejects a query because it hands a token column to a function, cast,
+arithmetic or comparison that needs the column's stored type, such as `year(birth_date)`
+on a date, pseudogate answers that the column comes back as tokens and what the agent can
+do with it instead, not the database's error.
+
 ## Tokens
 
 A token is the kind, an underscore, and the first 16 hex digits of
@@ -234,8 +239,9 @@ claude mcp add pseudogate-tokens -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32
   uvx pseudogate --duckdb "$HOME/data/shop.duckdb" --config pseudogate.yaml
 ```
 
-Without it pseudogate makes a random key and warns that tokens change when the
-server restarts. The key reaches the database only as two bind parameters (the
+Without it pseudogate makes a random key, so tokens change when the server restarts.
+It warns in its log, and since an agent does not see that log, the server's instructions
+and `list_tables` say so too. The key reaches the database only as two bind parameters (the
 HMAC inner and outer pads), never in query text, and pseudogate withholds any reply
 that would contain it.
 

@@ -11,11 +11,11 @@ from dataclasses import replace
 from . import phi as phi_rules
 from .audit import AuditLog, Entry, token_kinds
 from .backends import DatabaseError, Result, human_bytes
-from .catalog import Catalog
+from .catalog import Catalog, Column
 from .fakes import has_token
 from .refusal import Refused
 from .rewrite import DIALECT_NAMES, rewrite
-from .tokens import TokenKey
+from .tokens import RANDOM_KEY_NOTE, TokenKey
 
 logger = logging.getLogger("pseudogate")
 
@@ -49,6 +49,7 @@ class Gateway:
         scan=None,
         audit: AuditLog | None = None,
         phi: phi_rules.Mode | None = None,
+        random_key: bool = False,
     ):
         self.backend = backend
         self.catalog = catalog
@@ -60,6 +61,7 @@ class Gateway:
         self.scan = scan
         self.audit = audit
         self.phi = phi  # PHI mode: every column gets its Safe Harbor change, identifiers come back as stand-ins
+        self.random_key = random_key  # PSEUDOGATE_TOKEN_KEY is unset: tokens last only until a restart
 
     def list_tables(self) -> str:
         if self.phi:
@@ -68,6 +70,7 @@ class Gateway:
             f"Tables you can read ({DIALECT_NAMES[self.catalog.dialect]}). "
             "Columns marked as tokens come back as stable tokens such as EMAIL_0123456789abcdef: "
             "the same value always gives the same token, so you can join, group and count on them."
+            + (f" {RANDOM_KEY_NOTE}" if self.random_key else "")
         ]
         waiting = self.scan.waiting() if self.scan else frozenset()
         for table in self.catalog.tables:
@@ -212,6 +215,10 @@ class Gateway:
             raise GatewayError(self._checked(refusal.message), refusal.reason) from None
         except DatabaseError as error:
             logger.info("%s database-error", tool)
+            if error.type_error and entry.query is not None and entry.query.typed_tokens:
+                # The database's own error would quote the rewritten SQL and suggest a cast,
+                # which fails on a token too.
+                raise GatewayError(self._checked(token_type_error(entry.query.typed_tokens))) from None
             message = str(error)
             if self.phi:
                 # The database can quote the SQL it ran, which holds keyed tokens.
@@ -265,6 +272,31 @@ class Gateway:
             logger.error("withheld a reply that contained a keyed token")
             raise GatewayError("The reply was withheld because it held a keyed token in PHI mode.")
         return text
+
+
+def token_type_error(columns: list[Column]) -> str:
+    """The answer when the database rejects a query that needs a token column's stored type."""
+    names = " and ".join(c.name for c in columns)
+    kinds = ", ".join(f"{c.kind}_..." for c in columns)
+    types = " and ".join(dict.fromkeys(c.type for c in columns))
+    first = columns[0].name
+    if len(columns) == 1:
+        facts = (
+            f"{names} comes back as a token ({kinds}), which is text, so functions, casts, arithmetic "
+            f"and comparisons that need its {types} type cannot run on it. You can select, group, join "
+            f"and count it, as in COUNT(DISTINCT {first}), or compare it with = to a token from an "
+            f"earlier result. If the question needs the real values, tell the user that pseudogate "
+            f"returns {names} only as a token."
+        )
+    else:
+        facts = (
+            f"{names} come back as tokens ({kinds}), which are text, so functions, casts, arithmetic "
+            f"and comparisons that need their {types} types cannot run on them. You can select, group, "
+            f"join and count them, as in COUNT(DISTINCT {first}), or compare them with = to tokens from "
+            f"an earlier result. If the question needs the real values, tell the user that pseudogate "
+            f"returns {names} only as tokens."
+        )
+    return f"The database rejected the query. {facts}"
 
 
 def _listed(column) -> str:

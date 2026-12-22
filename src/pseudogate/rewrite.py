@@ -80,6 +80,9 @@ class Rewritten:
     # The SQL as the audit log keeps it. In PHI mode it names stand-ins where ``sql`` has the
     # keyed tokens they stand for, which must never leave the process.
     log_sql: str = ""
+    # Token columns stored as another type than text (a date, a number) that the query hands
+    # to a function, cast, arithmetic or comparison, which would need that type.
+    typed_tokens: list[Column] = field(default_factory=list)
 
 
 def rewrite(
@@ -108,12 +111,15 @@ def rewrite(
         sources.append((node, table))
 
     swaps: list[tuple[exp.Literal, str]] = []
+    typed_tokens: list[Column] = []
     if phi:
         swaps = phi_rules.check_query(tree, sources, phi.fakes)
         text_columns: frozenset[int] | None = frozenset()
     else:
-        _refuse_typed_filters(tree, sources, dialect)
+        token_column = _token_column_finder(sources)
+        _refuse_typed_filters(tree, token_column)
         text_columns = _text_output_columns(tree, sources)
+        typed_tokens = _typed_token_uses(tree, token_column, dialect)
     columns = _read_columns(tree, sources)
 
     uses_key = False
@@ -144,6 +150,7 @@ def rewrite(
         text_columns=text_columns,
         columns=columns,
         log_sql=log_sql,
+        typed_tokens=typed_tokens,
     )
 
 
@@ -382,34 +389,45 @@ def _token_subquery(node: exp.Table, table: Table, catalog: Catalog, birth_cutof
     return subquery
 
 
-def _refuse_typed_filters(
-    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str
-) -> None:
+def _token_column_finder(sources: list[tuple[exp.Table, Table]]):
+    """A function that gives the token column a column reference in the SQL names, or None.
+
+    A qualified name is looked up in the table its qualifier names; any other name, such as
+    one qualified by a CTE or subquery alias, matches a token column of that name in any
+    table the query reads.
+    """
+    by_reference: dict[str, Table] = {}
+    by_name: dict[str, Column] = {}
+    for node, table in sources:
+        alias = node.args.get("alias")
+        ref_ident = alias.this if isinstance(alias, exp.TableAlias) and alias.this else node.this
+        by_reference[ascii_lower(ref_ident.this)] = table
+        for column in table.columns:
+            if column.kind:
+                by_name.setdefault(ascii_lower(column.name), column)
+
+    def find(column: exp.Column) -> Column | None:
+        name = ascii_lower(column.name)
+        table = by_reference.get(ascii_lower(column.table)) if column.table else None
+        if table is None:
+            return by_name.get(name)
+        return next((c for c in table.columns if c.kind and ascii_lower(c.name) == name), None)
+
+    return find
+
+
+def _refuse_typed_filters(tree: exp.Expression, token_column) -> None:
     """Refuse comparisons of a personal column with a typed value.
 
     The comparison could never match, because the column is a token by then. Refusing
     it tells the agent why and how to filter instead.
     """
-    by_reference: dict[str, Table] = {}
-    personal_by_name: dict[str, tuple[str, str]] = {}
-    for node, table in sources:
-        alias = node.args.get("alias")
-        ref_ident = alias.this if isinstance(alias, exp.TableAlias) and alias.this else node.this
-        by_reference[ascii_lower(ref_ident.this)] = table
-        for name, kind in table.personal.items():
-            personal_by_name.setdefault(ascii_lower(name), (name, kind))
 
-    def personal_column(side: exp.Expression) -> tuple[str, str] | None:
+    def personal_column(side: exp.Expression) -> Column | None:
         for column in side.find_all(exp.Column):
-            name = ascii_lower(column.name)
-            qualifier = ascii_lower(column.table) if column.table else ""
-            table = by_reference.get(qualifier) if qualifier else None
-            if table is not None:
-                kind = {ascii_lower(k): (k, v) for k, v in table.personal.items()}.get(name)
-            else:
-                kind = personal_by_name.get(name)
-            if kind:
-                return kind
+            found = token_column(column)
+            if found:
+                return found
         return None
 
     for node in tree.walk():
@@ -428,7 +446,7 @@ def _refuse_typed_filters(
             if not found:
                 continue
             if any(_is_typed_value(other) for j, other in enumerate(sides) if j != i):
-                name, kind = found
+                name, kind = found.name, found.kind
                 raise Refused(
                     "typed-filter",
                     f"{name} comes back as a token ({kind}_...), so it cannot be compared with a "
@@ -436,6 +454,53 @@ def _refuse_typed_filters(
                     f"({name} = '{kind}_0123456789abcdef'), join on {name}, or count it with "
                     f"COUNT(DISTINCT {name}).",
                 )
+
+
+# Functions that take a token as readily as the value it stands for, so a token column
+# inside one is never the cause of a type error the database reports.
+TOKEN_SAFE = (exp.Count, exp.Min, exp.Max, exp.AnyValue, exp.Coalesce, exp.ArrayAgg, exp.GroupConcat)
+# Functions, casts, arithmetic (including unary minus) and comparisons. AND, OR and || are
+# left out: they never need a date or number.
+TYPED_USES = (exp.Func, exp.Binary, exp.Between, exp.In, exp.Neg)
+
+
+def _typed_token_uses(tree: exp.Expression, token_column, dialect: str) -> list[Column]:
+    """Token columns stored as another type than text that the SQL hands to a function,
+    cast, arithmetic or comparison.
+
+    A token is text, so the database cannot apply year(), + INTERVAL, a cast to DATE or a
+    comparison with a date to it. When the database rejects such a query for a type error,
+    the gateway names these columns instead of passing on an error that quotes the rewrite.
+    """
+    found: dict[int, Column] = {}
+    for node in tree.find_all(exp.Column):
+        column = token_column(node)
+        if column is None or not _stored_as_non_text(column.type, dialect):
+            continue
+        parent = node.parent
+        while isinstance(parent, (exp.Paren, exp.Distinct)):
+            parent = parent.parent
+        if isinstance(parent, TOKEN_SAFE):
+            continue
+        if isinstance(parent, exp.Cast) and parent.to.is_type(*exp.DataType.TEXT_TYPES):
+            continue
+        if isinstance(parent, TYPED_USES) and not isinstance(parent, (exp.Connector, exp.DPipe)):
+            found.setdefault(id(column), column)
+    return list(found.values())
+
+
+def _stored_as_non_text(stored_type: str, dialect: str) -> bool:
+    """True when the column's stored type is known and is not text.
+
+    An unknown type, such as Postgres's USER-DEFINED for an enum or citext, counts as text:
+    the gateway then claims nothing about it.
+    """
+    try:
+        built = exp.DataType.build(stored_type, dialect=dialect)
+    except (ParseError, ValueError):
+        return False
+    unknown = (exp.DataType.Type.USERDEFINED, exp.DataType.Type.UNKNOWN)
+    return not built.is_type(*exp.DataType.TEXT_TYPES, *unknown)
 
 
 def _is_typed_value(side: exp.Expression) -> bool:

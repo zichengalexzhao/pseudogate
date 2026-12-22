@@ -20,6 +20,7 @@ from .gateway import Gateway, GatewayError
 from .oauth import TokenChecker, caller
 from .rewrite import DIALECT_NAMES
 from .source import NO_DATABASE, not_serving
+from .tokens import RANDOM_KEY_NOTE
 
 WEBSITE = "https://github.com/zichengalexzhao/pseudogate"
 # Codex's MCP guide asks servers to make the first 512 characters of their instructions stand
@@ -85,10 +86,13 @@ def _read_only(tool: str) -> ToolAnnotations:
     )
 
 
-def instructions(dialect: str | None, *, demo: str | None = None, phi: bool = False, failed: bool = False) -> str:
+def instructions(
+    dialect: str | None, *, demo: str | None = None, phi: bool = False, failed: bool = False, random_key: bool = False
+) -> str:
     """The server instructions for a database of this dialect, a demo (shop or clinic), or no database (None).
 
     ``failed`` means a database is set but could not be served; it takes the place of the others.
+    ``random_key`` says PSEUDOGATE_TOKEN_KEY is unset, so tokens last only until a restart.
     """
     mode = " in PHI mode" if phi else ""
     if failed:
@@ -106,7 +110,11 @@ def instructions(dialect: str | None, *, demo: str | None = None, phi: bool = Fa
             "set it in this server's settings, never in chat."
         )
     rules, usage = (PHI_RULES, PHI_USAGE) if phi else (RULES, USAGE)
-    return f"{opening} {rules}\n\n{usage}"
+    text = f"{opening} {rules}\n\n{usage}"
+    if random_key and not phi:
+        # PHI mode's usage text already says its stand-ins are drawn for this server run.
+        text += f"\n{RANDOM_KEY_NOTE}\n"
+    return text
 
 
 def build_server(
@@ -131,11 +139,16 @@ def build_server(
     # MCP SDK 2.3 (the last release for Python 3.10) rejects log_level=None. Its own
     # logging.basicConfig call does nothing once cli.main has configured logging.
     phi = gateway is not None and gateway.phi is not None
+    random_key = gateway is not None and gateway.random_key
     unavailable = NO_DATABASE if failure is None else not_serving(failure)
     server = MCPServer(
         name="pseudogate",
         instructions=instructions(
-            gateway.catalog.dialect if gateway else None, demo=demo, phi=phi, failed=failure is not None
+            gateway.catalog.dialect if gateway else None,
+            demo=demo,
+            phi=phi,
+            failed=failure is not None,
+            random_key=random_key,
         ),
         version=__version__,
         website_url=WEBSITE,
