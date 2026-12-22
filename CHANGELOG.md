@@ -12,6 +12,13 @@ All notable changes to pseudogate are listed here. The format follows
   command and checkpoint blobs removed. JSON keys are cleaned too. The finder can miss
   identifiers in text. SQL can only select, group, count and test cleaned text for NULL, and
   read a long cell in pieces with `substr`, cut from the cleaned text.
+- `pseudogate serve-pg` serves the same read-only, tokenized queries to any Postgres
+  client (psql, psycopg, JDBC, a BI tool). It listens on 127.0.0.1 by default, signs
+  clients in with SCRAM-SHA-256 and the password in `PSEUDOGATE_PG_PASSWORD`, takes TLS
+  with `--tls-cert` and `--tls-key`, and answers catalog queries such as psql's `\dt`
+  from a copy that shows only the served tables. Its statements go to the audit log too,
+  with a null `user`. It was tried with psql, psycopg, pgjdbc and Metabase. It does not
+  serve PHI mode yet.
 
 ### Fixed
 
@@ -21,6 +28,9 @@ All notable changes to pseudogate are listed here. The format follows
 - A cell longer than 200 characters that holds backslashes or pipes shows its first 197
   characters. Before, the reply's escape characters counted toward the 200, so it showed
   fewer.
+- A column written with its schema and table, such as `main.customers.id`, as BI tools
+  such as Metabase write columns, now works on a table with personal columns; the
+  database refused it before.
 
 ## [0.2.1] - 2026-12-22
 
@@ -41,14 +51,7 @@ All notable changes to pseudogate are listed here. The format follows
   Document; there are no API keys. It listens on `127.0.0.1:8000` by default and leaves
   TLS to a reverse proxy, with a Caddy example in the README. Microsoft Entra ID does not
   work with it yet.
-- `pseudogate serve-pg` serves the same read-only, tokenized queries to any Postgres
-  client (psql, psycopg, JDBC, a BI tool). It listens on 127.0.0.1 by default, signs
-  clients in with SCRAM-SHA-256 and the password in `PSEUDOGATE_PG_PASSWORD`, takes TLS
-  with `--tls-cert` and `--tls-key`, and answers catalog queries such as psql's `\dt`
-  from a copy that shows only the served tables. Its statements go to the audit log too.
-  It was tried with psql, psycopg, pgjdbc and Metabase. It does not serve PHI mode yet.
-- The audit log's `user` field names who signed in over HTTP; it is null over stdio and
-  for Postgres clients.
+- The audit log's `user` field names who signed in over HTTP; it is null over stdio.
 - Each tool has a title and is marked closed-world (`openWorldHint: false`) as well as
   read-only.
 - PHI mode (`phi: safe_harbor` or `--phi`, off by default): each column gets a Safe Harbor
@@ -117,9 +120,6 @@ All notable changes to pseudogate are listed here. The format follows
   "Required module 'pytz' failed to import". DuckDB 1.x, the newest DuckDB for Python
   3.10, needs pytz for that type, so pseudogate now installs it there.
 - The README's link to the read-only bypass tests works on PyPI, where it led nowhere.
-- A column written with its schema and table, such as `main.customers.id`, as BI tools
-  such as Metabase write columns, now works on a table with personal columns; the
-  database refused it before.
 - On Postgres, a connection the server closed, after a restart or a failover, is opened
   again: the query that finds it closed fails and the next one connects.
 
