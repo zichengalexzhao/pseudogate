@@ -146,6 +146,8 @@ change. A new finder module needs adding to the workflow's paths.
 
 ## What the numbers do not say
 
+- The bench measures free-text cleaning, which runs outside PHI mode. PHI mode withholds
+  text and JSON cells, so it leaves none of this text to measure.
 - A leak is a plain text match, so the rate is an upper bound: an identifier counts as left
   raw when its text appears anywhere in its record's reply, even inside other text. Short
   values, such as a first name that is also a common word, can count as left raw when a finder
