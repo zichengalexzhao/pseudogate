@@ -272,6 +272,12 @@ def test_only_scram_is_offered_and_a_forged_proof_is_refused(endpoint):
 
 
 def test_serve_pg_needs_a_password_of_sixteen_characters(monkeypatch, caplog):
+    def started(server):
+        server.close()
+        raise AssertionError("serve-pg started serving")
+
+    # A server that starts would otherwise serve until the run times out.
+    monkeypatch.setattr(PgServer, "serve_forever", started)
     for value in (None, "fifteen-chars!!"):
         if value is None:
             monkeypatch.delenv(PASSWORD_ENV, raising=False)
