@@ -117,7 +117,8 @@ IDENTIFIER_RULES: list[tuple[str, tuple[str, ...]]] = [
         "dea_number", "certificate", "certificate_number", "cert_number",
     )),
     ("ID", ("national_id", "nationalid", "passport", "passport_number", "tax_id", "taxid", "ein", "itin")),
-    # Initials are named here because the text cleaner keeps a cell of one letter as it is.
+    # Initials (first_initial, last_initial, initials) are named here because the text cleaner
+    # keeps a cell of one letter, or of two letters in one case such as JS, as it is.
     ("FIRST_NAME", (
         "first_name", "firstname", "given_name", "givenname", "fname", "middle_name", "nickname",
         "first_initial", "middle_initial",
@@ -127,7 +128,7 @@ IDENTIFIER_RULES: list[tuple[str, tuple[str, ...]]] = [
         "full_name", "fullname", "patient_name", "provider_name", "doctor_name", "physician_name",
         "nurse_name", "contact_name", "guardian_name", "caregiver_name", "member_name", "subscriber_name",
         "employee_name", "spouse_name", "parent_name", "mother_name", "father_name", "relative_name",
-        "next_of_kin",
+        "next_of_kin", "initials",
     )),
 ]
 ZIP_TERMS = ("zip", "zipcode", "zip_code", "zip5", "zip4", "zip_plus4", "postal_code", "postalcode", "postcode", "post_code")

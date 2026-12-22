@@ -2,10 +2,10 @@
 
 The finder is OpenMed's clinical token classifier, pinned and run on the CPU as a Presidio
 recognizer, plus Presidio's pattern recognizers. Our rules sit on top: a catch-all code
-rule, dates kept as their year, ages over 89 shown as "90 or older", and a text that is one
-letter alone kept as it is. Each find is swapped for a fake from the run's shared table
-(fakes.py). Without the phi extra the columns stay withheld and the startup line names what
-to install.
+rule, dates kept as their year, ages over 89 shown as "90 or older", and a text that is a
+short code alone (one letter, or two letters in one case) kept as it is. Each find is swapped
+for a fake from the run's shared table (fakes.py). Without the phi extra the columns stay
+withheld and the startup line names what to install.
 """
 
 from __future__ import annotations
@@ -278,16 +278,29 @@ def _join_names(text: str, spans: list[Span]) -> list[Span]:
     return out
 
 
+def _is_short_code(text: str) -> bool:
+    """One letter alone, such as a sex code F or a flag Y, or two letters in one case alone,
+    such as a state code DC or wa or a blood type AB. Spaces around it do not count.
+
+    Two letters in title case, such as Al or Jo, are how a name is written, so they are not a
+    code, and neither are two letters without case, such as the Chinese name 李明.
+    """
+    code = text.strip()
+    if not code.isalpha():
+        return False
+    return len(code) == 1 or (len(code) == 2 and (code.isupper() or code.islower()))
+
+
 def spans_in(text: str, found: list[Span]) -> list[Span]:
     """The finder's spans for a text with our rules added, ready to replace.
 
-    A text that is one letter alone, such as a sex code F or M or a flag Y or N, has none: the
-    model reads any lone letter as a first name or an ID, and a letter alone names no one. A
-    column of such codes would otherwise come back as made-up names. A letter inside longer
-    text, such as the J of "J. Smith", keeps what the finder found.
+    A short code alone (_is_short_code) has none. With no words around it, the model tags such a
+    text as a first name or an ID by chance: every lone letter, DC, AL and WA but not CA or TX,
+    and most lower-case codes. A column of codes would otherwise come back partly as made-up
+    names, and grouping by it would split. A code inside longer text, such as the J of
+    "J. Smith", keeps what the finder found.
     """
-    letter = text.strip()
-    if len(letter) == 1 and letter.isalpha():
+    if _is_short_code(text):
         return []
     spans = list(found) + code_spans(text) + date_spans(text) + age_spans(text)
     return _join_names(text, _merge(spans))

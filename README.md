@@ -769,10 +769,14 @@ The finder is [OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1](https://huggingfa
 (Apache-2.0), pinned to revision `a2360d3f42526fc660ac3b2b2301e1c2d94eba61`, run on the CPU
 through transformers as a Presidio recognizer, plus Presidio's pattern recognizers, plus four
 rules: a word with 5 or more digits, or 3 or more digits and a letter, except a year or a unit;
-a date kept as its year; an age over 89 kept as `90 or older`; a cell or JSON string that is one
-letter alone, such as a sex code `F` or `M`, kept as it is, since the model reads any lone letter
-as a first name. A letter inside longer text is still cleaned, and a column named for an
-initial, such as `middle_initial`, is a name stand-in. Strings are sent to the model in batches.
+a date kept as its year; an age over 89 kept as `90 or older`; a cell or JSON string that is a
+short code alone, kept as it is. A short code is one letter, such as a sex code `F`, or two
+letters in one case, such as a state code `DC` or `wa` or a blood type `AB`; with no words around
+it, the model reads any lone letter, and many such codes, as a first name or an ID. Two letters
+in title case, such as `Al` or `Jo`, are written as a name and still go to the model, and a code
+inside longer text is still cleaned. A column named for initials, such as `initials` or
+`middle_initial`, is a name stand-in; one of initials under another name, such as `signed_by`,
+comes back as written unless you label it. Strings are sent to the model in batches.
 
 The server loads the model before it answers its MCP client: about 2 seconds on a laptop once
 the model is on disk. The first start also downloads it, about 580 MB, which can take longer
