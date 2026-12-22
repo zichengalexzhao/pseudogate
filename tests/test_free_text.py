@@ -18,7 +18,7 @@ from pseudogate.backends import Result
 from pseudogate.cli import build_gateway, parse_args
 from pseudogate.config import load_settings
 from pseudogate.demo import DEMO_CONFIG
-from pseudogate.freetext import WITHHELD, Cleaner, DetectionError, Detector
+from pseudogate.freetext import MAX_CELL_CHARS, WITHHELD, Cleaner, DetectionError, Detector
 from pseudogate.gateway import GatewayError
 from pseudogate.tokens import TokenKey
 
@@ -112,7 +112,7 @@ def test_a_failure_withholds_the_result_and_quotes_nothing(cleaning_gateway, cap
 
 
 def test_a_cell_too_long_to_clean_is_withheld(cleaning_gateway):
-    reply = cleaning_gateway.run_query("SELECT repeat('a', 30000)")
+    reply = cleaning_gateway.run_query(f"SELECT repeat('a', {MAX_CELL_CHARS + 1})")
     assert table_rows(reply) == [[WITHHELD]]
 
 
@@ -190,7 +190,8 @@ def test_a_nested_cell_over_the_size_limit_is_withheld_whole():
             return []
 
     cleaner = Cleaner(TokenKey(TEST_KEY.encode()), Detector(Counting()))
-    cell = ["a" * 15_000, {"b" * 15_000: 1}]
+    half = MAX_CELL_CHARS // 2 + 1
+    cell = ["a" * half, {"b" * half: 1}]
     assert cleaner.clean_value(cell) == WITHHELD
     assert Counting.calls == 0
 

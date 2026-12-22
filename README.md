@@ -20,8 +20,9 @@ whatever language the agent or the client is written in.
 | PERSON_ed00f4473baf9592 | EMAIL_59e00f8149655aec | 9      |
 ```
 
-It works with DuckDB, Postgres and BigQuery, and it is read-only. Names, emails and
-phone numbers inside free-text cells can be tokenized too (see Free text).
+It works with DuckDB, Postgres and BigQuery, and it is read-only. Names, emails, phone
+numbers, addresses, card numbers, IP addresses and secrets inside free-text cells, such as
+conversation logs, can be tokenized too (see Free text).
 
 ## Where the gateway stops
 
@@ -197,10 +198,22 @@ columns, or list them under `public:`.
 
 A note such as "Kenji Bauer called from +1-202-555-0106" holds personal data in a
 column no label covers. With `--clean-free-text` (or `clean_free_text: true` in
-the config), pseudogate finds names, email addresses and phone numbers in every text cell of
-a result with [Presidio](https://microsoft.github.io/presidio/) and replaces each with
-the token that value gets in a labeled column, so `PERSON_a01d006d94631ace` in a note
-is the same person as in `customers.full_name`.
+the config), pseudogate reads every text cell of a result with
+[Presidio](https://microsoft.github.io/presidio/) and a set of patterns, and replaces
+what it finds with a token:
+
+| Found | Token |
+| --- | --- |
+| Names, including names typed in lower case and names after a greeting or "this is" | `PERSON_...` |
+| Email addresses | `EMAIL_...` |
+| Phone numbers | `PHONE_...` |
+| US-style street addresses, with the city, state and ZIP code written after them; PO boxes | `ADDRESS_...` |
+| Card numbers that pass the card checksum, and the four digits after "card ending" or "last four" | `CARD_...` |
+| IPv4 and IPv6 addresses | `IP_...` |
+| API keys with a known prefix (OpenAI, Anthropic, Langfuse, AWS, GitHub, Stripe, Google, Slack, Hugging Face), JSON web tokens, bearer tokens, private key blocks, the password in `user:password@host`, and values after `password=`, `api_key:` and the like | `SECRET_...` |
+
+A name, email or phone token is the token that value gets in a labeled column, so
+`PERSON_a01d006d94631ace` in a note is the same person as in `customers.full_name`.
 
 ```sh
 pip install 'pseudogate[presidio]'
@@ -210,20 +223,86 @@ claude mcp add pseudogate -- pseudogate --demo --clean-free-text
 
 - Presidio runs inside the pseudogate process. The key stays on the server and the text
   goes to no service.
-- If cleaning fails, the whole result is withheld. A cell over 20,000 characters is
-  replaced by a note saying it was too long to clean.
+- Text that holds a JSON object or array, such as a chat's list of messages, is read as
+  JSON: only its string values are cleaned, JSON inside a string (a tool call's
+  arguments) is read the same way, and the cell comes back as valid JSON. Keys that look
+  like field names (`role`, `name`, `tool_calls`) stay as they are; any other key, such as
+  a person's name used as a key, is cleaned like a value. The whole string under a key
+  such as `api_key`, `password` or `authorization` becomes a `SECRET` token.
+- Name finding leans toward marking: a word wrongly taken for a name costs some
+  readability, while a missed name is left readable. Besides the model's own names,
+  pseudogate takes a word the model reads as a proper noun though it is typed in lower
+  case ("talked to mateo"), a name after a greeting or an introduction ("Thanks, Diego!",
+  "this is joaquin"), and a first name the model leaves off a full name ("Hope Martin").
+  On a made-up set of 66 names in chat lines, read one message per cell, it found 64
+  (56 without these rules); 2 of 59 lines without a name had a word marked wrongly (a
+  payment service and two cities typed in lower case). A username such as
+  `tomasz.nowak` stays readable.
+- Within one cell, a lone first or last name takes the token of a full name found in
+  that cell, in any casing: after "Ines Weber", "Ines", "INES" and "Ms. Weber" give her
+  token too. When two full names in the cell share the word, it gets a token of its own. Other cells do not
+  see the names in this one, so a query that returns one message per row makes each
+  message a cell of its own.
+- Long text is read in pieces of up to 5,000 characters, cut at a line or sentence end
+  where there is one. Each piece repeats at least the last 200 characters of the one
+  before, so a value cut by a piece's end is whole in the next.
+- Cleaning takes about 30 ms per 1,000 characters on a laptop: a 50,000-character trace
+  takes about 1.5 seconds. Text that repeats across rows and queries, such as a system
+  prompt or a session's earlier messages, is read once; pseudogate remembers what it
+  found there by a hash of the text, not the text.
+- A cell with more than 200,000 characters of text in all is replaced by a note saying
+  it was too long to clean. If cleaning fails, the whole result is withheld.
 - A note token equals the labeled column's only when that column is labeled `PERSON`,
   `EMAIL` or `PHONE`. A column labeled with another kind (including `PII` from dbt
   `pii: true` or an unmapped BigQuery policy tag) gives tokens that never match.
 - Cleaning sees text as the query returns it. A query that changes the text first, such
   as `CAST(note AS BLOB)`, `hex(note)`, `lower(note)` or splitting it into characters,
   gets names past it. Database error messages that quote a cell are cleaned too.
-- Dict keys, lists and structs are cleaned, and a cell with more than 20,000 characters
-  of text in all is withheld whole.
+- Dict keys, lists and structs are cleaned.
 - A match must be spelled the same as the stored value to give the same token:
   `Kenji.Bauer@example.com` and `kenji.bauer@example.com` get different tokens.
-- Detection is a model's guess. Presidio can miss a name or tokenize a word that is
-  not one, so do not treat cleaned text as anonymous.
+- Cleaning is a guess, and it reads English only. Presidio can miss a name or tokenize
+  a word that is not one, and in other languages it does both more often: in Spanish,
+  "mi correo" ("my email") was taken for a name. Addresses are found in US style only,
+  and a city or country written alone stays readable, as a city column does. Do not
+  treat cleaned text as anonymous.
+
+### Conversation logs
+
+LLM tracing tools keep each call's messages as JSON text, full of the names, emails and
+keys people type. To serve them, copy an export into a DuckDB table. pseudogate opens
+DuckDB with file access off, so a view over `read_parquet` or `read_json` fails with
+"file system operations are disabled by configuration"; the rows must be in a table.
+
+[Langfuse's blob storage export](https://langfuse.com/docs/api-and-data-platform/features/export-to-blob-storage)
+writes observations to `observations_v2/` as Parquet (its default) or JSONL, with `input`
+and `output` as text that often holds JSON. In the DuckDB command line, or with the
+`duckdb` Python package:
+
+```sql
+-- duckdb langfuse.duckdb
+CREATE TABLE observations AS
+SELECT * FROM read_parquet('export/<project-id>/observations_v2/*.parquet');
+-- or, for a JSONL export:
+-- SELECT * FROM read_json('export/<project-id>/observations_v2/*.jsonl.gz', format = 'newline_delimited');
+```
+
+Then serve the file with cleaning on, and label columns that hold one value each:
+
+```yaml
+# pseudogate.yaml
+personal:
+  observations.user_id: USER    # or EMAIL, if your user IDs are email addresses
+clean_free_text: true
+```
+
+```sh
+claude mcp add langfuse -- pseudogate --duckdb langfuse.duckdb --config pseudogate.yaml
+```
+
+Each result cell shows its first 200 characters, so an agent reads messages one per row
+with DuckDB's JSON functions; when `input` holds a list of messages, for example
+`SELECT id, unnest(json_extract_string(input, '$[*].content')) FROM observations`.
 
 ## Suggesting labels
 
@@ -339,7 +418,7 @@ personal:                    # column: token kind
   "*.email": EMAIL               # this column in any table
 dbt_manifest: target/manifest.json   # relative to this file
 max_rows: 100                # row cap per result
-clean_free_text: true        # tokenize names, emails and phones inside text cells
+clean_free_text: true        # tokenize personal data and secrets inside text cells
 public: [customers.city]     # columns the name rules and strict mode leave readable
 detect: values               # off | names | values; values when Presidio is installed, else names
 strict: false                # true: unlabelled text, JSON and array columns become TEXT tokens
@@ -395,7 +474,7 @@ uses Application Default Credentials.
   a rule (a guess that misses `contact` or `c1`), plain text columns whose sampled values look
   like names, emails or phones when Presidio is installed (a guess from 20 rows that can miss
   or hit wrongly, see Detection by values), every unlabelled column that can hold text when
-  `strict: true`, and names, emails and phone numbers that free-text cleaning finds in
+  `strict: true`, and the personal data and secrets that free-text cleaning finds in
   text cells. A city, a postcode and a date
   together can still point to one person.
 - Tokens are pseudonyms. Anyone with the key can compute the token of a value
