@@ -90,7 +90,7 @@ LIST_TABLES_ROUTES = (
 )
 DESCRIBE_TABLE_ROUTES = (
     "Use it to learn column names and how values look before writing SQL; for more rows, filters, joins or "
-    "counts, use run_query. A name list_tables does not show returns an error saying to call list_tables."
+    "counts, use run_query. An unknown table name returns an error saying to call list_tables."
 )
 REFUSALS = "A refused query is not run: its error says why and, for most refusals, what to send instead."
 
