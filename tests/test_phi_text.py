@@ -527,11 +527,15 @@ REFUSED_ON_STRUCT = [
     "WITH intake AS (SELECT * FROM visits) SELECT 1 AS reason, intake.reason FROM intake",
     "WITH c AS (SELECT * FROM visits) SELECT 1 AS name, intake.name FROM c AS intake",
 ]
-# A table named intake counts only in the SELECT whose FROM names it: elsewhere the database
-# reads intake.reason as the field of visits' intake struct.
+# A table named intake counts only in the SELECT whose FROM names it, and only as the first
+# part: elsewhere the database reads intake.reason as the field of visits' intake struct.
 REFUSED_ON_STRUCT_BESIDE_A_TABLE = [
     "SELECT intake.reason FROM visits WHERE EXISTS (SELECT 1 FROM intake)",
     "SELECT (SELECT intake.reason FROM visits LIMIT 1) FROM intake",
+    # v.intake.zip is the field zip of v's struct, not the intake table's zip column, which
+    # PHI mode would have cut to 3 digits.
+    "SELECT count(*) FROM visits v, intake WHERE v.intake.zip = '94110'",
+    "SELECT v.intake.zip FROM visits v, intake",
 ]
 
 
@@ -641,10 +645,10 @@ def test_a_piece_the_reply_does_not_line_up_with_is_refused(tmp_path, monkeypatc
 def intake_tables_gateway(tmp_path, monkeypatch):
     db = tmp_path / "intake.duckdb"
     with duckdb.connect(str(db)) as con:
-        con.execute("CREATE TABLE visits (id INTEGER, intake STRUCT(name VARCHAR, reason VARCHAR))")
-        con.execute("INSERT INTO visits VALUES (1, {'name': 'Zebadiah Quux', 'reason': 'Walks with a cane'})")
-        con.execute("CREATE TABLE intake (visit_id INTEGER, reason VARCHAR)")
-        con.execute("INSERT INTO intake VALUES (1, 'Arrived by bus')")
+        con.execute("CREATE TABLE visits (id INTEGER, intake STRUCT(name VARCHAR, reason VARCHAR, zip VARCHAR))")
+        con.execute("INSERT INTO visits VALUES (1, {'name': 'Zebadiah Quux', 'reason': 'Walks with a cane', 'zip': '94110'})")
+        con.execute("CREATE TABLE intake (visit_id INTEGER, reason VARCHAR, zip VARCHAR)")
+        con.execute("INSERT INTO intake VALUES (1, 'Arrived by bus', '10001')")
     config = tmp_path / "pseudogate.yaml"
     config.write_text('detect: "off"\n')
     gateway = _phi_gateway(db, config, Marks(), tmp_path / "none.yaml", monkeypatch)
@@ -659,7 +663,7 @@ def test_a_table_named_like_a_cleaned_column_is_still_read_as_a_table(intake_tab
 
 
 @pytest.mark.parametrize("sql", REFUSED_ON_STRUCT_BESIDE_A_TABLE)
-def test_a_table_named_like_a_cleaned_column_counts_only_in_its_own_select(intake_tables_gateway, sql):
+def test_a_field_read_beside_a_table_named_like_the_column_is_refused(intake_tables_gateway, sql):
     with pytest.raises(GatewayError) as refused:
         intake_tables_gateway.run_query(sql)
     assert refused.value.reason == "phi-text"
