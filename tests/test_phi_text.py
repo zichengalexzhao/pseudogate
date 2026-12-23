@@ -108,11 +108,12 @@ def test_a_date_inside_a_clinic_note_does_not_keep_a_year_90_or_more_years_back(
 
 
 def test_a_year_followed_by_a_dose_or_time_unit_or_in_a_decimal_stays_as_written(clinic_with_extra):
-    # Intent: the review's finding that "1920 mL" became "1936 or earlier mL"; a quantity is not a year.
+    # Intent: a quantity such as "1920 mL" is not a year, but a year in a dotted date is grouped.
     clinic_with_extra.phi.today = lambda: datetime.date(2026, 12, 21)
     clean = clinic_with_extra.phi_cleaner.clean_text
     assert clean("Gave 1920 mL, 1930 hrs, 1925.5 total.") == "Gave 1920 mL, 1930 hrs, 1925.5 total."
     assert clean("Born 1931 M.") == "Born 1936 or earlier M."
+    assert clean("Born 09.05.1931 and 1931.05.09.") == "Born 1936 or earlier and 1936 or earlier."
 
 
 def test_ages_over_89_become_90_or_older():

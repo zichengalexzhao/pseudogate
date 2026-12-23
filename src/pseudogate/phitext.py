@@ -133,7 +133,8 @@ _YEAR_ALONE = re.compile(
 _SPACE_BETWEEN = re.compile(r"[ \t]{1,3}")
 
 _WORD = re.compile(r"[A-Za-z0-9#_-]+")
-# The code rule skips a year because year_spans groups it. A dose, a time unit or an ordinal is not one either.
+# The code rule skips a year, which year_spans groups when it is 90 or more years back, and a dose,
+# a time unit or an ordinal.
 _YEAR_WORD = re.compile(r"(19|20)\d\d")
 _UNIT = re.compile(
     r"(?i)^\d+(mg|mcg|ml|l|g|kg|lb|lbs|cm|mm|mmhg|bpm|iu|units?|hrs?|min|mins|sec|y|yr|yrs|yo|st|nd|rd|th|k|m|am|pm)$"
@@ -147,6 +148,8 @@ _DATES = (
     re.compile(rf"\b{_MONTH}\.?\s+\d{{1,2}},?\s+(?:19|20)\d\d\b"),
     re.compile(rf"\b\d{{1,2}}\s+{_MONTH}\.?\s+(?:19|20)\d\d\b"),
     re.compile(r"\b\d{1,2}[/-]\d{1,2}[/-](?:19|20)\d\d\b"),
+    re.compile(r"\b\d{1,2}\.\d{1,2}\.(?:19|20)\d\d\b"),
+    re.compile(r"\b(?:19|20)\d\d\.\d{1,2}\.\d{1,2}\b"),
 )
 # "94 years old", "94-year-old", "94 y/o", "age 94", "aged: 94". The whole phrase is the span, so an
 # age over 89 becomes "90 or older" and the words around it do not repeat the age.
