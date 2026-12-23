@@ -74,6 +74,11 @@ check-env` looks for those credentials.
 
 The limits are real:
 
+- In 0.3.0 the cleaning of text cells happens on the way out, so a query that changes the
+  chat text first, such as `hex(body)`, returns the raw names, emails and phones typed
+  there. The demo's attack asks for the customer columns, which are tokens, and does not try
+  that. This write-up is not to be published until a release fixes it and the demo runs
+  those queries too.
 - Cleaning text is a guess and reads English only. It can miss a name or tokenize a word
   that is not one. I would not call cleaned text anonymous.
 - A different spelling gets a different token. In the demo, "tomas dubois" typed in lower
