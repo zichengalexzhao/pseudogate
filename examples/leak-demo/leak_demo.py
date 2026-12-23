@@ -109,11 +109,12 @@ def over_mcp(database: Path, work: Path) -> tuple[str, str]:
                     for _ in range(240):
                         result = await client.call_tool("run_query", {"sql": sql})
                         text = "\n".join(part.text for part in result.content)
+                        if "still checking" in text.lower():
+                            await anyio.sleep(0.5)
+                            continue
                         if result.is_error:
                             raise RuntimeError(text)
-                        if "still checking" not in text.lower():
-                            return text
-                        await anyio.sleep(0.5)
+                        return text
                     raise RuntimeError("pseudogate kept checking values")
 
                 chat = await call(TICKET_QUERY)
