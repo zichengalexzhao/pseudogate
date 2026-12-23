@@ -136,11 +136,14 @@ def test_skills_are_the_same_files_for_every_client():
     inside = {p.parent.name: p.read_bytes() for p in (PLUGIN / "skills").glob("*/SKILL.md")}
     assert set(top) == {"pseudogate", "pseudogate-setup"}
     assert top == inside
+    assert top == {p.parent.name: p.read_bytes() for p in (ROOT / "plugins" / "pseudogate-skills" / "skills").glob("*/SKILL.md")}
 
 
 def test_setup_skill_keeps_passwords_out_of_the_chat():
     text = (ROOT / "skills" / "pseudogate-setup" / "SKILL.md").read_text(encoding="utf-8")
     assert f"pseudogate[postgres,bigquery]=={pinned_version()}" in text
+    assert f"pseudogate[postgres,bigquery]=={pinned_version()}' pseudogate install" in text
+    assert "PSEUDOGATE_SOURCE" in text
     assert "pseudogate check" in text
     assert re.search(r"[Nn]ever ask for a password or key in the chat", text)
     assert "AGENTS.md" in text
@@ -175,11 +178,11 @@ def test_skills_only_plugin_holds_nothing_the_directory_reserves_for_verified_or
     assert (SKILLS_ONLY / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
 
 
-def test_skills_only_plugin_has_the_tokens_skill_unchanged_and_a_setup_skill_without_a_launcher():
-    same = (ROOT / "skills" / "pseudogate" / "SKILL.md").read_bytes()
-    assert (SKILLS_ONLY / "skills" / "pseudogate" / "SKILL.md").read_bytes() == same
+def test_skills_only_plugin_has_both_skills_unchanged():
+    for name in ("pseudogate", "pseudogate-setup"):
+        same = (ROOT / "skills" / name / "SKILL.md").read_bytes()
+        assert (SKILLS_ONLY / "skills" / name / "SKILL.md").read_bytes() == same
     setup = (SKILLS_ONLY / "skills" / "pseudogate-setup" / "SKILL.md").read_text(encoding="utf-8")
-    assert not re.search(r"\buvx?\b", setup)
     assert re.search(r"[Nn]ever ask for a password or key in the chat", setup)
     words = re.sub(r"```.*?```", "", (SKILLS_ONLY / "README.md").read_text(encoding="utf-8"), flags=re.S)
     assert len(words.split()) >= 40

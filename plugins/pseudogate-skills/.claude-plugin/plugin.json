@@ -1,7 +1,7 @@
 {
   "name": "pseudogate-skills",
   "displayName": "pseudogate skills",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Two skills for agents that query a database through the pseudogate MCP server: what its tools and tokens are, and how to connect a real database. The server itself is installed separately.",
   "author": {
     "name": "zichengalexzhao",

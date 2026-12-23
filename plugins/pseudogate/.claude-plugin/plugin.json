@@ -1,7 +1,7 @@
 {
   "name": "pseudogate",
   "displayName": "pseudogate",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "A read-only SQL gateway for Postgres, BigQuery and DuckDB. Personal columns come back as tokens the agent can join, group and count on. Serves a made-up demo shop until you set a database.",
   "author": {
     "name": "zichengalexzhao",
