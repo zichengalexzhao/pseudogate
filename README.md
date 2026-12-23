@@ -832,9 +832,9 @@ uvx install PyTorch built for CUDA, several GB more; for the CPU build, run
 `pip install torch --index-url https://download.pytorch.org/whl/cpu` before
 `pip install 'pseudogate[phi]'`.
 
-Stand-ins look like real values, so an identifier the finder missed is hard to spot. Years,
-3-digit ZIP codes, sex, clinical values and unmatched numbers come back as stored. It is not
-a promise that none is missed.
+Stand-ins look like real values, so an agent cannot tell from real ones an identifier the
+finder missed, and that miss is hard to spot. Years, 3-digit ZIP codes, sex, clinical values
+and unmatched numbers come back as stored. It is not a promise that none is missed.
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
 Nemotron-PII and on 200 made-up agent traces. PHI mode left 47 of 5,960 identifiers raw on the

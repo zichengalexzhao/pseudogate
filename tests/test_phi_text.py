@@ -968,7 +968,7 @@ def test_without_the_extra_text_is_withheld_and_the_reply_names_the_install(note
 def test_readme_phi_section_opens_with_the_disclaimer():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     section = " ".join(readme.split("## PHI mode", 1)[1].split("\n## ", 1)[0].split())
-    opening = section.split("PHI mode gives every column", 1)[0]
+    opening = section.split("PHI mode gives many columns", 1)[0]
     assert "can miss PHI in text" in opening
     assert "does not de-identify data under HIPAA" in opening
     assert "not legal advice" in opening
