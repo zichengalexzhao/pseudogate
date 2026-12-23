@@ -387,7 +387,7 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 | Tool | What it does |
 | --- | --- |
 | `schema` | Every table in one reply: names, column names and types, token kinds, primary keys, foreign keys, any table note and each column's note cut at 120 characters. No sample values. The server instructions tell the agent to start here |
-| `list_tables` | Tables the agent can read, their descriptions, and which columns come back as tokens (in PHI mode, what each column becomes) |
+| `list_tables` | Tables the agent can read, their descriptions, which columns come back as tokens, and which the owner hid (in PHI mode, what each column becomes) |
 | `describe_table` | Columns, types, descriptions and three sample rows, already tokenized |
 | `run_query` | One read-only `SELECT`, returned as a short table, cut at the row cap with a note |
 
