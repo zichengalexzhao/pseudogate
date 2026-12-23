@@ -10,6 +10,7 @@ All notable changes to pseudogate are listed here. The format follows
 ### Fixed
 
 - **Leak:** Outside PHI mode, 0.3.0 and earlier returned free-text columns raw through functions on them. For a text column that holds personal data inside text, such as a chat log or a note, a query like `hex(note)`, `reverse(note)` or `encode(note)` returned the text past cleaning. 0.3.1 refuses those queries; see the breaking change below. Upgrade, and treat any such text an agent read through a function as exposed.
+- The `--phi` help and the code comments no longer say PHI mode gives every column a Safe Harbor change. They say it changes the columns it classifies, as the README does.
 - A text value typed in a query's select list, a CTE or a VALUES list is refused with reason
   `typed-value` when free-text cleaning or PHI mode would replace personal data in it. It
   came back as the token or stand-in the same value has in a column, so a client that knew

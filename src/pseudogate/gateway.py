@@ -69,7 +69,7 @@ class Gateway:
         self.column_cleaner = column_cleaner  # cleans results that read a column found to hold personal text
         self.scan = scan
         self.audit = audit
-        self.phi = phi  # PHI mode: every column gets its Safe Harbor change, identifiers come back as stand-ins
+        self.phi = phi  # PHI mode: columns it classifies get a Safe Harbor-style change, identifiers it finds come back as stand-ins
         self.random_key = random_key  # PSEUDOGATE_TOKEN_KEY is unset: tokens last only until a restart
         self.phi_cleaner = phi_cleaner  # cleans text, JSON and msgpack in this process before the reply
 

@@ -99,8 +99,8 @@ def _add_gateway_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--phi",
         action="store_true",
-        help="PHI mode: give every column a Safe Harbor change inside the database (identifiers become made-up "
-        "stand-ins, dates become years, ZIP codes 3 digits, places and pictures are removed, text and JSON are "
+        help="PHI mode: give the columns it classifies a change drawn from the Safe Harbor list, inside the database "
+        "(identifiers it finds become made-up stand-ins, dates become years, ZIP codes 3 digits, places and pictures are removed, text and JSON are "
         "cleaned in this process with the phi extra and withheld without it); "
         "the same as phi: safe_harbor in the config file",
     )
@@ -798,7 +798,7 @@ def _open_audit(args: argparse.Namespace, settings: Settings) -> AuditLog | None
 
 
 def _build_phi_gateway(args: argparse.Namespace, settings: Settings, backend, catalog: Catalog, key: TokenKey) -> Gateway:
-    """A gateway in PHI mode: every column gets its Safe Harbor change (phi.py).
+    """A gateway in PHI mode: columns it classifies get a change drawn from the Safe Harbor list (phi.py).
 
     ``key`` is drawn for this run alone: stand-ins are drawn anew each run, so keyed tokens never
     need to stay the same across restarts. Text and JSON are cleaned in this process when the

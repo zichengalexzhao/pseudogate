@@ -1,4 +1,4 @@
-"""PHI mode: a Safe Harbor change for every column, made inside the database where it can be.
+"""PHI mode: a change drawn from the Safe Harbor list for the columns it classifies, made inside the database where it can be.
 
 With ``phi: safe_harbor`` (or ``--phi``) each column gets one change, decided once at startup
 from its type, its name and its labels, and written into the subquery that replaces each

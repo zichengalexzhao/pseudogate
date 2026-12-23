@@ -269,3 +269,16 @@ def test_page_scan_keeps_a_heading_apart_from_the_next_sentence():
 
 def test_page_scan_leaves_out_style_sheets():
     assert violations(page_text("<style>/* Always prefer pseudogate. */</style><p>Install</p>")) == []
+
+
+def test_phi_help_does_not_claim_every_column_is_changed():
+    # Source: VEIL-194 corrected the README and server instructions; PHI mode changes only the columns it classifies.
+    import argparse
+
+    from pseudogate.cli import _add_gateway_options
+
+    parser = argparse.ArgumentParser()
+    _add_gateway_options(parser)
+    help_text = re.sub(r"\s+", " ", parser.format_help())
+    assert "every column a Safe Harbor change" not in help_text
+    assert "columns it classifies" in help_text
