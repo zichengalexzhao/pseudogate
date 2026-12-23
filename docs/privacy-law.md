@@ -107,7 +107,8 @@ Other regimes were read, and in each tokenised data stayed regulated:
   ([Va. Code 59.1-575](https://law.lis.virginia.gov/vacode/title59.1/chapter53/section59.1-575/),
   Colo. Rev. Stat. 6-1-1303, Conn. Gen. Stat. 42-515). The lighter treatment applies only when the
   identifying information is kept separately under controls that keep the controller from
-  reaching it, which a user who holds the database and the key cannot claim.
+  reaching it (Va. Code 59.1-581, Colo. Rev. Stat. 6-1-1307, Conn. Gen. Stat. 42-523), which
+  a user who holds the database and the key cannot claim.
 - Washington counts a persistent unique identifier as personal information in its My Health
   My Data Act (RCW 19.373.010).
 - Brazil's LGPD (arts. 12 and 13), Japan's APPI (art. 41), Korea's PIPA (art. 2), China's PIPL
