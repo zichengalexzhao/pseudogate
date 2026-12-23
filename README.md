@@ -1375,7 +1375,9 @@ container.
 
 ## Privacy law
 
-Token-mode output is pseudonymised personal data, not anonymous and not de-identified. PHI
+Token-mode output is pseudonymised personal data, not anonymous and not de-identified. It is
+pseudonymised only for the columns pseudogate tokenises, and only while the key is kept
+separately from the output. PHI
 mode is a minimisation step, and it is not a determination that output is de-identified.
 [docs/privacy-law.md](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/privacy-law.md)
 cites HIPAA, GDPR, UK GDPR and the CCPA, and names the duties that stay with you: business

@@ -1,6 +1,6 @@
 """Two wording rules from CONTRIBUTING.md, checked over the text people and agents read.
 
-Intent: (1) a sentence that names PHI, HIPAA, GDPR or the CCPA never says compliant, compliance,
+Intent: (1) a sentence that names PHI, HIPAA, GDPR, the CCPA or the CPRA never says compliant, compliance,
 certified or guaranteed, so PHI mode is never described that way, not even to deny it;
 (2) text an agent reads states facts and never ranks pseudogate or tells an agent to
 prefer it. The scan covers README.md, ROADMAP.md, docs/*.md, CHANGELOG.md,
