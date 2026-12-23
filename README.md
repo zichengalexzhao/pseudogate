@@ -445,9 +445,9 @@ that would contain it.
 Keep the database file outside the agent's project folder, where the agent could open it
 itself; pseudogate warns at startup when the folder it starts in holds it.
 
-To have `pseudogate check` look at a key file, set `PSEUDOGATE_TOKEN_KEY_FILE` to its path.
-The server still reads the key from `PSEUDOGATE_TOKEN_KEY`, not from that file. Check warns
-when the file is in the agent's folder; it does not move the file or print its contents.
+`pseudogate check` warns when a client settings file or a `.env` file in the agent's folder
+sets `PSEUDOGATE_TOKEN_KEY`. Move the key into the MCP client's user-level or secret settings
+for this server. Check does not move it or print it.
 
 ## Unlabelled columns
 
@@ -1123,8 +1123,8 @@ The same goes for a database the server cannot open (see [Checking a setup](#che
 would serve, without starting it: the database, the tables, each column that becomes a
 token and how it was labelled or detected, whether the key is set, a missing extra or spaCy
 model, and credentials an agent could find (see [Credential check](#credential-check)). It
-also warns when the key file (`PSEUDOGATE_TOKEN_KEY_FILE`) or a client settings file that
-sets `PSEUDOGATE_TOKEN_KEY` is in the agent's folder, and, for Postgres or BigQuery, names
+also warns when a client settings file or a `.env` file in the agent's folder sets
+`PSEUDOGATE_TOKEN_KEY`, and, for Postgres or BigQuery, names
 the limit on where the HMAC pads can be recorded. It does not move the key or change
 logging. It prints no value from the database and no secret.
 
@@ -1355,11 +1355,10 @@ container.
 - Tokens are pseudonyms, not anonymous data. Anyone with the key can compute the token of a value
   they already know. With free-text cleaning on, a literal in the select list can return that
   token with no key. Keep the key secret, and change it to unlink old tokens.
-- The key has to be kept apart from the agent. `pseudogate check` warns when the
-  key file (`PSEUDOGATE_TOKEN_KEY_FILE`) or a client settings file that sets
-  `PSEUDOGATE_TOKEN_KEY` is in the agent's folder. It does not move the file, and
-  the warning has no key value. A program running as the same user can still read
-  a file outside that folder.
+- The key has to be kept apart from the agent. `pseudogate check` warns when a client
+  settings file or a `.env` file in the agent's folder sets `PSEUDOGATE_TOKEN_KEY`. It does
+  not move the key, and the warning has no key value. A program running as the same user
+  can still read a file outside that folder.
 - If Postgres logs statements with their parameters (`log_statement` or
   `log_min_duration_statement`), the pads are logged. Set
   `log_parameter_max_length = 0` for the pseudogate role. `pseudogate check`

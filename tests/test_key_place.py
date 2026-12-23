@@ -1,10 +1,11 @@
 """`pseudogate check` warns when the token key is not kept apart from the agent.
 
 Intent: the approved key check warns when a key file or a client settings file is in
-the agent's folder, and names the Postgres parameter-log limit and the BigQuery
-job-metadata limit. It warns only: it does not move the key or change logging, and
-the warning has no key value. Its check: a planted key path in the agent folder
-produces a warning, and that warning is absent when the path is outside the folder.
+the agent's folder that sets the key (a client settings file or a .env file), and names
+the Postgres parameter-log limit and the BigQuery job-metadata limit. It warns only: it
+does not move the key or change logging, and the warning has no key value. Its check: a
+planted key in a file in the agent folder produces a warning, and no warning when the file
+sets no key or is outside the folder.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from conftest import TEST_KEY
 
 from pseudogate.cli import main
 
-PLANTED = "planted-key-value-9f3a"
+PLANTED = "planted/key+value=9f3a"  # a base64 key can hold a slash
 POSTGRES_LIMIT = "log_parameter_max_length = 0"
 BIGQUERY_LIMIT = "job's metadata"
 KEPT_VARIABLES = ("PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP")  # what Python and the databases need to run
@@ -47,51 +48,7 @@ def check(capsys, *args: str) -> tuple[int, str]:
     return finished.value.code, capsys.readouterr().out
 
 
-def test_a_planted_key_path_in_the_agent_folder_warns_and_is_not_moved(agent_folder, monkeypatch, capsys):
-    key_file = agent_folder / "secrets" / "token.key"
-    key_file.parent.mkdir()
-    key_file.write_text(PLANTED, encoding="utf-8")
-    before = key_file.read_bytes()
-    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY_FILE", "secrets/token.key")
-
-    code, out = check(capsys, "--demo")
-
-    assert code == 0
-    assert "warn    key: the key file secrets/token.key: " in out
-    assert "in the agent's folder" in out
-    assert "does not move it" in out
-    assert PLANTED not in out
-    assert key_file.read_bytes() == before
-    assert key_file.is_file()
-
-
-def test_a_key_value_in_the_file_variable_is_not_printed(agent_folder, monkeypatch, capsys):
-    # A value with no path separator that names no file is not a path. Printing it would leak the key.
-    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY_FILE", PLANTED)
-
-    code, out = check(capsys, "--demo")
-
-    assert code == 0
-    assert PLANTED not in out
-    assert "the key file" not in out
-
-
-def test_a_key_path_outside_the_agent_folder_does_not_warn(agent_folder, tmp_path, monkeypatch, capsys):
-    outside = tmp_path / "vault" / "token.key"
-    outside.parent.mkdir()
-    outside.write_text(PLANTED, encoding="utf-8")
-    before = outside.read_bytes()
-    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY_FILE", str(outside))
-
-    code, out = check(capsys, "--demo")
-
-    assert code == 0
-    assert "the key file" not in out
-    assert PLANTED not in out
-    assert outside.read_bytes() == before
-
-
-def test_a_client_settings_file_in_the_agent_folder_warns_without_the_value(agent_folder, capsys):
+def test_a_planted_key_in_a_client_settings_file_in_the_agent_folder_warns_and_is_not_moved(agent_folder, capsys):
     settings = agent_folder / ".mcp.json"
     settings.write_text(
         json.dumps({"mcpServers": {"pseudogate": {"env": {"PSEUDOGATE_TOKEN_KEY": PLANTED}}}}),
@@ -104,15 +61,22 @@ def test_a_client_settings_file_in_the_agent_folder_warns_without_the_value(agen
     assert code == 0
     assert "warn    key: the client settings file .mcp.json: " in out
     assert "sets PSEUDOGATE_TOKEN_KEY" in out
+    assert "in the agent's folder" in out
+    assert "user-level or secret settings" in out
+    assert "does not move it" in out
     assert PLANTED not in out
     assert settings.read_bytes() == before
 
 
-def test_a_settings_file_that_does_not_set_the_key_does_not_warn(agent_folder, capsys):
-    (agent_folder / ".mcp.json").write_text(
-        json.dumps({"mcpServers": {"pseudogate": {"command": "uvx", "args": ["pseudogate", "--demo"]}}}),
-        encoding="utf-8",
-    )
+@pytest.mark.parametrize("entry", [
+    {"command": "uvx", "args": ["pseudogate", "--demo"]},
+    {"env": {"PSEUDOGATE_TOKEN_KEY": ""}},
+    {"env": {"PSEUDOGATE_TOKEN_KEY": "${PSEUDOGATE_TOKEN_KEY}"}},
+    {"env": {"PSEUDOGATE_TOKEN_KEY": "${env:PSEUDOGATE_TOKEN_KEY}"}},
+    {"env": {"PSEUDOGATE_TOKEN_KEY": "${input:pseudogate-key}"}},
+])
+def test_a_settings_file_that_holds_no_key_does_not_warn(agent_folder, capsys, entry):
+    (agent_folder / ".mcp.json").write_text(json.dumps({"mcpServers": {"pseudogate": entry}}), encoding="utf-8")
 
     code, out = check(capsys, "--demo")
 
@@ -129,8 +93,18 @@ def test_a_key_set_in_an_env_file_in_the_agent_folder_warns_without_the_value(ag
 
     assert code == 0
     assert "warn    key: the file .env: " in out
+    assert "in the agent's folder" in out
     assert PLANTED not in out
     assert env_file.read_bytes() == before
+
+
+def test_an_env_file_that_only_references_the_key_does_not_warn(agent_folder, capsys):
+    (agent_folder / ".env").write_text("PSEUDOGATE_TOKEN_KEY=${PSEUDOGATE_TOKEN_KEY}\n", encoding="utf-8")
+
+    code, out = check(capsys, "--demo")
+
+    assert code == 0
+    assert "key: the file" not in out
 
 
 def test_postgres_and_bigquery_name_the_pad_limits_and_the_demo_does_not(agent_folder, capsys):
@@ -152,10 +126,10 @@ def test_postgres_and_bigquery_name_the_pad_limits_and_the_demo_does_not(agent_f
     assert POSTGRES_LIMIT not in bigquery
 
 
-def test_known_limits_still_name_the_pad_limits_and_the_key_file():
-    readme = Path("README.md").read_text(encoding="utf-8")
+def test_known_limits_still_name_the_pad_limits_and_the_key_place():
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
     section = readme.split("## Known limits", 1)[1].split("## Development", 1)[0]
     assert POSTGRES_LIMIT in section
     assert BIGQUERY_LIMIT in section
-    assert "PSEUDOGATE_TOKEN_KEY_FILE" in section
+    assert ".env" in section
     assert "does not change logging" in section
