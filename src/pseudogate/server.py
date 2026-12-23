@@ -34,7 +34,7 @@ WEBSITE = "https://zichengalexzhao.github.io/pseudogate/"
 SELF_CONTAINED_CHARS = 512
 
 RULES = (
-    "Personal data comes back as tokens such as EMAIL_0123. "
+    "Personal data comes back as tokens. "
     "Use these tools for questions about this database. Never open it another way (connection string, file, "
     "CLI or script) for raw values; if a task needs them, tell the user instead. "
     'You can tell the user: "Tokens are pseudonyms, not anonymous data. Unlabelled columns stay stored unless strict is on."'
