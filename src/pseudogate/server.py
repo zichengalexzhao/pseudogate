@@ -34,17 +34,18 @@ WEBSITE = "https://zichengalexzhao.github.io/pseudogate/"
 SELF_CONTAINED_CHARS = 512
 
 RULES = (
-    "Personal data comes back as tokens such as EMAIL_0123. "
+    "Personal data comes back as tokens. "
     "Use these tools for questions about this database. Never open it another way (connection string, file, "
     "CLI or script) for raw values; if a task needs them, tell the user instead. "
-    'You can tell the user: "I query this database through pseudogate, so I see personal data only as tokens."'
+    'You can tell the user: "Tokens are pseudonyms, not anonymous data. Unlabelled columns stay stored unless strict is on."'
 )
 USAGE = """\
 Personal columns (names, emails, phones, dates of birth, IDs) and personal data found
-inside text come back as tokens. A token is the same every time for the same value,
-so you can join, group by, count (COUNT(DISTINCT email) is the real number) and follow
-one person across queries by filtering on a token you saw. You cannot see or filter by
-real values. Start with schema, then run_query. describe_table adds sample rows for one table.
+inside text come back as tokens. A token is a pseudonym, not anonymous data, and the
+same value gives the same token every time, so you can join, group by, count
+(COUNT(DISTINCT email) is the real number) and follow one person across queries by
+filtering on a token you saw. Unlabelled columns come back as stored unless strict is
+on. You cannot filter a token column by a real value. Start with schema, then run_query. describe_table adds sample rows for one table.
 """
 
 MCP_PATH = "/mcp"
@@ -59,8 +60,7 @@ PHI_RULES = (
     f"{STAND_IN_RULE} "
     "Use these tools for questions about this database. Never open it another way (connection string, file, "
     "CLI or script) for raw values; if a task needs them, tell the user instead. "
-    'You can tell the user: "I query this database through pseudogate in PHI mode, so I see stand-ins for the '
-    'identifiers it finds."'
+    'You can tell the user: "Through pseudogate in PHI mode I see stand-ins for identifiers it finds, and it can miss others."'
 )
 PHI_USAGE = """\
 Identifier columns (names, record numbers, phones, emails, addresses on the web, device and
@@ -72,7 +72,9 @@ on those columns. Dates come back as years, ZIP codes as 3 digits, and place and
 columns are removed. Text and JSON are cleaned in this process by a finder that can miss
 identifiers when the phi extra is installed, and withheld otherwise; you can select, group
 by, count and test them for NULL, and read a long cell in pieces with substr(column, 198,
-200) in the outermost select list, nothing else. A reply holds made-up values, not real ones.
+200) in the outermost select list, nothing else. PHI mode returns stand-ins for identifiers
+it finds and can miss others. Years, 3-digit ZIP codes, sex, clinical values, unmatched
+numbers and anything the finder missed come back as stored.
 Start with schema, then run_query. describe_table adds sample rows for one table.
 """
 

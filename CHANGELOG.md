@@ -32,6 +32,7 @@ All notable changes to pseudogate are listed here. The format follows
   runs only as `UNION ALL` at the top of the query. Comparing or grouping its rows compared
   the raw text with what another part returned, such as a typed guess, and the row count
   told whether the guess was the text.
+- The sentences an agent may tell a user now name the limits. Tokens are pseudonyms, not anonymous data, and unlabelled columns come back as stored unless strict is on. PHI mode returns stand-ins for identifiers it finds and can miss others. The README names the same limits: what never leaves the database, what Safe Harbor does not cover, and which stand-ins can match a real identifier.
 - Every documented start line for an extra (Postgres, BigQuery, presidio, PHI), the `check` hint and the setup skill now pass `--python 3.12`, so they start on a machine whose only Python is older than 3.11. Before, `uvx --from 'pseudogate[postgres]' pseudogate` failed there with "No solution found" and Claude Code showed only "Connection closed".
 - The Claude Code, Codex and Gemini CLI plugins are repinned to 0.3.0 and take a config file: a Config file setting (Claude Code, Gemini CLI) or the `PSEUDOGATE_CONFIG` variable (Codex) names the `pseudogate.yaml` to read.
 

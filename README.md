@@ -19,7 +19,10 @@ pseudogate is a gateway between an AI agent and your database. The agent connect
 to pseudogate, never to the database, and pseudogate decides what reaches it: one
 read-only query at a time, with personal columns returned as stable tokens. The
 database computes each token with a keyed hash, so raw names, emails and phone
-numbers never leave it, and the agent can still join, group and count on them.
+numbers of columns tokenized in the database never leave it. Unlabelled columns
+come back as stored unless strict is on, which tokenizes unlabelled text columns.
+Value detection, free-text cleaning and PHI mode's cleaning of text read raw values
+inside this process. The agent can still join, group and count on the tokens.
 It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
 whatever language the agent or the client is written in, and with `pseudogate serve-pg`
 it also speaks the Postgres protocol, so psql, psycopg and other Postgres clients can too.
@@ -304,7 +307,7 @@ set (a token is counted as 4 characters):
 - 4 tools, all read-only.
 - About 482 tokens of tool definitions: 1,929 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
-- About 861 characters of server instructions.
+- About 970 characters of server instructions.
 
 A test recomputes these from the server and fails when this list drifts from them.
 
@@ -671,8 +674,11 @@ table instead, one message per row, each a cell of its own. A reply shows a cell
 PHI mode can miss PHI in text. It alone does not de-identify data under HIPAA. This is not
 legal advice. Use it under a business associate agreement or an expert's review.
 
-PHI mode gives every column one change from the HIPAA Safe Harbor method
+PHI mode gives many columns one change drawn from the HIPAA Safe Harbor list
 ([45 CFR 164.514(b)(2)](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-E/section-164.514)).
+It does not apply that method in full. A number whose name matches no rule stays
+as stored, a non-birth date keeps its year even when that year shows an age over
+89, and employer names are not covered. It can miss identifiers.
 A column's change is made inside the database, so its raw value never leaves it, except for
 text, JSON and binary columns: with the phi extra, pseudogate reads those raw and cleans them
 in its own process before any reply. Without it, text and JSON are withheld with the command
@@ -728,7 +734,9 @@ agent reads `Marylynn Still` and `434-555-0196` rather than `PERSON_afd1c6841465
 | Lan Steen | 31113308 | 273-555-0163 | 1937 | 89 | 000 | 1 |
 | Alexandra Fullerton | 82311225 | 731-555-0150 | 1965 | 61 | 100 | 1 |
 
-Stand-ins come from ranges set aside so they reach no one:
+Some stand-ins use a range set aside so they reach no one. Names come from Census
+lists, and record numbers are random in a real shape, so those can match a real
+identifier:
 
 | Kind | Stand-in |
 | --- | --- |
@@ -824,8 +832,9 @@ uvx install PyTorch built for CUDA, several GB more; for the CPU build, run
 `pip install torch --index-url https://download.pytorch.org/whl/cpu` before
 `pip install 'pseudogate[phi]'`.
 
-A reply holds made-up values an agent cannot tell from real ones. That makes an identifier the
-finder missed hard to spot. It is not a promise that none is missed.
+Stand-ins look like real values, so an agent cannot tell from real ones an identifier the
+finder missed, and that miss is hard to spot. Years, 3-digit ZIP codes, sex, clinical values
+and unmatched numbers come back as stored. It is not a promise that none is missed.
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
 Nemotron-PII and on 200 made-up agent traces. PHI mode left 47 of 5,960 identifiers raw on the
@@ -1336,8 +1345,9 @@ container.
   `strict: true`, and the personal data and secrets that free-text cleaning finds in
   text cells. A city, a postcode and a date
   together can still point to one person.
-- Tokens are pseudonyms. Anyone with the key can compute the token of a value
-  they already know. Keep the key secret, and change it to unlink old tokens.
+- Tokens are pseudonyms, not anonymous data. Anyone with the key can compute the token of a value
+  they already know. With free-text cleaning on, a literal in the select list can return that
+  token with no key. Keep the key secret, and change it to unlink old tokens.
 - If Postgres logs statements with their parameters (`log_statement` or
   `log_min_duration_statement`), the pads are logged. Set
   `log_parameter_max_length = 0` for the pseudogate role.

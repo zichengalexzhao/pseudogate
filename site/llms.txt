@@ -19,7 +19,7 @@
 - [Unlabelled columns](https://github.com/zichengalexzhao/pseudogate#unlabelled-columns): the column names tokenized with no config
 - [Detection by values](https://github.com/zichengalexzhao/pseudogate#detection-by-values): finding personal columns from their values at startup
 - [Free text](https://github.com/zichengalexzhao/pseudogate#free-text): tokenizing names, emails and other values inside text cells
-- [PHI mode](https://github.com/zichengalexzhao/pseudogate#phi-mode): an opt-in mode that makes one Safe Harbor change per column in the database and, with the phi extra, cleans text and JSON in process; it can miss PHI
+- [PHI mode](https://github.com/zichengalexzhao/pseudogate#phi-mode): an opt-in mode that changes columns it classifies, drawn from the HIPAA Safe Harbor list, not that method in full, and, with the phi extra, cleans text and JSON in process; it can miss PHI
 - [Suggesting labels](https://github.com/zichengalexzhao/pseudogate#suggesting-labels): proposing a personal: block for pseudogate.yaml
 - [Checking dbt models](https://github.com/zichengalexzhao/pseudogate#checking-dbt-models): following personal columns through a dbt project
 - [Configuration](https://github.com/zichengalexzhao/pseudogate#configuration): the settings of pseudogate.yaml and where personal columns are labelled
