@@ -7,6 +7,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Changed
 
+- Every documented start line for an extra (Postgres, BigQuery, presidio, PHI), the `check` hint and the setup skill now pass `--python 3.12`, so they start on a machine whose only Python is older than 3.11. Before, `uvx --from 'pseudogate[postgres]' pseudogate` failed there with "No solution found" and Claude Code showed only "Connection closed".
 - The Claude Code, Codex and Gemini CLI plugins are repinned to 0.3.0 and take a config file: a Config file setting (Claude Code, Gemini CLI) or the `PSEUDOGATE_CONFIG` variable (Codex) names the `pseudogate.yaml` to read.
 
 ### Added

@@ -40,8 +40,8 @@ Every way to connect, each with an install form and the one setting that names t
 | --- | --- | --- |
 | The made-up demo shop | `--demo`, or `demo` | `uvx pseudogate` |
 | DuckDB file, opened read-only | `--duckdb PATH`, or `duckdb:PATH` | `uvx pseudogate` |
-| Postgres | `--postgres DSN`, or `postgresql://USER@HOST:5432/DB` | `uvx --from 'pseudogate[postgres]' pseudogate` |
-| BigQuery | `--bigquery PROJECT --schema DATASET`, or `bigquery:PROJECT` plus `--schema DATASET` | `uvx --from 'pseudogate[bigquery]' pseudogate` |
+| Postgres | `--postgres DSN`, or `postgresql://USER@HOST:5432/DB` | `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate` |
+| BigQuery | `--bigquery PROJECT --schema DATASET`, or `bigquery:PROJECT` plus `--schema DATASET` | `uvx --python 3.12 --from 'pseudogate[bigquery]' pseudogate` |
 
 ## For AI agents
 
@@ -186,7 +186,7 @@ With no config at all, pseudogate tokenizes every column its name rules match, s
 they are. To label more, ask for suggestions and keep the lines you agree with:
 
 ```sh
-uvx --from 'pseudogate[postgres]' pseudogate suggest --postgres DSN
+uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate suggest --postgres DSN
 ```
 
 Each suggestion goes in a `personal:` block of a `pseudogate.yaml` file (see
@@ -216,7 +216,7 @@ Serve it with a key that stays the same across starts (see [Tokens](#tokens)):
 
 ```sh
 claude mcp add --scope user pseudogate-postgres -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
-  uvx --from 'pseudogate[postgres]' pseudogate \
+  uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate \
   --postgres postgresql://pseudogate_reader@localhost:5432/shop \
   --config src/pseudogate/demo/shop.yaml
 ```
@@ -232,7 +232,7 @@ entry under `mcpServers` in `~/.claude.json`. For Claude Desktop, add the entry 
   "mcpServers": {
     "pseudogate-postgres": {
       "command": "uvx",
-      "args": ["--from", "pseudogate[postgres]", "pseudogate",
+      "args": ["--python", "3.12", "--from", "pseudogate[postgres]", "pseudogate",
                "--postgres", "postgresql://pseudogate_reader@localhost:5432/shop",
                "--config", "/FULL/PATH/TO/shop.yaml"],
       "env": { "PSEUDOGATE_TOKEN_KEY": "KEY", "PGPASSWORD": "the password you set" }
@@ -269,7 +269,7 @@ config. The project in `--bigquery` names where the query runs, not which datase
 
 ```sh
 claude mcp add pseudogate-bigquery -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
-  uvx --from 'pseudogate[bigquery]' pseudogate \
+  uvx --python 3.12 --from 'pseudogate[bigquery]' pseudogate \
   --bigquery YOUR_PROJECT --schema shop --config src/pseudogate/demo/shop.yaml
 ```
 
@@ -554,7 +554,7 @@ claude mcp add pseudogate-free-text -- pseudogate --demo --clean-free-text
 Or let uvx bring both. The spaCy model is not on PyPI, so uvx takes it from its release:
 
 ```sh
-claude mcp add pseudogate-free-text -- uvx --from 'pseudogate[presidio]' \
+claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[presidio]' \
   --with 'en-core-web-lg @ https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl' \
   pseudogate --demo --clean-free-text
 ```
@@ -770,7 +770,7 @@ claude mcp add pseudogate-clinic -- pseudogate --demo clinic
 Or let uvx bring it:
 
 ```sh
-claude mcp add pseudogate-clinic -- uvx --from 'pseudogate[phi]' pseudogate --demo clinic
+claude mcp add pseudogate-clinic -- uvx --python 3.12 --from 'pseudogate[phi]' pseudogate --demo clinic
 ```
 
 The finder is [OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1](https://huggingface.co/OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1)
@@ -1070,7 +1070,7 @@ An option on the command line wins over the variable.
 claude mcp add --scope user pseudogate-postgres \
   -e PSEUDOGATE_SOURCE=postgresql://pseudogate_reader@localhost:5432/shop \
   -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" \
-  -- uvx --from 'pseudogate[postgres]' pseudogate
+  -- uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate
 ```
 
 With no database set, the server still starts and logs a line saying so. Every tool then
