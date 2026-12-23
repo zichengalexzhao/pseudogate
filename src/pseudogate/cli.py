@@ -139,6 +139,7 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
             "returned as stable tokens computed in the database. "
             f"Without a database option it reads {SOURCE_ENV}: {SOURCE_FORMS}. "
             "Run `pseudogate check --help` to check a setup, "
+            "`pseudogate install --help` to write a user-level client entry, "
             "`pseudogate serve-http --help` to serve it over HTTP with sign-in, "
             "`pseudogate serve-pg --help` to serve the same queries to Postgres clients, "
             "`pseudogate suggest --help` for the label suggestion command, "
@@ -1036,6 +1037,15 @@ def main(argv: list[str] | None = None) -> None:
     # cannot redirect a child process's output, a line that has nothing to do with pseudogate.
     logging.getLogger("torch.distributed.elastic.multiprocessing.redirects").setLevel(logging.ERROR)
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "install":
+        from .install import InstallError, parse_install_args, run_install
+
+        try:
+            code = run_install(parse_install_args(argv[1:]), os.environ, Path.cwd(), Path.home())
+        except InstallError as error:
+            logger.error("%s", error)
+            raise SystemExit(2) from None
+        raise SystemExit(code)
     if argv and argv[0] == "check":
         args = parse_args(argv[1:], check=True)
         # The report holds what the startup log would say; the log would only repeat it.
