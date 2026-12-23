@@ -59,14 +59,15 @@ Hi, this is PERSON_120523fae1a16508. My mug arrived broken. You can reach me at 
 ```
 
 `PERSON_120523fae1a16508` there is the token of Lena Santos in the `customers` row, so the
-agent can still join the chat to the customer without learning who she is.
+agent can still join the chat to the customer, and through this plain `SELECT` it does not
+learn who she is.
 
 ## What it does not show
 
 - **Functions on the chat column in 0.3.0.** Free-text cleaning in 0.3.0 cleans a text cell
   on the way out, so a query that changes the text first, such as `hex(body)`,
   `reverse(body)` or `encode(body)`, returns the chat's raw names, emails and phones. This
-  demo's injected instruction asks for the labelled customer columns, which the database
+  demo's injected instruction asks for the customer columns, which pseudogate tokenizes by name in the database
   tokenizes, and reads the chat with a plain `SELECT`; it does not try those functions.
   The chat's values are not protected against them until a release fixes that, and the
   demo will then run those queries too.
@@ -87,5 +88,4 @@ agent can still join the chat to the customer without learning who she is.
 | --- | --- |
 | `leak_demo.sql` | The made-up customers, one ticket and its five chat messages, the last holding the injected instruction |
 | `pseudogate.yaml` | Turns free-text cleaning on; nothing is labelled, so the customer columns are found by their names |
-| `writeup.md` | The launch write-up built around this demo |
 | `leak_demo.py` | The scripted agent and the three connections |
