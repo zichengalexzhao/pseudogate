@@ -88,7 +88,7 @@ def candidate_columns(table: Table, public: list[Label]) -> list[str]:
     return [
         c.name
         for c in table.columns
-        if not c.kind and is_text_type(c.type) and not is_nested_type(c.type) and not any(label.matches(table, c.name) for label in public)
+        if not c.kind and not c.hidden and is_text_type(c.type) and not is_nested_type(c.type) and not any(label.matches(table, c.name) for label in public)
     ]
 
 
@@ -199,7 +199,7 @@ class ValueScan:
             except OSError as error:
                 logger.warning("could not save %s: %s", self._path.name, type(error).__name__)
         logger.info("value scan finished")
-        if not any(c.kind or c.clean_text for t in self._catalog.tables for c in t.columns):
+        if not any(c.kind or c.clean_text or c.hidden for t in self._catalog.tables for c in t.columns):
             logger.warning(NO_PERSONAL_WARNING)
 
     def _check(self, table: Table, columns: list[str], scanned: dict, detected: dict) -> None:

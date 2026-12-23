@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from .backends import DatabaseError
 from .catalog import Catalog, Table
-from .detect import is_boolean_type, is_text_type, kind_for_name
+from .detect import is_boolean_type, is_secret_name, is_text_type, kind_for_name
 from .freetext import Detector
 
 logger = logging.getLogger("pseudogate")
@@ -67,11 +67,14 @@ def suggest(
     skipped: list[Table] = []
     for table in catalog.tables:
         by_name = {
-            c.name: kind_for_name(c.name) for c in table.columns if not c.kind and not is_boolean_type(c.type)
+            c.name: kind_for_name(c.name)
+            for c in table.columns
+            if not c.kind and not c.hidden and not is_secret_name(c.name) and not is_boolean_type(c.type)
         }
         by_name = {name: kind for name, kind in by_name.items() if kind}
         columns = [
-            c.name for c in table.columns if not c.kind and c.name not in by_name and is_text_type(c.type)
+            c.name for c in table.columns
+            if not c.kind and not c.hidden and not is_secret_name(c.name) and c.name not in by_name and is_text_type(c.type)
         ]
         proposals = [Suggestion(table, name, kind, 0, 0, by_name=True) for name, kind in by_name.items()]
         if not columns or detector is None:

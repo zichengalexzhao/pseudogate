@@ -153,7 +153,7 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
         "name, type, token kind, primary key and foreign key. No sample values. A column marked tokens-inside has "
         "personal data in the text replaced by tokens. " + SCHEMA_ROUTES,
         "list_tables": "List every table you can read, one line each: its name, column count, description, and "
-        "which columns come back as tokens. " + LIST_TABLES_ROUTES,
+        "which columns come back as tokens, and which the owner hid. " + LIST_TABLES_ROUTES,
         "describe_table": "Show one table's columns (type, what each comes back as, description) and up to "
         f"{SAMPLE_ROWS} sample rows with personal columns already tokenized. " + DESCRIBE_TABLE_ROUTES,
         "run_query": f"{query} Personal columns come back as tokens; a filter comparing one with a typed value is "

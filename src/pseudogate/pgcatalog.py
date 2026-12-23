@@ -697,8 +697,8 @@ def served_column_oid(dialect: str, column: Column) -> int:
 
 
 def _served_columns(table: Table) -> list[Column]:
-    """The columns a query can read: in PHI mode, removed and withheld columns are left out."""
-    return [c for c in table.columns if c.change not in phi_rules.HIDDEN]
+    """The columns a query can read: hidden, removed and withheld columns are left out."""
+    return [c for c in table.columns if not c.hidden and c.change not in phi_rules.HIDDEN]
 
 
 def _pg_type_oid(dialect: str, column_type: str) -> int:
@@ -855,6 +855,8 @@ def _column_description(column: Column, cutoff: int | None) -> str:
     """What \\d+ and col_description() show: how the column comes back, then its own description."""
     if cutoff is not None:
         how = f"PHI mode: {phi_rules.describe(column, cutoff)}."
+    elif column.hidden:
+        how = "Hidden by the owner; left out of results."
     elif column.kind:
         how = f"Comes back as a token ({column.kind}_...)."
     elif column.clean_text:

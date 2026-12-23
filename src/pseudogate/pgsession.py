@@ -63,6 +63,7 @@ REFUSAL_CODES = {
     # The catalog copy does not list a column PHI mode removes or withholds, so naming one is
     # answered as Postgres answers a column that does not exist.
     "phi-hidden-column": "42703",
+    "hidden-column": "42501",
 }
 REFUSED = "42501"  # function and table-function refusals, and any reason added later
 

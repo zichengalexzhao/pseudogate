@@ -14,6 +14,7 @@ class Column:
     kind: str | None = None  # token kind when the column is personal
     description: str = ""
     detected: str = ""  # "name", "values" or "strict" when pseudogate chose the kind or the cleaning itself
+    hidden: str = ""  # "name" when a secret name rule left the column out; it is not a token
     labelled: str = ""  # "config", "dbt" or "policy_tag" for the label that set the kind; "public" when listed public
     clean_text: bool = False  # personal data was found inside this text: results that read it are cleaned
     change: str = ""  # in PHI mode, what the column becomes (phi.FAKE, phi.YEAR, ...); empty otherwise

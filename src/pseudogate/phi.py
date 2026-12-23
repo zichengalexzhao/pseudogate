@@ -38,7 +38,7 @@ from pathlib import Path
 from sqlglot import exp
 
 from .catalog import Column, Table, ascii_lower
-from .detect import is_boolean_type, name_words
+from .detect import is_boolean_type, is_secret_name, name_words
 from .extras import install_fix
 from .fakes import Fakes
 from .labels import Label
@@ -313,10 +313,19 @@ def classify(tables: list[Table], public: list[Label], *, clean_text: bool = Fal
     """
     for table in tables:
         for column in table.columns:
-            column.change, column.why = "", ""
-            if column.labelled in LABELS and column.kind:
+            column.change, column.why, column.hidden = "", "", ""
+            listed_public = any(label.matches(table, column.name) for label in public)
+            secret = not is_boolean_type(column.type) and is_secret_name(column.name)
+            if secret and listed_public:
+                # A secret is left out unless the owner lists it under public:. A personal label does not bring it back.
+                column.labelled, column.change, column.kind = "public", PUBLIC, None
+            elif secret:
+                # Same list as normal mode: left out, not a stand-in. A token of a secret is useless.
+                column.hidden = "name"
+                column.change, column.why, column.kind = REMOVED, "the owner hid this column", None
+            elif column.labelled in LABELS and column.kind:
                 column.change, column.why, column.kind = _change_for_label(column)
-            elif any(label.matches(table, column.name) for label in public):
+            elif listed_public:
                 column.labelled, column.change, column.kind = "public", PUBLIC, None
             else:
                 column.change, column.why, column.kind = _change_for_name(column)
