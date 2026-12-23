@@ -152,7 +152,7 @@ def test_group_count_and_a_seen_token_still_run(gateway):
     conditional = table_rows(
         gateway.run_query(
             f"SELECT max(CASE WHEN c.email = '{TOP_EMAIL_TOKEN}' THEN o.id END), "
-            "max(email IS NULL) FROM orders o JOIN customers c ON c.id = o.customer_id"
+            "max(CASE WHEN email IS NULL THEN 1 ELSE 0 END) FROM orders o JOIN customers c ON c.id = o.customer_id"
         )
     )
     city = table_rows(
@@ -162,7 +162,7 @@ def test_group_count_and_a_seen_token_still_run(gateway):
     assert counted == [[str(CUSTOMER_COUNT)]]
     assert by_count[0][1] == "1" and by_count[0][0].startswith("EMAIL_")
     assert len(followed) == TOP["orders"]
-    assert len(conditional) == 1 and conditional[0][0] not in ("", "None", "NULL", None)
+    assert len(conditional) == 1 and conditional[0][1] == "0" and conditional[0][0] not in ("", "None", "NULL", None)
     assert by_id == [["1"]]
     assert city == [[str(len(TOP["city"])), TOP["city"][:4]]]
 

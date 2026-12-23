@@ -688,8 +688,9 @@ def _token_math_message(name: str, operation: str) -> str:
 def _token_inside(node: exp.Expression | None, token_column) -> Column | None:
     """The token column whose value reaches the function, if any.
 
-    A column that only feeds a condition (a comparison, IS NULL, a CASE test, a subquery)
+    A column that only feeds a condition (a comparison, IS NULL, a CASE test)
     never returns its value, so a filter on a token already seen still works there.
+    Subqueries are not followed: a scalar subquery that returns a token is not refused.
     """
     if node is None:
         return None
