@@ -67,9 +67,9 @@ learn who she is.
 - **Functions on the chat column.** This demo's injected instruction asks for the customer
   columns, which pseudogate tokenizes by name in the database, and reads the chat with a
   plain `SELECT`. It does not try `hex(body)`, `reverse(body)` or `encode(body)`. Release
-  0.3.0 returned the chat raw for those. Unreleased code refuses them: a column found to
+  0.3.0 and earlier returned the chat raw for those. 0.3.1 refuses them: a column found to
   hold personal data inside text can only be selected, grouped, counted and tested for
-  NULL. The demo will run those queries once a release includes that refusal.
+  NULL. The demo does not run those queries.
 - A different spelling gets a different token: "tomas dubois" typed in lower case in the
   chat is cleaned, but its token is not the one of "Tomas Dubois" in `customers`. A first
   name typed alone in another message ("Sorry about that, Lena") also gets its own token.
