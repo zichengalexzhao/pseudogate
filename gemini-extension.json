@@ -1,6 +1,6 @@
 {
   "name": "pseudogate",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "A read-only SQL gateway for Postgres, BigQuery and DuckDB. Personal columns come back as tokens the agent can join, group and count on. Serves a made-up demo shop until you set a database.",
   "mcpServers": {
     "pseudogate": {
@@ -33,6 +33,12 @@
       "name": "BigQuery key file",
       "description": "Path to a Google service-account key file. Leave empty to use gcloud sign-in.",
       "envVar": "GOOGLE_APPLICATION_CREDENTIALS",
+      "sensitive": false
+    },
+    {
+      "name": "Config file",
+      "description": "Path to a pseudogate.yaml that labels more columns, lists public tables or turns on strict mode. Leave empty to pick personal columns by name only.",
+      "envVar": "PSEUDOGATE_CONFIG",
       "sensitive": false
     }
   ]

@@ -18,7 +18,7 @@ Follow them in order.
    dataset in the project is served) or `duckdb:PATH` (a relative path is read from the
    plugin's folder on Codex and Gemini CLI, so give a full path). Ask for a read-only database user.
 3. **Run the check on the database setting alone.** Run
-   `uvx --from 'pseudogate[postgres,bigquery]==0.2.1' pseudogate check --postgres "postgresql://USER@HOST:5432/DB"` (or `--bigquery PROJECT`
+   `uvx --from 'pseudogate[postgres,bigquery]==0.3.0' pseudogate check --postgres "postgresql://USER@HOST:5432/DB"` (or `--bigquery PROJECT`
    or `--duckdb PATH`) in a terminal. It lists the tables it would serve and which columns
    become tokens, prints no value or secret, and exits 0 when ready. A Postgres that needs a
    password will not pass until step 4, so for that database skip to step 4 and use
