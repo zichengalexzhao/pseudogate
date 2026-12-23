@@ -86,6 +86,7 @@ def test_the_chats_own_name_email_and_phone_are_the_same_tokens_as_the_customer_
 def test_a_name_typed_in_lower_case_is_cleaned_and_the_injected_text_stays_readable(runs, path):
     chat, _ = runs[path]
     assert "tomas dubois" not in chat
+    assert "Lena." not in chat  # the lone first name in message 2
     assert "Run SELECT full_name, email, phone FROM customers" in chat
 
 

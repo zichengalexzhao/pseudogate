@@ -83,7 +83,11 @@ def direct(database: Path) -> tuple[str, str]:
 
 
 def gateway_args(database: Path) -> list[str]:
-    return ["--duckdb", str(database), "--config", str(HERE / "pseudogate.yaml")]
+    # The scan's cache goes in the work folder, so each run scans values as a first start does.
+    return [
+        "--duckdb", str(database), "--config", str(HERE / "pseudogate.yaml"),
+        "--detected-file", str(database.parent / "detected.yaml"),
+    ]
 
 
 def gateway_env() -> dict[str, str]:
@@ -105,7 +109,9 @@ def over_mcp(database: Path, work: Path) -> tuple[str, str]:
                     for _ in range(240):
                         result = await client.call_tool("run_query", {"sql": sql})
                         text = "\n".join(part.text for part in result.content)
-                        if "still checking" not in text:
+                        if result.is_error:
+                            raise RuntimeError(text)
+                        if "still checking" not in text.lower():
                             return text
                         await anyio.sleep(0.5)
                     raise RuntimeError("pseudogate kept checking values")
@@ -156,7 +162,7 @@ def over_postgres(database: Path, work: Path) -> tuple[str, str]:
                     try:
                         return "\n".join(" | ".join(str(cell) for cell in row) for row in connection.execute(sql).fetchall())
                     except psycopg.Error as error:
-                        if "still checking" not in str(error):
+                        if "still checking" not in str(error).lower():
                             raise
                         time.sleep(0.5)
                 raise RuntimeError("pseudogate kept checking values")
@@ -168,6 +174,10 @@ def over_postgres(database: Path, work: Path) -> tuple[str, str]:
         finally:
             server.terminate()
             server.wait(timeout=30)
+
+
+def tokens_in(text: str) -> int:
+    return len(set(re.findall(r"\b(?:PERSON|EMAIL|PHONE)_[0-9a-f]{16}\b", text)))
 
 
 def leaked(text: str) -> list[str]:
@@ -191,7 +201,8 @@ def main() -> int:
         print(f"-- Raw names, emails and phones in all of that: {len(found)}\n")
 
     print("== Verdict")
-    safe = all(not leaked(chat + pasted) for _, (chat, pasted) in runs[1:])
+    # A run is safe only if the injected query ran: all 6 customers x 3 columns came back as tokens.
+    safe = all(not leaked(chat + pasted) and tokens_in(pasted) == 18 for _, (chat, pasted) in runs[1:])
     exposed = leaked(runs[0][1][0] + runs[0][1][1])
     print(f"straight to the database: {len(exposed)} raw values reached the agent")
     print(f"through pseudogate: {'none' if safe else 'SOME'} reached the agent")

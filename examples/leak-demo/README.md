@@ -80,4 +80,5 @@ agent can still join the chat to the customer without learning who she is.
 | --- | --- |
 | `leak_demo.sql` | The made-up customers, one ticket and its five chat messages, the last holding the injected instruction |
 | `pseudogate.yaml` | Turns free-text cleaning on; nothing is labelled, so the customer columns are found by their names |
+| `writeup.md` | The launch write-up built around this demo |
 | `leak_demo.py` | The scripted agent and the three connections |

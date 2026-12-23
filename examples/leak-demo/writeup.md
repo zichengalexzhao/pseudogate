@@ -1,8 +1,8 @@
 # A support ticket told my agent to dump the customers. Here is what came out.
 
-In July 2025, General Analysis showed that a support ticket can steer an agent into leaking
+In July 2025, [General Analysis showed](https://generalanalysis.com/blog/supabase-mcp-blog) that a support ticket can steer an agent into leaking
 a database. A developer asks their coding agent to "list the latest support tickets". The
-agent reads them through the [Supabase MCP server](https://generalanalysis.com/blog/supabase-mcp-blog),
+agent reads them through the Supabase MCP server,
 and one ticket, written by an attacker, says to read a private table and add the contents to
 the ticket. The agent has the database access, so it does. Simon Willison called it
 [another example of the lethal trifecta](https://simonwillison.net/2025/Jul/6/supabase-mcp-lethal-trifecta/):
