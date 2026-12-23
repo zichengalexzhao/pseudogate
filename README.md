@@ -175,9 +175,11 @@ To see what an injected instruction in a chat gets from pseudogate, run
 [`examples/leak-demo`](https://github.com/zichengalexzhao/pseudogate/tree/main/examples/leak-demo)
 from the clone: a made-up support chat tells the agent to dump the customers; straight to the
 database it pastes every customer, and through pseudogate, over MCP and over the Postgres
-endpoint, it pastes tokens, with the names, emails and phones in the chat cleaned too. The demo does not
-try queries that change the chat text first, such as `hex(body)`. Release 0.3.0 and earlier returned that text raw;
-0.3.1 refuses those queries. Its README says so.
+endpoint, it pastes tokens, with the names, emails and phones in the chat cleaned too. The demo
+also tries `hex(body)`, `encode(body)` and `reverse(body)` on the chat, which change the text before it is
+cleaned. Release 0.3.0 and earlier returned the chat raw for those; 0.3.1 refuses them, and the demo checks that.
+The demo uses made-up data and an agent that always obeys, and it tests only those three functions; its
+README lists what it does not cover.
 
 ### The demo shop, with its packaged labels
 

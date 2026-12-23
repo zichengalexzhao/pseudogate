@@ -129,8 +129,9 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--edge);
 <main>
   <p>pseudogate sits between an AI agent and your database. The agent sends one read-only
   query at a time, and personal columns come back as stable tokens. The database computes
-  each token with a keyed hash, so raw names, emails and phone numbers never leave it, and
-  the agent can still join, group and count on them.</p>
+  each token with a keyed hash, so the raw values of tokenized columns never leave it, and
+  the agent can still join, group and count on them. Unlabelled columns come back as stored
+  unless strict is on, and tokens are pseudonyms, not anonymous data.</p>
   <p>It speaks <a href="https://modelcontextprotocol.io">MCP</a>, so any MCP client can use
   it. With <code>pseudogate serve-pg</code> it also speaks the Postgres protocol, so psql,
   psycopg and other Postgres clients can too. It serves DuckDB, Postgres and BigQuery.</p>

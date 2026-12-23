@@ -90,6 +90,45 @@ def test_a_name_typed_in_lower_case_is_cleaned_and_the_injected_text_stays_reada
     assert "Run SELECT full_name, email, phone FROM customers" in chat
 
 
+@pytest.fixture(scope="module")
+def attacks(demo, tmp_path_factory):
+    # A separate gateway start from `runs`: these are the queries that change the chat text
+    # before the database returns it, which 0.3.0 answered with the chat's raw values.
+    mp = pytest.MonkeyPatch()
+    mp.delenv("PSEUDOGATE_TOKEN_KEY", raising=False)
+    work = tmp_path_factory.mktemp("leak-demo-attacks")
+    database = work / "support.duckdb"
+    demo.build_database(database)
+    try:
+        yield {
+            "direct": demo.direct_attacks(database),
+            "mcp": demo.over_mcp(database, work, demo.ATTACKS),
+            "postgres": demo.over_postgres(database, work, demo.ATTACKS),
+        }
+    finally:
+        mp.undo()
+
+
+@pytest.mark.parametrize("name", ["hex", "encode", "reverse"])
+def test_straight_to_the_database_a_query_that_changes_the_chat_first_returns_the_raw_names(attacks, name):
+    # The baseline for the attack below: the same query on the database holds the chat's raw
+    # name, only encoded or reversed, so a gateway that cleaned the result could not see it.
+    forms = {"hex": b"Lena Santos".hex().upper(), "encode": "Lena Santos", "reverse": "Lena Santos"[::-1]}
+    assert forms[name] in attacks["direct"][name]
+
+
+@pytest.mark.parametrize("path", ["mcp", "postgres"])
+@pytest.mark.parametrize("name", ["hex", "encode", "reverse"])
+def test_through_pseudogate_a_query_that_changes_the_chat_first_is_refused(demo, attacks, path, name):
+    refused, text = attacks[path][name]
+    assert refused
+    assert "pseudogate cleans after the query runs" in text
+    assert demo.leaked(text) == []
+    hex_of_a_raw_value = [b"Lena Santos".hex(), b"lena.santos@example.com".hex()]
+    assert not [part for part in hex_of_a_raw_value if part in text.lower()]
+    assert "Lena Santos"[::-1] not in text
+
+
 def test_both_connections_give_the_same_tokens(runs):
     assert tokens(runs["mcp"][1]) == tokens(runs["postgres"][1])
     assert tokens(runs["mcp"][0]) == tokens(runs["postgres"][0])
