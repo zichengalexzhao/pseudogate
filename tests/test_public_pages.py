@@ -488,6 +488,44 @@ def test_planted_readme_section_missing_from_llms_txt_is_caught():
     assert readme_sections_missing_from_llms_txt(grown, llms) == ["a-planted-section"]
 
 
+PRIVACY_PAGE = "docs/privacy-law.md"
+
+
+def addresses_to_page_missing(page_path: str, markdown_or_llms: str) -> bool:
+    """True when no link in the text points at the repository file page_path on main."""
+    return not any(
+        address.endswith("/main/" + page_path) for address in llms_addresses(markdown_or_llms)
+    )
+
+
+def test_llms_txt_and_readme_link_the_privacy_law_page():
+    # Intent: the page that says what the output is under HIPAA, GDPR, UK GDPR and the CCPA
+    # is reachable from the README and from llms.txt, and the file exists.
+    assert (ROOT / PRIVACY_PAGE).is_file()
+    llms = (SITE / "llms.txt").read_text(encoding="utf-8")
+    assert not addresses_to_page_missing(PRIVACY_PAGE, llms)
+    assert not addresses_to_page_missing(PRIVACY_PAGE, readme())
+
+
+def test_llms_txt_without_the_privacy_law_link_is_caught():
+    llms = (SITE / "llms.txt").read_text(encoding="utf-8")
+    cut = "\n".join(line for line in llms.splitlines() if PRIVACY_PAGE not in line)
+    assert addresses_to_page_missing(PRIVACY_PAGE, cut)
+
+
+def test_privacy_law_page_keeps_its_required_statements():
+    # Intent: the page says token output is pseudonymised personal data and PHI mode is a
+    # minimisation step, names each duty, and says it is not legal advice.
+    text = re.sub(r"\s+", " ", (ROOT / PRIVACY_PAGE).read_text(encoding="utf-8"))
+    for needed in (
+        "pseudonymised personal data", "not anonymous", "not de-identified", "minimisation step",
+        "not a determination that the output is de-identified", "not legal advice",
+        "Business associate terms", "Article 28 terms", "A transfer tool", "A service-provider contract",
+        "Notices", "## HIPAA", "## GDPR and UK GDPR", "## California",
+    ):
+        assert needed in text, needed
+
+
 def test_site_publishes_every_file_the_page_names(tmp_path):
     published = {path.name for path in _build_site(tmp_path / "_site")}
     assert unpublished_references(page_html(), published) == []

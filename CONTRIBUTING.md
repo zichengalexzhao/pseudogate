@@ -62,7 +62,8 @@ Changes must keep these, or say why they change them in the pull request:
   text is also read raw and cleaned in pseudogate's process, under the same SQL limits.
 - The token key never appears in a query, a reply or a log line.
 - PHI mode is never described as compliant, certified or guaranteed, not even to deny
-  it. Say what it does and that it can miss PHI.
+  it. Say what it does and that it can miss PHI. The same words are never used in a
+  sentence about HIPAA, GDPR, UK GDPR, the CCPA or the CPRA.
 - Text an agent reads, such as the server's instructions and tool descriptions, states
   facts. It never ranks pseudogate against other tools or tells an agent to prefer it.
 
