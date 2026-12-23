@@ -98,6 +98,36 @@ def test_a_key_set_in_an_env_file_in_the_agent_folder_warns_without_the_value(ag
     assert env_file.read_bytes() == before
 
 
+def test_a_default_value_in_a_variable_reference_is_a_key_in_the_file(agent_folder, capsys):
+    (agent_folder / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"pseudogate": {"env": {"PSEUDOGATE_TOKEN_KEY": "${PSEUDOGATE_TOKEN_KEY:-" + PLANTED + "}"}}}}),
+        encoding="utf-8",
+    )
+
+    code, out = check(capsys, "--demo")
+
+    assert code == 0
+    assert "warn    key: the client settings file .mcp.json: " in out
+    assert PLANTED not in out
+
+
+def test_in_the_home_folder_the_advice_does_not_say_to_move_the_key_into_user_settings(agent_folder, monkeypatch, capsys):
+    home = Path(os.environ["HOME"])
+    (home / ".gemini").mkdir()
+    (home / ".gemini" / "settings.json").write_text(
+        json.dumps({"mcpServers": {"pseudogate": {"env": {"PSEUDOGATE_TOKEN_KEY": PLANTED}}}}), encoding="utf-8"
+    )
+    monkeypatch.chdir(home)
+
+    code, out = check(capsys, "--demo")
+
+    assert code == 0
+    assert "the client settings file" in out
+    assert "start the agent in a project folder" in out
+    assert "user-level" not in out
+    assert PLANTED not in out
+
+
 def test_an_env_file_that_only_references_the_key_does_not_warn(agent_folder, capsys):
     (agent_folder / ".env").write_text("PSEUDOGATE_TOKEN_KEY=${PSEUDOGATE_TOKEN_KEY}\n", encoding="utf-8")
 

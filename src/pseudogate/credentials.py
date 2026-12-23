@@ -44,7 +44,15 @@ _KEY_ASSIGNED = re.compile(
     r"""(?:"PSEUDOGATE_TOKEN_KEY"|'PSEUDOGATE_TOKEN_KEY')\s*:\s*(?:"([^"]*)"|'([^']*)')"""
     r"""|(?<![A-Za-z0-9_])PSEUDOGATE_TOKEN_KEY\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'#]*))"""
 )
-_VARIABLE_REFERENCE = re.compile(r"^\s*(?:\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*)?\s*$")
+# Only a bare reference holds no key. "${NAME:-value}" has a default, which is a key in the file.
+_VARIABLE_REFERENCE = re.compile(
+    r"^\s*(?:\$\{(?:env:|input:)?[A-Za-z_][A-Za-z0-9_.-]*\}|\$[A-Za-z_][A-Za-z0-9_]*)?\s*$"
+)
+_HOME_ADVICE = (
+    "it is in the home folder and sets PSEUDOGATE_TOKEN_KEY, and the agent works in the home folder, so it can read the key; "
+    "start the agent in a project folder or keep the key in the client's secret settings for this server. "
+    "This check does not move it"
+)
 _MOVE_ADVICE = (
     "it is in the agent's folder and sets PSEUDOGATE_TOKEN_KEY, so the agent can read the key; "
     "move PSEUDOGATE_TOKEN_KEY out of that file into the client's user-level or secret settings for this server. "
@@ -387,6 +395,7 @@ def key_exposure(folder: Path, home: Path) -> list[Finding]:
     """
     folder = folder.resolve()
     shown = _shown_path(folder, home)
+    advice = _HOME_ADVICE if folder == home.resolve() else _MOVE_ADVICE
     found: list[Finding] = []
     seen: set[str] = set()
 
@@ -399,14 +408,14 @@ def key_exposure(folder: Path, home: Path) -> list[Finding]:
         path = folder / relative
         text = _read(path)
         if text and _sets_key(text):
-            add(f"the client settings file {shown(path)}", _MOVE_ADVICE)
+            add(f"the client settings file {shown(path)}", advice)
     # The credential walk leaves PSEUDOGATE_TOKEN_KEY out: an MCP client may set it for
     # pseudogate alone. A .env file in the agent's folder is not that. The agent reads it.
     depth = 0 if folder in (Path(folder.anchor), home.resolve()) else MAX_DEPTH
     for path in _env_files(folder, depth):
         for _number, key, value in _dotenv_entries(path):
             if key == "PSEUDOGATE_TOKEN_KEY" and value and not _VARIABLE_REFERENCE.match(value):
-                add(f"the file {shown(path)}", _MOVE_ADVICE)
+                add(f"the file {shown(path)}", advice)
     return found
 
 
