@@ -35,6 +35,15 @@ from .valuescan import SAVED_FILE, ValueScan
 
 logger = logging.getLogger("pseudogate")
 CONFIG_ENV = "PSEUDOGATE_CONFIG"
+# The same limits the README's Known limits section states. Check names them; it does not change logging.
+POSTGRES_PAD_LIMIT = (
+    "if Postgres logs statements with their parameters (log_statement or log_min_duration_statement), "
+    "the pads are logged; set log_parameter_max_length = 0 for the pseudogate role. This check does not change logging"
+)
+BIGQUERY_PAD_LIMIT = (
+    "BigQuery keeps query parameters in the job's metadata, so principals who can read the project's jobs can read "
+    "the pads. This check does not change that"
+)
 PHI_CLEANS_NO_TEXT = "PHI mode withholds text and JSON columns, so clean_free_text has nothing to clean"
 PHI_CLEANS_TEXT_ITSELF = "PHI mode cleans text itself, so clean_free_text has nothing to clean"
 
@@ -118,8 +127,10 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
             prog="pseudogate check",
             description="Run pseudogate's startup with the server's options and environment, without serving, and "
             "print one line per fact: the database, the tables served, each column that becomes a token and how it "
-            "was labelled or detected, whether the token key is set, missing extras, and credentials an agent could "
-            "read. It never prints a value, a password or the key. Exit code 0 means ready, 1 a problem, 2 a usage error.",
+            "was labelled or detected, whether the token key is set, a key file or client settings file in the agent's "
+            "folder, the Postgres parameter-log limit or the BigQuery job-metadata limit, missing extras, and "
+            "credentials an agent could read. It never prints a value, a password or the key, and it does not move the "
+            "key or change logging. Exit code 0 means ready, 1 a problem, 2 a usage error.",
         )
     else:
         parser = argparse.ArgumentParser(
@@ -375,6 +386,14 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
                        set=bool(environ.get(KEY_ENV)))
         else:
             _check_key(report, environ)
+        _check_key_place(report, environ, folder, home)
+        # The pads are bind parameters on Postgres and BigQuery even when PHI mode draws
+        # its own key, so the limit is named for the database in use. The check does not
+        # read or change that database's logging.
+        if source is not None and source.kind == "postgres":
+            report.add("warn", "logging", POSTGRES_PAD_LIMIT, limit="postgres-parameter-log")
+        elif source is not None and source.kind == "bigquery":
+            report.add("warn", "logging", BIGQUERY_PAD_LIMIT, limit="bigquery-job-metadata")
         if settings is not None:
             _check_audit(report, args, settings)
         if source is not None:
@@ -499,6 +518,12 @@ def _check_value_extras(report: Report, args: argparse.Namespace, settings: Sett
         return None
     report.add("ok", "extras", "presidio and its spaCy model are installed, so column values are checked too")
     return detector
+
+
+def _check_key_place(report: Report, environ, folder: Path, home: Path) -> None:
+    """Warn when the key file or a client settings file is in the agent's folder."""
+    for finding in credentials.key_exposure(environ, folder, home):
+        report.add("warn", "key", f"{finding.where}: {finding.what}", where=finding.where)
 
 
 def _check_key(report: Report, environ) -> None:

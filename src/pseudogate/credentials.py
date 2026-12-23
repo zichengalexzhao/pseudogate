@@ -22,8 +22,32 @@ from urllib.parse import parse_qsl, unquote
 OWN_VARIABLES = frozenset({
     "PGPASSWORD", "PGPASSFILE", "PGHOST", "PGHOSTADDR", "PGPORT", "PGUSER", "PGDATABASE",
     "PGSERVICE", "PGSERVICEFILE", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
-    "PSEUDOGATE_TOKEN_KEY", "PSEUDOGATE_SOURCE",
+    "PSEUDOGATE_TOKEN_KEY", "PSEUDOGATE_TOKEN_KEY_FILE", "PSEUDOGATE_SOURCE",
 })
+KEY_FILE_ENV = "PSEUDOGATE_TOKEN_KEY_FILE"
+# Project files the clients named in the README read. A user-level file outside the
+# agent's folder is not this list: the check uses the same folder boundary as the
+# credential walk, and it does not move files.
+CLIENT_SETTINGS = (
+    Path(".mcp.json"),
+    Path("mcp.json"),
+    Path(".cursor/mcp.json"),
+    Path(".vscode/mcp.json"),
+    Path(".gemini/settings.json"),
+    Path(".claude/settings.json"),
+    Path(".claude/settings.local.json"),
+    Path(".codex/config.toml"),
+    Path("claude_desktop_config.json"),
+)
+# An assignment, not a mention. The repository's demo .mcp.json names no key, and a
+# warning there would say the key is exposed when it is not.
+_KEY_ASSIGNED = re.compile(
+    r"""(?:"PSEUDOGATE_TOKEN_KEY"|'PSEUDOGATE_TOKEN_KEY')\s*:|(?<![A-Za-z0-9_])PSEUDOGATE_TOKEN_KEY\s*="""
+)
+_KEY_FILE_ASSIGNED = re.compile(
+    r"""(?:"PSEUDOGATE_TOKEN_KEY_FILE"|'PSEUDOGATE_TOKEN_KEY_FILE')\s*:\s*"([^"]*)"""
+    r"""|(?<![A-Za-z0-9_])PSEUDOGATE_TOKEN_KEY_FILE\s*=\s*"?([^\s"'#]+)"""
+)
 ENV_FILE_NAME = re.compile(r"^(\.env(\..+)?|.+\.env|\.envrc)$")
 # Folders of installed packages and build output; their .env files belong to other projects.
 SKIPPED_FOLDERS = frozenset({
@@ -351,6 +375,92 @@ def _shown_path(folder: Path, home: Path):
         return str(path)
 
     return shown
+
+
+def key_exposure(environ: Mapping[str, str], folder: Path, home: Path) -> list[Finding]:
+    """The key file or a client settings file in the agent's folder.
+
+    A finding names the place, never the key. Nothing is written or moved. ``folder`` is
+    the folder the agent works in, the same boundary ``check`` uses.
+    """
+    folder = folder.resolve()
+    shown = _shown_path(folder, home)
+    found: list[Finding] = []
+    seen: set[str] = set()
+
+    def add(where: str, what: str) -> None:
+        if where not in seen:
+            seen.add(where)
+            found.append(Finding(where, what))
+
+    named = environ.get(KEY_FILE_ENV, "")
+    _add_key_file(add, named, folder, shown, "the server's environment")
+    for relative in CLIENT_SETTINGS:
+        path = folder / relative
+        text = _read(path)
+        if not text:
+            continue
+        place = shown(path)
+        if _KEY_ASSIGNED.search(text):
+            add(
+                f"the client settings file {place}",
+                "it is in the agent's folder and sets PSEUDOGATE_TOKEN_KEY, so the agent can read the key; "
+                "keep that file outside the agent's folder. This check does not move it",
+            )
+        for raw in _KEY_FILE_ASSIGNED.findall(text):
+            _add_key_file(add, raw[0] or raw[1], folder, shown, place)
+    # The credential walk leaves PSEUDOGATE_TOKEN_KEY out: an MCP client may set it for
+    # pseudogate alone. A .env file in the agent's folder is not that. The agent reads it.
+    depth = 0 if folder in (Path(folder.anchor), home.resolve()) else MAX_DEPTH
+    for path in _env_files(folder, depth):
+        place = shown(path)
+        for _number, key, value in _dotenv_entries(path):
+            if key == "PSEUDOGATE_TOKEN_KEY" and value:
+                add(
+                    f"the file {place}",
+                    "it is in the agent's folder and sets PSEUDOGATE_TOKEN_KEY, so the agent can read the key; "
+                    "keep that file outside the agent's folder. This check does not move it",
+                )
+            elif key == KEY_FILE_ENV and value:
+                _add_key_file(add, value, folder, shown, place)
+    return found
+
+
+def _add_key_file(add, raw: str, folder: Path, shown, named_in: str) -> None:
+    path = _key_file_in_folder(raw, folder)
+    if path is None:
+        return
+    add(
+        f"the key file {shown(path)}",
+        f"it is named in {named_in} and is in the agent's folder, so the agent can read it; "
+        "keep the file outside that folder. This check does not move it",
+    )
+
+
+def _key_file_in_folder(raw: str, folder: Path) -> Path | None:
+    """The key file when its path is inside ``folder``, else None.
+
+    A value with no path separator that names no file is not a path. Printing it would
+    put the key in the warning if someone set the file variable to the key itself.
+    """
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        text = text[1:-1]
+    if not text or "\n" in text or "\x00" in text:
+        return None
+    path = Path(text).expanduser()
+    looks_like_path = path.is_absolute() or "/" in text or "\\" in text
+    if not path.is_absolute():
+        path = folder / path
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return None
+    if not _inside(resolved, folder):
+        return None
+    if not looks_like_path and not resolved.is_file():
+        return None
+    return resolved
 
 
 def report(findings: list[Finding], folder: Path, source: str | None) -> str:
