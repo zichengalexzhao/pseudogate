@@ -1264,7 +1264,7 @@ class RawClient:
 def test_a_secret_named_column_is_left_out_of_the_catalog_and_refused_through_the_endpoint(
     tmp_path, monkeypatch, backend_source
 ):
-    """Intent: a column named like api_key is hidden on the Postgres endpoint too (README, Hidden columns)."""
+    """Intent: a column named like api_key is hidden on the Postgres endpoint too (README, Unlabelled columns)."""
     if backend_source[0] != "duckdb":
         pytest.skip("a scratch DuckDB file holds the made-up table")
     with duckdb.connect(str(tmp_path / "apps.duckdb")) as con:

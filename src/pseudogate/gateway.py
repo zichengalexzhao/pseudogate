@@ -494,6 +494,8 @@ def _schema_column(column: Column, gateway: Gateway, note=lambda text: text) -> 
         mark = _PHI_MARK.get(column.change, "")
         if mark:
             parts.append(mark)
+    elif column.hidden:
+        parts.append("hidden")  # marked, so the agent does not select it and learn that only from a refusal
     elif column.clean_text and not column.kind:
         parts.append("tokens-inside")
     shown = _schema_note(note(column.description))

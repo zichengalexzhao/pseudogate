@@ -10,7 +10,6 @@ import re
 from collections.abc import Iterable
 
 from .catalog import Table
-from .freetext import SECRET_FIELDS
 from .labels import Label
 
 DETECT_MODES = ("off", "names", "values")
@@ -32,10 +31,18 @@ NAME_RULES: dict[str, tuple[str, ...]] = {
     "ID": ("ssn", "national_id", "passport", "tax_id", "nationalid", "taxid"),
     "ADDRESS": ("street", "address", "postcode", "zip", "zip_code", "zipcode", "postal_code", "postalcode"),
 }
+# A JSON field whose whole string value is a secret, compared in lower case with "-" as "_".
+# freetext.py keeps these keys' values whole; the list lives here so detect imports nothing heavy.
+SECRET_FIELDS = frozenset(
+    {
+        "api_key", "apikey", "x_api_key", "secret", "secret_key", "client_secret", "password", "passwd",
+        "access_token", "refresh_token", "auth_token", "id_token", "authorization", "private_key",
+        "access_key", "secret_access_key",
+    }
+)
 # Hidden, never tokenized. A token of a secret is useless to the agent and still costs context.
 # The name ends with one of these words, so `user_api_key` matches and `api_key_created_at` does not.
-# The JSON keys that free-text cleaning keeps whole are the same words, so a column and a key
-# of one name are treated alike; the three extra names are column names, not JSON keys.
+# A column and a JSON key of one name are treated alike; the three extra names are column names, not keys.
 SECRET_NAMES = (*sorted(SECRET_FIELDS), "password_hash", "webhook_secret", "token")
 # `phone_number` is a phone and `email_address` an email, not an address.
 _QUALIFIERS = {"number", "no", "num", "address"}

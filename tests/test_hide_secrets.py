@@ -199,6 +199,8 @@ def test_phi_mode_keeps_an_explicit_label_on_a_secret_name(apps_db, tmp_path, mo
     finally:
         gateway.backend.close()
     assert API_KEY not in str(result.rows)
+    # PHI mode serves a labelled EMAIL column as a made-up address, not as a token or the stored key.
+    assert str(result.rows[0][0]).endswith("@example.com")
 
 
 def test_the_audit_log_does_not_count_a_hidden_column_as_read(apps_db, tmp_path, monkeypatch):
@@ -229,3 +231,13 @@ def test_a_table_of_only_secrets_refuses_an_unsupported_clause_without_calling_i
             gateway.run_query("SELECT * FROM keys WITH (NOLOCK)")
     finally:
         gateway.backend.close()
+
+
+def test_schema_marks_a_hidden_column(apps_db, tmp_path, monkeypatch):
+    gateway = open_gateway(apps_db, tmp_path, monkeypatch)
+    try:
+        text = gateway.schema()
+    finally:
+        gateway.backend.close()
+    assert "api_key varchar hidden" in text
+    assert "status varchar" in text and "status varchar hidden" not in text

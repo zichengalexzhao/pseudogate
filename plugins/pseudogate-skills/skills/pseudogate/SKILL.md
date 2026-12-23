@@ -34,9 +34,9 @@ does not match comes back as stored.
 
 ## What the tools do
 
-- `schema` returns every table's columns, types, token kinds, primary keys, foreign keys and table notes in one reply, with no sample rows. Call it first.
+- `schema` returns every table's columns, types, token kinds, primary keys, foreign keys and table notes in one reply, marks a column the owner hid as `hidden`, and has no sample rows. Call it first.
 - `list_tables` lists the tables served and marks the columns that become tokens, and names columns the owner hid.
-- `describe_table` lists one table's columns, which become tokens, and which the owner hid. It shows no value from a hidden column.
+- `describe_table` lists one table's columns, which become tokens, which the owner hid, and sample rows. A hidden column shows no value.
 - `run_query` runs a single `SELECT`. Any other statement, a second statement, a file
   read or a write is refused, and a reply is cut at the row, time and byte limits it
   states.

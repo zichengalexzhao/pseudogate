@@ -18,6 +18,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 from .backends import Result
+from .detect import SECRET_FIELDS
 from .extras import NLP_MODEL, MissingExtra
 from .tokens import TOKEN_IN_TEXT, TokenKey
 
@@ -174,14 +175,6 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
     ),
 ]
 
-# A JSON field whose whole string value is a secret, compared in lower case with "-" as "_".
-SECRET_FIELDS = frozenset(
-    {
-        "api_key", "apikey", "x_api_key", "secret", "secret_key", "client_secret", "password", "passwd",
-        "access_token", "refresh_token", "auth_token", "id_token", "authorization", "private_key",
-        "access_key", "secret_access_key",
-    }
-)
 # A JSON object key that looks like a field name, such as role, content or tool_calls, is kept as it
 # is. Any other key, such as a person's name used as a key, is cleaned like a value.
 _FIELD_NAME = re.compile(r"[@$]?[A-Za-z_][A-Za-z0-9_.:-]{0,63}")
