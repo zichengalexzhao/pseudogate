@@ -74,8 +74,8 @@ in this process by a finder that can miss identifiers when the phi extra is inst
 withheld otherwise; you can select, group
 by, count and test them for NULL, and read a long cell in pieces with substr(column, 198,
 200) in the outermost select list, nothing else. PHI mode returns stand-ins for identifiers
-it finds and can miss others. Years, 3-digit ZIP codes, sex, clinical values, unmatched
-numbers and anything the finder missed come back as stored.
+it finds and can miss others. A year 90 or more years back comes back grouped. Other years, 3-digit ZIP codes, sex,
+clinical values, unmatched numbers and anything the finder missed come back as stored.
 Start with schema, then run_query. describe_table adds sample rows for one table.
 """
 

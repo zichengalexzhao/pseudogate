@@ -789,8 +789,7 @@ legal advice. Use it under a business associate agreement or an expert's review.
 PHI mode gives many columns one change drawn from the HIPAA Safe Harbor list
 ([45 CFR 164.514(b)(2)](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-E/section-164.514)).
 It does not apply that method in full. A number whose name matches no rule stays
-as stored, a non-birth date keeps its year even when that year shows an age over
-89, and employer names are not covered. It can miss identifiers.
+as stored, and employer names are not covered. It can miss identifiers.
 A column's change is made inside the database, so its raw value never leaves it, except for
 text, JSON and binary columns: with the phi extra, pseudogate reads those raw and cleans them
 in its own process before any reply. Without it, text and JSON are withheld with the command
@@ -945,8 +944,8 @@ uvx install PyTorch built for CUDA, several GB more; for the CPU build, run
 `pip install 'pseudogate[phi]'`.
 
 Stand-ins look like real values, so an agent cannot tell from real ones an identifier the
-finder missed, and that miss is hard to spot. Years, 3-digit ZIP codes, sex, clinical values
-and unmatched numbers come back as stored. It is not a promise that none is missed.
+finder missed, and that miss is hard to spot. A year 90 or more years back comes back grouped. Other years, 3-digit ZIP codes, sex,
+clinical values and unmatched numbers come back as stored. It is not a promise that none is missed.
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
 Nemotron-PII and on 200 made-up agent traces. PHI mode left 47 of 5,960 identifiers raw on the
