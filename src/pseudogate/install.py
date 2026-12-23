@@ -33,20 +33,23 @@ _SESSION = {
     "codex": "Start a new Codex session.",
     "gemini": "Start a new Gemini CLI session.",
 }
+# Claude Code's own docs call ~/.claude/settings.json its "user settings", and an env there
+# reaches every command the agent runs, so the step names ~/.claude.json, which does not.
 _PASSWORD = {
-    "claude-code": "Add PGPASSWORD to the {name} entry in Claude Code user settings, then start a new Claude Code session.",
-    "codex": "Add PGPASSWORD to the {name} server in the Codex user config, then start a new Codex session.",
-    "gemini": "Add PGPASSWORD to the {name} server in Gemini CLI user settings, then start a new Gemini CLI session.",
+    "claude-code": "Add PGPASSWORD to the env of the {name} entry in Claude Code's user config (~/.claude.json), then start a new Claude Code session.",
+    "codex": "Add PGPASSWORD to the env of the {name} server in the Codex user config (~/.codex/config.toml), then start a new Codex session.",
+    "gemini": "Add PGPASSWORD to the env of the {name} server in the Gemini CLI user settings (~/.gemini/settings.json), then start a new Gemini CLI session.",
 }
 _WROTE = {
-    "claude-code": "Claude Code user settings (~/.claude.json)",
+    "claude-code": "Claude Code user config (~/.claude.json)",
     "codex": "Codex user config (~/.codex/config.toml)",
     "gemini": "Gemini CLI user settings (~/.gemini/settings.json)",
 }
 _NAMES = {"demo": "pseudogate", "duckdb": "pseudogate-duckdb", "postgres": "pseudogate-postgres"}
 _NAME = re.compile(r"^[A-Za-z0-9_-]+$")
-_HEADER = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
+_HEADER = re.compile(r"^\s*\[\[?([^\[\]]+)\]\]?\s*(?:#.*)?$")
 _KEY_BYTES = 32
+_PG_SECRETS = ("PGPASSWORD", "PGPASSFILE")
 
 
 class InstallError(Exception):
@@ -71,9 +74,13 @@ def parse_install_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def next_step(client: str, kind: str, name: str) -> str:
-    """The one user action for this client, then the new-session sentence."""
-    action = _PASSWORD[client].format(name=name) if kind == "postgres" else _SESSION[client]
+def next_step(client: str, needs_password: bool, name: str) -> str:
+    """The one user action for this client, then the new-session sentence.
+
+    The password step is printed only when check says Postgres asked for a password:
+    a trust or peer sign-in or a ~/.pgpass entry needs none.
+    """
+    action = _PASSWORD[client].format(name=name) if needs_password else _SESSION[client]
     return f"next: {action} {NEW_SESSION}"
 
 
@@ -85,14 +92,21 @@ def run_install(args: argparse.Namespace, environ: dict[str, str], cwd: Path, ho
         raise InstallError("--name must be letters, digits, hyphens or underscores")
     uvx = _uvx()
     launch = _launch_args(kind, target, config)
-    _assert_absolute(uvx, launch, kind)
     path = _entry_path(home, args.client)
-    key = _existing_key(path, args.client, name) or secrets.token_hex(_KEY_BYTES)
-    _write_entry(path, args.client, name, uvx, launch, key)
-    print(f"wrote: {_WROTE[args.client]}, server {name}")
-    ready = _print_check(args, kind, target, config, key, environ, cwd, home)
-    print(next_step(args.client, kind, name))
-    return 0 if ready else 1
+    earlier = _existing_entry(path, args.client, name)
+    key = _usable_key(earlier) or secrets.token_hex(_KEY_BYTES)
+    # Env the user added, such as a password, belongs to the database it was added for.
+    same_database = earlier is not None and earlier.get("args") == launch
+    kept_env = _kept_env(earlier) if same_database else {}
+    _write_entry(path, args.client, name, uvx, launch, key, kept_env)
+    replaced = " (replaced an entry for another database; its extra settings were not kept)" if earlier is not None and not same_database else ""
+    print(f"wrote: {_WROTE[args.client]}, server {name}{replaced}")
+    report = _print_check(args, kind, target, config, key, environ, cwd, home)
+    needs_password = kind == "postgres" and not report.ready and any(
+        line.status == "problem" and line.item == "database" and "password" in line.text for line in report.lines
+    )
+    print(next_step(args.client, needs_password, name))
+    return 0 if report.ready else 1
 
 
 def _source(args: argparse.Namespace, cwd: Path) -> tuple[str, str, Path | None]:
@@ -128,10 +142,9 @@ def _uvx() -> Path:
     found = shutil.which("uvx")
     if not found:
         raise InstallError("uvx is not on PATH; install uv, then run this command again")
-    path = Path(found).resolve()
-    if not path.is_absolute():
-        raise InstallError("uvx did not resolve to an absolute path; install uv, then run this command again")
-    return path
+    # Not resolved: a Homebrew uvx links to a versioned folder that brew upgrade deletes,
+    # and a mise shim links to mise itself, which would not start as uvx.
+    return Path(os.path.abspath(found))
 
 
 def _launch_args(kind: str, target: str, config: Path | None) -> list[str]:
@@ -152,17 +165,6 @@ def _launch_args(kind: str, target: str, config: Path | None) -> list[str]:
     return args
 
 
-def _assert_absolute(uvx: Path, launch: list[str], kind: str) -> None:
-    """The saved command and every saved filesystem path are absolute. A relative one is not written."""
-    paths = [uvx]
-    if kind == "duckdb":
-        paths.append(Path(launch[launch.index("--duckdb") + 1]))
-    if "--config" in launch:
-        paths.append(Path(launch[launch.index("--config") + 1]))
-    if any(not path.is_absolute() for path in paths):
-        raise InstallError("refusing to save a relative path")
-
-
 def _entry_path(home: Path, client: str) -> Path:
     if client == "claude-code":
         return home / ".claude.json"
@@ -171,42 +173,51 @@ def _entry_path(home: Path, client: str) -> Path:
     return home / ".gemini" / "settings.json"
 
 
-def _existing_key(path: Path, client: str, name: str) -> str | None:
+def _existing_entry(path: Path, client: str, name: str) -> dict | None:
     if not path.is_file():
         return None
     try:
+        text = path.read_text(encoding="utf-8")
         if client == "codex":
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
-            env = ((data.get("mcp_servers") or {}).get(name) or {}).get("env") or {}
+            found = (tomllib.loads(text).get("mcp_servers") or {}).get(name)
         else:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            env = ((data.get("mcpServers") or {}).get(name) or {}).get("env") or {}
+            found = (json.loads(text).get("mcpServers") or {}).get(name)
     except (OSError, json.JSONDecodeError, tomllib.TOMLDecodeError) as error:
         raise InstallError(f"cannot read {path.name}: {error.__class__.__name__}") from None
+    return found if isinstance(found, dict) else None
+
+
+def _usable_key(entry: dict | None) -> str | None:
+    env = (entry or {}).get("env")
     key = env.get(KEY_ENV) if isinstance(env, dict) else None
     if isinstance(key, str) and len(key.encode("utf-8")) >= 16:
         return key
     return None
 
 
-def _write_entry(path: Path, client: str, name: str, uvx: Path, launch: list[str], key: str) -> None:
+def _kept_env(entry: dict | None) -> dict[str, str]:
+    env = (entry or {}).get("env")
+    if not isinstance(env, dict):
+        return {}
+    return {k: v for k, v in env.items() if k != KEY_ENV and isinstance(v, str)}
+
+
+def _write_entry(path: Path, client: str, name: str, uvx: Path, launch: list[str], key: str, kept_env: dict[str, str]) -> None:
     if client == "codex":
-        text = _codex_text(path, name, uvx, launch, key)
+        text = _codex_text(path, name, uvx, launch, key, kept_env)
     else:
-        text = _json_text(path, client, name, uvx, launch, key)
+        text = _json_text(path, client, name, uvx, launch, key, kept_env)
     _replace(path, text)
 
 
-def _json_text(path: Path, client: str, name: str, uvx: Path, launch: list[str], key: str) -> str:
+def _json_text(path: Path, client: str, name: str, uvx: Path, launch: list[str], key: str, kept_env: dict[str, str]) -> str:
     data = _read_json(path)
     servers = data.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
         raise InstallError(f"{path.name} has no mcpServers object")
-    current = servers.get(name) if isinstance(servers.get(name), dict) else {}
-    # A re-run keeps env keys the user already added, including a password. The shell's
-    # password is never read here, so this command cannot copy it in.
-    env = dict(current.get("env") or {})
-    env[KEY_ENV] = key
+    # A re-run for the same database keeps env keys the user already added, including a
+    # password. The shell's password is never read here, so this command cannot copy it in.
+    env = {**kept_env, KEY_ENV: key}
     entry = {"command": str(uvx), "args": launch, "env": env}
     if client == "claude-code":
         entry = {"type": "stdio", **entry}
@@ -226,17 +237,15 @@ def _read_json(path: Path) -> dict:
     return data
 
 
-def _codex_text(path: Path, name: str, uvx: Path, launch: list[str], key: str) -> str:
-    kept_env = {}
+def _codex_text(path: Path, name: str, uvx: Path, launch: list[str], key: str, kept_env: dict[str, str]) -> str:
+    old: dict = {}
     if path.is_file():
+        original = path.read_text(encoding="utf-8")
         try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            old = tomllib.loads(original)
         except tomllib.TOMLDecodeError:
             raise InstallError(f"cannot read {path.name}: invalid TOML") from None
-        env = ((data.get("mcp_servers") or {}).get(name) or {}).get("env") or {}
-        if isinstance(env, dict):
-            kept_env = {k: v for k, v in env.items() if k != KEY_ENV and isinstance(v, str)}
-        body = _drop_server(path.read_text(encoding="utf-8"), name).rstrip()
+        body = _drop_server(original, name).rstrip()
     else:
         body = ""
     table = "\n".join([
@@ -249,7 +258,25 @@ def _codex_text(path: Path, name: str, uvx: Path, launch: list[str], key: str) -
         *[f"{_toml_key(k)} = {_toml_string(v)}" for k, v in kept_env.items()],
         "",
     ])
-    return f"{body}\n\n{table}" if body else table
+    text = f"{body}\n\n{table}" if body else table
+    _assert_only_this_server_changed(path, old, text, name, kept_env, key)
+    return text
+
+
+def _assert_only_this_server_changed(path: Path, old: dict, text: str, name: str, kept_env: dict[str, str], key: str) -> None:
+    """The line editor does not understand every TOML layout, so parse what it produced.
+
+    Inline tables, dotted keys and [[array]] headers can leave the file invalid or lose
+    another server's lines; in either case nothing is written.
+    """
+    try:
+        new = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        raise InstallError(f"cannot add the server to {path.name} without breaking it; add it by hand") from None
+    expected = {**old, "mcp_servers": {**(old.get("mcp_servers") or {})}}
+    expected["mcp_servers"][name] = new.get("mcp_servers", {}).get(name)
+    if new != expected or (new["mcp_servers"][name].get("env") or {}).get(KEY_ENV) != key:
+        raise InstallError(f"cannot add the server to {path.name} without changing something else; add it by hand")
 
 
 def _drop_server(text: str, name: str) -> str:
@@ -263,7 +290,7 @@ def _drop_server(text: str, name: str) -> str:
         if header:
             bare = re.sub(r"\s+", "", header.group(1))
             skipping = any(bare == prefix or bare.startswith(prefix + ".") for prefix in prefixes)
-        elif re.match(rf"^\s*mcp_servers\.(?:{re.escape(name)}|{re.escape(quoted)})\b", line):
+        elif re.match(rf"^\s*mcp_servers\.(?:{re.escape(name)}|{re.escape(quoted)})\s*[.=]", line):
             continue
         if not skipping:
             kept.append(line)
@@ -283,6 +310,8 @@ def _toml_array(values: list[str]) -> str:
 
 
 def _replace(path: Path, text: str) -> None:
+    # Write through a symlinked config file instead of replacing the link with a regular file.
+    path = Path(os.path.realpath(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
     temporary = path.with_name(path.name + ".tmp")
@@ -291,21 +320,28 @@ def _replace(path: Path, text: str) -> None:
     os.replace(temporary, path)
 
 
-def _print_check(args, kind: str, target: str, config: Path | None, key: str, environ, cwd: Path, home: Path) -> bool:
-    """Print check for the entry we wrote. The shell's password is not copied in, so the report matches the entry."""
+def _print_check(args, kind: str, target: str, config: Path | None, key: str, environ, cwd: Path, home: Path):
+    """Print check for the entry we wrote and return its report.
+
+    The shell's password is not in the entry, so check must not see it either. libpq reads
+    PGPASSWORD and PGPASSFILE from the process environment, not from the dict passed in,
+    so they are removed there for the length of the check.
+    """
     from .cli import parse_args, run_check
 
     check_args = ["--demo"] if kind == "demo" else [f"--{kind}", target]
     if config is not None:
         check_args += ["--config", str(config)]
     parsed = parse_args(check_args, check=True)
-    check_env = dict(environ)
-    check_env.pop("PGPASSWORD", None)
-    check_env.pop("PGPASSFILE", None)
+    check_env = {k: v for k, v in environ.items() if k not in _PG_SECRETS}
     check_env[KEY_ENV] = key
-    report = run_check(parsed, check_env, cwd, home)
+    held = {k: os.environ.pop(k) for k in _PG_SECRETS if k in os.environ}
+    try:
+        report = run_check(parsed, check_env, cwd, home)
+    finally:
+        os.environ.update(held)
     text = report.text()
     if key in text:
         raise InstallError("check printed the token key; nothing further was printed")
     print(text, end="" if text.endswith("\n") else "\n")
-    return report.ready
+    return report

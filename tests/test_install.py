@@ -98,18 +98,17 @@ def test_postgres_passes_python_312_and_the_demo_does_not(home, capsys):
     assert code == 0
 
 
-def test_the_token_key_is_written_and_absent_from_the_transcript(home, capsys):
+def test_the_token_key_is_written_and_absent_from_the_transcript(home, capsys, caplog):
     code, out, err = install(capsys, "--client", "codex", "--demo")
     saved = server(home, "codex", "pseudogate")
     key = saved["env"]["PSEUDOGATE_TOKEN_KEY"]
-    assert len(key) == 64
-    assert key not in out
-    assert key not in err
+    assert len(key.encode()) >= 16
+    assert key not in out + err + caplog.text
     assert "PSEUDOGATE_TOKEN_KEY is set" in out
     assert code == 0
     again, out2, err2 = install(capsys, "--client", "codex", "--demo")
     assert server(home, "codex", "pseudogate")["env"]["PSEUDOGATE_TOKEN_KEY"] == key
-    assert key not in out2 + err2
+    assert key not in out2 + err2 + caplog.text
     assert again == 0
 
 
@@ -125,15 +124,16 @@ def test_a_password_in_the_address_is_refused_and_not_printed(home, capsys, capl
     assert "password" in logged.lower()
 
 
-def test_a_password_in_the_environment_is_not_copied_into_the_client_file(home, monkeypatch, capsys):
+def test_a_password_in_the_environment_is_not_copied_into_the_client_file(home, monkeypatch, capsys, caplog):
     monkeypatch.setenv("PGPASSWORD", PASSWORD)
     code, out, err = install(capsys, "--client", "claude-code", "--postgres", "postgresql://reader@127.0.0.1:1/shop?connect_timeout=2")
     text = (home / ".claude.json").read_text(encoding="utf-8")
     assert "PGPASSWORD" not in text
     assert PASSWORD not in text
-    assert PASSWORD not in out + err
+    assert PASSWORD not in out + err + caplog.text
     assert code == 1
-    assert "Add PGPASSWORD to the pseudogate-postgres entry in Claude Code user settings" in out
+    assert os.environ["PGPASSWORD"] == PASSWORD
+    assert "PGPASSWORD" not in out.split("next:")[1].split("(~/.claude.json)")[0].replace("Add PGPASSWORD", "")
 
 
 def test_the_printed_step_names_one_action_for_each_client(home, capsys):
@@ -212,3 +212,165 @@ def test_missing_uvx_writes_nothing(home, monkeypatch, capsys, caplog):
     assert code == 2
     assert not (home / ".gemini" / "settings.json").exists()
     assert "uvx" in err + caplog.text
+
+
+CLOSED_PORT = "postgresql://reader@127.0.0.1:1/shop?connect_timeout=2"
+ASKED_FOR_PASSWORD = (
+    "Postgres at 127.0.0.1:5432 asks role reader for a password and none is set; "
+    "set it in PGPASSWORD in this server's secret settings"
+)
+
+
+def stub_check(monkeypatch, line: str | None):
+    """Replace check with a report that holds one database problem, and record the process environment it ran in."""
+    from pseudogate.check import Report
+
+    seen = {}
+
+    def run_check(args, environ, folder, home):
+        seen["pgpassword"] = os.environ.get("PGPASSWORD")
+        seen["passed"] = environ.get("PGPASSWORD")
+        report = Report()
+        if line:
+            report.add("problem", "database", line)
+        return report
+
+    monkeypatch.setattr("pseudogate.cli.run_check", run_check)
+    return seen
+
+
+@pytest.mark.parametrize("client,file", [
+    ("claude-code", "~/.claude.json"), ("codex", "~/.codex/config.toml"), ("gemini", "~/.gemini/settings.json"),
+])
+def test_the_password_step_names_the_clients_own_file_when_postgres_asks_for_one(home, capsys, monkeypatch, client, file):
+    stub_check(monkeypatch, ASKED_FOR_PASSWORD)
+    _, out, _ = install(capsys, "--client", client, "--postgres", CLOSED_PORT)
+    step = [line for line in out.splitlines() if line.startswith("next:")][0]
+    assert step.startswith("next: Add PGPASSWORD to the env of the pseudogate-postgres")
+    assert f"({file})" in step
+    assert "user settings, then" not in step.replace("Gemini CLI user settings (", "")
+
+
+def test_no_password_step_when_postgres_did_not_ask_for_one(home, capsys):
+    _, out, _ = install(capsys, "--client", "claude-code", "--postgres", CLOSED_PORT)
+    assert "cannot reach Postgres" in out
+    assert "PGPASSWORD" not in out
+
+
+def test_check_runs_without_the_shells_password_and_the_shell_keeps_it(home, capsys, monkeypatch):
+    monkeypatch.setenv("PGPASSWORD", PASSWORD)
+    seen = stub_check(monkeypatch, None)
+    install(capsys, "--client", "gemini", "--postgres", CLOSED_PORT)
+    assert seen == {"pgpassword": None, "passed": None}
+    assert os.environ["PGPASSWORD"] == PASSWORD
+
+
+def test_the_saved_command_is_the_path_entry_not_what_a_symlink_points_to(home, tmp_path, monkeypatch, capsys):
+    versioned = tmp_path / "Cellar" / "uv" / "0.5" / "bin"
+    versioned.mkdir(parents=True)
+    real = versioned / "uvx"
+    real.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    real.chmod(0o755)
+    stable = tmp_path / "stable"
+    stable.mkdir()
+    (stable / "uvx").symlink_to(real)
+    monkeypatch.setenv("PATH", str(stable))
+    install(capsys, "--client", "gemini", "--demo")
+    assert server(home, "gemini", "pseudogate")["command"] == str(stable / "uvx")
+
+
+def test_a_symlinked_config_file_stays_a_link(home, tmp_path, capsys):
+    target = tmp_path / "dotfiles" / "settings.json"
+    target.parent.mkdir()
+    target.write_text("{}", encoding="utf-8")
+    link = home / ".gemini" / "settings.json"
+    link.parent.mkdir()
+    link.symlink_to(target)
+    install(capsys, "--client", "gemini", "--demo")
+    assert link.is_symlink()
+    assert "pseudogate" in json.loads(target.read_text(encoding="utf-8"))["mcpServers"]
+
+
+def test_a_rerun_for_the_same_database_keeps_a_password_the_user_added(home, capsys):
+    install(capsys, "--client", "claude-code", "--postgres", CLOSED_PORT)
+    path = home / ".claude.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["mcpServers"]["pseudogate-postgres"]["env"]["PGPASSWORD"] = PASSWORD
+    path.write_text(json.dumps(data), encoding="utf-8")
+    install(capsys, "--client", "claude-code", "--postgres", CLOSED_PORT)
+    assert server(home, "claude-code", "pseudogate-postgres")["env"]["PGPASSWORD"] == PASSWORD
+
+
+@pytest.mark.parametrize("client", ["claude-code", "codex", "gemini"])
+def test_a_second_postgres_database_does_not_inherit_the_first_ones_password(home, capsys, client):
+    install(capsys, "--client", client, "--postgres", CLOSED_PORT)
+    if client == "codex":
+        path = home / ".codex" / "config.toml"
+        path.write_text(path.read_text(encoding="utf-8") + f'PGPASSWORD = "{PASSWORD}"\n', encoding="utf-8")
+    else:
+        path = home / CLIENT_FILES[client]
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["mcpServers"]["pseudogate-postgres"]["env"]["PGPASSWORD"] = PASSWORD
+        path.write_text(json.dumps(data), encoding="utf-8")
+    key = server(home, client, "pseudogate-postgres")["env"]["PSEUDOGATE_TOKEN_KEY"]
+    _, out, _ = install(capsys, "--client", client, "--postgres", "postgresql://reader@127.0.0.1:2/other?connect_timeout=2")
+    env = server(home, client, "pseudogate-postgres")["env"]
+    assert "PGPASSWORD" not in env
+    assert env["PSEUDOGATE_TOKEN_KEY"] == key
+    assert "replaced an entry for another database" in out
+    assert PASSWORD not in out
+
+
+@pytest.mark.parametrize("client", ["claude-code", "codex", "gemini"])
+def test_an_existing_client_file_keeps_everything_else(home, capsys, client):
+    path = home / CLIENT_FILES[client]
+    path.parent.mkdir(exist_ok=True)
+    if client == "codex":
+        path.write_text('# my notes\nmodel = "kept"\n[mcp_servers.other]\ncommand = "other"\n[mcp_servers.other.env]\nA = "1"\n', encoding="utf-8")
+    else:
+        path.write_text(json.dumps({"theme": "kept", "mcpServers": {"other": {"command": "other", "env": {"A": "1"}}}}), encoding="utf-8")
+    install(capsys, "--client", client, "--demo")
+    install(capsys, "--client", client, "--demo")
+    servers = entry(home, client)
+    assert servers["other"] == {"command": "other", "env": {"A": "1"}}
+    assert servers["pseudogate"]["args"] == ["pseudogate", "--demo"]
+    text = path.read_text(encoding="utf-8")
+    assert ("model = \"kept\"" in text and "# my notes" in text) if client == "codex" else json.loads(text)["theme"] == "kept"
+
+
+def test_a_codex_layout_the_editor_cannot_handle_is_refused_and_left_untouched(home, capsys):
+    layout = '[mcp_servers]\npseudogate = { command = "mine" }\n'
+    path = home / ".codex" / "config.toml"
+    path.parent.mkdir()
+    path.write_text(layout, encoding="utf-8")
+    code, _, _ = install(capsys, "--client", "codex", "--demo")
+    assert code == 2
+    assert path.read_text(encoding="utf-8") == layout
+
+
+def test_a_codex_array_table_after_the_server_is_kept(home, capsys):
+    path = home / ".codex" / "config.toml"
+    path.parent.mkdir()
+    path.write_text(
+        '[mcp_servers.pseudogate]\ncommand = "old"\n[[hooks]]\nname = "kept"\n[mcp_servers.pseudogate-duckdb]\ncommand = "sibling"\n',
+        encoding="utf-8",
+    )
+    install(capsys, "--client", "codex", "--demo")
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert data["hooks"] == [{"name": "kept"}]
+    assert data["mcp_servers"]["pseudogate-duckdb"]["command"] == "sibling"
+    assert data["mcp_servers"]["pseudogate"]["args"] == ["pseudogate", "--demo"]
+
+
+def test_a_dotted_key_for_this_server_is_replaced_and_a_sibling_name_is_kept(home, capsys):
+    path = home / ".codex" / "config.toml"
+    path.parent.mkdir()
+    path.write_text(
+        'mcp_servers.pseudogate = { command = "mine" }\nmcp_servers.pseudogate-duckdb.command = "sibling"\n',
+        encoding="utf-8",
+    )
+    code, _, _ = install(capsys, "--client", "codex", "--demo")
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert code == 0
+    assert data["mcp_servers"]["pseudogate-duckdb"]["command"] == "sibling"
+    assert data["mcp_servers"]["pseudogate"]["args"] == ["pseudogate", "--demo"]

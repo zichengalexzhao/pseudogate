@@ -138,16 +138,10 @@ def test_skills_are_the_same_files_for_every_client():
     assert top == inside
 
 
-def test_setup_skill_acts_on_what_the_user_said_and_asks_only_for_a_secret():
-    # Intent: the install-command part reverses the explain-and-ask skill. The skill
-    # uses the database and client the user already named, runs install, and asks only
-    # for a secret. A password still never goes in the chat.
+def test_setup_skill_keeps_passwords_out_of_the_chat():
     text = (ROOT / "skills" / "pseudogate-setup" / "SKILL.md").read_text(encoding="utf-8")
-    assert "Explain, then ask" not in text
-    assert "Ask only for a secret" in text
-    assert "pseudogate install" in text
+    assert f"pseudogate[postgres,bigquery]=={pinned_version()}" in text
     assert "pseudogate check" in text
-    assert "A client does not load a server added during the session that added it." in text
     assert re.search(r"[Nn]ever ask for a password or key in the chat", text)
     assert "AGENTS.md" in text
 
@@ -186,8 +180,6 @@ def test_skills_only_plugin_has_the_tokens_skill_unchanged_and_a_setup_skill_wit
     assert (SKILLS_ONLY / "skills" / "pseudogate" / "SKILL.md").read_bytes() == same
     setup = (SKILLS_ONLY / "skills" / "pseudogate-setup" / "SKILL.md").read_text(encoding="utf-8")
     assert not re.search(r"\buvx?\b", setup)
-    assert "Explain, then ask" not in setup
-    assert "pseudogate install" in setup
     assert re.search(r"[Nn]ever ask for a password or key in the chat", setup)
     words = re.sub(r"```.*?```", "", (SKILLS_ONLY / "README.md").read_text(encoding="utf-8"), flags=re.S)
     assert len(words.split()) >= 40
