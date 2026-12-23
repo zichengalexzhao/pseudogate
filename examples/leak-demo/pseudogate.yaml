@@ -1,0 +1,3 @@
+# Nothing is labelled: customers.full_name, email and phone are found by name, and
+# clean_free_text cleans the chat in messages.body.
+clean_free_text: true
