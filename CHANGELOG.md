@@ -5,6 +5,14 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A text value typed in a query's select list, a CTE or a VALUES list is refused with reason
+  `typed-value` when free-text cleaning or PHI mode would replace personal data in it. It
+  came back as the token or stand-in the same value has in a column, so a client that knew
+  an email, SSN or record number could use it to find that person's row. A value in a
+  filter or join condition is not affected.
+
 ### Changed
 
 - **Breaking:** Outside PHI mode, a text column that value detection finds to hold personal

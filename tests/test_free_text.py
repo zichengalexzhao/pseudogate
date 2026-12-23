@@ -354,3 +354,23 @@ def test_a_detected_text_column_can_still_be_selected_grouped_counted_and_tested
     )
     assert sorted(table_rows(grouped)) == sorted([[KENJI, KENJI_NOTE, "1"], [ANA, ANA_NOTE, "1"]])
     assert not [raw for raw in NOTE_RAW if raw in counted + grouped]
+
+
+def test_a_typed_email_in_the_select_list_does_not_come_back_as_its_column_token(cleaning_gateway):
+    # The token a typed value would get is the token its column holds, so it would find the row.
+    for sql in (
+        f"SELECT '{TOP_CUSTOMER['email']}' AS probe",
+        f"SELECT 'Write to {TOP_CUSTOMER['email']}' || '' AS probe",
+        f"WITH t AS (SELECT '{TOP_CUSTOMER['email']}' AS e) SELECT e FROM t",
+        f"SELECT CASE WHEN id = 1 THEN '{TOP_CUSTOMER['email']}' END FROM customers",
+    ):
+        with pytest.raises(GatewayError) as refusal:
+            cleaning_gateway.run_query(sql)
+        assert refusal.value.reason == "typed-value"
+        assert TOP_CUSTOMER["email"] not in str(refusal.value)
+
+
+def test_plain_literals_and_filters_still_run_with_cleaning_on(cleaning_gateway):
+    assert table_rows(cleaning_gateway.run_query("SELECT 'hello' AS greeting")) == [["hello"]]
+    assert table_rows(cleaning_gateway.run_query("SELECT DATE '2024-01-01' AS d")) == [["2024-01-01"]]
+    assert table_rows(cleaning_gateway.run_query("SELECT 'x' AS tag FROM customers WHERE id = 1")) == [["x"]]

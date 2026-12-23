@@ -259,6 +259,9 @@ class Gateway:
             if cleaner is None and self.column_cleaner and query.text_columns != frozenset():
                 cleaner, only = self.column_cleaner, query.text_columns
             entry.query = query
+            self._refuse_typed_personal_data(
+                query, self.phi_cleaner if self.phi else cleaner or (self.column_cleaner if only != frozenset() else None)
+            )
             result = self.backend.execute(query, self.key, max_rows)
             if self.phi:
                 entry.kinds = token_kinds(result.rows)
@@ -315,6 +318,33 @@ class Gateway:
         )
         entry.outcome, entry.result = "ok", result
         return result
+
+    def _refuse_typed_personal_data(self, query, cleaner) -> None:
+        """Refuse a query whose own text literals hold personal data the cleaner would replace.
+
+        A literal in the select list comes back as result text, and a cleaner gives a value found
+        there the token or stand-in the same value has in a column. Anyone who knows a person's
+        email or SSN could then type it and use the answer to find the row. The literal is not
+        echoed: the agent could have been given a real value.
+        """
+        if cleaner is None or not query.typed_text:
+            return
+        try:
+            changed = any(cleaner.clean_text(text) != text for text in query.typed_text)
+        except Exception as error:
+            logger.error("free-text cleaning failed error=%s", type(error).__name__)
+            raise Refused(
+                "typed-value",
+                "The query was refused because pseudogate could not check the text typed in it. "
+                "Ask the person running pseudogate to check it.",
+            ) from None
+        if changed:
+            raise Refused(
+                "typed-value",
+                "A text value typed in the query holds personal data, which pseudogate would answer with the "
+                "token or stand-in of the same value in a column. Select the column itself, or leave the "
+                "value out of the select list.",
+            )
 
     def _clean_error(self, message: str, cleaner) -> str:
         # A conversion error quotes the cell it failed on, so it is cleaned like a cell.

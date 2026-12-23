@@ -398,6 +398,9 @@ pseudogate refuses, with a message saying what to do instead:
 
 - comparing a personal column with a typed value, such as `WHERE email = 'a@b.com'`
   or `LIKE '%@example.com'`
+- a text value typed outside a filter that holds personal data while free-text cleaning or
+  PHI mode is on, such as `SELECT 'a@b.com'`, since the answer would be the token or
+  stand-in the same value has in a column (reason `typed-value`)
 - anything but selecting, grouping, counting and testing for `NULL` on a text column
   found to hold personal data inside text, such as a function, a filter or a sort on it
   (see Detection by values)
@@ -751,7 +754,8 @@ How they work:
   stand-ins.
 - The agent can name a stand-in it was shown, as in `WHERE mrn = '76271480'`: pseudogate
   swaps it back to its keyed token before the database sees the query. A value that is not a
-  stand-in from this run is refused without being repeated.
+  stand-in from this run is refused without being repeated. So is a value that holds
+  personal data when typed in the select list, as in `SELECT 'SSN 123-45-6789'`.
 - A stand-in is never one of the identifier values already read when it is drawn: each one
   drawn is checked against the keyed tokens already read, and every token in a reply is read
   before any stand-in for it is drawn. A value read later can still equal an earlier

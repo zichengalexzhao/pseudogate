@@ -95,6 +95,9 @@ class Rewritten:
     # For each output position, the piece of cleaned text to cut from its whole cell, or None;
     # None for the whole tuple when the query reads no piece.
     text_pieces: tuple[phi_rules.Piece | None, ...] | None = None
+    # The text literals the client typed outside any filter. They can come back in a result,
+    # where a cleaner would give a personal value in one the token or stand-in a column has.
+    typed_text: tuple[str, ...] = ()
 
 
 def rewrite(
@@ -121,6 +124,7 @@ def rewrite(
             )
         sources.append((node, table))
 
+    typed_text = _typed_text(tree)
     swaps: list[tuple[exp.Literal, str]] = []
     typed_tokens: list[Column] = []
     settled_outputs = None
@@ -173,7 +177,38 @@ def rewrite(
         typed_tokens=typed_tokens,
         settled_outputs=settled_outputs,
         text_pieces=text_pieces,
+        typed_text=typed_text,
     )
+
+
+# Clauses that only choose rows: a literal there is never returned.
+_FILTER_CLAUSES = (exp.Where, exp.Having, exp.Qualify, exp.Limit, exp.Offset)
+
+
+def _typed_text(tree: exp.Expression) -> tuple[str, ...]:
+    """The distinct text literals of a query that sit outside a filter, in the order typed."""
+    found: dict[str, None] = {}
+    for node in tree.find_all(exp.Literal):
+        if not node.is_string or not str(node.this).strip():
+            continue
+        if node.find_ancestor(*_FILTER_CLAUSES) is not None:
+            continue
+        if _in_join_condition(node):
+            continue
+        parent = node.parent
+        if isinstance(parent, exp.Cast) and not parent.to.is_type(*exp.DataType.TEXT_TYPES):
+            continue  # DATE '2024-01-01' is read as a date, not returned as text
+        found.setdefault(str(node.this))
+    return tuple(found)
+
+
+def _in_join_condition(node: exp.Expression) -> bool:
+    child = node
+    while child.parent is not None:
+        if isinstance(child.parent, exp.Join) and child is child.parent.args.get("on"):
+            return True
+        child = child.parent
+    return False
 
 
 def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]]:

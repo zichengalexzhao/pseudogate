@@ -978,3 +978,17 @@ def test_readme_phi_section_opens_with_the_disclaimer():
     assert f"{ceiling['leaked']['phi']['nemotron']:,} of {ceiling['sets']['nemotron']['identifiers']:,}" in section
     assert "cannot tell from real" in section
     assert "hard to spot" in section
+
+
+def test_a_typed_value_in_the_select_list_does_not_come_back_as_its_stand_in(notes_db, tmp_path, monkeypatch):
+    # A client that knows a value could otherwise type it, read its stand-in and find the row.
+    gateway = _phi_gateway(*notes_db, Marks(**{"Ada Lovelace": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    try:
+        for sql in ("SELECT 'Ada Lovelace' AS probe", "SELECT 'seen: ' || 'Ada Lovelace'", "SELECT code, 'Ada Lovelace' FROM notes"):
+            with pytest.raises(GatewayError) as refusal:
+                gateway.run_query(sql)
+            assert refusal.value.reason == "typed-value"
+            assert "Ada Lovelace" not in str(refusal.value)
+        assert table_rows(gateway.run_query("SELECT 'hello' AS greeting")) == [["hello"]]
+    finally:
+        gateway.backend.close()
