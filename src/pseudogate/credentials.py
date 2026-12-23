@@ -24,6 +24,40 @@ OWN_VARIABLES = frozenset({
     "PGSERVICE", "PGSERVICEFILE", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
     "PSEUDOGATE_TOKEN_KEY", "PSEUDOGATE_SOURCE",
 })
+# Files that hold an MCP client's settings, including a copy kept in the project. The
+# check looks only inside the agent's folder, the same boundary as the credential walk.
+CLIENT_SETTINGS = (
+    Path(".mcp.json"),
+    Path("mcp.json"),
+    Path(".cursor/mcp.json"),
+    Path(".vscode/mcp.json"),
+    Path(".gemini/settings.json"),
+    Path(".claude/settings.json"),
+    Path(".claude/settings.local.json"),
+    Path(".codex/config.toml"),
+    Path("claude_desktop_config.json"),
+)
+# An assignment of a value, not a mention. The repository's demo .mcp.json names no key.
+# The value is captured so an empty one or a whole variable reference ("${NAME}",
+# "${env:NAME}", "${input:id}") that holds no key is not reported as holding it.
+_KEY_ASSIGNED = re.compile(
+    r"""(?:"PSEUDOGATE_TOKEN_KEY"|'PSEUDOGATE_TOKEN_KEY')\s*:\s*(?:"([^"]*)"|'([^']*)')"""
+    r"""|(?<![A-Za-z0-9_])PSEUDOGATE_TOKEN_KEY\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'#]*))"""
+)
+# Only a bare reference holds no key. "${NAME:-value}" has a default, which is a key in the file.
+_VARIABLE_REFERENCE = re.compile(
+    r"^\s*(?:\$\{(?:[A-Za-z_][A-Za-z0-9_]*|env:[A-Za-z_][A-Za-z0-9_]*|input:[A-Za-z0-9_.-]+)\}|\$[A-Za-z_][A-Za-z0-9_]*)?\s*$"
+)
+_HOME_ADVICE = (
+    "it is in the home folder and sets PSEUDOGATE_TOKEN_KEY, and the agent works in the home folder, so it can read the key; "
+    "start the agent in a project folder or keep the key in the client's secret settings for this server. "
+    "This check does not move it"
+)
+_MOVE_ADVICE = (
+    "it is in the agent's folder and sets PSEUDOGATE_TOKEN_KEY, so the agent can read the key; "
+    "move PSEUDOGATE_TOKEN_KEY out of that file into the client's user-level or secret settings for this server. "
+    "This check does not move it"
+)
 ENV_FILE_NAME = re.compile(r"^(\.env(\..+)?|.+\.env|\.envrc)$")
 # Folders of installed packages and build output; their .env files belong to other projects.
 SKIPPED_FOLDERS = frozenset({
@@ -351,6 +385,47 @@ def _shown_path(folder: Path, home: Path):
         return str(path)
 
     return shown
+
+
+def key_exposure(folder: Path, home: Path) -> list[Finding]:
+    """Client settings files and .env files in the agent's folder that set the token key.
+
+    A finding names the place, never the key. Nothing is written or moved. ``folder`` is
+    the folder the agent works in, the same boundary ``check`` uses.
+    """
+    folder = folder.resolve()
+    shown = _shown_path(folder, home)
+    advice = _HOME_ADVICE if folder == home.resolve() else _MOVE_ADVICE
+    found: list[Finding] = []
+    seen: set[str] = set()
+
+    def add(where: str, what: str) -> None:
+        if where not in seen:
+            seen.add(where)
+            found.append(Finding(where, what))
+
+    for relative in CLIENT_SETTINGS:
+        path = folder / relative
+        text = _read(path)
+        if text and _sets_key(text):
+            add(f"the client settings file {shown(path)}", advice)
+    # The credential walk leaves PSEUDOGATE_TOKEN_KEY out: an MCP client may set it for
+    # pseudogate alone. A .env file in the agent's folder is not that. The agent reads it.
+    depth = 0 if folder in (Path(folder.anchor), home.resolve()) else MAX_DEPTH
+    for path in _env_files(folder, depth):
+        for _number, key, value in _dotenv_entries(path):
+            if key == "PSEUDOGATE_TOKEN_KEY" and value and not _VARIABLE_REFERENCE.match(value):
+                add(f"the file {shown(path)}", advice)
+    return found
+
+
+def _sets_key(text: str) -> bool:
+    """True when the text gives PSEUDOGATE_TOKEN_KEY a value that is not empty or a variable reference."""
+    for match in _KEY_ASSIGNED.finditer(text):
+        value = next((g for g in match.groups() if g is not None), "")
+        if not _VARIABLE_REFERENCE.match(value):
+            return True
+    return False
 
 
 def report(findings: list[Finding], folder: Path, source: str | None) -> str:
