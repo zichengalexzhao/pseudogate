@@ -17,7 +17,9 @@ All notable changes to pseudogate are listed here. The format follows
   these ran on the raw text, and a function such as `hex(note)` returned it past cleaning.
   The conversation-log recipe in the README now copies messages into a table, one per row,
   since JSON functions on such a column are refused. A text column value detection did not
-  find, under `clean_free_text`, is still cleaned only as the query returns it.
+  find, under `clean_free_text`, is still cleaned only as the query returns it. The leak
+  demo's README no longer says the current code returns `hex`, `reverse` or `encode` of
+  that text raw; the demo itself still does not run those queries.
 - In PHI mode as outside it, a `UNION`, `INTERSECT` or `EXCEPT` that returns cleaned text
   runs only as `UNION ALL` at the top of the query. Comparing or grouping its rows compared
   the raw text with what another part returned, such as a typed guess, and the row count

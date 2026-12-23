@@ -169,8 +169,8 @@ To see what an injected instruction in a chat gets from pseudogate, run
 from the clone: a made-up support chat tells the agent to dump the customers; straight to the
 database it pastes every customer, and through pseudogate, over MCP and over the Postgres
 endpoint, it pastes tokens, with the names, emails and phones in the chat cleaned too. The demo does not
-yet try queries that change the chat text first, such as `hex(body)`, which return it raw
-in 0.3.0; its README says so.
+try queries that change the chat text first, such as `hex(body)`. Release 0.3.0 returned that text raw;
+unreleased code refuses those queries. Its README says so.
 
 ### The demo shop, with its packaged labels
 
