@@ -413,6 +413,9 @@ pseudogate refuses, with a message saying what to do instead:
 - anything but selecting, grouping, counting and testing for `NULL` on a text column
   found to hold personal data inside text, such as a function, a filter or a sort on it
   (see Detection by values)
+- `ORDER BY`, `MIN`, `MAX`, `substr` and `length` on a token column, which would
+  answer from the token rather than the value. Group, count, and a filter on a
+  token already seen still work
 - anything but a single `SELECT`: writes, DDL, `SELECT INTO`, `FOR UPDATE`,
   `SET`, `COPY`, several statements
 - tables it does not serve, system catalogs and statistics views (the Postgres endpoint
@@ -1374,8 +1377,11 @@ container.
 - BigQuery keeps query parameters in the job's metadata, so principals who can
   read the project's jobs can read the pads. `pseudogate check` names this
   limit and does not change it.
-- Expressions over a personal column work on the token: `upper(email)` returns
-  the uppercased token and `length(email)` its length.
+- `ORDER BY`, `MIN`, `MAX`, `substr` and `length` on a token column are refused.
+  They would answer from the token: a token sort, or the letters of the token,
+  such as `EMAIL`. Group, count, and a filter on a token already seen still
+  work. Other expressions still run on the token, including in `ORDER BY`:
+  `upper(email)` returns the uppercased token.
 
 ## Privacy law
 
