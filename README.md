@@ -949,8 +949,7 @@ clinical values and unmatched numbers come back as stored. It is not a promise t
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
 Nemotron-PII and on 200 made-up agent traces. PHI mode left 47 of 5,960 identifiers raw on the
-health records (0.8%) and 0 of 6,002 on the traces. Of the 47, 7 are years alone (a year 90 or more years back is now grouped, so this count
-is from the bench before that change), 35 are labels in the test set that are not
+health records (0.8%) and 0 of 6,002 on the traces. Of the 47, 7 are years alone (a year 90 or more years back is grouped, a later year is kept), 35 are labels in the test set that are not
 identifiers in the text, such as `Date of Service`, `Dr.` or a blank string, and 5 are
 identifiers the finder missed. The
 bench fails when a change leaves more raw than that (`bench/phi/phi-ceiling.json`). Per kind,
