@@ -165,7 +165,7 @@ def test_without_presidio_free_text_cleaning_is_a_problem_naming_both_installs(c
     code, out = check(capsys, "--demo", "--clean-free-text")
     assert code == 1
     (line,) = [line for line in out if line.startswith("problem extras: ")]
-    assert "uvx --from 'pseudogate[presidio]' --with 'en-core-web-lg @ https://" in line
+    assert "uvx --python 3.12 --from 'pseudogate[presidio]' --with 'en-core-web-lg @ https://" in line
     assert "pip install 'pseudogate[presidio]'" in line
 
 
@@ -186,7 +186,7 @@ def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_k
     assert lines[0] == ["ok", "source: the demo clinic of made-up patients on DuckDB, served in PHI mode (from --demo)"]
     for expected in (
         ["warn", "extras: PHI mode withholds text and JSON columns without the phi extra; to clean them, start pseudogate "
-         "with uvx --from 'pseudogate[phi]' pseudogate, or pip install 'pseudogate[phi]'"],
+         "with uvx --python 3.12 --from 'pseudogate[phi]' pseudogate, or pip install 'pseudogate[phi]'"],
         ["warn", "text: PHI mode withholds text and JSON columns, so clean_free_text has nothing to clean"],
         ["ok", "key: PHI mode draws a key of its own for each run, so PSEUDOGATE_TOKEN_KEY is not used"],
         # Typed from src/pseudogate/demo/clinic.sql and clinic.yaml.
@@ -195,7 +195,7 @@ def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_k
         ["ok", "phi: main.patients.zip: first 3 ZIP digits; 000 where that area has 20,000 people or fewer"],
         ["ok", "phi: main.visits.admit_date: year only"],
         ["ok", "phi: main.visits.diagnosis_notes: withheld: text or JSON, which needs the phi extra: start pseudogate "
-         "with uvx --from 'pseudogate[phi]' pseudogate, or pip install 'pseudogate[phi]'"],
+         "with uvx --python 3.12 --from 'pseudogate[phi]' pseudogate, or pip install 'pseudogate[phi]'"],
         ["warn", "phi: main.patients.state is listed under public:, so its values reach the agent unchanged; make sure it holds no PHI"],
     ):
         assert expected in lines
@@ -291,7 +291,7 @@ def test_postgres_without_presidio_names_one_install_with_both_extras(capsys, mo
     code, out = check(capsys, "--postgres", postgres_demo, "--clean-free-text")
     assert code == 1
     (line,) = [line for line in out if line.startswith("problem extras: ")]
-    assert "start pseudogate with uvx --from 'pseudogate[postgres,presidio]' --with 'en-core-web-lg @ https://" in line
+    assert "start pseudogate with uvx --python 3.12 --from 'pseudogate[postgres,presidio]' --with 'en-core-web-lg @ https://" in line
     assert "or pip install 'pseudogate[postgres,presidio]' and python -m spacy download en_core_web_lg" in line
 
 
@@ -344,7 +344,7 @@ def test_value_detection_in_the_config_makes_missing_presidio_a_problem_without_
     code, out = check(capsys, "--postgres", "postgresql://reader@127.0.0.1:1/shop", "--config", "values.yaml")
     assert code == 1
     fix = (
-        f"start pseudogate with uvx --from 'pseudogate[postgres,presidio]' --with 'en-core-web-lg @ {NLP_MODEL_URL}' "
+        f"start pseudogate with uvx --python 3.12 --from 'pseudogate[postgres,presidio]' --with 'en-core-web-lg @ {NLP_MODEL_URL}' "
         "pseudogate, or pip install 'pseudogate[postgres,presidio]' and python -m spacy download en_core_web_lg"
     )
     assert [line for line in out if " extras: " in line] == [

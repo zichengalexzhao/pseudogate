@@ -38,7 +38,7 @@
       "environmentVariables": [
         {
           "name": "PSEUDOGATE_SOURCE",
-          "description": "The database: demo, duckdb:PATH, bigquery:PROJECT, or a postgresql:// URL. Postgres and BigQuery need the uvx form pseudogate[postgres] or pseudogate[bigquery]. Without it every tool says how to set it.",
+          "description": "The database: demo, duckdb:PATH, bigquery:PROJECT, or a postgresql:// URL. Postgres and BigQuery need the uvx form --python 3.12 --from pseudogate[postgres] or pseudogate[bigquery]. Without it every tool says how to set it.",
           "isRequired": false,
           "isSecret": true
         },

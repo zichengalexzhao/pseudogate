@@ -42,7 +42,7 @@ Claude Code asks for these when you enable the plugin, and Gemini CLI asks when 
 
 Codex has no settings screen for plugins: it passes these five variables, and the `PG*` ones for `postgres`, from the environment Codex starts in, so set them there. With none set, the server serves the demo. Codex and Gemini CLI start the server with `sh serve.sh`, so they need a POSIX shell (not native Windows), and a relative `duckdb:PATH` is read from the plugin's folder, so give a full path.
 
-To see what a database would serve before you connect an agent, run `uvx --from 'pseudogate[postgres,bigquery]==VERSION' pseudogate check --postgres URL` in a terminal, with VERSION the release in this folder's `pyproject.toml` and `--duckdb PATH` or `--bigquery PROJECT` for the others. A plugin install puts no `pseudogate` command on your path, and this check does not use the secret settings, so a Postgres that needs a password answers only after you save them and restart; use `list_tables` then. The check lists the tables served and which columns become tokens, prints no value or secret, and exits 0 when ready.
+To see what a database would serve before you connect an agent, run `uvx --python 3.12 --from 'pseudogate[postgres,bigquery]==VERSION' pseudogate check --postgres URL` in a terminal, with VERSION the release in this folder's `pyproject.toml` and `--duckdb PATH` or `--bigquery PROJECT` for the others. A plugin install puts no `pseudogate` command on your path, and this check does not use the secret settings, so a Postgres that needs a password answers only after you save them and restart; use `list_tables` then. The check lists the tables served and which columns become tokens, prints no value or secret, and exits 0 when ready.
 
 ## Licence
 

@@ -150,7 +150,7 @@ def test_a_missing_postgres_extra_names_the_uvx_and_pip_installs(scratch_env, tm
         cwd=tmp_path, blocked=("psycopg", "presidio_analyzer"),
     )
     assert one_line(session) == (
-        "connecting to Postgres needs the postgres extra: start pseudogate with uvx --from 'pseudogate[postgres]' "
+        "connecting to Postgres needs the postgres extra: start pseudogate with uvx --python 3.12 --from 'pseudogate[postgres]' "
         "pseudogate, or pip install 'pseudogate[postgres]'"
     )
 
@@ -162,7 +162,7 @@ def test_a_missing_postgres_extra_keeps_presidio_in_the_install(scratch_env, tmp
 
     session = serve(scratch_env, "--postgres", "postgresql://reader@127.0.0.1:1/shop", cwd=tmp_path, blocked=("psycopg",))
     assert one_line(session) == (
-        "connecting to Postgres needs the postgres extra: start pseudogate with uvx --from "
+        "connecting to Postgres needs the postgres extra: start pseudogate with uvx --python 3.12 --from "
         f"'pseudogate[postgres,presidio]' --with 'en-core-web-lg @ {NLP_MODEL_URL}' pseudogate, or pip install "
         "'pseudogate[postgres,presidio]' and python -m spacy download en_core_web_lg"
     )
@@ -176,7 +176,7 @@ def test_a_missing_postgres_extra_in_phi_mode_names_only_postgres(scratch_env, t
         cwd=tmp_path, blocked=("psycopg", "transformers"),
     )
     assert one_line(session) == (
-        "connecting to Postgres needs the postgres extra: start pseudogate with uvx --from 'pseudogate[postgres]' "
+        "connecting to Postgres needs the postgres extra: start pseudogate with uvx --python 3.12 --from 'pseudogate[postgres]' "
         "pseudogate, or pip install 'pseudogate[postgres]'"
     )
 
@@ -192,7 +192,7 @@ def test_a_missing_postgres_extra_in_phi_mode_keeps_the_phi_extra_in_the_fix(mon
     args = parse_args(["--postgres", "postgresql://reader@127.0.0.1:1/shop", "--phi"])
     error = MissingExtra("postgres", "connecting to Postgres needs the postgres extra")
     assert startup_failure(error, from_args(args, {}), args) == (
-        "connecting to Postgres needs the postgres extra: start pseudogate with uvx --from 'pseudogate[phi,postgres]' "
+        "connecting to Postgres needs the postgres extra: start pseudogate with uvx --python 3.12 --from 'pseudogate[phi,postgres]' "
         "pseudogate, or pip install 'pseudogate[phi,postgres]'"
     )
 

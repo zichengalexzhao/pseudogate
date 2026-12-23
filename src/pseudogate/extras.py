@@ -24,10 +24,10 @@ def install_fix(extras: Iterable[str]) -> str:
     # does not fix a server an MCP client starts with uvx.
     if "presidio" in extras:
         return (
-            f"start pseudogate with uvx --from 'pseudogate[{names}]' --with 'en-core-web-lg @ {NLP_MODEL_URL}' "
+            f"start pseudogate with uvx --python 3.12 --from 'pseudogate[{names}]' --with 'en-core-web-lg @ {NLP_MODEL_URL}' "
             f"pseudogate, or pip install 'pseudogate[{names}]' and python -m spacy download {NLP_MODEL}"
         )
-    return f"start pseudogate with uvx --from 'pseudogate[{names}]' pseudogate, or pip install 'pseudogate[{names}]'"
+    return f"start pseudogate with uvx --python 3.12 --from 'pseudogate[{names}]' pseudogate, or pip install 'pseudogate[{names}]'"
 
 
 class MissingExtra(RuntimeError):
