@@ -59,7 +59,8 @@ to pseudogate, never to the database, and pseudogate decides what reaches it: on
 read-only query at a time, with personal columns returned as stable tokens. The
 database computes each token with a keyed hash, so raw names, emails and phone
 numbers of columns tokenized in the database never leave it. Unlabelled columns
-come back as stored unless strict is on, which tokenizes unlabelled text columns.
+come back as stored unless strict is on, which tokenizes unlabelled text columns, or
+unless their name is a secret such as `api_key`, which pseudogate hides.
 Value detection, free-text cleaning and PHI mode's cleaning of text read raw values
 inside this process. The agent can still join, group and count on the tokens.
 It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
@@ -400,7 +401,7 @@ set (a token is counted as 4 characters):
 - 4 tools, all read-only.
 - About 560 tokens of tool definitions: 2,240 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
-- About 970 characters of server instructions.
+- About 1040 characters of server instructions.
 
 A test recomputes these from the server and fails when this list drifts from them.
 

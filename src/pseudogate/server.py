@@ -37,7 +37,7 @@ RULES = (
     "Personal data comes back as tokens. "
     "Use these tools for questions about this database. Never open it another way (connection string, file, "
     "CLI or script) for raw values; if a task needs them, tell the user instead. "
-    'You can tell the user: "Tokens are pseudonyms, not anonymous data. Unlabelled columns stay stored unless strict is on."'
+    'You can tell the user: "Tokens are pseudonyms, not anonymous data. Unlabelled, non-secret columns stay stored unless strict is on."'
 )
 USAGE = """\
 Personal columns (names, emails, phones, dates of birth, IDs) and personal data found
@@ -45,7 +45,7 @@ inside text come back as tokens. A token is a pseudonym, not anonymous data, and
 same value gives the same token every time, so you can join, group by, count
 (COUNT(DISTINCT email) is the real number) and follow one person across queries by
 filtering on a token you saw. Unlabelled columns come back as stored unless strict is
-on. You cannot filter a token column by a real value. Start with schema, then run_query. describe_table adds sample rows for one table.
+on or the name is a secret such as api_key, which is hidden. You cannot filter a token column by a real value. Start with schema, then run_query. describe_table adds sample rows for one table.
 """
 
 MCP_PATH = "/mcp"

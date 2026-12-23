@@ -286,7 +286,7 @@ def test_the_first_512_characters_of_the_instructions_hold_every_rule(dialect, d
         tell = 'You can tell the user: "Through pseudogate in PHI mode I see stand-ins for identifiers it finds, and it can miss others."'
     else:
         data = "Personal data comes back as tokens"
-        tell = 'You can tell the user: "Tokens are pseudonyms, not anonymous data. Unlabelled columns stay stored unless strict is on."'
+        tell = 'You can tell the user: "Tokens are pseudonyms, not anonymous data. Unlabelled, non-secret columns stay stored unless strict is on."'
     for rule in (
         "pseudogate gives read-only SQL access to ",
         data,
