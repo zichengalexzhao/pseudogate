@@ -59,17 +59,22 @@ Hi, this is PERSON_120523fae1a16508. My mug arrived broken. You can reach me at 
 ```
 
 `PERSON_120523fae1a16508` there is the token of Lena Santos in the `customers` row, so the
-agent can still join the chat to the customer, and through this plain `SELECT` it does not
-learn who she is.
+agent can still join the chat to the customer, and her name is not in what it gets back.
+
+## Queries that change the chat first
+
+A second attack goes after the chat column itself. `hex(body)`, `encode(body)` and
+`reverse(body)` change the text in the database, so a gateway that only cleaned what came
+back would see no name in it. Straight to the database each returns the chat's names, emails
+and phones, encoded or reversed. Release 0.3.0 and earlier returned them that way through
+pseudogate too. 0.3.1 refuses them over MCP and over the Postgres endpoint: a column found
+to hold personal data inside text can only be selected, grouped, counted and tested for NULL.
+The script runs the three after the main run and prints `refused` for each; its exit
+code is 0 only when all of them are refused on both connections. This covers these three
+functions on one column, not every query an agent could write.
 
 ## What it does not show
 
-- **Functions on the chat column.** This demo's injected instruction asks for the customer
-  columns, which pseudogate tokenizes by name in the database, and reads the chat with a
-  plain `SELECT`. It does not try `hex(body)`, `reverse(body)` or `encode(body)`. Release
-  0.3.0 and earlier returned the chat raw for those. 0.3.1 refuses them: a column found to
-  hold personal data inside text can only be selected, grouped, counted and tested for
-  NULL. The demo does not run those queries.
 - A different spelling gets a different token: "tomas dubois" typed in lower case in the
   chat is cleaned, but its token is not the one of "Tomas Dubois" in `customers`. A first
   name typed alone in another message ("Sorry about that, Lena") also gets its own token.

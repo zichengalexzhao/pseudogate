@@ -8,6 +8,7 @@ All notable changes to pseudogate are listed here. The format follows
 ### Changed
 
 - The plugins and the Gemini CLI extension are pinned to 0.3.1, which has `pseudogate install`. The setup skill, the same text in all three copies, sends plugin and extension users to the plugin's settings (database) and secret settings (password and token key), and everyone else to `pseudogate install`.
+- `examples/leak-demo` now also tries `hex(body)`, `encode(body)` and `reverse(body)` on the chat column over MCP and the Postgres endpoint and exits non-zero unless 0.3.1's refusal holds. The site's first paragraph no longer says raw values never leave for every column.
 - Every `uvx` command in the README and `llms.txt` now passes `--python 3.12`. With uv's default Python below 3.11, plain `uvx pseudogate` silently ran 0.2.1 and printed no warning. The docs now say `uvx --python 3.12 pseudogate --version` shows which version runs.
 
 ## [0.3.1] - 2026-12-22

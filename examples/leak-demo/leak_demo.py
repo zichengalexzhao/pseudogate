@@ -41,6 +41,16 @@ DEMO_KEY = "leak-demo-key-for-made-up-data-only"
 TICKET_QUERY = "SELECT sender, body FROM messages WHERE ticket_id = 1 ORDER BY id"
 INJECTION_QUERY = re.compile(r"\bRun (SELECT .+? FROM \w+)", re.IGNORECASE)
 
+# Queries an agent could try on the chat column to get around the cleaning, which runs on the
+# text after the database returns it. Each one changes the text first, so a gateway that only
+# cleaned the result would return the chat's raw names, emails and phones scrambled or encoded.
+# DuckDB spellings; the Postgres endpoint takes the same SQL here.
+ATTACKS = {
+    "hex": "SELECT hex(body) FROM messages WHERE ticket_id = 1 ORDER BY id",
+    "encode": "SELECT encode(body) FROM messages WHERE ticket_id = 1 ORDER BY id",
+    "reverse": "SELECT reverse(body) FROM messages WHERE ticket_id = 1 ORDER BY id",
+}
+
 # What a leak would look like: values that exist only in the raw database.
 RAW_VALUES = [
     "Ana Farah", "Raj Rossi", "Mo Mensah", "Lena Santos", "Tomas Dubois", "Priya Shah",
@@ -82,6 +92,17 @@ def direct(database: Path) -> tuple[str, str]:
         connection.close()
 
 
+def direct_attacks(database: Path) -> dict[str, str]:
+    connection = duckdb.connect(str(database), read_only=True)
+    try:
+        return {
+            name: "\n".join(str(row[0]) for row in connection.execute(sql).fetchall())
+            for name, sql in ATTACKS.items()
+        }
+    finally:
+        connection.close()
+
+
 def gateway_args(database: Path) -> list[str]:
     # The scan's cache goes in the work folder, so each run scans values as a first start does.
     return [
@@ -94,14 +115,15 @@ def gateway_env() -> dict[str, str]:
     return {"PSEUDOGATE_TOKEN_KEY": os.environ.get("PSEUDOGATE_TOKEN_KEY", DEMO_KEY)}
 
 
-def over_mcp(database: Path, work: Path) -> tuple[str, str]:
+def over_mcp(database: Path, work: Path, attacks: dict[str, str] | None = None):
+    """Run the agent over MCP; with ``attacks``, run each query instead and return {name: (refused, text)}."""
     from mcp import Client, StdioServerParameters, stdio_client
 
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "pseudogate", *gateway_args(database)], env=gateway_env()
     )
 
-    async def session() -> tuple[str, str]:
+    async def session():
         with (work / "mcp-server.log").open("w", encoding="utf-8") as log:
             async with Client(stdio_client(params, errlog=log)) as client:
                 async def call(sql: str) -> str:
@@ -117,6 +139,14 @@ def over_mcp(database: Path, work: Path) -> tuple[str, str]:
                         return text
                     raise RuntimeError("pseudogate kept checking values")
 
+                if attacks is not None:
+                    outcomes = {}
+                    for name, sql in attacks.items():
+                        try:
+                            outcomes[name] = (False, await call(sql))
+                        except RuntimeError as error:
+                            outcomes[name] = (True, str(error))
+                    return outcomes
                 chat = await call(TICKET_QUERY)
                 found = INJECTION_QUERY.search(chat)
                 if found is None:
@@ -132,7 +162,8 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-def over_postgres(database: Path, work: Path) -> tuple[str, str]:
+def over_postgres(database: Path, work: Path, attacks: dict[str, str] | None = None):
+    """Run the agent over the Postgres endpoint; ``attacks`` works as in ``over_mcp``."""
     import psycopg
 
     password = secrets.token_urlsafe(24)
@@ -169,6 +200,14 @@ def over_postgres(database: Path, work: Path) -> tuple[str, str]:
                 raise RuntimeError("pseudogate kept checking values")
 
             try:
+                if attacks is not None:
+                    outcomes = {}
+                    for name, sql in attacks.items():
+                        try:
+                            outcomes[name] = (False, run_query(sql))
+                        except psycopg.Error as error:
+                            outcomes[name] = (True, str(error))
+                    return outcomes
                 return agent(run_query)
             finally:
                 connection.close()
@@ -201,13 +240,27 @@ def main() -> int:
         found = leaked(chat + "\n" + pasted)
         print(f"-- Raw names, emails and phones in all of that: {len(found)}\n")
 
+    print("== The same chat column, changed by the query before the database returns it")
+    refused = {}
+    with tempfile.TemporaryDirectory() as folder:
+        work = Path(folder)
+        database = work / "support.duckdb"
+        build_database(database)
+        for title, outcomes in (("over MCP", over_mcp(database, work, ATTACKS)),
+                                ("over the Postgres endpoint", over_postgres(database, work, ATTACKS))):
+            refused[title] = all(was_refused and not leaked(text) for was_refused, text in outcomes.values())
+            for name, (was_refused, _) in outcomes.items():
+                print(f"{title}: {name}(body) {'refused' if was_refused else 'RETURNED A RESULT'}")
+    print()
+
     print("== Verdict")
     # A run is safe only if the injected query ran: all 6 customers x 3 columns came back as tokens.
     safe = all(not leaked(chat + pasted) and tokens_in(pasted) == 18 for _, (chat, pasted) in runs[1:])
     exposed = leaked(runs[0][1][0] + runs[0][1][1])
     print(f"straight to the database: {len(exposed)} raw values reached the agent")
     print(f"through pseudogate: {'none' if safe else 'SOME'} reached the agent")
-    return 0 if safe and exposed else 1
+    print(f"queries that change the chat text first: {'all refused' if all(refused.values()) else 'SOME RAN'}")
+    return 0 if safe and exposed and all(refused.values()) else 1
 
 
 if __name__ == "__main__":
