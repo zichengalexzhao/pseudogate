@@ -195,7 +195,7 @@ def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_k
         ["ok", "phi: main.patients.street_address: removed: a place smaller than a state"],
         ["ok", "phi: main.patients.zip: first 3 ZIP digits; 000 where that area has 20,000 people or fewer"],
         # 90 is the Safe Harbor line (ages over 89). Worked out from the calendar, not from the code.
-        ["ok", "phi: main.visits.admit_date: year; {0} or earlier shown as '{0} or earlier'".format(datetime.date.today().year - 90)],
+        ["ok", "phi: main.visits.admit_date: year, returned as text: compare with a quoted year such as '2024'; {0} or earlier shown as '{0} or earlier'".format(datetime.date.today().year - 90)],
         ["ok", "phi: main.visits.diagnosis_notes: withheld: text or JSON, which needs the phi extra: start pseudogate "
          "with uvx --python 3.12 --from 'pseudogate[phi]' pseudogate, or pip install 'pseudogate[phi]'"],
         ["warn", "phi: main.patients.state is listed under public:, so its values reach the agent unchanged; make sure it holds no PHI"],

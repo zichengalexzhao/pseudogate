@@ -107,6 +107,14 @@ def test_a_date_inside_a_clinic_note_does_not_keep_a_year_90_or_more_years_back(
     assert keyed == {"admit_date": "1936 or earlier"}
 
 
+def test_a_year_followed_by_a_dose_or_time_unit_or_in_a_decimal_stays_as_written(clinic_with_extra):
+    # Intent: the review's finding that "1920 mL" became "1936 or earlier mL"; a quantity is not a year.
+    clinic_with_extra.phi.today = lambda: datetime.date(2026, 12, 21)
+    clean = clinic_with_extra.phi_cleaner.clean_text
+    assert clean("Gave 1920 mL, 1930 hrs, 1925.5 total.") == "Gave 1920 mL, 1930 hrs, 1925.5 total."
+    assert clean("Born 1931 M.") == "Born 1936 or earlier M."
+
+
 def test_ages_over_89_become_90_or_older():
     text = cleaner().clean_text("Patient is 94 years old (age 93). Neighbour is 40 years old, aged 45.")
     assert text == "Patient is 90 or older (90 or older). Neighbour is 40 years old, aged 45."

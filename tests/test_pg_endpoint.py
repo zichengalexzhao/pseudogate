@@ -947,7 +947,7 @@ def test_with_the_phi_extra_cleaned_text_and_json_are_listed_and_described_as_te
         notes = {row[2] for row in conn.cursor(binary=True).execute(sql).fetchall()}
     assert listed == [("sex", "text"), ("intake", "text"), ("notes", "text")]
     assert described_types(served, sql) == [("sex", 25), ("intake", 25), ("notes", 25)]
-    # The note now continues with a grouped birth year. That grouping is owned by the year test.
+    # This test checks that the stand-in reached the client; test_phi_text.py owns the grouped year.
     assert any(note and note.startswith(f"Lives with nephew {nephew}; prefers morning calls") for note in notes)
 
 

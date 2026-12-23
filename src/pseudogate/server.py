@@ -145,7 +145,7 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
             "be selected, compared with = or IN, joined, grouped and counted; text and JSON columns can only be "
             "selected, grouped, counted and tested for NULL, and a cell longer than 200 characters shows its first "
             "197: read on with substr(column, 198, 200) as an item of the outermost select list, which PHI mode "
-            "cuts from the cleaned text; dates come back as years. "
+            "cuts from the cleaned text; dates come back as years in text, compared with a quoted year such as '2024'. "
             f"{STORED_TEXT} {REFUSALS} Table names, column names and what each comes back as come from schema.",
         }
     return {

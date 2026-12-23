@@ -405,8 +405,8 @@ def describe(column: Column, cutoff: int) -> str:
         return f"cleaned after the query by a finder that can miss identifiers; {uses}"
     return {
         FAKE: f"made-up {column.kind} stand-in, not the real value",
-        YEAR: f"year; {cutoff} or earlier shown as '{cutoff} or earlier'",
-        BIRTH_YEAR: f"birth year; {cutoff} or earlier shown as '{cutoff} or earlier'",
+        YEAR: f"year, returned as text: compare with a quoted year such as '2024'; {cutoff} or earlier shown as '{cutoff} or earlier'",
+        BIRTH_YEAR: f"birth year, returned as text: compare with a quoted year such as '1980'; {cutoff} or earlier shown as '{cutoff} or earlier'",
         AGE: "age; over 89 shown as '90 or older'",
         ZIP3: "first 3 ZIP digits; 000 where that area has 20,000 people or fewer",
         REMOVED: f"removed: {column.why}",

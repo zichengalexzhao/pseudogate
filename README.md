@@ -466,7 +466,7 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   notice handlers are added after the connection opens. Removed and withheld columns are
   not listed. Each other column is typed as it comes back:
   stand-ins, birth-year and age groups, 3-digit ZIP codes and cleaned text, JSON and
-  checkpoint blobs are `text`, and years are `integer` (`bigint` on BigQuery). `\d+` with
+  checkpoint blobs are `text`, and years, which come back as text such as `'2024'` or `'1936 or earlier'`, are `text` too, so a filter compares them with a quoted year. `\d+` with
   a table's name says what each column comes back as, and naming a removed or withheld
   column is refused as a column that does not exist. PHI mode was tried with psql 16 and
   18, psycopg 3 and pgjdbc 42.7, on DuckDB and Postgres.
@@ -950,10 +950,10 @@ and unmatched numbers come back as stored. It is not a promise that none is miss
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
 Nemotron-PII and on 200 made-up agent traces. PHI mode left 47 of 5,960 identifiers raw on the
-health records (0.8%) and 0 of 6,002 on the traces. Of the 47, 7 are years alone. A year 90 or
-more years back is grouped, and a later year is kept; 35 are labels in the test set that are not
-identifiers in the text, such as `Date of Service`, `Dr.` or a blank string; 5 are identifiers the
-finder missed. The
+health records (0.8%) and 0 of 6,002 on the traces. Of the 47, 7 are years alone (a year 90 or more years back is now grouped, so this count
+is from the bench before that change), 35 are labels in the test set that are not
+identifiers in the text, such as `Date of Service`, `Dr.` or a blank string, and 5 are
+identifiers the finder missed. The
 bench fails when a change leaves more raw than that (`bench/phi/phi-ceiling.json`). Per kind,
 the share removed on the health records by free-text cleaning (`clean_free_text`), then by PHI
 mode:

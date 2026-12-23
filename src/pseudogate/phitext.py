@@ -120,17 +120,20 @@ _PATTERN_KIND = {
     "CRYPTO": "SECRET",
 }
 # Where spans overlap, the joined span takes the kind listed first: a removal or a date's year
-# wins, a code span loses to a specific kind the model or a pattern named, and an age loses to
-# everything, because an age of 89 or under is kept as it is and would keep the rest with it.
+# wins, a code span loses to a specific kind the model or a pattern named, and an age, then a year alone, rank last: an age of 89 or under is kept as it is and would
+# keep the rest with it.
 _PRIORITY = {"REMOVE": 0, "DATE": 1, "ZIP": 2, "ID": 8, "AGE": 9, "YEAR": 10}
 _RULE_KINDS = frozenset({"DATE", "AGE", "ZIP", "REMOVE", "YEAR"})
 # A year the finder already marked keeps that mark. This span only groups a year the finder left,
 # so a recent year the finder replaced is not put back as a year.
-_YEAR_ALONE = re.compile(r"\b(?:19|20)\d\d\b")
+# A number inside a decimal, or before a multi-letter time or dose unit, is not a year: "1920 mL".
+_YEAR_ALONE = re.compile(
+    r"(?<![\d.])\b(?:19|20)\d\d\b(?!\.\d)(?!\s?(?i:hrs?|hours?|mg|mcg|ml|units?|kcal|mmhg|bpm|min|mins|sec|secs)\b)"
+)
 _SPACE_BETWEEN = re.compile(r"[ \t]{1,3}")
 
 _WORD = re.compile(r"[A-Za-z0-9#_-]+")
-# A year alone is not an identifier. A dose, a time unit or an ordinal is not one either.
+# The code rule skips a year because year_spans groups it. A dose, a time unit or an ordinal is not one either.
 _YEAR_WORD = re.compile(r"(19|20)\d\d")
 _UNIT = re.compile(
     r"(?i)^\d+(mg|mcg|ml|l|g|kg|lb|lbs|cm|mm|mmhg|bpm|iu|units?|hrs?|min|mins|sec|y|yr|yrs|yo|st|nd|rd|th|k|m|am|pm)$"

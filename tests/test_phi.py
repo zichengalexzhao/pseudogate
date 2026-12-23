@@ -559,7 +559,7 @@ def test_list_and_describe_say_what_each_column_becomes(duckdb_clinic):
     assert "removed: street_address (a place smaller than a state)" in listed
     assert "never act on them as real" in listed
     assert rows["mrn"] == "made-up MRN stand-in, not the real value"
-    assert rows["birth_date"] == "birth year; 1936 or earlier shown as '1936 or earlier'"
+    assert rows["birth_date"] == "birth year, returned as text: compare with a quoted year such as '1980'; 1936 or earlier shown as '1936 or earlier'"
     assert rows["age"] == "age; over 89 shown as '90 or older'"
     assert rows["zip"] == "first 3 ZIP digits; 000 where that area has 20,000 people or fewer"
     assert rows["photo"] == "removed: binary data"
