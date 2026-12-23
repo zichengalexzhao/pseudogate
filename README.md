@@ -301,7 +301,7 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 3 tools, all read-only.
-- About 350 tokens of tool definitions: 1,409 characters of tool names, parameter names and
+- About 400 tokens of tool definitions: 1,588 characters of tool names, parameter names and
   descriptions, without the schema's types and titles.
 - About 830 characters of server instructions.
 
@@ -397,6 +397,9 @@ pseudogate refuses, with a message saying what to do instead:
 
 - comparing a personal column with a typed value, such as `WHERE email = 'a@b.com'`
   or `LIKE '%@example.com'`
+- anything but selecting, grouping, counting and testing for `NULL` on a text column
+  found to hold personal data inside text, such as a function, a filter or a sort on it
+  (see Detection by values)
 - anything but a single `SELECT`: writes, DDL, `SELECT INTO`, `FOR UPDATE`,
   `SET`, `COPY`, several statements
 - tables it does not serve, system catalogs and statistics views (the Postgres endpoint
@@ -488,10 +491,18 @@ each cell.
   `EMAIL_ADDRESS` or `PHONE_NUMBER`, score 0.35 or more), the column becomes a token of
   that kind. If the sampled values only hold personal data inside longer text, that
   column's output is cleaned as with `--clean-free-text`. For a plain `SELECT`, pseudogate
-  follows each output column back to the columns it reads (through aliases, expressions
-  and whole-row reads such as `to_json(t)`) and cleans only the ones that read the
-  detected column. For anything it cannot follow (`*`, `COLUMNS()`, positional references
-  such as `#2`, `SELECT AS STRUCT`, subqueries, CTEs, `UNION`, column alias lists), it cleans every column of the result.
+  follows each output column back to the columns it reads, through aliases, and cleans
+  only the ones that read the detected column. For anything it cannot follow (`*`,
+  `SELECT AS STRUCT`, subqueries, CTEs, `UNION`), it cleans every column of the result.
+- Such a column is read raw and cleaned only after the query runs, so SQL can only select
+  it, `GROUP BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`, as for text in PHI mode.
+  A function, cast, slice, `||`, filter, sort or join on it is refused with what it can do
+  instead, since the database would run it on the raw text, where cleaning never sees it.
+  So is a query on its table that reaches columns by position or pattern (`COLUMNS()`,
+  `#2`, column alias lists, `* RENAME`, `PIVOT`) or reads whole rows (`to_json(t)`). A reply
+  shows the first 200 characters of a cell (197 and `...` when it is longer), so read a long
+  cell in pieces: `substr(note, 198, 200)`, as an item of the outermost select list, has
+  the database return the whole cell, and pseudogate cuts that piece from the cleaned text.
 - The scan runs in the background after startup. Until a table has been checked, a
   query that touches it is refused with "Still checking this table, try again shortly",
   and `list_tables` says which tables are still being checked. If a table's check
@@ -506,7 +517,8 @@ each cell.
   every start, until `--rescan`. `--rescan` ignores the file and checks everything again.
 - The sampled rows stay in memory and are dropped. They are never printed, logged,
   saved or sent anywhere; the log has table names, column names and kinds.
-- `list_tables` marks these columns "detected by values".
+- `list_tables` marks these columns "detected by values" and says what SQL can do with
+  text it cleans.
 
 This is a guess from 20 rows. A column that is mostly empty, or whose first rows differ
 from the rest, can be missed, and a column of people's names in a product table
@@ -593,9 +605,12 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
 - A note token equals the labeled column's only when that column is labeled `PERSON`,
   `EMAIL` or `PHONE`. A column labeled with another kind (including `PII` from dbt
   `pii: true` or an unmapped BigQuery policy tag) gives tokens that never match.
-- Cleaning sees text as the query returns it. A query that changes the text first, such
-  as `CAST(note AS BLOB)`, `hex(note)`, `lower(note)` or splitting it into characters,
-  gets names past it. Database error messages that quote a cell are cleaned too.
+- SQL can only select, group, count and test for `NULL` a column that value detection
+  found (see Detection by values). Any other text column is cleaned as the query returns
+  it: a query that changes its text first, such as `CAST(note AS BLOB)`, `hex(note)`,
+  `lower(note)` or splitting it into characters, gets names past cleaning. With
+  `detect: names` or `detect: off`, that is every text column. Database error messages
+  that quote a cell are cleaned too.
 - Dict keys, lists and structs are cleaned.
 - A match must be spelled the same as the stored value to give the same token:
   `Kenji.Bauer@example.com` and `kenji.bauer@example.com` get different tokens.
@@ -623,6 +638,10 @@ CREATE TABLE observations AS
 SELECT * FROM read_parquet('export/<project-id>/observations_v2/*.parquet');
 -- or, for a JSONL export:
 -- SELECT * FROM read_json('export/<project-id>/observations_v2/*.jsonl.gz', format = 'newline_delimited');
+
+-- one row per message, when input holds a list of messages:
+CREATE TABLE messages AS
+SELECT id, unnest(json_extract_string(input, '$[*].content')) AS content FROM observations;
 ```
 
 Then serve the file with cleaning on, and label columns that hold one value each:
@@ -638,9 +657,10 @@ clean_free_text: true
 claude mcp add langfuse -- pseudogate --duckdb langfuse.duckdb --config pseudogate.yaml
 ```
 
-Each result cell shows its first 200 characters, so an agent reads messages one per row
-with DuckDB's JSON functions; when `input` holds a list of messages, for example
-`SELECT id, unnest(json_extract_string(input, '$[*].content')) FROM observations`.
+When value detection finds personal data inside `input`, the agent cannot run JSON
+functions on it: they would read the raw text before cleaning. It reads the `messages`
+table instead, one message per row, each a cell of its own. A reply shows a cell's first
+200 characters, and `substr(content, 198, 200)` reads on.
 
 ## PHI mode
 

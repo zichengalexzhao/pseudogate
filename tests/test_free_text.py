@@ -4,6 +4,15 @@ Intent: clean names, emails and phone numbers found inside
 free-text cells of a result with the same tokens a labeled column gives. Nothing raw may leak, so a failure withholds the
 result. The demo notes in src/pseudogate/demo/shop.sql quote customers 7 and 1 exactly as
 the customers table spells them.
+
+Intent (a reported leak): a column that value detection finds to hold personal data inside
+text is raw in the database and cleaned only once the rows come back, so outside PHI mode as in
+it, SQL may not compute on it. Each way a test of pseudogate got the raw notes back is refused
+before the database runs it: encode, reverse, translate, pieces of a substr joined together, a
+slice, a cast, a LIKE filter that confirms a guessed email, a sort, a group or join on a
+function of it, a whole-row read, the join that would map each customer's tokens to the names
+in their notes, and a guessed note put beside it by INTERSECT or UNION and then grouped with
+it. A substr of it in the outermost select list is cut from the cleaned text.
 """
 
 from __future__ import annotations
@@ -37,6 +46,17 @@ def cleaning_gateway(backend_source, monkeypatch, detector):
     gateway = open_gateway(*backend_source, "--clean-free-text", monkeypatch=monkeypatch)
     yield gateway
     gateway.backend.close()
+
+
+def names_only_gateway(backend: str, source: str, tmp_path, monkeypatch):
+    """--clean-free-text with value detection off: note is not found by its values, so SQL may
+    compute on it, and every text cell of a result is cleaned once it comes back."""
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text("detect: names\n", encoding="utf-8")
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    gateway = build_gateway(parse_args([f"--{backend}", source, "--config", str(config), "--clean-free-text"]))
+    assert "detected by values" not in gateway.list_tables()
+    return gateway
 
 
 def notes(gateway, where: str) -> list[str]:
@@ -75,9 +95,10 @@ def test_no_raw_value_reaches_the_agent(cleaning_gateway):
     assert not [raw for raw in NOTE_RAW if raw in everything]
 
 
-def test_text_inside_a_list_cell_is_cleaned(demo_duckdb, monkeypatch, detector):
+def test_text_inside_a_list_cell_is_cleaned(demo_duckdb, tmp_path, monkeypatch, detector):
+    # A column found by its values cannot be put in a list, so this note is one it did not find.
     monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
-    gateway = open_gateway("duckdb", str(demo_duckdb), "--clean-free-text", monkeypatch=monkeypatch)
+    gateway = names_only_gateway("duckdb", str(demo_duckdb), tmp_path, monkeypatch)
     try:
         reply = gateway.run_query("SELECT [note] FROM support_notes WHERE id = 2")
     finally:
@@ -168,10 +189,18 @@ def test_config_turns_cleaning_on_and_checks_its_shape(tmp_path):
         load_settings(path)
 
 
-def test_a_database_error_that_quotes_a_note_is_cleaned(cleaning_gateway):
-    with pytest.raises(GatewayError) as refusal:
-        cleaning_gateway.run_query("SELECT CAST(note AS INTEGER) FROM support_notes WHERE id = 1")
+def test_a_database_error_that_quotes_a_note_is_cleaned(backend_source, tmp_path, monkeypatch, detector):
+    # A cast of a column found by its values is refused before the database runs it, so this
+    # note is one value detection did not find: the database runs the cast and quotes the note.
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    gateway = names_only_gateway(*backend_source, tmp_path, monkeypatch)
+    try:
+        with pytest.raises(GatewayError) as refusal:
+            gateway.run_query("SELECT CAST(note AS INTEGER) FROM support_notes WHERE id = 1")
+    finally:
+        gateway.backend.close()
     assert "rejected the query" in str(refusal.value)
+    assert KENJI in str(refusal.value)
     assert not [raw for raw in NOTE_RAW if raw in str(refusal.value)]
 
 
@@ -218,3 +247,110 @@ def test_a_missing_spacy_model_stops_startup_without_downloading(monkeypatch):
     monkeypatch.setattr("spacy.cli.download", lambda *a, **k: pytest.fail("the model must not be downloaded"))
     with pytest.raises(RuntimeError, match="python -m spacy download en_core_web_lg"):
         Detector()
+
+
+# ---- a column found by its values to hold personal data inside text ----------------------
+
+KENJI_NOTE = f"{KENJI} called from {KENJI_PHONE} about a late parcel. Send the update to {KENJI_EMAIL}."
+ANA_NOTE = f"{ANA} asked us to write to {ANA_EMAIL} instead of her old address."
+
+
+@pytest.fixture
+def detected_gateway(backend_source, monkeypatch, detector):
+    # Without --clean-free-text, as on any server with Presidio installed: value detection
+    # finds support_notes.note, and only output that reads it is cleaned.
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
+    assert "note (detected by values)" in gateway.list_tables()
+    yield gateway
+    gateway.backend.close()
+
+
+# Each one, sent to the database, works on the raw note, where cleaning cannot see it: the
+# text comes back scrambled or cut so the cleaner finds no name in it, or the rows that match
+# confirm a guess. The second form is Postgres's, where it differs.
+RAW_TEXT_QUERIES = {
+    "encode": (
+        "SELECT encode(note) FROM support_notes WHERE id = 1",
+        "SELECT encode(CAST(note AS bytea), 'hex') FROM support_notes WHERE id = 1",
+    ),
+    "reverse": ("SELECT reverse(note) FROM support_notes WHERE id = 1",),
+    "translate": ("SELECT translate(note, 'aeiou', '12345') FROM support_notes WHERE id = 2",),
+    "split-substr": ("SELECT substr(note, 80, 12) || '-' || substr(note, 92, 12) FROM support_notes WHERE id = 1",),
+    "slice": (
+        "SELECT note[80:103] FROM support_notes WHERE id = 1",
+        "SELECT right(note, 24) FROM support_notes WHERE id = 1",
+    ),
+    "cast": (
+        "SELECT CAST(note AS BLOB) FROM support_notes WHERE id = 1",
+        "SELECT CAST(note AS bytea) FROM support_notes WHERE id = 1",
+    ),
+    "like-oracle": ("SELECT id FROM support_notes WHERE note LIKE '%ana.farah@example.com%'",),
+    "sort": ("SELECT id FROM support_notes ORDER BY note",),
+    "sort-by-position": ("SELECT note, id FROM support_notes ORDER BY 1",),
+    "group-on-a-function": ("SELECT length(note) AS n, count(*) FROM support_notes GROUP BY length(note)",),
+    "join-on-a-guess": (
+        "SELECT s.id FROM support_notes s JOIN (SELECT 'Kenji Bauer' AS guess) g ON strpos(s.note, g.guess) > 0",
+    ),
+    "token-join": (
+        "SELECT c.full_name, c.email, c.phone, encode(s.note) FROM support_notes s JOIN customers c ON c.id = s.customer_id",
+        "SELECT c.full_name, c.email, c.phone, encode(CAST(s.note AS bytea), 'hex') "
+        "FROM support_notes s JOIN customers c ON c.id = s.customer_id",
+    ),
+    "whole-row": ("SELECT reverse(CAST(to_json(s) AS TEXT)) FROM support_notes s WHERE s.id = 1",),
+    "intersect-a-guess": (
+        "SELECT count(*) AS n FROM (SELECT note FROM support_notes WHERE id = 5 "
+        "INTERSECT SELECT 'Refund of order 1004 approved by the shop team.') u",
+    ),
+    "group-a-guess": (
+        "SELECT count(*) AS n FROM (SELECT note FROM support_notes WHERE id = 5 "
+        "UNION ALL SELECT 'Refund of order 1004 approved by the shop team.') u GROUP BY note",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", RAW_TEXT_QUERIES)
+def test_a_query_that_computes_on_a_detected_text_column_is_refused_before_the_database(
+    detected_gateway, backend_source, monkeypatch, name
+):
+    forms = RAW_TEXT_QUERIES[name]
+    sql = forms[-1] if backend_source[0] == "postgres" else forms[0]
+    sent = []
+    monkeypatch.setattr(detected_gateway.backend, "execute", lambda query, *rest: sent.append(query.sql))
+    with pytest.raises(GatewayError) as refusal:
+        detected_gateway.run_query(sql)
+    assert refusal.value.reason == "free-text"
+    assert sent == []
+    assert not [raw for raw in NOTE_RAW if raw in str(refusal.value)]
+
+
+def test_the_refusal_and_list_tables_say_what_runs_on_a_detected_text_column(detected_gateway):
+    with pytest.raises(GatewayError) as refusal:
+        detected_gateway.run_query("SELECT reverse(note) FROM support_notes WHERE id = 1")
+    assert str(refusal.value).startswith("note is text that pseudogate cleans after the query runs.")
+    assert "It can be selected, grouped by, counted and checked for NULL, and substr(column, start, length)" in str(
+        refusal.value
+    )
+    assert "SQL can select, group, count and test them for NULL" in detected_gateway.list_tables()
+
+
+def test_a_substr_of_a_detected_text_column_is_cut_from_the_cleaned_text(detected_gateway):
+    # Cut from the raw note, these two pieces were " kenji.bauer" and "@example.com".
+    reply = detected_gateway.run_query(
+        "SELECT substr(note, 80, 12) AS e1, substr(note, 92, 12) AS e2 FROM support_notes WHERE id = 1"
+    )
+    assert table_rows(reply) == [[KENJI_NOTE[79:91].strip(), KENJI_NOTE[91:103].strip()]]
+    assert not [raw for raw in NOTE_RAW if raw in reply]
+
+
+def test_a_detected_text_column_can_still_be_selected_grouped_counted_and_tested_for_null(detected_gateway):
+    counted = detected_gateway.run_query(
+        "SELECT count(DISTINCT note), count(note) FROM support_notes WHERE note IS NOT NULL"
+    )
+    assert table_rows(counted) == [["5", "5"]]
+    grouped = detected_gateway.run_query(
+        "SELECT c.full_name, s.note, count(*) AS n FROM support_notes s JOIN customers c ON c.id = s.customer_id "
+        "WHERE s.id IN (1, 2) GROUP BY c.full_name, s.note"
+    )
+    assert sorted(table_rows(grouped)) == sorted([[KENJI, KENJI_NOTE, "1"], [ANA, ANA_NOTE, "1"]])
+    assert not [raw for raw in NOTE_RAW if raw in counted + grouped]

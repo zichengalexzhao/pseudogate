@@ -5,6 +5,10 @@ column the one Presidio kind at least half its values are, turn on cleaning for 
 with personal data inside longer text, refuse queries on a table until its scan ends,
 save decisions without values and reuse them on the next start, and let `--rescan` check
 again. The demo shop's and the scratch tables' people are made up.
+
+Intent (a reported leak, see test_free_text.py): SQL may not compute on a column found to hold
+personal data inside longer text, so a query that reaches it by a shape the column names do not
+show, such as a positional reference or a whole-row read, is refused.
 """
 
 from __future__ import annotations
@@ -262,8 +266,25 @@ def test_cleaning_follows_the_detected_column_and_leaves_the_other_output_column
     assert first_row(tickets, "SELECT remark FROM tickets WHERE id = 1") == ["Kenji Bauer packed it"]
     # An alias of the detected column, and an expression over it, are traced to it.
     assert first_row(tickets, "SELECT body AS b, upper(remark) AS r FROM tickets WHERE id = 1")[0] == CLEANED_BODY
-    lowered = first_row(tickets, "SELECT body AS b, lower(b) AS c, remark FROM tickets WHERE id = 1")[1]
-    assert "ana.farah" not in lowered and "PERSON_" in lowered  # a later item built on a marked alias is marked too
+    # A later item built on its alias would compute on the raw text, so it is refused.
+    with pytest.raises(GatewayError) as refusal:
+        tickets.run_query("SELECT body AS b, lower(b) AS c, remark FROM tickets WHERE id = 1")
+    assert refusal.value.reason == "free-text"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM tickets WHERE id = 1",
+        "SELECT x FROM (SELECT body AS x FROM tickets WHERE id = 1)",
+        "WITH t AS (SELECT body AS x FROM tickets WHERE id = 1) SELECT x FROM t",
+        "SELECT body FROM tickets WHERE id = 1 UNION ALL SELECT remark FROM tickets WHERE id = 1",
+    ],
+)
+def test_a_query_that_cannot_be_traced_has_every_output_column_cleaned(tickets, sql):
+    output = tickets.run_query(sql)
+    assert "Ana Farah" not in output and "ana.farah@example.com" not in output
+    assert "PERSON_" in output
 
 
 @pytest.mark.parametrize(
@@ -273,18 +294,15 @@ def test_cleaning_follows_the_detected_column_and_leaves_the_other_output_column
         "SELECT to_json(s) FROM tickets s WHERE s.id = 1",  # a whole-row read
         "SELECT s FROM tickets s WHERE s.id = 1",
         "SELECT COLUMNS('b.*') FROM tickets WHERE id = 1",
-        "SELECT * FROM tickets WHERE id = 1",
         "SELECT id, #2 FROM tickets WHERE id = 1",  # a positional reference names no column
         "SELECT upper(#2) FROM tickets WHERE id = 1",
-        "SELECT x FROM (SELECT body AS x FROM tickets WHERE id = 1)",
-        "WITH t AS (SELECT body AS x FROM tickets WHERE id = 1) SELECT x FROM t",
-        "SELECT body FROM tickets WHERE id = 1 UNION ALL SELECT remark FROM tickets WHERE id = 1",
     ],
 )
-def test_a_query_that_cannot_be_traced_has_every_output_column_cleaned(tickets, sql):
-    output = tickets.run_query(sql)
-    assert "Ana Farah" not in output and "ana.farah@example.com" not in output
-    assert "PERSON_" in output or "person_" in output.lower()
+def test_a_query_that_reaches_the_detected_column_by_a_shape_no_name_shows_is_refused(tickets, sql):
+    # Each could hand the raw text to a function where the name-based checks cannot follow it.
+    with pytest.raises(GatewayError) as refusal:
+        tickets.run_query(sql)
+    assert refusal.value.reason == "free-text"
 
 
 def test_a_scan_that_fails_closes_only_its_table_and_says_only_the_error_class(shop, monkeypatch, caplog):

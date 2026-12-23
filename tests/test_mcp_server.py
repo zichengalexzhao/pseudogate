@@ -13,7 +13,8 @@ research: with PSEUDOGATE_TOKEN_KEY unset, the instructions and list_tables say 
 change on restart. From the tool-definitions plan: every tool parameter has a description
 in its input schema, in normal mode, PHI mode and with no database (Glama's tool scoring
 found 0% of them described), and run_query's description names the row cap the server
-enforces.
+enforces. From a reported leak: a column found by its values to hold personal data inside
+text gives an agent no raw value through run_query, on DuckDB and on Postgres.
 """
 
 from __future__ import annotations
@@ -25,9 +26,11 @@ from pathlib import Path
 
 import anyio
 import pytest
-from conftest import TEST_KEY, TOP_CUSTOMER, expected_token, table_rows
+from conftest import DETECTED_FILE, TEST_KEY, TOP_CUSTOMER, expected_token, table_rows
 from mcp import Client, StdioServerParameters, stdio_client
+from test_free_text import KENJI_NOTE, NOTE_RAW, RAW_TEXT_QUERIES
 
+from pseudogate.demo import DEMO_CONFIG
 from pseudogate.server import SELF_CONTAINED_CHARS, instructions
 from pseudogate.tokens import TokenKey
 
@@ -120,6 +123,31 @@ def test_agent_session_sees_only_tokens(tmp_path, raw_personal_values):
     assert not [value for value in raw_personal_values if value in seen]
     assert not TokenKey(TEST_KEY.encode()).appears_in(seen)
 
+
+
+def test_a_detected_text_column_gives_the_agent_no_raw_value(tmp_path, backend_source, raw_personal_values):
+    # The server process loads Presidio itself, so value detection finds support_notes.note
+    # as on any server with the presidio extra installed.
+    kind, source = backend_source
+    env = {"PSEUDOGATE_TOKEN_KEY": TEST_KEY, "PSEUDOGATE_SOURCE": source if kind == "postgres" else f"duckdb:{source}"}
+    forms = {name: forms[-1] if kind == "postgres" else forms[0] for name, forms in RAW_TEXT_QUERIES.items()}
+    errlog = tmp_path / "server.log"
+    session = connect(
+        errlog,
+        ["--config", str(DEMO_CONFIG), "--detected-file", str(DETECTED_FILE[0])],
+        [("list_tables", {})]
+        + [("run_query", {"sql": sql}) for sql in forms.values()]
+        + [("run_query", {"sql": "SELECT substr(note, 80, 12) AS e1, substr(note, 92, 12) AS e2 FROM support_notes WHERE id = 1"})],
+        env=env,
+    )
+    listing, *refused, pieces = session.results
+
+    assert "note (detected by values)" in text_of(listing)
+    assert {name: result.is_error for name, result in zip(forms, refused)} == dict.fromkeys(forms, True)
+    assert table_rows(text_of(pieces)) == [[KENJI_NOTE[79:91].strip(), KENJI_NOTE[91:103].strip()]]
+    seen = "\n".join(text_of(result) for result in session.results) + errlog.read_text(encoding="utf-8")
+    assert "run_query refused reason=free-text" in seen, "the server log was not captured"
+    assert not [value for value in raw_personal_values + NOTE_RAW if value in seen]
 
 def test_without_a_token_key_the_agent_is_told_tokens_change_on_restart(tmp_path):
     # From the first-use research: with PSEUDOGATE_TOKEN_KEY unset only the server's log said

@@ -23,6 +23,10 @@ logger = logging.getLogger("pseudogate")
 
 MAX_CELL_CHARS = 200
 SAMPLE_ROWS = 3
+FREE_TEXT_USES = (
+    "Text columns marked detected by values are cleaned after the query runs; SQL can select, group, count "
+    "and test them for NULL, and read a long cell in pieces with substr in the outermost select list, nothing else."
+)
 
 
 class GatewayError(Exception):
@@ -77,6 +81,11 @@ class Gateway:
             "Columns marked as tokens come back as stable tokens such as EMAIL_0123456789abcdef: "
             "the same value always gives the same token, so you can join, group and count on them."
             + (f" {RANDOM_KEY_NOTE}" if self.random_key else "")
+            + (
+                f" {FREE_TEXT_USES}"
+                if any(column.clean_text for table in self.catalog.tables for column in table.columns)
+                else ""
+            )
         ]
         waiting = self.scan.waiting() if self.scan else frozenset()
         for table in self.catalog.tables:
@@ -255,10 +264,12 @@ class Gateway:
                 columns, rows = self.phi.fakes.swap_rows(result.columns, result.rows)
                 result = replace(result, columns=columns, rows=rows)
                 if query.text_pieces is not None:
-                    result = _cut_pieces(result, query.text_pieces)
+                    result = _cut_pieces(result, query.text_pieces, phi_rules.PHI_TEXT)
             elif cleaner:
                 entry.outcome = "withheld"  # until cleaning succeeds
                 result = self._clean(result, cleaner, only)
+                if query.text_pieces is not None:
+                    result = _cut_pieces(result, query.text_pieces, phi_rules.FREE_TEXT)
         except Refused as refusal:
             entry.outcome, entry.reason = "refused", refusal.reason
             logger.info("%s refused reason=%s", tool, refusal.reason)
@@ -370,14 +381,14 @@ def _phi_clean_positions(settled: tuple[str | None, ...] | None, columns: list[s
     return frozenset(i for i, name in enumerate(settled) if name is None)
 
 
-def _cut_pieces(result: Result, pieces: tuple[phi_rules.Piece | None, ...]) -> Result:
+def _cut_pieces(result: Result, pieces: tuple[phi_rules.Piece | None, ...], rules: phi_rules.TextRules) -> Result:
     """Each piece of cleaned text cut from its whole cell, as substr(column, start, length) would."""
     if len(pieces) != len(result.columns) or any(
         piece is not None and ascii_lower(piece.name) != ascii_lower(column) for piece, column in zip(pieces, result.columns)
     ):
-        raise Refused(
+        raise rules.refused(
             "phi-text",
-            "PHI mode could not line up each substr on text with a column of the reply; select each piece "
+            f"{rules.who} could not line up each substr on text with a column of the reply; select each piece "
             "as its own column, without table functions that return several columns.",
         )
     rows = [tuple(cell if piece is None else _piece(cell, piece) for cell, piece in zip(row, pieces)) for row in result.rows]

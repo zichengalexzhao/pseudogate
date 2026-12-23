@@ -715,6 +715,10 @@ REFUSED_ON_TEXT = [
     ("WITH x AS (SELECT 'Walks with a cane' AS notes) SELECT count(*) FROM patients JOIN x USING (notes)", "phi-text"),
     ("SELECT count(*) FROM patients NATURAL JOIN visits", "phi-text"),
     ("SELECT count(*) FROM patients WHERE 'Walks with a cane' IN (SELECT notes FROM patients)", "phi-subquery"),
+    # A guess put beside the text by a set operation, then compared or grouped with it: the row
+    # count says whether the guess is a note (a reported leak, see test_free_text.py).
+    ("SELECT count(*) FROM (SELECT notes FROM patients INTERSECT SELECT 'Walks with a cane') u", "phi-text"),
+    ("SELECT count(*) FROM (SELECT notes FROM patients UNION ALL SELECT 'Walks with a cane') u GROUP BY notes", "phi-text"),
 ]
 
 
@@ -740,6 +744,7 @@ ALLOWED_ON_TEXT = [
     "SELECT count(notes), count(DISTINCT notes) FROM patients WHERE notes IS NOT NULL",
     "SELECT notes, count(*) FROM patients GROUP BY notes",
     "SELECT n.notes FROM (SELECT notes FROM patients) n",
+    "SELECT notes FROM patients UNION ALL SELECT 'Walks with a cane'",
 ]
 
 
