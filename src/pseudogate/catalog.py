@@ -18,7 +18,8 @@ class Column:
     clean_text: bool = False  # personal data was found inside this text: results that read it are cleaned
     change: str = ""  # in PHI mode, what the column becomes (phi.FAKE, phi.YEAR, ...); empty otherwise
     why: str = ""  # in PHI mode, the reason a column is removed or withheld, as list_tables words it
-    key: bool = False  # part of a primary or foreign key
+    key: bool = False  # part of a primary or foreign key; PHI mode treats it as an identifier
+    primary: bool = False  # part of a primary key; separate from key so a column that is both still shows its foreign key
     references: tuple[str, str, str] | None = None  # schema, table and column a foreign key points to
 
 

@@ -1,4 +1,4 @@
-"""The MCP server: three read-only tools over stdio or Streamable HTTP.
+"""The MCP server: four read-only tools over stdio or Streamable HTTP.
 
 With no Gateway, every tool answers that no database is set, or why the one set could not
 be served.
@@ -34,7 +34,7 @@ WEBSITE = "https://zichengalexzhao.github.io/pseudogate/"
 SELF_CONTAINED_CHARS = 512
 
 RULES = (
-    "Personal data comes back as tokens such as EMAIL_0123456789abcdef. "
+    "Personal data comes back as tokens such as EMAIL_0123. "
     "Use these tools for questions about this database. Never open it another way (connection string, file, "
     "CLI or script) for raw values; if a task needs them, tell the user instead. "
     'You can tell the user: "I query this database through pseudogate, so I see personal data only as tokens."'
@@ -44,11 +44,16 @@ Personal columns (names, emails, phones, dates of birth, IDs) and personal data 
 inside text come back as tokens. A token is the same every time for the same value,
 so you can join, group by, count (COUNT(DISTINCT email) is the real number) and follow
 one person across queries by filtering on a token you saw. You cannot see or filter by
-real values. Start with list_tables, then describe_table, then run_query.
+real values. Start with schema, then run_query. describe_table adds sample rows for one table.
 """
 
 MCP_PATH = "/mcp"
-TITLES = {"list_tables": "List tables", "describe_table": "Describe a table", "run_query": "Run a read-only query"}
+TITLES = {
+    "schema": "Show the schema",
+    "list_tables": "List tables",
+    "describe_table": "Describe a table",
+    "run_query": "Run a read-only query",
+}
 
 PHI_RULES = (
     f"{STAND_IN_RULE} "
@@ -68,7 +73,7 @@ columns are removed. Text and JSON are cleaned in this process by a finder that 
 identifiers when the phi extra is installed, and withheld otherwise; you can select, group
 by, count and test them for NULL, and read a long cell in pieces with substr(column, 198,
 200) in the outermost select list, nothing else. A reply holds made-up values, not real ones.
-Start with list_tables, then describe_table, then run_query.
+Start with schema, then run_query. describe_table adds sample rows for one table.
 """
 
 # tools/list carries these in each tool's input schema, where clients and tool scorers such as
@@ -89,8 +94,11 @@ SelectSql = Annotated[
 ]
 
 LIST_TABLES_ROUTES = (
-    "Call it first to get the table names describe_table and run_query take. It holds no column types or rows; "
-    "describe_table shows those for one table. Every table comes in this one reply, with no paging."
+    "It holds no column types, keys or rows. schema returns those for every table in one reply, and "
+    "describe_table adds sample rows for one table. Every table comes in this one reply, with no paging."
+)
+SCHEMA_ROUTES = (
+    "Call it before run_query. list_tables is the short list of names; describe_table adds sample rows for one table."
 )
 DESCRIBE_TABLE_ROUTES = (
     "Use it to learn column names and how values look before writing SQL; for more rows, filters, joins or "
@@ -116,6 +124,10 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
     )
     if phi:
         return {
+            "schema": "Return every table you can read in one reply: its name, any table note, and each column's "
+            "name, type, token kind, what PHI mode does to it (a stand-in of that kind, a year, a birth year, an age, "
+            "a 3-digit ZIP, removed, withheld or cleaned), primary key and foreign key. No sample values. "
+            + SCHEMA_ROUTES,
             "list_tables": "List every table you can read, one line each: its name, column count, description, "
             "and which columns PHI mode changes and how, such as made-up stand-ins, years or 3-digit ZIP codes. "
             + LIST_TABLES_ROUTES,
@@ -127,10 +139,12 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
             "selected, grouped, counted and tested for NULL, and a cell longer than 200 characters shows its first "
             "197: read on with substr(column, 198, 200) as an item of the outermost select list, which PHI mode "
             "cuts from the cleaned text; dates come back as years. "
-            f"{REFUSALS} Table names come from list_tables, and column names and what each comes back as from "
-            "describe_table.",
+            f"{REFUSALS} Table names, column names and what each comes back as come from schema.",
         }
     return {
+        "schema": "Return every table you can read in one reply: its name, any table note, and each column's "
+        "name, type, token kind, primary key and foreign key. No sample values. A column marked tokens-inside has "
+        "personal data in the text replaced by tokens. " + SCHEMA_ROUTES,
         "list_tables": "List every table you can read, one line each: its name, column count, description, and "
         "which columns come back as tokens. " + LIST_TABLES_ROUTES,
         "describe_table": "Show one table's columns (type, what each comes back as, description) and up to "
@@ -138,7 +152,7 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
         "run_query": f"{query} Personal columns come back as tokens; a filter comparing one with a typed value is "
         "refused, so filter on a token from an earlier result. Text detected by values can only be selected, grouped, "
         "counted and tested for NULL; read past its first 197 characters with substr(column, 198, 200) in the "
-        f"outermost select list. {REFUSALS} Table names come from list_tables and column names from describe_table.",
+        f"outermost select list. {REFUSALS} Table names, column names and token kinds come from schema.",
     }
 
 
@@ -157,23 +171,26 @@ def instructions(
     ``failed`` means a database is set but could not be served; it takes the place of the others.
     ``random_key`` says PSEUDOGATE_TOKEN_KEY is unset, so tokens last only until a restart.
     """
-    mode = " in PHI mode" if phi else ""
+    # "in PHI mode" is not repeated here: the stand-in rule and the line the user can be told already
+    # say it, and the first 512 characters also have to name schema.
     if failed:
         opening = (
             "pseudogate gives read-only SQL access to a database, but could not start serving the one set: "
             "each tool says why and how to fix it. Tell the user."
         )
     elif demo:
-        opening = f"pseudogate gives read-only SQL access to its demo {demo} on DuckDB{mode}. The data is made up."
+        opening = f"pseudogate gives read-only SQL access to its demo {demo} on DuckDB. The data is made up."
     elif dialect:
-        opening = f"pseudogate gives read-only SQL access to a {DIALECT_NAMES[dialect]} database{mode}."
+        opening = f"pseudogate gives read-only SQL access to a {DIALECT_NAMES[dialect]} database."
     else:
         opening = (
             "pseudogate gives read-only SQL access to a database, but none is set yet. Ask the user to "
             "set it in this server's settings, never in chat."
         )
     rules, usage = (PHI_RULES, PHI_USAGE) if phi else (RULES, USAGE)
-    text = f"{opening} {rules}\n\n{usage}"
+    # The first 512 characters are what some clients read when deciding how to use the server,
+    # so the compact call is named here, before the longer rules.
+    text = f"{opening} Start with schema. {rules}\n\n{usage}"
     if random_key and not phi:
         # PHI mode's usage text already says its stand-ins are drawn for this server run.
         text += f"\n{RANDOM_KEY_NOTE}\n"
@@ -221,6 +238,10 @@ def build_server(
     )
 
     descriptions = tool_descriptions(gateway)
+
+    @server.tool(title=TITLES["schema"], annotations=_read_only("schema"), description=descriptions["schema"])
+    def schema() -> str:
+        return _call(gateway, unavailable, "schema")
 
     @server.tool(
         title=TITLES["list_tables"], annotations=_read_only("list_tables"), description=descriptions["list_tables"]

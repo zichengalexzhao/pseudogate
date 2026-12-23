@@ -26,7 +26,7 @@ from mcp import Client, StdioServerParameters, stdio_client
 from pseudogate.cli import main
 
 KEPT_VARIABLES = ("PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP")
-CALLS = [("list_tables", {}), ("describe_table", {"table": "customers"}), ("run_query", {"sql": "SELECT 1"})]
+CALLS = [("schema", {}), ("list_tables", {}), ("describe_table", {"table": "customers"}), ("run_query", {"sql": "SELECT 1"})]
 ANSWER = (
     "pseudogate could not start serving its database, so every tool gives this answer until the cause "
     "is fixed and this server restarts: "

@@ -236,6 +236,7 @@ def test_each_tool_has_a_title_and_read_only_closed_world_hints(idp, duckdb_serv
     tools, _ = session(duckdb_server.url, bearer(token), [])
 
     assert {tool.name: tool.annotations.title for tool in tools} == {
+        "schema": "Show the schema",
         "list_tables": "List tables",
         "describe_table": "Describe a table",
         "run_query": "Run a read-only query",

@@ -29,6 +29,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Added
 
+- `schema` returns every table in one call: names, column names and types, token kinds, primary keys, foreign keys and any table note, with no sample values. The server instructions tell the agent to start with it. `list_tables` and `describe_table` are unchanged. On the demo shop, listing the tables and describing each one was 1,143 tokens across five calls; `schema` is 134.
 - `examples/leak-demo`: a made-up support chat with an injected instruction to dump the customers, and a script that shows what an agent that obeys it receives straight from the database, through pseudogate over MCP and through the Postgres endpoint.
 
 ## [0.3.0] - 2026-12-22

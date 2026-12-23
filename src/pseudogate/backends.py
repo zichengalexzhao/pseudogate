@@ -85,6 +85,7 @@ def _mark_keys(catalog: Catalog, keys) -> None:
     """Mark primary and foreign key columns from (schema, table, column, schema, table, column) rows.
 
     The last three are the column a foreign key points to, or None for a primary key.
+    A primary-key row sets primary; a foreign-key row sets references. A column in both keeps both.
     """
     columns = {(t.schema, t.name, c.name): c for t in catalog.tables for c in t.columns}
     for schema, table, column, ref_schema, ref_table, ref_column in keys:
@@ -94,6 +95,8 @@ def _mark_keys(catalog: Catalog, keys) -> None:
         found.key = True
         if ref_table and ref_column:
             found.references = (ref_schema or schema, ref_table, ref_column)
+        else:
+            found.primary = True
 
 
 def _sample_sql(

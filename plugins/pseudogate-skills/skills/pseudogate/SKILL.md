@@ -1,17 +1,17 @@
 ---
 name: pseudogate
-description: Facts about the pseudogate MCP server's tools and tokens. Use when querying a database through pseudogate's list_tables, describe_table or run_query tools, or when a column shows values such as PERSON_ or EMAIL_ followed by hex.
+description: Facts about the pseudogate MCP server's tools and tokens. Use when querying a database through pseudogate's schema, list_tables, describe_table or run_query tools, or when a column shows values such as PERSON_ or EMAIL_ followed by hex.
 ---
 
 # Querying through pseudogate
 
-pseudogate is an MCP server between this agent and a database. It has three tools:
-`list_tables`, `describe_table` and `run_query`. `run_query` takes one read-only `SELECT`
-at a time.
+pseudogate is an MCP server between this agent and a database. It has four tools:
+`schema`, `list_tables`, `describe_table` and `run_query`. Start with `schema`.
+`run_query` takes one read-only `SELECT` at a time.
 
 ## Personal columns come back as tokens
 
-`list_tables` and `describe_table` mark the columns that become tokens. A marked column
+`schema` names the columns that become tokens. `list_tables` and `describe_table` mark them too. A marked column
 returns a token like `PERSON_afd1c68414659734` or `EMAIL_ede6d8b11ab23e6d` in place of the
 value. With no config file, a column is marked by its name, so a personal column whose name
 does not match comes back as stored.
@@ -30,8 +30,9 @@ does not match comes back as stored.
 
 ## What the tools do
 
+- `schema` returns every table's columns, types, token kinds, primary keys, foreign keys and table notes in one reply, with no sample rows. Call it first.
 - `list_tables` lists the tables served and marks the columns that become tokens.
-- `describe_table` lists one table's columns and which become tokens.
+- `describe_table` lists one table's columns, which become tokens, and sample rows.
 - `run_query` runs a single `SELECT`. Any other statement, a second statement, a file
   read or a write is refused, and a reply is cut at the row, time and byte limits it
   states.
