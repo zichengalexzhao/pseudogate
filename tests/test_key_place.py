@@ -98,9 +98,11 @@ def test_a_key_set_in_an_env_file_in_the_agent_folder_warns_without_the_value(ag
     assert env_file.read_bytes() == before
 
 
-def test_a_default_value_in_a_variable_reference_is_a_key_in_the_file(agent_folder, capsys):
+@pytest.mark.parametrize("default", [":-", "-"])
+def test_a_default_value_in_a_variable_reference_is_a_key_in_the_file(agent_folder, capsys, default):
+    value = "${PSEUDOGATE_TOKEN_KEY" + default + "plantedkey9f3a}"  # letters only, so a name pattern could match it
     (agent_folder / ".mcp.json").write_text(
-        json.dumps({"mcpServers": {"pseudogate": {"env": {"PSEUDOGATE_TOKEN_KEY": "${PSEUDOGATE_TOKEN_KEY:-" + PLANTED + "}"}}}}),
+        json.dumps({"mcpServers": {"pseudogate": {"env": {"PSEUDOGATE_TOKEN_KEY": value}}}}),
         encoding="utf-8",
     )
 
@@ -108,7 +110,7 @@ def test_a_default_value_in_a_variable_reference_is_a_key_in_the_file(agent_fold
 
     assert code == 0
     assert "warn    key: the client settings file .mcp.json: " in out
-    assert PLANTED not in out
+    assert "plantedkey9f3a" not in out
 
 
 def test_in_the_home_folder_the_advice_does_not_say_to_move_the_key_into_user_settings(agent_folder, monkeypatch, capsys):

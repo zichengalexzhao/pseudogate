@@ -46,7 +46,7 @@ _KEY_ASSIGNED = re.compile(
 )
 # Only a bare reference holds no key. "${NAME:-value}" has a default, which is a key in the file.
 _VARIABLE_REFERENCE = re.compile(
-    r"^\s*(?:\$\{(?:env:|input:)?[A-Za-z_][A-Za-z0-9_.-]*\}|\$[A-Za-z_][A-Za-z0-9_]*)?\s*$"
+    r"^\s*(?:\$\{(?:[A-Za-z_][A-Za-z0-9_]*|env:[A-Za-z_][A-Za-z0-9_]*|input:[A-Za-z0-9_.-]+)\}|\$[A-Za-z_][A-Za-z0-9_]*)?\s*$"
 )
 _HOME_ADVICE = (
     "it is in the home folder and sets PSEUDOGATE_TOKEN_KEY, and the agent works in the home folder, so it can read the key; "
