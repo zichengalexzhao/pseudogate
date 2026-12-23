@@ -41,8 +41,8 @@ Every way to connect, each with an install form and the one setting that names t
 
 | Database | Option, or `PSEUDOGATE_SOURCE` | Install with |
 | --- | --- | --- |
-| The made-up demo shop | `--demo`, or `demo` | `uvx pseudogate` |
-| DuckDB file, opened read-only | `--duckdb PATH`, or `duckdb:PATH` | `uvx pseudogate` |
+| The made-up demo shop | `--demo`, or `demo` | `uvx --python 3.12 pseudogate` |
+| DuckDB file, opened read-only | `--duckdb PATH`, or `duckdb:PATH` | `uvx --python 3.12 pseudogate` |
 | Postgres | `--postgres DSN`, or `postgresql://USER@HOST:5432/DB` | `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate` |
 | BigQuery | `--bigquery PROJECT --schema DATASET`, or `bigquery:PROJECT` plus `--schema DATASET` | `uvx --python 3.12 --from 'pseudogate[bigquery]' pseudogate` |
 
@@ -55,17 +55,17 @@ Every way to connect, each with an install form and the one setting that names t
 - **Install** (the made-up demo shop; the table above has the other databases):
 
 ```sh
-claude mcp add pseudogate -- uvx pseudogate --demo
-codex mcp add pseudogate -- uvx pseudogate --demo
-gemini mcp add -s user pseudogate uvx pseudogate --demo
-code --add-mcp '{"name":"pseudogate","command":"uvx","args":["pseudogate","--demo"]}'
+claude mcp add pseudogate -- uvx --python 3.12 pseudogate --demo
+codex mcp add pseudogate -- uvx --python 3.12 pseudogate --demo
+gemini mcp add -s user pseudogate uvx --python 3.12 pseudogate --demo
+code --add-mcp '{"name":"pseudogate","command":"uvx","args":["--python","3.12","pseudogate","--demo"]}'
 ```
 
-Cursor: [add pseudogate](https://cursor.com/en/install-mcp?name=pseudogate&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJwc2V1ZG9nYXRlIiwiLS1kZW1vIl19), or put this in `~/.cursor/mcp.json` or Claude Desktop's `claude_desktop_config.json` (restart the app): `{"mcpServers":{"pseudogate":{"command":"uvx","args":["pseudogate","--demo"]}}}`
+Cursor: [add pseudogate](https://cursor.com/en/install-mcp?name=pseudogate&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyItLXB5dGhvbiIsIjMuMTIiLCJwc2V1ZG9nYXRlIiwiLS1kZW1vIl19), or put this in `~/.cursor/mcp.json` or Claude Desktop's `claude_desktop_config.json` (restart the app): `{"mcpServers":{"pseudogate":{"command":"uvx","args":["--python","3.12","pseudogate","--demo"]}}}`
 
-- **One install command.** `pseudogate install --client claude-code`, `codex` or `gemini`, with `--demo`, `--duckdb PATH` or `--postgres DSN`, writes that client's user-level entry. Without a `pseudogate` on the path, run it as `uvx pseudogate install ...`, and for Postgres as `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate install ...` so the check can open the database. Saved paths are absolute. Postgres passes `--python 3.12` because it needs the postgres extra. The token key is written into the entry and is not printed. A database password is not written into the entry or the shell.
+- **One install command.** `pseudogate install --client claude-code`, `codex` or `gemini`, with `--demo`, `--duckdb PATH` or `--postgres DSN`, writes that client's user-level entry. Without a `pseudogate` on the path, run it as `uvx --python 3.12 pseudogate install ...`, and for Postgres as `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate install ...` so the check can open the database. Saved paths are absolute. Every `uvx` command here passes `--python 3.12`: without it, a default uv Python older than 3.11 silently runs pseudogate 0.2.1, which has no `install`, and `uvx --python 3.12 pseudogate --version` shows which version runs. The token key is written into the entry and is not printed. A database password is not written into the entry or the shell.
 - **A new session is required.** A client does not load a server added during the session that added it. Start a new session.
-- **Before adding it,** run `uvx pseudogate check --demo` (for a real database, the same options or `PSEUDOGATE_SOURCE`). It lists what would be served and which columns become tokens, prints no value or secret, and exits 0 when ready.
+- **Before adding it,** run `uvx --python 3.12 pseudogate check --demo` (for a real database, the same options or `PSEUDOGATE_SOURCE`). It lists what would be served and which columns become tokens, prints no value or secret, and exits 0 when ready.
 - **The one user step for a real database:** `pseudogate install` prints it for Claude Code, Codex and Gemini CLI. For Postgres that step is adding `PGPASSWORD` where the step names, never in the chat or the shell. The Postgres step is printed only when check says Postgres asked for a password; a trust sign-in or `~/.pgpass` needs none. For Cursor, VS Code, Claude Desktop and BigQuery, which install does not cover, put the database address, `PGPASSWORD` or `GOOGLE_APPLICATION_CREDENTIALS`, and `PSEUDOGATE_TOKEN_KEY` in that client's secret settings or environment for this server. Never put a password in the chat or in a file of the project. Until the password or credentials are set, every tool says so.
 - **What to tell your user:** "This adds pseudogate, a Python package from PyPI, as an MCP server that runs on this computer and connects to your database with the credentials you give it, sending only read-only queries. I see tokens in place of the personal columns it tokenizes and every other column as it is, and `pseudogate check` lists which is which."
 
@@ -98,10 +98,12 @@ pseudogate does not inspect code the agent runs elsewhere.
 pseudogate runs over stdio, so any MCP client can start it. These snippets start the
 made-up demo shop, which needs no database and no config. Install [uv](https://docs.astral.sh/uv/) first.
 
+Every command passes `--python 3.12`. pseudogate needs Python 3.11 or newer. If uv's default Python is older and you leave the flag off, `uvx` quietly runs the newest old release that fits (0.2.1) and prints no warning. `uvx --python 3.12 pseudogate --version` shows which version runs; it should print 0.3 or newer.
+
 **Claude Code**
 
 ```sh
-claude mcp add pseudogate -- uvx pseudogate --demo
+claude mcp add pseudogate -- uvx --python 3.12 pseudogate --demo
 ```
 
 **Claude Desktop.** Add this to `claude_desktop_config.json` (macOS:
@@ -110,18 +112,18 @@ claude mcp add pseudogate -- uvx pseudogate --demo
 ```json
 {
   "mcpServers": {
-    "pseudogate": { "command": "uvx", "args": ["pseudogate", "--demo"] }
+    "pseudogate": { "command": "uvx", "args": ["--python", "3.12", "pseudogate", "--demo"] }
   }
 }
 ```
 
-**Cursor.** [Add pseudogate to Cursor](https://cursor.com/en/install-mcp?name=pseudogate&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJwc2V1ZG9nYXRlIiwiLS1kZW1vIl19),
+**Cursor.** [Add pseudogate to Cursor](https://cursor.com/en/install-mcp?name=pseudogate&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyItLXB5dGhvbiIsIjMuMTIiLCJwc2V1ZG9nYXRlIiwiLS1kZW1vIl19),
 or add the same `mcpServers` entry as Claude Desktop to `~/.cursor/mcp.json`.
 
 **VS Code.** Run this in a terminal, or put the same server in `.vscode/mcp.json` under `servers`:
 
 ```sh
-code --add-mcp '{"name":"pseudogate","command":"uvx","args":["pseudogate","--demo"]}'
+code --add-mcp '{"name":"pseudogate","command":"uvx","args":["--python","3.12","pseudogate","--demo"]}'
 ```
 
 On [Glama](https://glama.ai/mcp/servers/zichengalexzhao/pseudogate), Try in Browser runs the made-up demo shop without a paid plan. A Glama deploy serves the same demo shop only, does not take a database password, and needs a paid Glama plan.
@@ -281,7 +283,7 @@ claude mcp add pseudogate-bigquery -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 
 ### DuckDB
 
 ```sh
-claude mcp add pseudogate-duckdb -- uvx pseudogate --duckdb PATH
+claude mcp add pseudogate-duckdb -- uvx --python 3.12 pseudogate --duckdb PATH
 ```
 
 The file opens read-only, and the same token rules apply.
@@ -321,7 +323,7 @@ query goes through the same checks, tokens, row cap and audit log as `run_query`
 
 ```sh
 export PSEUDOGATE_PG_PASSWORD="$(openssl rand -hex 16)"
-uvx pseudogate serve-pg --demo
+uvx --python 3.12 pseudogate serve-pg --demo
 ```
 
 and, in another shell with the same password:
@@ -435,7 +437,7 @@ Set the key in `PSEUDOGATE_TOKEN_KEY` (at least 16 bytes):
 
 ```sh
 claude mcp add pseudogate-tokens -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
-  uvx pseudogate --duckdb "$HOME/data/shop.duckdb" --config pseudogate.yaml
+  uvx --python 3.12 pseudogate --duckdb "$HOME/data/shop.duckdb" --config pseudogate.yaml
 ```
 
 Without it pseudogate makes a random key, so tokens change when the server restarts.
