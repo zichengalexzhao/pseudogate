@@ -11,6 +11,7 @@
         "PSEUDOGATE_TOKEN_KEY",
         "PGPASSWORD",
         "GOOGLE_APPLICATION_CREDENTIALS",
+        "PSEUDOGATE_CONFIG",
         "PGHOST",
         "PGHOSTADDR",
         "PGPORT",

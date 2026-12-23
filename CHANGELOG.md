@@ -5,6 +5,10 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The Claude Code, Codex and Gemini CLI plugins are repinned to 0.3.0 and take a config file: a Config file setting (Claude Code, Gemini CLI) or the `PSEUDOGATE_CONFIG` variable (Codex) names the `pseudogate.yaml` to read.
+
 ## [0.3.0] - 2026-12-22
 
 ### Changed

@@ -79,17 +79,20 @@ def test_claude_plugin_starts_the_locked_server_and_keeps_secrets_in_secret_sett
     for variable in SECRETS:
         assert options[by_variable[variable]]["sensitive"] is True, variable
     assert all(len(option["description"]) > 20 for option in options.values())
+    # PSEUDOGATE_CONFIG is a path, so a plain file setting and never a secret.
+    assert options[by_variable["PSEUDOGATE_CONFIG"]]["type"] == "file"
+    assert "sensitive" not in options[by_variable["PSEUDOGATE_CONFIG"]]
 
 
 def test_gemini_extension_stores_secrets_in_the_keychain_and_reads_the_same_variables():
     settings = {s["envVar"]: s for s in load(ROOT / "gemini-extension.json")["settings"]}
     assert {v for v, s in settings.items() if s["sensitive"]} == SECRETS
-    assert set(settings) == {"PSEUDOGATE_SOURCE", "PGPASSWORD", "PSEUDOGATE_TOKEN_KEY", "GOOGLE_APPLICATION_CREDENTIALS"}
+    assert set(settings) == {"PSEUDOGATE_SOURCE", "PGPASSWORD", "PSEUDOGATE_TOKEN_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "PSEUDOGATE_CONFIG"}
 
 
 def test_codex_server_takes_its_variables_from_the_environment_and_starts_from_the_plugin_folder():
     server = load(PLUGIN / "codex-mcp.json")["mcpServers"]["pseudogate"]
-    assert {"PSEUDOGATE_SOURCE", "PGPASSWORD", "PSEUDOGATE_TOKEN_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "PGHOST", "PGUSER", "PGDATABASE"} <= set(server["env_vars"])
+    assert {"PSEUDOGATE_SOURCE", "PGPASSWORD", "PSEUDOGATE_TOKEN_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "PSEUDOGATE_CONFIG", "PGHOST", "PGUSER", "PGDATABASE"} <= set(server["env_vars"])
     assert not (PLUGIN / ".mcp.json").exists()  # Claude Code reads that path by default
     assert server["cwd"] == "./"
     assert load(PLUGIN / ".codex-plugin" / "plugin.json")["mcpServers"] == "./codex-mcp.json"
