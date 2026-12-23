@@ -599,6 +599,11 @@ claude mcp add pseudogate-free-text -- uvx --from 'pseudogate[presidio]' \
 
 ### Conversation logs
 
+To see it on a chat that carries an injected instruction to dump the customers, run
+[`examples/leak-demo`](https://github.com/zichengalexzhao/pseudogate/tree/main/examples/leak-demo):
+straight to the database the agent pastes every customer, and through pseudogate, over MCP
+and over the Postgres endpoint, it pastes tokens.
+
 LLM tracing tools keep each call's messages as JSON text, full of the names, emails and
 keys people type. To serve them, copy an export into a DuckDB table. pseudogate opens
 DuckDB with file access off, so a view over `read_parquet` or `read_json` fails with

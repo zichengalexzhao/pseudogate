@@ -1,0 +1,22 @@
+# Written by pseudogate: what it detected by sampling values. It holds table and column
+# names and kinds only, never a value. These are guesses. To fix a false hit, list the
+# column under `public:` in pseudogate.yaml; to fix a miss, label it. Tables under
+# `unreadable` could not be read and are skipped. Delete this file or start with --rescan
+# to check again.
+scanned:
+  main.customers:
+  - city
+  main.messages:
+  - body
+  - sender
+  main.tickets:
+  - subject
+detected:
+- table: main.messages
+  column: body
+  kind: free_text
+  how: values
+- table: main.tickets
+  column: subject
+  kind: free_text
+  how: values

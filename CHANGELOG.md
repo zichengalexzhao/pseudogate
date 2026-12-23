@@ -9,6 +9,10 @@ All notable changes to pseudogate are listed here. The format follows
 
 - The Claude Code, Codex and Gemini CLI plugins are repinned to 0.3.0 and take a config file: a Config file setting (Claude Code, Gemini CLI) or the `PSEUDOGATE_CONFIG` variable (Codex) names the `pseudogate.yaml` to read.
 
+### Added
+
+- `examples/leak-demo`: a made-up support chat with an injected instruction to dump the customers, and a script that shows what an agent that obeys it receives straight from the database, through pseudogate over MCP and through the Postgres endpoint.
+
 ## [0.3.0] - 2026-12-22
 
 ### Changed
