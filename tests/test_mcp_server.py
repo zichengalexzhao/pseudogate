@@ -283,10 +283,10 @@ def test_the_first_512_characters_of_the_instructions_hold_every_rule(dialect, d
     opening = instructions(dialect, demo=demo, phi=phi, failed=failed)[:SELF_CONTAINED_CHARS]
     if phi:
         data = "Identifiers come back as made-up stand-ins: never contact, look up or act on them as real people."
-        tell = 'You can tell the user: "I query this database through pseudogate in PHI mode, so I see stand-ins for the identifiers it finds."'
+        tell = 'You can tell the user: "Through pseudogate in PHI mode I see stand-ins for identifiers it finds, and it can miss others."'
     else:
         data = "Personal data comes back as tokens"
-        tell = 'You can tell the user: "I query this database through pseudogate, so I see personal data only as tokens."'
+        tell = 'You can tell the user: "Tokens are pseudonyms, not anonymous data. Unlabelled columns stay stored unless strict is on."'
     for rule in (
         "pseudogate gives read-only SQL access to ",
         data,

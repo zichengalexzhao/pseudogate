@@ -193,6 +193,21 @@ def test_no_text_breaks_a_wording_rule():
     assert {name: hits for name, hits in found.items() if hits} == {}
 
 
+def test_old_false_sentences_do_not_return():
+    # Source: the two sentences the server told an agent to repeat. Both were false:
+    # unlabelled columns come back raw, and PHI mode still returns real years, ZIP codes and values.
+    texts = server_texts()
+    folded = {name: re.sub(r"\s+", " ", text) for name, text in texts.items()}
+    joined = "\n".join(folded.values())
+    assert "I see personal data only as tokens." not in joined
+    assert "A reply holds made-up values, not real ones." not in joined
+    normal = folded["server instructions for Postgres"]
+    assert "Tokens are pseudonyms, not anonymous data." in normal
+    assert "Unlabelled columns come back as stored unless strict is on." in normal
+    phi = folded["server instructions for Postgres in PHI mode"]
+    assert "PHI mode returns stand-ins for identifiers it finds and can miss others." in phi
+
+
 @pytest.mark.parametrize(
     "sentence",
     [
