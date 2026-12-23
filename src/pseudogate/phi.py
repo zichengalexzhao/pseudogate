@@ -19,6 +19,10 @@ them before any reply (phitext.py), and SQL cannot compute on them meanwhile:
 The rules follow 45 CFR 164.514(b)(2)(i) and HHS's 2012 de-identification guidance. They
 remove what a column's type and name show; they cannot find identifiers a column's name
 hides, and they alone do not make data de-identified.
+
+Outside PHI mode a column that value detection finds to hold personal data inside text is in
+the same position, raw in the database and cleaned in this process (freetext.py), so
+check_text holds it to the same rules on SQL as a cleaned text column here.
 """
 
 from __future__ import annotations
@@ -539,6 +543,32 @@ class Piece:
     length: int | None
 
 
+@dataclass(frozen=True)
+class TextRules:
+    """How the checks below word and name a refusal: as PHI mode's, or as free-text cleaning's
+    outside PHI mode, where every refusal they make gives the one reason ``reason``."""
+
+    reason: str | None  # None keeps each check's own phi-... reason
+    who: str  # what cleans the text
+    kind: str  # what the column holds
+    where: str  # where the checks apply, as in "COLUMNS() are not run in PHI mode"
+    held: str  # what ORDER BY ALL would sort on
+
+    def refused(self, reason: str, message: str) -> Refused:
+        return Refused(self.reason or reason, message)
+
+    @property
+    def opening(self) -> str:
+        """``where`` at the start of a sentence."""
+        return self.where[0].upper() + self.where[1:]
+
+
+PHI_TEXT = TextRules(None, "PHI mode", "text or JSON", "in PHI mode", "made-up stand-ins or text")
+FREE_TEXT = TextRules(
+    "free-text", "pseudogate", "text", "on tables with text that pseudogate cleans", "text that pseudogate cleans"
+)
+
+
 def check_query(
     tree: exp.Expression, sources: list, fakes: Fakes
 ) -> tuple[list[tuple[exp.Literal, str]], list[exp.Substring]]:
@@ -549,40 +579,78 @@ def check_query(
     token into the SQL the database runs and keeps the stand-in in the SQL it logs. Also
     returns each substr that reads a piece of a cleaned text column, for cut_pieces.
     """
-    _refuse_shapes(tree)
+    _refuse_shapes(tree, PHI_TEXT)
     _refuse_hidden(tree, sources)
-    names = _identifier_names(tree, sources)
-    if not names:
-        return [], []
-    _refuse_row_reads(tree, sources, names)
-    _refuse_text_joins(tree, names)
-    _refuse_text_fields(tree, sources, names)
+    names: dict[str, set[str]] = {}
+    for _, table in sources:
+        for column in table.columns:
+            if column.change == FAKE:
+                names.setdefault(ascii_lower(column.name), set()).add(column.kind)
+            elif column.change == CLEAN:
+                names.setdefault(ascii_lower(column.name), set()).add(TEXT_KIND)
     swaps: dict[int, tuple[exp.Literal, str]] = {}
-    pieces: list[exp.Substring] = []
-    for column in tree.find_all(exp.Column):
-        if not isinstance(column.this, exp.Star) and ascii_lower(column.name) in names:
-            _check_use(column, names, fakes, swaps, pieces)
-    _check_query_readers(tree, names)
-    _check_orders(tree, names)
+    pieces = _check_names(tree, sources, _identifier_names(tree, names, PHI_TEXT), fakes, swaps, PHI_TEXT)
     return list(swaps.values()), pieces
 
 
-def _refuse_shapes(tree: exp.Expression) -> None:
+def check_text(tree: exp.Expression, sources: list) -> list[exp.Substring]:
+    """Outside PHI mode, refuse SQL that computes on a column found to hold personal data inside
+    text, and return each substr that reads a piece of one, for cut_pieces.
+
+    Such a column is read raw and cleaned only once the rows come back, so the database may run
+    on it only what reads none of its text, as for a cleaned text column in PHI mode: a filter,
+    sort, join or function would work on the raw text, where cleaning never sees it. A query
+    that reads no table with such a column is left alone.
+    """
+    names = {
+        ascii_lower(column.name): {TEXT_KIND}
+        for _, table in sources
+        for column in table.columns
+        if column.clean_text and not column.kind
+    }
+    if not names:
+        return []
+    _refuse_shapes(tree, FREE_TEXT)
+    return _check_names(tree, sources, _identifier_names(tree, names, FREE_TEXT), None, {}, FREE_TEXT)
+
+
+def _check_names(
+    tree: exp.Expression, sources: list, names: dict[str, set[str]], fakes: Fakes | None, swaps: dict, rules: TextRules
+) -> list[exp.Substring]:
+    if not names:
+        return []
+    _refuse_row_reads(tree, sources, names, rules)
+    _refuse_text_joins(tree, names, rules)
+    _refuse_text_set_operations(tree, names, rules)
+    _refuse_text_fields(tree, sources, names, rules)
+    pieces: list[exp.Substring] = []
+    for column in tree.find_all(exp.Column):
+        if not isinstance(column.this, exp.Star) and ascii_lower(column.name) in names:
+            _check_use(column, names, fakes, swaps, pieces, rules)
+    _check_query_readers(tree, names, rules)
+    _check_orders(tree, names, rules)
+    return pieces
+
+
+def _refuse_shapes(tree: exp.Expression, rules: TextRules) -> None:
     # Each of these renames or reaches columns by position or pattern, which the name-based
     # checks below cannot follow.
     for node in tree.walk():
         if isinstance(node, (exp.Columns, exp.PositionalColumn)):
-            raise Refused("phi-unsupported", "COLUMNS() and #n positions are not run in PHI mode; name the columns instead.")
+            raise rules.refused(
+                "phi-unsupported", f"COLUMNS() and #n positions are not run {rules.where}; name the columns instead."
+            )
         if isinstance(node, exp.Pivot):
-            raise Refused("phi-unsupported", "PIVOT and UNPIVOT are not run in PHI mode.")
+            raise rules.refused("phi-unsupported", f"PIVOT and UNPIVOT are not run {rules.where}.")
         if isinstance(node, exp.Star) and node.args.get("rename"):
-            raise Refused("phi-unsupported", "* RENAME is not run in PHI mode; name the columns with AS instead.")
+            raise rules.refused("phi-unsupported", f"* RENAME is not run {rules.where}; name the columns with AS instead.")
         if isinstance(node, exp.TableAlias) and node.args.get("columns"):
-            raise Refused(
-                "phi-unsupported", "Column alias lists such as t(a, b) are not run in PHI mode; name each column with AS."
+            raise rules.refused(
+                "phi-unsupported",
+                f"Column alias lists such as t(a, b) are not run {rules.where}; name each column with AS.",
             )
         if isinstance(node, exp.Star) and not _star_in_place(node):
-            raise Refused("phi-star", "In PHI mode, * is only accepted in a select list and in COUNT(*).")
+            raise rules.refused("phi-star", f"{rules.opening}, * is only accepted in a select list and in COUNT(*).")
 
 
 def _star_in_place(star: exp.Star) -> bool:
@@ -624,20 +692,13 @@ def _refuse_hidden(tree: exp.Expression, sources: list) -> None:
             )
 
 
-def _identifier_names(tree: exp.Expression, sources: list) -> dict[str, set[str]]:
+def _identifier_names(tree: exp.Expression, names: dict[str, set[str]], rules: TextRules) -> dict[str, set[str]]:
     """Every name in the SQL that can hold stand-ins or text to clean, with their kinds.
 
-    That is each stand-in or cleaned text column, and each name it takes further on: an alias of
-    the bare column or of a subquery returning it, and the output name of a UNION whose parts
-    put it at that position.
+    That is each stand-in or cleaned text column, which ``names`` holds on entry, and each name
+    it takes further on: an alias of the bare column or of a subquery returning it, and the
+    output name of a UNION whose parts put it at that position.
     """
-    names: dict[str, set[str]] = {}
-    for _, table in sources:
-        for column in table.columns:
-            if column.change == FAKE:
-                names.setdefault(ascii_lower(column.name), set()).add(column.kind)
-            elif column.change == CLEAN:
-                names.setdefault(ascii_lower(column.name), set()).add(TEXT_KIND)
     if not names:
         return names
     every = {kind for kinds in names.values() for kind in kinds}
@@ -665,16 +726,16 @@ def _identifier_names(tree: exp.Expression, sources: list) -> dict[str, set[str]
                         if kinds and add(_output_name(item), kinds):
                             changed = True
                 continue
-            for position, kinds in enumerate(_part_kinds(parts, names, every)):
+            for position, kinds in enumerate(_part_kinds(parts, names, every, rules)):
                 if not kinds:
                     continue
                 first = parts[0]
                 name = _output_name(first.expressions[position]) if isinstance(first, exp.Select) and position < len(first.expressions) else ""
                 if not name:
-                    raise Refused(
+                    raise rules.refused(
                         "phi-unsupported",
                         "Name each column of the first part of a UNION, INTERSECT or EXCEPT with AS, "
-                        "so PHI mode can follow the column with stand-ins.",
+                        f"so {rules.who} can follow each column.",
                     )
                 if add(name, kinds):
                     changed = True
@@ -736,19 +797,19 @@ def _parts(operation: exp.Expression) -> list[exp.Expression]:
     return [operation]
 
 
-def _part_kinds(parts: list[exp.Expression], names: dict[str, set[str]], every: set[str]) -> list[set[str]]:
+def _part_kinds(parts: list[exp.Expression], names: dict[str, set[str]], every: set[str], rules: TextRules) -> list[set[str]]:
     """For each output position of a set operation, the stand-in kinds any part puts there."""
     positions: list[set[str]] = []
     for part in parts:
         if not isinstance(part, exp.Select):
             if _query_kinds(part, names, every):
-                raise Refused("phi-unsupported", "PHI mode cannot follow this UNION; name the columns of each part.")
+                raise rules.refused("phi-unsupported", f"{rules.who} cannot follow this UNION; name the columns of each part.")
             continue
         for position, item in enumerate(part.expressions):
             if isinstance(_item(item), exp.Star) or (isinstance(item, exp.Column) and isinstance(item.this, exp.Star)):
-                raise Refused(
+                raise rules.refused(
                     "phi-star",
-                    "In PHI mode, name the columns in each part of a UNION, INTERSECT or EXCEPT instead of using *.",
+                    f"{rules.opening}, name the columns in each part of a UNION, INTERSECT or EXCEPT instead of using *.",
                 )
             while len(positions) <= position:
                 positions.append(set())
@@ -756,7 +817,7 @@ def _part_kinds(parts: list[exp.Expression], names: dict[str, set[str]], every: 
     return positions
 
 
-def _refuse_row_reads(tree: exp.Expression, sources: list, names: dict[str, set[str]]) -> None:
+def _refuse_row_reads(tree: exp.Expression, sources: list, names: dict[str, set[str]], rules: TextRules) -> None:
     """Refuse a whole-row reference such as to_json(p), which would carry keyed tokens out inside a row."""
     relations = {ascii_lower(node.alias_or_name) for node, _ in sources}
     relations |= {ascii_lower(alias.name) for alias in tree.find_all(exp.TableAlias) if alias.name}
@@ -765,12 +826,12 @@ def _refuse_row_reads(tree: exp.Expression, sources: list, names: dict[str, set[
     for column in tree.find_all(exp.Column):
         name = ascii_lower(column.name)
         if not isinstance(column.this, exp.Star) and name in relations and name not in columns:
-            raise Refused(
-                "phi-whole-row", f"{column.name} reads whole rows, which PHI mode does not run. Name the columns instead."
+            raise rules.refused(
+                "phi-whole-row", f"{column.name} reads whole rows, which are not run {rules.where}. Name the columns instead."
             )
 
 
-def _refuse_text_joins(tree: exp.Expression, names: dict[str, set[str]]) -> None:
+def _refuse_text_joins(tree: exp.Expression, names: dict[str, set[str]], rules: TextRules) -> None:
     """Refuse USING on a cleaned text column, and NATURAL joins wherever one is read: both
     compare the raw text with the other side, which a CTE of typed values can supply."""
     text = {name for name, kinds in names.items() if TEXT_KIND in kinds}
@@ -778,13 +839,44 @@ def _refuse_text_joins(tree: exp.Expression, names: dict[str, set[str]]) -> None
         return
     for join in tree.find_all(exp.Join):
         if str(join.args.get("method") or "").upper() == "NATURAL":
-            raise Refused("phi-text", "NATURAL joins are not run in PHI mode on tables with text or JSON; join with ON.")
+            raise rules.refused("phi-text", f"NATURAL joins are not run on tables with {rules.kind} that {rules.who} cleans; join with ON.")
         for identifier in join.args.get("using") or []:
             if ascii_lower(identifier.name) in text:
-                _refuse_text(identifier.name)
+                _refuse_text(identifier.name, rules)
 
 
-def _refuse_text_fields(tree: exp.Expression, sources: list, names: dict[str, set[str]]) -> None:
+def _refuse_text_set_operations(tree: exp.Expression, names: dict[str, set[str]], rules: TextRules) -> None:
+    """Refuse a UNION, INTERSECT or EXCEPT that returns cleaned text, unless it is UNION ALL at
+    the top of the query.
+
+    UNION, INTERSECT and EXCEPT compare the rows of their parts, and a query above a UNION ALL
+    can group or DISTINCT its rows; either compares the raw text with what another part
+    returns, which can be a typed guess, so the count of rows tells whether the guess is the
+    text. A UNION ALL at the top returns its rows unread.
+    """
+    if not any(TEXT_KIND in kinds for kinds in names.values()):
+        return
+    every = {kind for kinds in names.values() for kind in kinds}
+    top: set[int] = set()
+    pending = [tree]
+    while pending:
+        node = _unwrap(pending.pop())
+        if isinstance(node, exp.Subquery) and not node.alias:
+            pending.append(node.this)
+        elif isinstance(node, exp.Union) and not node.args.get("distinct"):
+            top.add(id(node))
+            pending += [node.this, node.expression]
+    for operation in tree.find_all(exp.SetOperation):
+        if id(operation) not in top and TEXT_KIND in _query_kinds(operation, names, every):
+            raise rules.refused(
+                "phi-text",
+                f"A UNION, INTERSECT or EXCEPT that returns {rules.kind} that {rules.who} cleans runs only as "
+                "UNION ALL at the top of the query: comparing or grouping its rows would compare the raw text "
+                "with the other parts.",
+            )
+
+
+def _refuse_text_fields(tree: exp.Expression, sources: list, names: dict[str, set[str]], rules: TextRules) -> None:
     """Refuse reading a field of a cleaned text column, as in intake.name, v.intake.name or intake.*.
 
     sqlglot reads intake.name as a column named name qualified by intake, so the checks on a
@@ -818,19 +910,21 @@ def _refuse_text_fields(tree: exp.Expression, sources: list, names: dict[str, se
             first = not any(parts[at + 2 :])
             known = tables.get(name)
             if not first or known is None or not (inner == "*" or ascii_lower(inner) in known):
-                raise Refused(
+                raise rules.refused(
                     "phi-text",
-                    f"{qualifier} is text or JSON that PHI mode cleans after the query runs, so SQL cannot read "
+                    f"{qualifier} is {rules.kind} that {rules.who} cleans after the query runs, so SQL cannot read "
                     f"its fields. Select {qualifier} whole; it comes back as cleaned JSON. If {qualifier} is a "
                     "table or subquery, give it another alias in the FROM clause of the SELECT that reads it.",
                 )
 
 
-def _refuse_text(name: str) -> None:
-    raise Refused("phi-text", f"{name} is text or JSON that PHI mode cleans after the query runs. {TEXT_USES}")
+def _refuse_text(name: str, rules: TextRules) -> None:
+    raise rules.refused("phi-text", f"{name} is {rules.kind} that {rules.who} cleans after the query runs. {TEXT_USES}")
 
 
-def _check_use(column: exp.Column, names: dict[str, set[str]], fakes: Fakes, swaps: dict, pieces: list) -> None:
+def _check_use(
+    column: exp.Column, names: dict[str, set[str]], fakes: Fakes | None, swaps: dict, pieces: list, rules: TextRules
+) -> None:
     child, node = column, column.parent
     while isinstance(node, exp.Paren):
         child, node = node, node.parent
@@ -840,7 +934,7 @@ def _check_use(column: exp.Column, names: dict[str, set[str]], fakes: Fakes, swa
         return
     kinds = names[ascii_lower(column.name)]
     if TEXT_KIND in kinds or PIECE_KIND in kinds:
-        _check_text_use(column, child, node, kinds, pieces)
+        _check_text_use(column, child, node, kinds, pieces, rules)
         return
     if isinstance(node, EQUALITY):
         _check_other(node.expression if child is node.this else node.this, column, kinds, fakes, swaps)
@@ -872,17 +966,19 @@ def _check_use(column: exp.Column, names: dict[str, set[str]], fakes: Fakes, swa
     _refuse_use(column)
 
 
-def _check_text_use(column: exp.Column, child: exp.Expression, node: exp.Expression, kinds: set[str], pieces: list) -> None:
+def _check_text_use(
+    column: exp.Column, child: exp.Expression, node: exp.Expression, kinds: set[str], pieces: list, rules: TextRules
+) -> None:
     """Uses of a cleaned text column that read nothing of its text: IS NULL, COUNT, GROUP BY,
     DISTINCT and PARTITION BY; and a piece, which is cut from the cleaned text after the query."""
     if isinstance(node, exp.Substring) and child is node.this and TEXT_KIND in kinds:
-        _check_piece(column, node)
+        _check_piece(column, node, rules)
         pieces.append(node)
         return
     if PIECE_KIND in kinds:
-        raise Refused(
+        raise rules.refused(
             "phi-text",
-            f"{column.name} is a piece of text or JSON that PHI mode cuts after the query runs, so it can only be selected.",
+            f"{column.name} is a piece of {rules.kind} that {rules.who} cuts after the query runs, so it can only be selected.",
         )
     if isinstance(node, exp.Is) and child is node.this and isinstance(node.expression, exp.Null):
         return
@@ -897,28 +993,28 @@ def _check_text_use(column: exp.Column, child: exp.Expression, node: exp.Express
     if isinstance(node, exp.Distinct) and isinstance(node.parent, (exp.Select, exp.Count)):
         return
     if isinstance(node, exp.Ordered):
-        raise Refused(
+        raise rules.refused(
             "phi-order",
-            f"{column.name} is text or JSON that PHI mode cleans after the query runs, so it cannot be sorted. "
+            f"{column.name} is {rules.kind} that {rules.who} cleans after the query runs, so it cannot be sorted. "
             "Sort by another column.",
         )
-    _refuse_text(column.name)
+    _refuse_text(column.name, rules)
 
 
-def _check_piece(column: exp.Column, node: exp.Substring) -> None:
+def _check_piece(column: exp.Column, node: exp.Substring, rules: TextRules) -> None:
     """Refuse a substr on cleaned text that cannot be cut after the query runs."""
     name = column.sql()
     item = node.parent if isinstance(node.parent, exp.Alias) else node
     select = item.parent
     if not (isinstance(select, exp.Select) and select.parent is None and any(item is e for e in select.expressions)):
-        raise Refused(
+        raise rules.refused(
             "phi-text",
-            f"{name} is text or JSON that PHI mode cleans after the query runs, so substr on it runs only as an "
+            f"{name} is {rules.kind} that {rules.who} cleans after the query runs, so substr on it runs only as an "
             f"item of the outermost select list, as in SELECT substr({name}, 198, 200) FROM ...; "
-            "PHI mode then cuts that piece from the cleaned text.",
+            f"{rules.who} then cuts that piece from the cleaned text.",
         )
     if _piece_bounds(node) is None:
-        raise Refused(
+        raise rules.refused(
             "phi-text",
             f"Read a piece of {name} with whole numbers: substr({name}, start, length), with start counting from 1.",
         )
@@ -927,13 +1023,13 @@ def _check_piece(column: exp.Column, node: exp.Substring) -> None:
         group.args.get("all") or any(isinstance(g, exp.Literal) and not g.is_string for g in group.expressions)
     )
     if select.args.get("distinct") or grouped_by_place:
-        raise Refused(
+        raise rules.refused(
             "phi-text",
             f"A piece of {name} is cut after the query runs, so it cannot be used with DISTINCT, GROUP BY ALL "
             f"or GROUP BY a position; group by {name} itself.",
         )
     if any(isinstance(_item(e), exp.Star) or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star)) for e in select.expressions):
-        raise Refused("phi-text", f"Name each column beside a piece of {name}; * is not run with substr on text.")
+        raise rules.refused("phi-text", f"Name each column beside a piece of {name}; * is not run with substr on text.")
 
 
 def _piece_bounds(node: exp.Substring) -> tuple[int, int | None] | None:
@@ -1005,7 +1101,7 @@ def _check_other(other: exp.Expression, column: exp.Column, kinds: set[str], fak
     _refuse_use(column)
 
 
-def _check_query_readers(tree: exp.Expression, names: dict[str, set[str]]) -> None:
+def _check_query_readers(tree: exp.Expression, names: dict[str, set[str]], rules: TextRules) -> None:
     """Refuse a subquery that returns stand-ins where its result would be computed on, as in ARRAY(SELECT ...)."""
     every = {kind for kinds in names.values() for kind in kinds}
     for query in tree.find_all(exp.Select, exp.SetOperation):
@@ -1019,9 +1115,9 @@ def _check_query_readers(tree: exp.Expression, names: dict[str, set[str]]) -> No
         if isinstance(node, exp.Alias) and isinstance(node.parent, exp.Select):
             continue
         if TEXT_KIND in _query_kinds(query, names, every):
-            raise Refused(
+            raise rules.refused(
                 "phi-subquery",
-                "A subquery that returns text or JSON can only be read as a table, by EXISTS, "
+                f"A subquery that returns {rules.kind} that {rules.who} cleans can only be read as a table, by EXISTS, "
                 "or selected under a name given with AS.",
             )
         if isinstance(node, exp.In) and child is node.args.get("query"):
@@ -1037,7 +1133,7 @@ def _check_query_readers(tree: exp.Expression, names: dict[str, set[str]]) -> No
         )
 
 
-def _check_orders(tree: exp.Expression, names: dict[str, set[str]]) -> None:
+def _check_orders(tree: exp.Expression, names: dict[str, set[str]], rules: TextRules) -> None:
     """Refuse ORDER BY 2 and ORDER BY ALL when they would sort on stand-ins."""
     every = {kind for kinds in names.values() for kind in kinds}
     for order in tree.find_all(exp.Order):
@@ -1047,9 +1143,7 @@ def _check_orders(tree: exp.Expression, names: dict[str, set[str]]) -> None:
             key = ordered.this
             if isinstance(key, exp.Var) and key.name.upper() == "ALL":
                 if any(_query_kinds(part, names, every) for part in parts):
-                    raise Refused(
-                        "phi-order", "ORDER BY ALL would sort on made-up stand-ins or text; sort by named columns."
-                    )
+                    raise rules.refused("phi-order", f"ORDER BY ALL would sort on {rules.held}; sort by named columns.")
             elif isinstance(key, exp.Literal) and not key.is_string and key.this.isdigit():
                 position = int(key.this) - 1
                 for part in parts:
@@ -1057,7 +1151,9 @@ def _check_orders(tree: exp.Expression, names: dict[str, set[str]]) -> None:
                     kinds = _carries(_item(items[position]), names, every) if 0 <= position < len(items) else set()
                     if kinds:
                         text = TEXT_KIND in kinds or PIECE_KIND in kinds
-                        held = "text or JSON that is cleaned after the query runs" if text else "made-up stand-ins"
-                        raise Refused("phi-order", f"Output column {key.this} holds {held}, so it cannot be sorted.")
+                        held = f"{rules.kind} that {rules.who} cleans after the query runs" if text else "made-up stand-ins"
+                        raise rules.refused("phi-order", f"Output column {key.this} holds {held}, so it cannot be sorted.")
                     if any(isinstance(_item(i), exp.Star) or (isinstance(i, exp.Column) and isinstance(i.this, exp.Star)) for i in items):
-                        raise Refused("phi-order", "ORDER BY a position is not run with * in PHI mode; sort by a named column.")
+                        raise rules.refused(
+                            "phi-order", f"ORDER BY a position is not run with * {rules.where}; sort by a named column."
+                        )

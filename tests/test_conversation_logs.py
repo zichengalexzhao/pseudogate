@@ -8,7 +8,9 @@ JSON stays valid JSON with its keys kept; a lone first or last name takes the to
 full name found in the same cell; and text repeated across rows is read once. Names are
 marked even where chat text hides them from the model's entity tagger (typed in lower case,
 after a greeting, a first name the tagger leaves off): a word wrongly taken for a name is a
-smaller harm than a name left readable.
+smaller harm than a name left readable. An agent reads messages from a table that holds one per
+row: JSON functions on a column found to hold personal text would run on its raw text, so they are
+refused (a reported leak, see test_free_text.py).
 
 Everyone, every address, card, IP address and key below is made up. Card numbers are the
 card networks' published test numbers, IP addresses come from the documentation ranges, and
@@ -25,6 +27,7 @@ from conftest import TEST_KEY, expected_token, open_gateway, table_rows
 
 from pseudogate.backends import Result
 from pseudogate.freetext import CHUNK_CHARS, CHUNK_OVERLAP, WITHHELD, Cleaner, Detector, chunks
+from pseudogate.gateway import GatewayError
 from pseudogate.tokens import TOKEN_IN_TEXT, TokenKey
 
 SYSTEM_PROMPT = "You are the support agent for Willow Mugs. Answer briefly and never promise refunds."
@@ -128,12 +131,17 @@ def chat_export() -> list[dict]:
 
 @pytest.fixture
 def chat_table(tmp_path):
-    """The export as JSONL, copied into a DuckDB table as the README's recipe does."""
+    """The export as JSONL, copied into DuckDB tables as the README's recipe does: the
+    observations whole, and their messages one per row."""
     export = tmp_path / "observations.jsonl"
     export.write_text("".join(json.dumps(row) + "\n" for row in chat_export()), encoding="utf-8")
     path = tmp_path / "langfuse.duckdb"
     with duckdb.connect(str(path)) as con:
         con.execute("CREATE TABLE observations AS SELECT * FROM read_json(?, format = 'newline_delimited')", [str(export)])
+        con.execute(
+            "CREATE TABLE messages AS "
+            "SELECT id, unnest(json_extract_string(input, '$[*].content')) AS content FROM observations"
+        )
     return path
 
 
@@ -166,11 +174,13 @@ def test_an_agent_reading_messages_through_the_gateway_sees_only_tokens(chat_tab
     monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
     gateway = open_gateway("duckdb", str(chat_table), "--clean-free-text", monkeypatch=monkeypatch)
     try:
-        reply = gateway.run_query(
-            "SELECT id, unnest(json_extract_string(input, '$[*].content')) AS content FROM observations ORDER BY id"
-        )
+        # JSON functions would run on the raw text, so the messages are split when they are copied in.
+        with pytest.raises(GatewayError) as refusal:
+            gateway.run_query("SELECT id, unnest(json_extract_string(input, '$[*].content')) FROM observations")
+        reply = gateway.run_query("SELECT id, content FROM messages ORDER BY id")
     finally:
         gateway.backend.close()
+    assert refusal.value.reason == "free-text"
     assert raw_left(reply) == []
     contents = [content for _, content in table_rows(reply)]
     assert f"{expected_token('ADDRESS', INES_ADDRESS)}. I paid with card {expected_token('CARD', INES_CARD)}." in contents

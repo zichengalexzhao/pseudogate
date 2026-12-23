@@ -92,8 +92,8 @@ class Rewritten:
     # database already made, else None. None when the select list cannot be traced. Every output
     # column but those is cleaned.
     settled_outputs: tuple[str | None, ...] | None = None
-    # PHI mode: for each output position, the piece of cleaned text to cut from its whole cell,
-    # or None; None for the whole tuple when the query reads no piece.
+    # For each output position, the piece of cleaned text to cut from its whole cell, or None;
+    # None for the whole tuple when the query reads no piece.
     text_pieces: tuple[phi_rules.Piece | None, ...] | None = None
 
 
@@ -133,6 +133,9 @@ def rewrite(
     else:
         token_column = _token_column_finder(sources)
         _refuse_typed_filters(tree, token_column)
+        # Before the trace: cutting a piece puts its whole column in the select list, which the
+        # trace then marks for cleaning.
+        text_pieces = phi_rules.cut_pieces(tree, phi_rules.check_text(tree, sources))
         text_columns = _text_output_columns(tree, sources)
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
     columns = _read_columns(tree, sources)

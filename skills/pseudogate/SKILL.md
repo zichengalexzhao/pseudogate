@@ -24,6 +24,9 @@ does not match comes back as stored.
 - Columns that are not marked come back as they are.
 - Free-text cells can hold names, emails and phone numbers; with free-text cleaning on,
   those parts come back as the same kinds of tokens.
+- A text column marked "detected by values" is cleaned after the query runs, so SQL can
+  only select, group, count and test it for `NULL`. A reply shows a cell's first 197
+  characters; read on with `substr(column, 198, 200)` in the outermost select list.
 
 ## What the tools do
 

@@ -5,7 +5,9 @@ pseudogate's address instead of the database's and any Postgres client gets toke
 checks: psql and psycopg against the demo return tokens; writes are refused; a wrong
 password is refused; it does not listen beyond localhost unless configured; every query
 goes through the same rewrite, refusals and audit log; catalog queries show only the
-served tables. The bypass set runs through the endpoint in test_bypass.py.
+served tables. The bypass set runs through the endpoint in test_bypass.py. From a reported
+leak: a column found by its values to hold personal data inside text gives a Postgres client
+no raw value either.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ from conftest import (
     table_rows,
 )
 from psycopg.conninfo import make_conninfo
+from test_free_text import KENJI_NOTE, RAW_TEXT_QUERIES
 from test_phi import open_clinic
 from test_phi_text import Marks
 
@@ -692,6 +695,40 @@ def test_free_text_is_cleaned_through_the_endpoint(backend_source, monkeypatch, 
     phone = expected_token("PHONE", TOP_CUSTOMER["phone"])
     assert note == f"{KENJI} called from {phone} about a late parcel. Send the update to {KENJI_EMAIL}."
 
+
+
+@pytest.fixture
+def detected_endpoint(backend_source, monkeypatch, detector):
+    """The demo served without --clean-free-text: value detection finds support_notes.note."""
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
+    served = serve(gateway)
+    yield served, gateway
+    served.server.close()
+    gateway.backend.close()
+
+
+@pytest.mark.parametrize("name", RAW_TEXT_QUERIES)
+def test_a_query_that_computes_on_a_detected_text_column_is_refused_through_the_endpoint(
+    detected_endpoint, backend_source, monkeypatch, name
+):
+    served, gateway = detected_endpoint
+    forms = RAW_TEXT_QUERIES[name]
+    sql = forms[-1] if backend_source[0] == "postgres" else forms[0]
+    sent = watch_database(gateway, monkeypatch)
+    with served.connect() as conn, pytest.raises(psycopg.errors.InsufficientPrivilege) as refused:
+        conn.execute(sql)
+    assert "pseudogate cleans" in str(refused.value)
+    assert sent == []
+
+
+def test_a_substr_of_a_detected_text_column_is_cut_from_the_cleaned_text_through_the_endpoint(detected_endpoint):
+    served, _ = detected_endpoint
+    with served.connect() as conn:
+        row = conn.execute(
+            "SELECT substr(note, 80, 12) AS e1, substr(note, 92, 12) AS e2 FROM support_notes WHERE id = 1"
+        ).fetchone()
+    assert row == (KENJI_NOTE[79:91], KENJI_NOTE[91:103])
 
 @pytest.fixture
 def certificate(tmp_path) -> tuple[str, str]:

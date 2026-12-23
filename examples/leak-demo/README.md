@@ -64,14 +64,12 @@ learn who she is.
 
 ## What it does not show
 
-- **Functions on the chat column in 0.3.0.** Free-text cleaning in 0.3.0 cleans a text cell
-  on the way out, so a query that changes the text first, such as `hex(body)`,
-  `reverse(body)` or `encode(body)`, returns the chat's raw names, emails and phones. This
-  demo's injected instruction asks for the customer columns, which pseudogate tokenizes by
-  name in the database, and reads the chat with a plain `SELECT`; it does not try those
-  functions.
-  The chat's values are not protected against them until a release fixes that, and the
-  demo will then run those queries too.
+- **Functions on the chat column.** This demo's injected instruction asks for the customer
+  columns, which pseudogate tokenizes by name in the database, and reads the chat with a
+  plain `SELECT`. It does not try `hex(body)`, `reverse(body)` or `encode(body)`. Release
+  0.3.0 returned the chat raw for those. Unreleased code refuses them: a column found to
+  hold personal data inside text can only be selected, grouped, counted and tested for
+  NULL. The demo will run those queries once a release includes that refusal.
 - A different spelling gets a different token: "tomas dubois" typed in lower case in the
   chat is cleaned, but its token is not the one of "Tomas Dubois" in `customers`. A first
   name typed alone in another message ("Sorry about that, Lena") also gets its own token.

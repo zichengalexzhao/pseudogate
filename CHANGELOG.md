@@ -7,6 +7,23 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Changed
 
+- **Breaking:** Outside PHI mode, a text column that value detection finds to hold personal
+  data inside text follows PHI mode's rules for cleaned text, since the database reads it raw
+  and pseudogate cleans it only after the query runs. SQL can select it, group by it, count it
+  and test it for NULL, and `substr(column, start, length)` in the outermost select list is
+  cut from the cleaned text. A function, cast, slice, `||`, filter, sort or join on it is
+  refused with reason `free-text`, as is a query on its table that uses `COLUMNS()`, `#n`, a
+  column alias list, `* RENAME`, `PIVOT` or a whole-row read such as `to_json(t)`. Before,
+  these ran on the raw text, and a function such as `hex(note)` returned it past cleaning.
+  The conversation-log recipe in the README now copies messages into a table, one per row,
+  since JSON functions on such a column are refused. A text column value detection did not
+  find, under `clean_free_text`, is still cleaned only as the query returns it. The leak
+  demo's README no longer says the current code returns `hex`, `reverse` or `encode` of
+  that text raw; the demo itself still does not run those queries.
+- In PHI mode as outside it, a `UNION`, `INTERSECT` or `EXCEPT` that returns cleaned text
+  runs only as `UNION ALL` at the top of the query. Comparing or grouping its rows compared
+  the raw text with what another part returned, such as a typed guess, and the row count
+  told whether the guess was the text.
 - Every documented start line for an extra (Postgres, BigQuery, presidio, PHI), the `check` hint and the setup skill now pass `--python 3.12`, so they start on a machine whose only Python is older than 3.11. Before, `uvx --from 'pseudogate[postgres]' pseudogate` failed there with "No solution found" and Claude Code showed only "Connection closed".
 - The Claude Code, Codex and Gemini CLI plugins are repinned to 0.3.0 and take a config file: a Config file setting (Claude Code, Gemini CLI) or the `PSEUDOGATE_CONFIG` variable (Codex) names the `pseudogate.yaml` to read.
 

@@ -58,6 +58,8 @@ Changes must keep these, or say why they change them in the pull request:
   them raw and cleans them in pseudogate's process before any reply, because its finder is a
   model no database runs. SQL can only select, group, count and test them for `NULL` there,
   and `substr` is cut from the cleaned text, so no filter, sort or function reads raw text.
+  Outside PHI mode, a text column that value detection finds to hold personal data inside
+  text is also read raw and cleaned in pseudogate's process, under the same SQL limits.
 - The token key never appears in a query, a reply or a log line.
 - PHI mode is never described as compliant, certified or guaranteed, not even to deny
   it. Say what it does and that it can miss PHI.
