@@ -100,7 +100,7 @@ def test_a_key_set_in_an_env_file_in_the_agent_folder_warns_without_the_value(ag
 
 @pytest.mark.parametrize("default", [":-", "-"])
 def test_a_default_value_in_a_variable_reference_is_a_key_in_the_file(agent_folder, capsys, default):
-    value = "${PSEUDOGATE_TOKEN_KEY" + default + "plantedkey9f3a}"  # letters only, so a name pattern could match it
+    value = "${PSEUDOGATE_TOKEN_KEY" + default + "plantedkey9f3a}"  # no punctuation, so a name pattern could match it
     (agent_folder / ".mcp.json").write_text(
         json.dumps({"mcpServers": {"pseudogate": {"env": {"PSEUDOGATE_TOKEN_KEY": value}}}}),
         encoding="utf-8",
