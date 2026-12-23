@@ -63,8 +63,10 @@ code --add-mcp '{"name":"pseudogate","command":"uvx","args":["pseudogate","--dem
 
 Cursor: [add pseudogate](https://cursor.com/en/install-mcp?name=pseudogate&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJwc2V1ZG9nYXRlIiwiLS1kZW1vIl19), or put this in `~/.cursor/mcp.json` or Claude Desktop's `claude_desktop_config.json` (restart the app): `{"mcpServers":{"pseudogate":{"command":"uvx","args":["pseudogate","--demo"]}}}`
 
+- **One install command.** `pseudogate install --client claude-code`, `codex` or `gemini`, with `--demo`, `--duckdb PATH` or `--postgres DSN`, writes that client's user-level entry. Without a `pseudogate` on the path, run it as `uvx pseudogate install ...`, and for Postgres as `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate install ...` so the check can open the database. Saved paths are absolute. Postgres passes `--python 3.12` because it needs the postgres extra. The token key is written into the entry and is not printed. A database password is not written into the entry or the shell.
+- **A new session is required.** A client does not load a server added during the session that added it. Start a new session.
 - **Before adding it,** run `uvx pseudogate check --demo` (for a real database, the same options or `PSEUDOGATE_SOURCE`). It lists what would be served and which columns become tokens, prints no value or secret, and exits 0 when ready.
-- **The one user step for a real database:** the user puts the database address and credentials (`PSEUDOGATE_SOURCE`, and `PGPASSWORD` for Postgres or `GOOGLE_APPLICATION_CREDENTIALS` for BigQuery) and `PSEUDOGATE_TOKEN_KEY` in the MCP client's secret settings or environment for this server, never in the chat or in a file of the project. Until then every tool says so.
+- **The one user step for a real database:** `pseudogate install` prints it for Claude Code, Codex and Gemini CLI. For Postgres that step is adding `PGPASSWORD` where the step names, never in the chat or the shell. The Postgres step is printed only when check says Postgres asked for a password; a trust sign-in or `~/.pgpass` needs none. For Cursor, VS Code, Claude Desktop and BigQuery, which install does not cover, put the database address, `PGPASSWORD` or `GOOGLE_APPLICATION_CREDENTIALS`, and `PSEUDOGATE_TOKEN_KEY` in that client's secret settings or environment for this server. Never put a password in the chat or in a file of the project. Until the password or credentials are set, every tool says so.
 - **What to tell your user:** "This adds pseudogate, a Python package from PyPI, as an MCP server that runs on this computer and connects to your database with the credentials you give it, sending only read-only queries. I see tokens in place of the personal columns it tokenizes and every other column as it is, and `pseudogate check` lists which is which."
 
 See [Where the gateway stops](#where-the-gateway-stops) for what it does not cover.
@@ -1071,6 +1073,8 @@ pseudogate serve-http <same options> --issuer URL --public-url URL
 pseudogate serve-pg <same options> [--host ADDRESS] [--port N]
         [--tls-cert FILE --tls-key FILE]
 pseudogate check <same options as the server> [--json]
+pseudogate install --client claude-code|codex|gemini
+        (--demo | --duckdb PATH | --postgres DSN) [--name NAME] [--config FILE]
 pseudogate suggest <same source options> [--rows N]
 pseudogate check-env [--duckdb PATH | --postgres DSN | --bigquery PROJECT] [--folder DIR]
 pseudogate flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-tag TAG]...
