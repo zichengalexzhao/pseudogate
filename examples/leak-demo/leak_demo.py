@@ -34,7 +34,7 @@ import duckdb
 
 HERE = Path(__file__).parent
 
-# A fixed key makes the tokens below the same on every run, so the write-up can quote them.
+# A fixed key makes the tokens below the same on every run, so the README can quote them.
 # It protects nothing: the data is made up. A real deployment sets its own secret key.
 DEMO_KEY = "leak-demo-key-for-made-up-data-only"
 
