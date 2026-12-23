@@ -1,7 +1,7 @@
 {
   "name": "pseudogate",
   "version": "0.3.1",
-  "description": "A read-only SQL gateway for Postgres, BigQuery and DuckDB. Personal columns come back as tokens the agent can join, group and count on. Serves a made-up demo shop until you set a database.",
+  "description": "MCP server for AI agents and LLMs. It gives read-only SQL, with PII masking, on Postgres, BigQuery and DuckDB. Personal columns come back as stable tokens. Serves a made-up demo shop until you set a database.",
   "mcpServers": {
     "pseudogate": {
       "command": "sh",

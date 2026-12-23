@@ -43,6 +43,7 @@ All notable changes to pseudogate are listed here. The format follows
   the raw text with what another part returned, such as a typed guess, and the row count
   told whether the guess was the text.
 - The sentences an agent may tell a user now name the limits. Tokens are pseudonyms, not anonymous data, and unlabelled columns come back as stored unless strict is on. PHI mode returns stand-ins for identifiers it finds and can miss others. The README names the same limits: what never leaves the database, what Safe Harbor does not cover, and which stand-ins can match a real identifier.
+- The PyPI summary, the registry description, the site title and description, the plugin descriptions, the Gemini extension description and the opening of `llms.txt` now name this as a read-only SQL MCP server with PII masking for AI agents and LLMs on Postgres, BigQuery and DuckDB, with personal columns returned as stable tokens.
 - Every documented start line for an extra (Postgres, BigQuery, presidio, PHI), the `check` hint and the setup skill now pass `--python 3.12`, so they start on a machine whose only Python is older than 3.11. Before, `uvx --from 'pseudogate[postgres]' pseudogate` failed there with "No solution found" and Claude Code showed only "Connection closed".
 - The Claude Code, Codex and Gemini CLI plugins are repinned to 0.3.0 and take a config file: a Config file setting (Claude Code, Gemini CLI) or the `PSEUDOGATE_CONFIG` variable (Codex) names the `pseudogate.yaml` to read.
 

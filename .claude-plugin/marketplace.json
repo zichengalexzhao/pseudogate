@@ -4,12 +4,12 @@
     "name": "zichengalexzhao",
     "url": "https://github.com/zichengalexzhao"
   },
-  "description": "The pseudogate MCP server as a plugin: read-only SQL for agents, with personal columns returned as tokens.",
+  "description": "The pseudogate MCP server: read-only SQL, PII masking, and stable tokens for AI agents and LLMs on Postgres, BigQuery and DuckDB.",
   "plugins": [
     {
       "name": "pseudogate",
       "source": "./plugins/pseudogate",
-      "description": "Read-only SQL gateway for Postgres, BigQuery and DuckDB. Personal columns come back as tokens the agent can join and count on. Serves a made-up demo shop until you set a database.",
+      "description": "MCP server for AI agents and LLMs. It gives read-only SQL, with PII masking, on Postgres, BigQuery and DuckDB. Personal columns come back as stable tokens. Serves a made-up demo shop until you set a database.",
       "version": "0.3.1",
       "license": "Apache-2.0",
       "homepage": "https://github.com/zichengalexzhao/pseudogate",
@@ -24,7 +24,7 @@
     {
       "name": "pseudogate-skills",
       "source": "./plugins/pseudogate-skills",
-      "description": "Two skills for agents that query a database through the pseudogate MCP server. The server is installed separately.",
+      "description": "Skills for AI agents and LLMs that query Postgres, BigQuery or DuckDB through the pseudogate MCP server, which gives read-only SQL and PII masking and returns stable tokens. The server itself is installed separately.",
       "version": "0.3.1",
       "license": "Apache-2.0",
       "homepage": "https://github.com/zichengalexzhao/pseudogate",
