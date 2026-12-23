@@ -17,7 +17,7 @@ count on. This plugin contains no server and runs no code; it holds only the two
 The skills describe tools that come from the pseudogate server, which this plugin does not
 install. To add the server, follow the Plugins section of the
 [pseudogate README](https://github.com/zichengalexzhao/pseudogate#plugins), which covers
-Claude Code, Codex and Gemini CLI. The skills match the ones in that plugin, except that the setup skill points to the README for the check command.
+Claude Code, Codex and Gemini CLI. The skills are the same files as the ones in that plugin.
 
 ## Install
 
