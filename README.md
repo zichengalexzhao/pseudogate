@@ -1373,6 +1373,15 @@ container.
 - Expressions over a personal column work on the token: `upper(email)` returns
   the uppercased token and `length(email)` its length.
 
+## Privacy law
+
+Token-mode output is pseudonymised personal data, not anonymous and not de-identified. PHI
+mode is a minimisation step, and it is not a determination that output is de-identified.
+[docs/privacy-law.md](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/privacy-law.md)
+cites HIPAA, GDPR, UK GDPR and the CCPA, and names the duties that stay with you: business
+associate terms, Article 28 terms, a transfer tool, a service-provider contract and notices.
+It is not legal advice.
+
 ## Development
 
 After a release, move the plugin to it: edit the pin in `plugins/pseudogate/pyproject.toml`, run `uv lock` in that folder, and set the same version in `plugins/pseudogate/.claude-plugin/plugin.json`, `plugins/pseudogate/.codex-plugin/plugin.json`, `gemini-extension.json` and `.claude-plugin/marketplace.json`. `tests/test_plugin.py` fails when they disagree.
