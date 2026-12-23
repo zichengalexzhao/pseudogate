@@ -1,7 +1,7 @@
 """The real MCP server over stdio, started the way an agent's config line starts it.
 
 Intent: the gateway as an MCP client sees it. The
-server offers three read-only tools; one customer keeps one token across calls and
+server offers four read-only tools; one customer keeps one token across calls and
 restarts; refusals reach the agent as tool errors; nothing the client receives and
 nothing the server writes to its log holds a raw demo value or the token key. From the
 agent-ready plan: with no database set the server still starts and every tool says to
@@ -88,9 +88,9 @@ def text_of(result) -> str:
     return "\n".join(part.text for part in result.content)
 
 
-def test_server_offers_three_read_only_tools(tmp_path):
+def test_server_offers_four_read_only_tools(tmp_path):
     tools, _ = serve(tmp_path / "server.log", [])
-    assert sorted(tool.name for tool in tools) == ["describe_table", "list_tables", "run_query"]
+    assert sorted(tool.name for tool in tools) == ["describe_table", "list_tables", "run_query", "schema"]
     assert all(tool.annotations.read_only_hint for tool in tools)
 
 
@@ -186,7 +186,7 @@ def test_clinic_in_phi_mode_tells_the_agent_stand_ins_are_not_real(tmp_path):
     assert "made-up stand-ins" in session.instructions and "never contact, look up or act on them as real" in session.instructions
     # From the agent-ready plan: a demo's instructions say its data is made up.
     assert session.instructions.startswith(
-        "pseudogate gives read-only SQL access to its demo clinic on DuckDB in PHI mode. The data is made up."
+        "pseudogate gives read-only SQL access to its demo clinic on DuckDB. The data is made up."
     )
     assert "PHI mode" in descriptions["list_tables"] and "PHI mode" in descriptions["run_query"]
     assert "made-up stand-ins: id (KEY), mrn (MRN)" in text_of(listing) and "never act on them as real" in text_of(listing)
@@ -201,9 +201,9 @@ def test_with_no_database_every_tool_says_to_ask_the_user_to_set_it_in_settings(
     session = connect(
         errlog,
         [],
-        [("list_tables", {}), ("describe_table", {"table": "customers"}), ("run_query", {"sql": "SELECT 1"})],
+        [("schema", {}), ("list_tables", {}), ("describe_table", {"table": "customers"}), ("run_query", {"sql": "SELECT 1"})],
     )
-    assert sorted(tool.name for tool in session.tools) == ["describe_table", "list_tables", "run_query"]
+    assert sorted(tool.name for tool in session.tools) == ["describe_table", "list_tables", "run_query", "schema"]
     for result in session.results:
         assert result.is_error
         assert (
@@ -224,6 +224,7 @@ def test_the_server_names_its_version_and_website_and_each_tool_has_a_title(tmp_
     assert session.server_info.version == metadata.version("pseudogate")
     assert session.server_info.website_url == homepage
     assert {tool.name: tool.title for tool in session.tools} == {
+        "schema": "Show the schema",
         "list_tables": "List tables",
         "describe_table": "Describe a table",
         "run_query": "Run a read-only query",
@@ -238,7 +239,7 @@ def test_every_tool_parameter_has_a_description_in_the_input_schema(tmp_path, ar
         tool.name: {name: bool(schema.get("description", "").strip()) for name, schema in tool.input_schema["properties"].items()}
         for tool in session.tools
     }
-    assert described == {"list_tables": {}, "describe_table": {"table": True}, "run_query": {"sql": True}}
+    assert described == {"schema": {}, "list_tables": {}, "describe_table": {"table": True}, "run_query": {"sql": True}}
 
 
 # Each cap is below its table's row count (146 orders, 7 visits), so the answer is cut.

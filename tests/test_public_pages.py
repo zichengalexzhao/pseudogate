@@ -591,7 +591,7 @@ def test_planted_reference_to_an_unpublished_file_is_caught(html, tmp_path):
 
 
 def test_readme_size_facts_match_what_the_server_sends():
-    """The README's plain facts about the tool text (3 tools, tokens of definitions, characters
+    """The README's plain facts about the tool text (4 tools, tokens of definitions, characters
     of instructions) are what the server sends, so they cannot drift from it."""
     key = TokenKey(secrets.token_bytes(32))
     gateway = Gateway(None, Catalog("postgres", [], ["public"]), key)
@@ -602,7 +602,7 @@ def test_readme_size_facts_match_what_the_server_sends():
         for t in tools
     )
     text = readme()
-    assert len(tools) == 3 and "- 3 tools, all read-only." in text
+    assert len(tools) == 4 and "- 4 tools, all read-only." in text
     assert all(t.annotations.read_only_hint for t in tools)
     stated_characters = int(re.search(r"([\d,]+)\s+characters\s+of\s+tool\s+names", text).group(1).replace(",", ""))
     assert stated_characters == len(definitions)

@@ -1,4 +1,4 @@
-"""The three agent tools, as plain methods that return short text."""
+"""The agent tools, as plain methods that return short text."""
 
 from __future__ import annotations
 
@@ -103,6 +103,14 @@ class Gateway:
                 line += f". {table.description}"
             lines.append(line)
         logger.info("list_tables ok tables=%d", len(self.catalog.tables))
+        return self._checked("\n".join(lines))
+
+    def schema(self) -> str:
+        if not self.catalog.tables:
+            return "No tables you can read."
+        waiting = self.scan.waiting() if self.scan else frozenset()
+        lines = [_schema_line(table, self, waiting) for table in self.catalog.tables]
+        logger.info("schema ok tables=%d", len(self.catalog.tables))
         return self._checked("\n".join(lines))
 
     def describe_table(self, table: str, client: str | None = None, user: dict | None = None) -> str:
@@ -343,6 +351,47 @@ class Gateway:
             logger.error("withheld a reply that contained a keyed token")
             raise GatewayError("The reply was withheld because it held a keyed token in PHI mode.")
         return text
+
+
+# Short marks for what PHI mode does to a column, besides its token kind. A removed or withheld
+# column is named here so the agent does not select it and learn that only from a refusal.
+_PHI_MARK = {
+    phi_rules.YEAR: "year",
+    phi_rules.BIRTH_YEAR: "birth-year",
+    phi_rules.AGE: "age",
+    phi_rules.ZIP3: "zip3",
+    phi_rules.REMOVED: "removed",
+    phi_rules.WITHHELD: "withheld",
+    phi_rules.CLEAN: "cleaned",
+}
+
+
+def _schema_line(table, gateway: Gateway, waiting: frozenset[str]) -> str:
+    columns = ", ".join(_schema_column(column, gateway) for column in table.columns)
+    line = f"{table.display_name}({columns})"
+    if waiting and table.display_name in waiting:
+        line += " (still checking)"
+    if table.description:
+        line += f" -- {table.description}"
+    return line
+
+
+def _schema_column(column: Column, gateway: Gateway) -> str:
+    parts = [column.name, column.type.lower().replace(" ", "")]
+    if column.kind:
+        parts.append(f"token:{column.kind}")
+    if column.primary:
+        parts.append("pk")
+    if column.references:
+        schema, table, ref = column.references
+        parts.append(f"fk:{schema}.{table}.{ref}")
+    if gateway.phi:
+        mark = _PHI_MARK.get(column.change, "")
+        if mark:
+            parts.append(mark)
+    elif column.clean_text and not column.kind:
+        parts.append("tokens-inside")
+    return " ".join(parts)
 
 
 def token_type_error(columns: list[Column]) -> str:

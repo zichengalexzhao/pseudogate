@@ -179,7 +179,7 @@ def test_scan_reaches_every_text_it_names():
     assert {"description of tool run_query", "description of tool list_tables"} <= texts.keys()
     assert "PHI mode" in texts["server instructions for Postgres in PHI mode"]
     assert "PHI mode" in texts["server instructions for the demo clinic in PHI mode"]
-    for tool in ("list_tables", "describe_table", "run_query"):
+    for tool in ("schema", "list_tables", "describe_table", "run_query"):
         assert texts[f"description of tool {tool} with a database"].strip(), tool
         assert "PHI mode" in texts[f"description of tool {tool} in PHI mode"], tool
     for mode in ("", " with a database", " in PHI mode"):

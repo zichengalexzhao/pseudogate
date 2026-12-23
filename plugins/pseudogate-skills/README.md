@@ -6,7 +6,7 @@ and a Postgres, BigQuery or DuckDB database. pseudogate returns personal columns
 names, emails and phone numbers as stable tokens that the agent can still join, group and
 count on. This plugin contains no server and runs no code; it holds only the two skills.
 
-- `pseudogate` explains the three tools, `list_tables`, `describe_table` and `run_query`,
+- `pseudogate` explains the four tools, `schema`, `list_tables`, `describe_table` and `run_query`,
   and what the tokens in a result mean, including why a typed filter on a token column is
   refused and a token from an earlier result is used instead.
 - `pseudogate-setup` walks a person through connecting a real database, and keeps passwords

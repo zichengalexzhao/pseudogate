@@ -701,6 +701,9 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         except Exception:
             backend.close()
             raise
+    # schema reports these keys. column.key is read only when PHI mode classifies columns,
+    # which this path does not, so loading them does not change what a query returns.
+    backend.load_keys(catalog)
     key, generated = TokenKey.from_env()
     if generated:
         logger.warning("%s is not set; tokens stay the same only until this server restarts", KEY_ENV)

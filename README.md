@@ -290,6 +290,7 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 
 | Tool | What it does |
 | --- | --- |
+| `schema` | Every table in one reply: names, column names and types, token kinds, primary keys, foreign keys and any table note. No sample values. The server instructions tell the agent to start here |
 | `list_tables` | Tables the agent can read, their descriptions, and which columns come back as tokens (in PHI mode, what each column becomes) |
 | `describe_table` | Columns, types, descriptions and three sample rows, already tokenized |
 | `run_query` | One read-only `SELECT`, returned as a short table, cut at the row cap with a note |
@@ -300,10 +301,10 @@ Each has a title and is marked read-only (`readOnlyHint`) and closed-world
 What the client loads before the first call, measured on a Postgres server with a token key
 set (a token is counted as 4 characters):
 
-- 3 tools, all read-only.
-- About 400 tokens of tool definitions: 1,588 characters of tool names, parameter names and
-  descriptions, without the schema's types and titles.
-- About 830 characters of server instructions.
+- 4 tools, all read-only.
+- About 482 tokens of tool definitions: 1,929 characters of tool names, parameter names and
+  descriptions, without each parameter's JSON schema types and titles.
+- About 861 characters of server instructions.
 
 A test recomputes these from the server and fails when this list drifts from them.
 
@@ -1149,7 +1150,7 @@ them and reads it.
 
 ## Serving over HTTP
 
-`pseudogate serve-http` serves the same three tools over MCP Streamable HTTP at `/mcp`,
+`pseudogate serve-http` serves the same four tools over MCP Streamable HTTP at `/mcp`,
 for MCP clients that reach a server by URL: claude.ai custom connectors, ChatGPT
 developer mode and Claude Code among them. Your team runs it on its own server; there is
 no hosted pseudogate.
