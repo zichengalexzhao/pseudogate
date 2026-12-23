@@ -628,7 +628,18 @@ TYPED_USES = (exp.Func, exp.Binary, exp.Between, exp.In, exp.Neg)
 
 # A sort or a string measure of a token answers about the token, not the value: a token
 # sort, or the letters of the token. Refusing is the point; a wrong answer is worse.
-_TOKEN_MATH = {exp.Min: "MIN", exp.Max: "MAX", exp.Substring: "substr", exp.Length: "length"}
+_TOKEN_MATH = {
+    exp.Min: "MIN",
+    exp.Max: "MAX",
+    exp.Substring: "substr",
+    exp.Length: "length",
+    exp.Left: "left",
+    exp.Right: "right",
+    exp.ByteLength: "byte_length",
+    exp.BitLength: "bit_length",
+}
+# octet_length parses as an unknown function on DuckDB and Postgres, so it goes by name.
+_TOKEN_MATH_NAMES = {"octet_length": "octet_length"}
 _STILL_WORKS = "Group by it, count it, or filter on a token already seen."
 
 
@@ -638,10 +649,18 @@ def _refuse_token_math(tree: exp.Expression, token_column) -> None:
     The answer would be about the token, not the value. PHI mode already refuses
     the same shapes.
     """
-    for node in tree.find_all(*_TOKEN_MATH):
-        found = _token_inside(node.this, token_column)
+    for node in tree.find_all(*_TOKEN_MATH, exp.Anonymous):
+        if isinstance(node, exp.Anonymous):
+            operation = _TOKEN_MATH_NAMES.get(ascii_lower(str(node.name)))
+            argument = node.expressions[0] if node.expressions else None
+        else:
+            operation = _TOKEN_MATH[type(node)]
+            argument = node.this
+        if operation is None:
+            continue
+        found = _token_inside(argument, token_column)
         if found:
-            raise Refused("token-math", _token_math_message(found.name, _TOKEN_MATH[type(node)]))
+            raise Refused("token-math", _token_math_message(found.name, operation))
     for order in tree.find_all(exp.Order):
         parent = order.parent
         if isinstance(parent, exp.Window):
@@ -667,16 +686,27 @@ def _token_math_message(name: str, operation: str) -> str:
 
 
 def _token_inside(node: exp.Expression | None, token_column) -> Column | None:
+    """The token column whose value reaches the function, if any.
+
+    A column that only feeds a condition (a comparison, IS NULL, a CASE test, a subquery)
+    never returns its value, so a filter on a token already seen still works there.
+    """
     if node is None:
         return None
     if isinstance(node, exp.Column):
-        columns = [node, *node.find_all(exp.Column)]
-    else:
-        columns = list(node.find_all(exp.Column))
-    for column in columns:
-        found = token_column(column)
-        if found:
-            return found
+        return token_column(node)
+    if isinstance(node, (exp.Predicate, exp.Connector, exp.Not, exp.Subquery)):
+        return None
+    for key, child in node.args.items():
+        if isinstance(node, exp.Case) and key == "this":
+            continue
+        if isinstance(node, exp.If) and key == "this":
+            continue
+        for item in child if isinstance(child, list) else [child]:
+            if isinstance(item, exp.Expression):
+                found = _token_inside(item, token_column)
+                if found:
+                    return found
     return None
 
 

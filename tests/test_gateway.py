@@ -109,12 +109,19 @@ TOKEN_MATH = [
     ("SELECT substring(email, 1, 5) FROM customers", "substr"),
     ("SELECT length(email) FROM customers", "length"),
     ("SELECT char_length(email) FROM customers", "length"),
+    ("SELECT left(email, 5) FROM customers", "left"),
+    ("SELECT right(email, 5) FROM customers", "right"),
+    ("SELECT octet_length(email) FROM customers", "octet_length"),  # Postgres only
+    ("SELECT bit_length(email) FROM customers", "bit_length"),
+    ("SELECT min(CASE WHEN id > 0 THEN email END) FROM customers", "MIN"),
 ]
 STILL_WORKS = "Group by it, count it, or filter on a token already seen."
 
 
 @pytest.mark.parametrize(("sql", "operation"), TOKEN_MATH)
-def test_order_by_and_string_math_on_a_token_column_are_refused(gateway, sql, operation):
+def test_order_by_and_string_math_on_a_token_column_are_refused(gateway, backend_source, sql, operation):
+    if "octet_length" in sql and backend_source[0] != "postgres":
+        pytest.skip("octet_length is on the allow list only for Postgres")
     with pytest.raises(GatewayError, match="email is a token") as rejected:
         gateway.run_query(sql)
     message = str(rejected.value)
@@ -142,6 +149,12 @@ def test_group_count_and_a_seen_token_still_run(gateway):
         )
     )
     by_id = table_rows(gateway.run_query("SELECT id FROM customers ORDER BY id LIMIT 1"))
+    conditional = table_rows(
+        gateway.run_query(
+            f"SELECT max(CASE WHEN c.email = '{TOP_EMAIL_TOKEN}' THEN o.id END), "
+            "max(email IS NULL) FROM orders o JOIN customers c ON c.id = o.customer_id"
+        )
+    )
     city = table_rows(
         gateway.run_query(f"SELECT length(city), substr(city, 1, 4) FROM customers WHERE id = {TOP['id']}")
     )
@@ -149,6 +162,7 @@ def test_group_count_and_a_seen_token_still_run(gateway):
     assert counted == [[str(CUSTOMER_COUNT)]]
     assert by_count[0][1] == "1" and by_count[0][0].startswith("EMAIL_")
     assert len(followed) == TOP["orders"]
+    assert len(conditional) == 1 and conditional[0][0] not in ("", "None", "NULL", None)
     assert by_id == [["1"]]
     assert city == [[str(len(TOP["city"])), TOP["city"][:4]]]
 
