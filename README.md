@@ -811,7 +811,7 @@ pseudogate logs the limit once at every start in PHI mode.
 | Column | Comes back as |
 | --- | --- |
 | Names, `id`, `*_id`, primary and foreign keys, and the identifiers Safe Harbor lists (phone, fax, email, SSN, medical record, health plan, account, license, vehicle, device, URL and IP numbers) | a made-up stand-in, see below |
-| `DATE` and `TIMESTAMP` | the year |
+| `DATE` and `TIMESTAMP` | the year; a year 90 or more years back becomes one value, such as `1936 or earlier` |
 | a birth date or birth year | the year; years 90 or more years back become one value, such as `1936 or earlier` |
 | an age | the age; over 89 becomes `90 or older` |
 | a ZIP code, text or number | its first 3 digits, or `000` where that 3-digit area had 20,000 people or fewer in the 2020 Census |
@@ -922,7 +922,7 @@ The finder is [OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1](https://huggingfa
 (Apache-2.0), pinned to revision `a2360d3f42526fc660ac3b2b2301e1c2d94eba61`, run on the CPU
 through transformers as a Presidio recognizer, plus Presidio's pattern recognizers, plus four
 rules: a word with 5 or more digits, or 3 or more digits and a letter, except a year or a unit;
-a date kept as its year; an age over 89 kept as `90 or older`; a cell or JSON string that is a
+a date kept as its year, and a year 90 or more years back kept as one group such as `1936 or earlier`; an age over 89 kept as `90 or older`; a cell or JSON string that is a
 short code alone, kept as it is. A short code is one letter, such as a sex code `F`; two
 letters in one case, such as a state code `DC` or `wa` or a blood type `AB`; or three ASCII
 letters in one case, such as a currency `USD`, an airport `SFO` or a unit `mcg`, unless they
@@ -950,9 +950,10 @@ and unmatched numbers come back as stored. It is not a promise that none is miss
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
 Nemotron-PII and on 200 made-up agent traces. PHI mode left 47 of 5,960 identifiers raw on the
-health records (0.8%) and 0 of 6,002 on the traces. Of the 47, 7 are years alone, which Safe
-Harbor and the date rule keep; 35 are labels in the test set that are not identifiers in the
-text, such as `Date of Service`, `Dr.` or a blank string; 5 are identifiers the finder missed. The
+health records (0.8%) and 0 of 6,002 on the traces. Of the 47, 7 are years alone. A year 90 or
+more years back is grouped, and a later year is kept; 35 are labels in the test set that are not
+identifiers in the text, such as `Date of Service`, `Dr.` or a blank string; 5 are identifiers the
+finder missed. The
 bench fails when a change leaves more raw than that (`bench/phi/phi-ceiling.json`). Per kind,
 the share removed on the health records by free-text cleaning (`clean_free_text`), then by PHI
 mode:
@@ -961,7 +962,7 @@ mode:
 | --- | --- | --- | --- |
 | Names | stand-in | model | 89% → 99.5% |
 | Places smaller than a state | street, city and county removed; ZIP to 3 digits | model | 49% → 99% |
-| Dates other than the year, ages over 89 | year; age over 89 grouped | model; year kept | 1% → 97% |
+| Dates other than the year, ages over 89 | year; a year 90 or more years back grouped; age over 89 grouped | model; a year 90 or more years back grouped | 1% → 97% |
 | Phone | stand-in | pattern, model | 99.5% → 100% |
 | Fax | stand-in | pattern, model | 100% → 100% |
 | Email | stand-in | pattern, model | 100% → 100% |

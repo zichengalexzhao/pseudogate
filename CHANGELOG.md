@@ -40,6 +40,7 @@ All notable changes to pseudogate are listed here. The format follows
   came back as the token or stand-in the same value has in a column, so a client that knew
   an email, SSN or record number could use it to find that person's row. A value in a
   filter or join condition is not affected.
+- In PHI mode, a year 90 or more years back is grouped in every date column and in cleaned text, the same way a birth year is, using the year of the run. A date that is not a birth date, and a date written inside a note, no longer come back as that year.
 
 ### Changed
 

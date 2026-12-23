@@ -155,7 +155,8 @@ class Gateway:
             "555-0100 to 555-0199 and email addresses under example.com. They are not real people, numbers or "
             "addresses: never act on them as real. The same real value gets the same stand-in all run, so "
             "you can join, group and count on them, and compare them with = or IN to stand-ins you were shown. "
-            "Dates come back as years, ZIP codes as 3 digits, and some columns are removed or withheld. "
+            "Dates come back as years, with a year 90 or more years back as one group, ZIP codes as 3 digits, "
+            "and some columns are removed or withheld. "
             + (
                 "Text and JSON are cleaned in this process after the query runs, by a finder that can miss "
                 "identifiers; SQL can select, group, count and test them for NULL, and read a long cell in "
@@ -166,7 +167,7 @@ class Gateway:
         ]
         groups = (
             (phi_rules.FAKE, "made-up stand-ins", lambda c: f"{c.name} ({c.kind})"),
-            (phi_rules.YEAR, "year only", lambda c: c.name),
+            (phi_rules.YEAR, f"year, {cutoff} or earlier grouped", lambda c: c.name),
             (phi_rules.BIRTH_YEAR, f"birth year, {cutoff} or earlier grouped", lambda c: c.name),
             (phi_rules.AGE, "age, over 89 grouped", lambda c: c.name),
             (phi_rules.ZIP3, "first 3 ZIP digits", lambda c: c.name),

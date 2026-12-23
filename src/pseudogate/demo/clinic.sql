@@ -104,7 +104,7 @@ INSERT INTO patients VALUES
     ('PT-0001', 'CLN-48213', 'Zephyrine', 'Quillfeather', 'Zephyrine Quillfeather', '666-01-4821', 'WY-DL-0042117',
      '1931-05-09', 93, 'F', '4410 Larkspur Hollow Rd', 'Quillmarsh', 'Thornwick County', 'OR', '97405',
      'zephyrine.q@example.org', '(503) 555-0142', '(503) 555-0143', CAST('photo-PT-0001' AS BYTEA),
-     '{"allergies": "penicillin", "emergency_contact": "Odalric Brisevaine"}', 'Lives with nephew Tybalt; prefers morning calls',
+     '{"allergies": "penicillin", "emergency_contact": "Odalric Brisevaine"}', 'Lives with nephew Tybalt; prefers morning calls. Born 05/09/1931.',
      'PR-01', TRUE, '2025-11-03'),
     ('PT-0002', 'CLN-51907', 'Odalric', 'Brisevaine', 'Odalric Brisevaine', '666-02-7730', NULL,
      '1936-07-01', 90, 'M', '88 Kestrevar Lane', 'Brannockford', 'Ebbsworth County', 'WY', '82190',
@@ -150,8 +150,9 @@ INSERT INTO coverage VALUES
     ('CV-03', 'PT-0004', 'MBR-11604-C', 'POL-DC-90133', 'ACCT-4410-Z', 'Bronze'),
     ('CV-04', 'PT-0007', 'MBR-65532-D', 'POL-MA-34109', 'ACCT-7702-K', 'Gold');
 
+-- 1934-02-11 is a non-birth date. In 2026 that year shows an age over 89.
 INSERT INTO devices VALUES
-    ('DV-01', 'PT-0001', '(01)00643169007222(21)DEMO-42', 'SN-DEMO-0042', '2019-09-12'),
+    ('DV-01', 'PT-0001', '(01)00643169007222(21)DEMO-42', 'SN-DEMO-0042', '1934-02-11'),
     ('DV-02', 'PT-0004', '(01)00885074305588(21)DEMO-77', 'SN-DEMO-0077', '2024-01-30');
 
 INSERT INTO portal_logins VALUES

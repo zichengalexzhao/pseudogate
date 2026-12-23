@@ -2,7 +2,7 @@
 
 Intent: PHI mode with the phi extra installed finds Safe Harbor identifiers in text and JSON
 cells with a pinned model, Presidio's pattern recognizers and our rules (a code rule, dates kept
-as their year, ages over 89 as "90 or older", a cell of one letter, of two letters in one case or
+as their year, a year 90 or more years back as one group, ages over 89 as "90 or older", a cell of one letter, of two letters in one case or
 of three letters in one case that are not a Census name kept as it is), and swaps each for a fake
 from the table columns use, so one real value gets one fake for the run. JSON keys named like
 identifier columns get that column's change. LangGraph
@@ -88,6 +88,23 @@ def test_code_rule_replaces_a_word_of_digits_and_keeps_years_and_units():
 def test_dates_are_kept_as_their_year():
     text = cleaner().clean_text("Seen on March 12, 2019, on 2019-03-12, and in 2019.")
     assert text == "Seen on 2019, on 2019, and in 2019."
+
+
+def test_a_date_inside_a_clinic_note_does_not_keep_a_year_90_or_more_years_back(clinic_with_extra):
+    # Intent: a note with Born 05/09/1931 must not come back as Born 1931, and any year 90 or
+    # more years back in cleaned text is grouped the same way, including a year standing alone
+    # and a date under a key that is not a birth date. The note is the made-up clinic row for
+    # PT-0001. The clock is 2026-12-21, the same clock the column tests use, so the group is
+    # 1936 or earlier, worked out from that date, not from the code.
+    clinic_with_extra.phi.today = lambda: datetime.date(2026, 12, 21)
+    # id is a stand-in, so the note is read with the other notes, not filtered by id.
+    note = clinic_with_extra.run_query("SELECT notes FROM patients")
+    assert "1931" not in note
+    assert "Born 1936 or earlier" in note
+    bare = clinic_with_extra.phi_cleaner.clean_text("First seen 1934.")
+    assert bare == "First seen 1936 or earlier."
+    keyed = json.loads(clinic_with_extra.phi_cleaner.clean_text(json.dumps({"admit_date": "1934-02-11"})))
+    assert keyed == {"admit_date": "1936 or earlier"}
 
 
 def test_ages_over_89_become_90_or_older():

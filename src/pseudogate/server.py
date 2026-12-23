@@ -68,9 +68,10 @@ vehicle numbers, keys) hold stand-ins drawn at random for this server run: reali
 phones in 555-0100 to 555-0199, emails under example.com. The same real value gets the
 same stand-in all run, so you can join, group by, count (COUNT(DISTINCT mrn) is the
 real number) and compare with = or IN to a stand-in you were shown. Nothing else runs
-on those columns. Dates come back as years, ZIP codes as 3 digits, and place and picture
-columns are removed. Text and JSON are cleaned in this process by a finder that can miss
-identifiers when the phi extra is installed, and withheld otherwise; you can select, group
+on those columns. Dates come back as years, with a year 90 or more years back as one group,
+ZIP codes as 3 digits, and place and picture columns are removed. Text and JSON are cleaned
+in this process by a finder that can miss identifiers when the phi extra is installed, and
+withheld otherwise; you can select, group
 by, count and test them for NULL, and read a long cell in pieces with substr(column, 198,
 200) in the outermost select list, nothing else. PHI mode returns stand-ins for identifiers
 it finds and can miss others. Years, 3-digit ZIP codes, sex, clinical values, unmatched
