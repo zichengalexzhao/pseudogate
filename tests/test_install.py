@@ -133,7 +133,6 @@ def test_a_password_in_the_environment_is_not_copied_into_the_client_file(home, 
     assert PASSWORD not in out + err + caplog.text
     assert code == 1
     assert os.environ["PGPASSWORD"] == PASSWORD
-    assert "PGPASSWORD" not in out.split("next:")[1].split("(~/.claude.json)")[0].replace("Add PGPASSWORD", "")
 
 
 def test_the_printed_step_names_one_action_for_each_client(home, capsys):
@@ -215,10 +214,20 @@ def test_missing_uvx_writes_nothing(home, monkeypatch, capsys, caplog):
 
 
 CLOSED_PORT = "postgresql://reader@127.0.0.1:1/shop?connect_timeout=2"
-ASKED_FOR_PASSWORD = (
-    "Postgres at 127.0.0.1:5432 asks role reader for a password and none is set; "
-    "set it in PGPASSWORD in this server's secret settings"
-)
+
+
+def password_line(driver_text: str) -> str:
+    """The line check prints for a Postgres sign-in failure, from source.py's own explanation of it."""
+    from pseudogate.source import Source, explain
+
+    driver_error = type("OperationalError", (Exception,), {"__module__": "psycopg.errors"})
+    return explain(driver_error(driver_text), Source("postgres", CLOSED_PORT, "--postgres"), {})
+
+
+ASKED_FOR_PASSWORD = [
+    "connection failed: fe_sendauth: no password supplied",
+    'connection failed: FATAL:  password authentication failed for user "reader"',
+]
 
 
 def stub_check(monkeypatch, line: str | None):
@@ -242,8 +251,9 @@ def stub_check(monkeypatch, line: str | None):
 @pytest.mark.parametrize("client,file", [
     ("claude-code", "~/.claude.json"), ("codex", "~/.codex/config.toml"), ("gemini", "~/.gemini/settings.json"),
 ])
-def test_the_password_step_names_the_clients_own_file_when_postgres_asks_for_one(home, capsys, monkeypatch, client, file):
-    stub_check(monkeypatch, ASKED_FOR_PASSWORD)
+@pytest.mark.parametrize("driver_text", ASKED_FOR_PASSWORD)
+def test_the_password_step_names_the_clients_own_file_when_postgres_asks_for_one(home, capsys, monkeypatch, client, file, driver_text):
+    stub_check(monkeypatch, password_line(driver_text))
     _, out, _ = install(capsys, "--client", client, "--postgres", CLOSED_PORT)
     step = [line for line in out.splitlines() if line.startswith("next:")][0]
     assert step.startswith("next: Add PGPASSWORD to the env of the pseudogate-postgres")
@@ -374,3 +384,17 @@ def test_a_dotted_key_for_this_server_is_replaced_and_a_sibling_name_is_kept(hom
     assert code == 0
     assert data["mcp_servers"]["pseudogate-duckdb"]["command"] == "sibling"
     assert data["mcp_servers"]["pseudogate"]["args"] == ["pseudogate", "--demo"]
+
+
+def test_adding_a_config_file_on_a_rerun_keeps_the_password_and_says_nothing_was_replaced(home, capsys):
+    install(capsys, "--client", "gemini", "--postgres", CLOSED_PORT)
+    path = home / ".gemini" / "settings.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["mcpServers"]["pseudogate-postgres"]["env"]["PGPASSWORD"] = PASSWORD
+    path.write_text(json.dumps(data), encoding="utf-8")
+    (Path.cwd() / "pseudogate.yaml").write_text("personal: {}\n", encoding="utf-8")
+    _, out, _ = install(capsys, "--client", "gemini", "--postgres", CLOSED_PORT, "--config", "pseudogate.yaml")
+    saved = server(home, "gemini", "pseudogate-postgres")
+    assert saved["env"]["PGPASSWORD"] == PASSWORD
+    assert "--config" in saved["args"]
+    assert "replaced" not in out

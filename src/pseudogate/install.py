@@ -96,7 +96,7 @@ def run_install(args: argparse.Namespace, environ: dict[str, str], cwd: Path, ho
     earlier = _existing_entry(path, args.client, name)
     key = _usable_key(earlier) or secrets.token_hex(_KEY_BYTES)
     # Env the user added, such as a password, belongs to the database it was added for.
-    same_database = earlier is not None and earlier.get("args") == launch
+    same_database = earlier is not None and _database_args(earlier.get("args")) == _database_args(launch)
     kept_env = _kept_env(earlier) if same_database else {}
     _write_entry(path, args.client, name, uvx, launch, key, kept_env)
     replaced = " (replaced an entry for another database; its extra settings were not kept)" if earlier is not None and not same_database else ""
@@ -107,6 +107,21 @@ def run_install(args: argparse.Namespace, environ: dict[str, str], cwd: Path, ho
     )
     print(next_step(args.client, needs_password, name))
     return 0 if report.ready else 1
+
+
+def _database_args(args) -> list | None:
+    """The saved start line without --config: a config file changes what is served, not which database."""
+    if not isinstance(args, list):
+        return None
+    kept, skip = [], False
+    for item in args:
+        if skip:
+            skip = False
+        elif item == "--config":
+            skip = True
+        else:
+            kept.append(item)
+    return kept
 
 
 def _source(args: argparse.Namespace, cwd: Path) -> tuple[str, str, Path | None]:
