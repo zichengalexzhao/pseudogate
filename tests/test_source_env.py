@@ -18,9 +18,10 @@ from pseudogate.cli import apply_source, build_gateway, parse_args
 from pseudogate.demo import DEMO_CONFIG
 from pseudogate.source import Source, parse
 
+# Tie-break on min(c.id). Position 2 is a token column, and ORDER BY on a token column is refused.
 TOP_SQL = (
     "SELECT c.full_name, c.email, count(*) AS n FROM customers c JOIN orders o ON o.customer_id = c.id "
-    "GROUP BY 1, 2 ORDER BY 3 DESC, 2 LIMIT 3"
+    "GROUP BY 1, 2 ORDER BY 3 DESC, min(c.id) LIMIT 3"
 )
 
 
