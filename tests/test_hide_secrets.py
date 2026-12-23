@@ -105,17 +105,16 @@ def test_a_query_that_names_a_secret_column_is_refused(apps_db, tmp_path, monkey
         gateway.backend.close()
 
 
-def test_a_personal_label_does_not_tokenize_a_secret(apps_db, tmp_path, monkeypatch):
-    gateway = open_gateway(apps_db, tmp_path, monkeypatch, "personal:\n  apps.api_key: EMAIL\n")
+def test_an_explicit_label_on_a_secret_name_is_kept(apps_db, tmp_path, monkeypatch):
+    # README: a column with an explicit label keeps that label, even when public: lists it.
+    config = "personal:\n  apps.api_key: EMAIL\npublic: [apps.api_key]\n"
+    gateway = open_gateway(apps_db, tmp_path, monkeypatch, config)
     try:
-        result = gateway.query("SELECT * FROM apps", "run_query")
-        with pytest.raises(GatewayError, match="owner hid"):
-            gateway.run_query("SELECT api_key FROM apps")
+        result = gateway.query("SELECT api_key FROM apps", "run_query")
     finally:
         gateway.backend.close()
-    assert "api_key" not in result.columns
+    assert str(result.rows[0][0]).startswith("EMAIL_")
     assert API_KEY not in str(result.rows)
-    assert not any(str(cell).startswith("EMAIL_") for row in result.rows for cell in row)
 
 
 def test_a_public_api_key_comes_back_raw(apps_db, tmp_path, monkeypatch):
@@ -179,6 +178,9 @@ def test_phi_mode_hides_a_secret_named_column(apps_db, tmp_path, monkeypatch):
         ("user_api_key", True),
         ("apiKey", True),
         ("token_count", False),
+        ("token_address", False),
+        ("authorization_number", False),
+        ("api_key_no", False),
         ("api_key_created_at", False),
         ("status", False),
         ("email", False),
@@ -188,3 +190,42 @@ def test_secret_names_match_the_last_words_only(column, secret):
     assert is_secret_name(column) is secret
     if secret:
         assert kind_for_name(column) is None
+
+
+def test_phi_mode_keeps_an_explicit_label_on_a_secret_name(apps_db, tmp_path, monkeypatch):
+    gateway = open_gateway(apps_db, tmp_path, monkeypatch, "personal:\n  apps.api_key: EMAIL\n", phi=True)
+    try:
+        result = gateway.query("SELECT api_key FROM apps", "run_query")
+    finally:
+        gateway.backend.close()
+    assert API_KEY not in str(result.rows)
+
+
+def test_the_audit_log_does_not_count_a_hidden_column_as_read(apps_db, tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    log = tmp_path / "audit.jsonl"
+    args = ["--duckdb", str(apps_db), "--detected-file", str(tmp_path / "detected.yaml"), "--audit-log", str(log)]
+    gateway = build_gateway(parse_args(args))
+    try:
+        gateway.run_query("SELECT * FROM apps")
+        gateway.audit.close()
+    finally:
+        gateway.backend.close()
+    read = [column["column"] for column in json.loads(log.read_text().splitlines()[-1])["columns"]]
+    assert sorted(read) == ["id", "status"]
+
+
+def test_a_table_of_only_secrets_refuses_an_unsupported_clause_without_calling_it_personal(tmp_path, monkeypatch):
+    import duckdb
+
+    path = tmp_path / "keys.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE keys (api_key VARCHAR)")
+    gateway = open_gateway(path, tmp_path, monkeypatch)
+    try:
+        with pytest.raises(GatewayError, match="personal or hidden columns"):
+            gateway.run_query("SELECT * FROM keys WITH (NOLOCK)")
+    finally:
+        gateway.backend.close()

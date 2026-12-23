@@ -301,7 +301,7 @@ def _in_join_condition(node: exp.Expression) -> bool:
 
 
 def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]]:
-    """The catalog columns a query reads, for the audit log.
+    """The catalog columns a query reads, for the audit log. A hidden column is never one: its value is not served.
 
     A column counts when the query names it or a field of it, as in ``intake.name``, and every
     column of a table counts when the query reads the table whole: ``*``, ``t.*``,
@@ -336,7 +336,7 @@ def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) 
     chosen: dict[int, set[str]] = {}
     for node, table in sources:
         reference = ascii_lower(node.alias_or_name)
-        names = {ascii_lower(c.name) for c in table.columns}
+        names = {ascii_lower(c.name) for c in table.columns if not c.hidden}  # a hidden column is never read
         picked = chosen.setdefault(id(table), set())
         row_read = any(q == "" and n == reference and n not in names for q, n in named)
         if whole & {"", reference} or row_read:
@@ -656,38 +656,16 @@ def _unqualify_columns(tree: exp.Expression, node: exp.Table) -> None:
 def _refuse_owner_hidden(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> None:
     """Refuse a query that names a column the owner hid.
 
-    The column is left out of the subquery, so the database would refuse the query anyway.
-    This says the owner hid it, and the message holds the column name, never a value.
+    This says the owner hid it, where the database would only report a missing column. The
+    message holds the column name, never a value.
     """
-    by_reference: dict[tuple[str, str], Column] = {}
-    by_name: dict[str, Column] = {}
-    visible: set[str] = set()
-    for node, table in sources:
-        for column in table.columns:
-            name = ascii_lower(column.name)
-            if column.hidden:
-                by_reference[(ascii_lower(node.alias_or_name), name)] = column
-                by_name.setdefault(name, column)
-            else:
-                visible.add(name)
-    if not by_name:
-        return
-    visible |= {ascii_lower(alias.alias) for alias in tree.find_all(exp.Alias)}
-    used = [
-        (ascii_lower(column.table), ascii_lower(column.name))
-        for column in tree.find_all(exp.Column)
-        if not isinstance(column.this, exp.Star)
-    ]
-    for join in tree.find_all(exp.Join):
-        used += [("", ascii_lower(identifier.name)) for identifier in join.args.get("using") or []]
-    for qualifier, name in used:
-        column = by_reference.get((qualifier, name)) if qualifier else None if name in visible else by_name.get(name)
-        if column is not None:
-            raise Refused(
-                "hidden-column",
-                f"{column.name} is hidden. The owner hid this column, so it is left out of results and a query "
-                "cannot name it. Call describe_table to see what each column comes back as.",
-            )
+    column = phi_rules.first_named_column(tree, sources, lambda c: bool(c.hidden))
+    if column is not None:
+        raise Refused(
+            "hidden-column",
+            f"{column.name} is hidden. The owner hid this column, so it is left out of results and a query "
+            "cannot name it. Call describe_table to see what each column comes back as.",
+        )
 
 
 def _token_subquery(node: exp.Table, table: Table, catalog: Catalog, birth_cutoff: int | None = None) -> exp.Subquery:
@@ -703,7 +681,7 @@ def _token_subquery(node: exp.Table, table: Table, catalog: Catalog, birth_cutof
         raise Refused(
             "table-clause",
             f"That table clause is not supported on {table.display_name}, "
-            + ("which PHI mode changes." if birth_cutoff is not None else "which has personal columns."),
+            + ("which PHI mode changes." if birth_cutoff is not None else "which has personal or hidden columns."),
         )
     inner = catalog.table_ref(table)
     for key in INNER_TABLE_ARGS:

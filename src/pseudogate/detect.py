@@ -7,14 +7,16 @@ unlabelled. They read column names and types, never a value.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 from .catalog import Table
+from .freetext import SECRET_FIELDS
 from .labels import Label
 
 DETECT_MODES = ("off", "names", "values")
 STRICT_KIND = "TEXT"
 NO_PERSONAL_WARNING = (
-    "no column is marked personal, so every value reaches the agent as it is. "
+    "no column is marked personal, so every value it serves reaches the agent as it is. "
     "Label columns in pseudogate.yaml, or run `pseudogate suggest`"
 )
 
@@ -31,16 +33,10 @@ NAME_RULES: dict[str, tuple[str, ...]] = {
     "ADDRESS": ("street", "address", "postcode", "zip", "zip_code", "zipcode", "postal_code", "postalcode"),
 }
 # Hidden, never tokenized. A token of a secret is useless to the agent and still costs context.
-# Matched like the personal rules: the name ends with these words, so `user_api_key` matches
-# and `api_key_created_at` does not. `token` is a last word, so `token_count` does not match.
-SECRET_NAMES = (
-    "password", "password_hash", "passwd",
-    "api_key", "apikey", "x_api_key",
-    "access_token", "refresh_token", "auth_token", "id_token",
-    "webhook_secret", "client_secret", "secret", "secret_key",
-    "private_key", "access_key", "secret_access_key", "authorization",
-    "token",
-)
+# The name ends with one of these words, so `user_api_key` matches and `api_key_created_at` does not.
+# The JSON keys that free-text cleaning keeps whole are the same words, so a column and a key
+# of one name are treated alike; the three extra names are column names, not JSON keys.
+SECRET_NAMES = (*sorted(SECRET_FIELDS), "password_hash", "webhook_secret", "token")
 # `phone_number` is a phone and `email_address` an email, not an address.
 _QUALIFIERS = {"number", "no", "num", "address"}
 _TEXT_TYPES = ("CHAR", "TEXT", "STRING")
@@ -74,17 +70,12 @@ def name_words(column: str) -> list[str]:
     return [w for w in re.split(r"[^a-z0-9]+", _CAMEL.sub("_", column).lower()) if w]
 
 
-def _ends_with(column: str, terms: tuple[str, ...]) -> bool:
-    """Whether ``column`` ends with one of ``terms``, ignoring a trailing qualifier."""
-    words = name_words(column)
-    candidates = [words]
-    if len(words) > 1 and words[-1] in _QUALIFIERS:
-        candidates.insert(0, words[:-1])
-    for candidate in candidates:
-        for term in terms:
-            parts = term.split("_")
-            if candidate[-len(parts):] == parts:
-                return True
+def ends_with(words: list[str], terms: Iterable[str]) -> bool:
+    """Whether the last words of a name are one of ``terms``, each a snake_case phrase."""
+    for term in terms:
+        parts = term.split("_")
+        if words[-len(parts):] == parts:
+            return True
     return False
 
 
@@ -109,37 +100,27 @@ def kind_for_name(column: str) -> str | None:
 
 def is_secret_name(column: str) -> bool:
     """Whether a column's name is a secret the owner hid, such as ``api_key`` or ``user_password_hash``."""
-    return _ends_with(column, SECRET_NAMES)
+    return ends_with(name_words(column), SECRET_NAMES)
 
 
 def detect_columns(tables: list[Table], public: list[Label], mode: str, strict: bool) -> None:
     """Label still-unlabelled columns: by name when ``mode`` is not off, then every text column when strict.
 
-    A column that matches ``public`` is left as it is. A secret name is hidden instead,
-    even when a personal label already set its kind: a token of a secret is useless.
-    Other labelled columns are never touched, so explicit labels win.
+    A labelled column is never touched, so explicit labels win. A column that matches ``public``
+    is left as it is. Of the rest, a secret name is hidden instead of tokenized.
     """
     for table in tables:
         for column in table.columns:
-            # A true/false flag such as is_mobile holds no email, phone or secret.
-            # Secret names are hidden when the name rules run, including over a personal label.
-            # strict would otherwise tokenize the column, so strict hides it too.
-            # detect: off with strict off leaves it stored, with the other name rules.
-            secret = (
-                not is_boolean_type(column.type)
-                and is_secret_name(column.name)
-                and (mode != "off" or strict)
-            )
-            if column.kind and not secret:
+            if column.kind:
                 continue
             if any(label.matches(table, column.name) for label in public):
                 column.labelled = "public"
-                column.hidden = ""
-                if secret:
-                    column.kind, column.detected = None, ""
                 continue
-            if secret:
-                column.hidden, column.kind, column.detected = "name", None, ""
+            # A true/false flag such as is_mobile holds no email, phone or secret.
+            # Strict hides every secret-named column, whatever its type: it never serves one stored.
+            # detect: off with strict off leaves it stored, with the other name rules.
+            if (mode != "off" or strict) and not is_boolean_type(column.type) and is_secret_name(column.name):
+                column.hidden = "name"
                 continue
             named = mode != "off" and not is_boolean_type(column.type)
             kind = kind_for_name(column.name) if named else None

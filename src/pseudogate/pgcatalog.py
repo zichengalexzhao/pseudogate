@@ -855,8 +855,6 @@ def _column_description(column: Column, cutoff: int | None) -> str:
     """What \\d+ and col_description() show: how the column comes back, then its own description."""
     if cutoff is not None:
         how = f"PHI mode: {phi_rules.describe(column, cutoff)}."
-    elif column.hidden:
-        how = "Hidden by the owner; left out of results."
     elif column.kind:
         how = f"Comes back as a token ({column.kind}_...)."
     elif column.clean_text:

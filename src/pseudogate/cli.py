@@ -436,7 +436,7 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
                 report.add("ok", "raw", f"{name} comes back as stored", column=name)
     if wanted and detector is not None:
         report.add("ok", "text", "personal data inside every text cell becomes tokens (free-text cleaning is on)")
-    if not any(c.kind or c.clean_text or c.hidden for t in catalog.tables for c in t.columns):
+    if not any(c.kind or c.clean_text for t in catalog.tables for c in t.columns):
         report.add("warn", "token", NO_PERSONAL_WARNING)
 
 
@@ -762,7 +762,7 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
     personal = sum(len(t.personal) for t in catalog.tables)
     scan_pending = bool(scan and scan.waiting())
     _log_detected(catalog)
-    if not personal and not scan_pending and not any(c.hidden for t in catalog.tables for c in t.columns):
+    if not personal and not scan_pending:
         logger.warning(NO_PERSONAL_WARNING)
     logger.info(
         "serving %d tables with %d personal columns from %s%s",
