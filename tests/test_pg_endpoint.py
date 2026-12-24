@@ -810,7 +810,7 @@ PATIENTS_AS_SERVED = [
     ("id", "text"), ("mrn", "text"), ("first_name", "text"), ("last_name", "text"), ("full_name", "text"),
     ("ssn", "text"), ("drivers_license", "text"), ("birth_date", "text"), ("age", "text"), ("state", "VARCHAR"),
     ("zip", "text"), ("email", "text"), ("phone", "text"), ("fax", "text"), ("primary_provider_id", "text"),
-    ("deceased", "boolean"), ("death_date", "text"),
+    ("deceased", "boolean"), ("death_date", "text"), ("employer", "text"),
 ]
 # How each backend's catalog names the clinic's VARCHAR: DuckDB's VARCHAR has no length, as text.
 VARCHAR = {"duckdb": "text", "postgres": "character varying"}

@@ -36,12 +36,13 @@ from pseudogate.tokens import TokenKey
 TODAY = datetime.date(2026, 12, 21)
 
 # Identifier columns of the demo clinic, typed from src/pseudogate/demo/clinic.sql by the rules
-# PHI mode was asked for: names, the 164.514(b)(2)(i) identifiers, id, *_id and keys.
+# PHI mode was asked for: names, the 164.514(b)(2)(i) identifiers (an employer's name among
+# them), id, *_id and keys.
 IDENTIFIERS = {
     "providers": ["id", "full_name", "license_number"],
     "patients": [
         "id", "mrn", "first_name", "last_name", "full_name", "ssn", "drivers_license",
-        "email", "phone", "fax", "primary_provider_id",
+        "email", "phone", "fax", "primary_provider_id", "employer",
     ],
     "visits": ["id", "patient_id", "provider_id"],
     "coverage": ["id", "patient_id", "member_id", "policy_number", "account_number"],
@@ -320,7 +321,23 @@ HEALTH_NAMES = [
 ]
 
 
-@pytest.mark.parametrize(("name", "type_", "change", "kind"), HEALTH_NAMES)
+# The ask to treat employer and company names as identifiers in PHI mode: 164.514(b)(2)(i)
+# lists the identifiers of the individual's employers. A column for an employer's address,
+# phone, number or key keeps the change of what it holds.
+EMPLOYER_NAMES = [
+    ("employer", "VARCHAR", phi.FAKE, "COMPANY"),
+    ("employer_name", "VARCHAR", phi.FAKE, "COMPANY"),
+    ("company", "VARCHAR", phi.FAKE, "COMPANY"),
+    ("company_name", "VARCHAR", phi.FAKE, "COMPANY"),
+    ("patientEmployer", "VARCHAR", phi.FAKE, "COMPANY"),
+    ("employer_address", "VARCHAR", phi.REMOVED, None),
+    ("employer_phone", "VARCHAR", phi.FAKE, "PHONE"),
+    ("company_number", "VARCHAR", phi.FAKE, "KEY"),
+    ("employer_id", "INTEGER", phi.FAKE, "KEY"),
+]
+
+
+@pytest.mark.parametrize(("name", "type_", "change", "kind"), HEALTH_NAMES + EMPLOYER_NAMES)
 def test_column_change_follows_its_name_and_type(name, type_, change, kind):
     column = Column(name, type_)
     phi.classify([Table("main", "t", [column])], [])
@@ -339,13 +356,14 @@ DOCUMENTATION_NETWORKS = [ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198
 
 
 def test_identifiers_come_back_as_realistic_stand_ins(clinic, clinic_values):
-    rows = table_rows(clinic.run_query("SELECT full_name, first_name, last_name, phone, fax, email, ssn FROM patients"))
+    rows = table_rows(clinic.run_query("SELECT full_name, first_name, last_name, employer, phone, fax, email, ssn FROM patients"))
     logins = table_rows(clinic.run_query("SELECT ip_address, login_url FROM portal_logins"))
     real = source_values(clinic_values, IDENTIFIERS)
     firsts, lasts = set(names("first_names.txt")), set(names("last_names.txt"))
-    for full, first, last, *numbers in rows:
+    for full, first, last, employer, *numbers in rows:
         assert full.split(" ")[0] in firsts and full.split(" ")[1] in lasts
         assert first in firsts and last in lasts
+        assert employer == "NULL" or employer.rsplit(" ", 2)[0] in lasts  # a surname, a trade and an ending
         for (column, shape), value in zip(SHAPES.items(), numbers):
             assert value == "NULL" or shape.fullmatch(value), column
     for ip, url in logins:
@@ -390,6 +408,29 @@ def test_same_value_gets_same_stand_in_and_joins_still_work(clinic):
     assert visits[deceased_id] == "2"  # PT-0001, who died, had two visits
     assert [deceased_mrn, "2", "1"] in joined
     assert distinct == [["3", "3"]]
+
+
+class Misses:
+    """A stand-in for the text model that finds nothing, as the model does when it misses a name."""
+
+    def find_batch(self, texts):
+        return [[] for _ in texts]
+
+
+# The ask to treat employer names as identifiers: an employer column is never left raw, even
+# by a text finder that misses the name. Two clinic patients share one employer.
+def test_an_employer_column_comes_back_as_company_stand_ins(clinic_source, clinic_values, monkeypatch):
+    gateway = open_clinic(*clinic_source, monkeypatch=monkeypatch, finder=Misses())
+    if gateway.scan:
+        gateway.scan.join()
+    grouped = gateway.run_query("SELECT employer, COUNT(*) FROM patients GROUP BY employer")
+    employers = counts(grouped)
+    shared = next(name for name, count in employers.items() if count == "2")
+    found = table_rows(gateway.run_query(f"SELECT COUNT(*) FROM patients WHERE employer = '{shared}'"))
+    gateway.backend.close()
+    assert sorted(employers.values()) == ["1", "1", "1", "2", "3"]  # 4 employers and 3 patients with none
+    assert found == [["2"]]
+    assert [name for name in clinic_values[("patients", "employer")] if name in grouped] == []
 
 
 def test_stand_in_named_in_sql_reads_its_row(clinic):
@@ -578,6 +619,7 @@ def test_list_and_describe_say_what_each_column_becomes(duckdb_clinic):
     assert "removed: street_address (a place smaller than a state)" in listed
     assert "never act on them as real" in listed
     assert rows["mrn"] == "made-up MRN stand-in, not the real value"
+    assert rows["employer"] == "made-up COMPANY stand-in, not the real value"
     assert rows["birth_date"] == "birth year, returned as text: compare with a quoted year such as '1980'; 1936 or earlier shown as '1936 or earlier'"
     assert rows["age"] == "age; over 89 shown as '90 or older'"
     assert rows["zip"] == "first 3 ZIP digits; 000 where that area has 20,000 people or fewer"

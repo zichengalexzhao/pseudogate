@@ -116,6 +116,15 @@ def _street(rng: random.Random, wide: int) -> str:
     return f"{rng.randint(1, 9999)} {rng.choice(_STREET_NAMES)} {rng.choice(_STREET_SUFFIXES)}"
 
 
+_TRADES = ("Supply", "Freight", "Lumber", "Hardware", "Printing", "Textiles", "Foods", "Tool", "Paper", "Builders", "Logistics")
+_FIRM_ENDINGS = ("Co.", "Inc.", "LLC", "Group", "Company")
+
+
+def _company(rng: random.Random, wide: int) -> str:
+    # A surname, a trade and an ending, each from a fixed list, never from the employer it stands for.
+    return f"{_last(rng, wide)} {rng.choice(_TRADES)} {rng.choice(_FIRM_ENDINGS)}"
+
+
 def _udi(rng: random.Random, wide: int) -> str:
     # A GS1 device identifier with its serial number, as printed on implant labels.
     return f"(01){_digits(rng, 14)}(21){_letters(rng, 8 + wide, string.ascii_uppercase + string.digits)}"
@@ -136,6 +145,7 @@ SHAPES: dict[str, Callable[[random.Random, int], str]] = {
     "PERSON": lambda rng, wide: f"{_first(rng, 0)} {_last(rng, wide)}",
     "FIRST_NAME": _first,
     "LAST_NAME": _last,
+    "COMPANY": _company,
     "EMAIL": _email,
     "PHONE": _phone,
     "FAX": _phone,

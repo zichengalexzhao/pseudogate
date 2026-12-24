@@ -122,6 +122,9 @@ IDENTIFIER_RULES: list[tuple[str, tuple[str, ...]]] = [
         "dea_number", "certificate", "certificate_number", "cert_number",
     )),
     ("ID", ("national_id", "nationalid", "passport", "passport_number", "tax_id", "taxid", "ein", "itin")),
+    # 164.514(b)(2)(i) lists the identifiers of the individual's employers, and HHS's guidance
+    # names employers' names among those to remove.
+    ("COMPANY", ("employer", "employer_name", "employername", "company", "company_name", "companyname", "workplace")),
     # Initials (first_initial, last_initial, initials) are named here because the text cleaner
     # keeps a cell of one letter, or of two or three letters in one case such as JS or JFK, as it is.
     ("FIRST_NAME", (
@@ -159,6 +162,9 @@ DATE_TERMS = (
 # Names of keys and of "any other unique identifying number, characteristic, or code".
 KEY_TERMS = ("id", "uuid", "guid", "key", "sk", "pk", "fk", "number", "num", "no", "nbr")
 _QUALIFIERS = {"number", "no", "num", "address"}
+# Kinds whose value is a name, which a qualifier never follows: employer_address is a place
+# and company_number a key, not an employer's name.
+_NAME_KINDS = {"COMPANY", "FIRST_NAME", "LAST_NAME", "PERSON"}
 
 _NUMBER = re.compile(
     r"^(TINYINT|SMALLINT|INTEGER|INT|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|UHUGEINT|VARINT"
@@ -193,12 +199,12 @@ def identifier_kind(name: str) -> str | None:
         return None
     if words == ["name"]:
         return "PERSON"
-    candidates = [words]
+    for kind, terms in IDENTIFIER_RULES:
+        if _ends_with(words, terms):
+            return kind
     if len(words) > 1 and words[-1] in _QUALIFIERS:
-        candidates.append(words[:-1])  # phone_no is a phone, email_address an email
-    for candidate in candidates:
-        for kind, terms in IDENTIFIER_RULES:
-            if _ends_with(candidate, terms):
+        for kind, terms in IDENTIFIER_RULES:  # phone_no is a phone, email_address an email
+            if kind not in _NAME_KINDS and _ends_with(words[:-1], terms):
                 return kind
     return None
 

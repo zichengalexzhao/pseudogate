@@ -48,6 +48,7 @@ def test_nemotron_labels_map_to_the_plan_kinds_and_ages_count_only_over_89():
     assert kinds.nemotron_kind("medical_record_number", "MRN-0042-7731") == "H"
     assert kinds.nemotron_kind("credit_debit_card", "4111 1111 1111 1111") == "J"
     assert kinds.nemotron_kind("user_name", "oona_h") == "R"
+    assert kinds.nemotron_kind("company_name", "Vexholt Cooperage") == "A"  # the rule lists employers' identifiers
     assert kinds.nemotron_kind("age", "92 years") == "C"
     assert kinds.nemotron_kind("age", "89") is None
     assert kinds.nemotron_kind("state", "Oregon") is None
@@ -188,10 +189,11 @@ def test_a_run_leaking_more_than_the_baseline_fails_and_fewer_is_reported():
 
 
 def test_committed_baseline_holds_the_reproduced_nemotron_counts():
-    # The 2026-12-21 measurement: pseudogate left 2,860 of 5,960 identifiers raw on these 1,000 records.
+    # The measurement with company_name counted as a name: pseudogate left 2,860 of the other
+    # 5,960 identifiers raw on these 1,000 records, and all 183 company names.
     baseline = json.loads(run.BASELINE.read_text(encoding="utf-8"))
-    assert baseline["sets"]["nemotron"]["identifiers"] == 5960
-    assert baseline["leaked"]["pseudogate"]["nemotron"] == 2860
+    assert baseline["sets"]["nemotron"]["identifiers"] == 6143
+    assert baseline["leaked"]["pseudogate"]["nemotron"] == 3043
 
 
 def test_bench_runs_the_traces_through_the_gateway_and_writes_both_reports(tmp_path, monkeypatch, detector):

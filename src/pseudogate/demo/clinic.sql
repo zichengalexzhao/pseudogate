@@ -1,4 +1,4 @@
--- Demo clinic for pseudogate's PHI mode. Every person, place and number here is made up:
+-- Demo clinic for pseudogate's PHI mode. Every person, employer, place and number here is made up:
 -- names are invented, emails and web addresses use the reserved example.org domain, phone
 -- numbers use the fictional 555-01xx range, IP addresses are in the private 10.0.0.0/8 block,
 -- and Social Security numbers start with 666, which is never issued.
@@ -39,7 +39,8 @@ CREATE TABLE patients (
     notes VARCHAR,
     primary_provider_id VARCHAR REFERENCES providers (id),
     deceased BOOLEAN NOT NULL,
-    death_date DATE
+    death_date DATE,
+    employer VARCHAR
 );
 
 CREATE TABLE visits (
@@ -107,35 +108,35 @@ INSERT INTO patients VALUES
      '1931-05-09', 93, 'F', '4410 Larkspur Hollow Rd', 'Quillmarsh', 'Thornwick County', 'OR', '97405',
      'zephyrine.q@example.org', '(503) 555-0142', '(503) 555-0143', CAST('photo-PT-0001' AS BYTEA),
      '{"allergies": "penicillin", "emergency_contact": "Odalric Brisevaine"}', 'Lives with nephew Tybalt; prefers morning calls. Born 05/09/1931.',
-     'PR-01', TRUE, '2025-11-03'),
+     'PR-01', TRUE, '2025-11-03', 'Brindlemoor Lantern Works'),
     ('PT-0002', 'CLN-51907', 'Odalric', 'Brisevaine', 'Odalric Brisevaine', '666-02-7730', NULL,
      '1936-07-01', 90, 'M', '88 Kestrevar Lane', 'Brannockford', 'Ebbsworth County', 'WY', '82190',
      'odalric.b@example.org', '(307) 555-0118', NULL, NULL,
-     '{"allergies": "none"}', 'Walks with a cane', 'PR-03', FALSE, NULL),
+     '{"allergies": "none"}', 'Walks with a cane', 'PR-03', FALSE, NULL, NULL),
     ('PT-0003', 'CLN-60344', 'Yvaine', 'Ondrejka', 'Yvaine Ondrejka', '666-03-1189', 'VT-DL-5560213',
      '1937-02-11', 89, 'F', '12 Gwendraith Court', 'Velloway Springs', 'Isembard County', 'VT', '05901',
      'yvaine.o@example.org', '(802) 555-0167', NULL, CAST('photo-PT-0003' AS BYTEA),
-     NULL, NULL, 'PR-02', FALSE, NULL),
+     NULL, NULL, 'PR-02', FALSE, NULL, NULL),
     ('PT-0004', 'CLN-72256', 'Hesperix', 'Pellinore', 'Hesperix Pellinore', '666-04-9022', NULL,
      '1981-03-14', 45, 'M', '301 Lysandre Avenue', 'Mabyn Heights', 'Quennell County', 'DC', '20202',
      'hesperix.p@example.org', '(202) 555-0131', '(202) 555-0132', NULL,
-     '{"allergies": "latex"}', 'Works night shifts', 'PR-01', FALSE, NULL),
+     '{"allergies": "latex"}', 'Works night shifts at Vexholt Cooperage', 'PR-01', FALSE, NULL, 'Vexholt Cooperage'),
     ('PT-0005', 'CLN-80415', 'Jorunn', 'Wystan', 'Jorunn Wystan', '666-05-3376', 'NY-DL-7781204',
      '1965-08-30', 61, 'F', '9 Rhosyn Place', 'Sefton Falls', 'Ulfric County', 'NY', '10001',
      'jorunn.w@example.org', '(212) 555-0175', NULL, NULL,
-     NULL, 'Asked for large-print forms', 'PR-02', FALSE, NULL),
+     NULL, 'Asked for large-print forms', 'PR-02', FALSE, NULL, 'Thistlewane Ferry Company'),
     ('PT-0006', 'CLN-83390', 'Corvina', 'Ozwin', 'Corvina Ozwin', '666-06-4410', NULL,
      '1996-12-02', 30, 'F', '77 Aldous Road', 'Quillmarsh', 'Thornwick County', 'OR', '97401-2210',
      'corvina.o@example.org', '(541) 555-0109', NULL, NULL,
-     NULL, NULL, 'PR-01', FALSE, NULL),
+     NULL, NULL, 'PR-01', FALSE, NULL, 'Vexholt Cooperage'),
     ('PT-0007', 'CLN-90128', 'Ximena', 'Ravelle', 'Ximena Ravelle', '666-07-2287', 'MA-DL-3304491',
      '1949-04-18', 77, 'F', '5 Florian Street', 'Zuleika Point', 'Bexley County', 'MA', '02134',
      'ximena.r@example.org', '(617) 555-0156', NULL, NULL,
-     '{"allergies": "sulfa"}', NULL, 'PR-02', FALSE, NULL),
+     '{"allergies": "sulfa"}', NULL, 'PR-02', FALSE, NULL, 'Orrimund Glassworks'),
     ('PT-0008', 'CLN-93771', 'Lysandre', 'Perrault', 'Lysandre Perrault', NULL, NULL,
      '1974-10-25', 52, 'M', NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL,
-     NULL, NULL, NULL, FALSE, NULL);
+     NULL, NULL, NULL, FALSE, NULL, NULL);
 
 INSERT INTO visits VALUES
     ('VS-0001', 'PT-0001', 'PR-01', '2024-03-05 09:14:00', '2024-03-08', 3, 1840.00, 'I50.9', 'Fluid overload; diuretics adjusted'),

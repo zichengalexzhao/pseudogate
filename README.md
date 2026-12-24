@@ -890,7 +890,7 @@ legal advice. Use it under a business associate agreement or an expert's review.
 PHI mode gives many columns one change drawn from the HIPAA Safe Harbor list
 ([45 CFR 164.514(b)(2)](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-E/section-164.514)).
 It does not apply that method in full. A number whose name matches no rule stays
-as stored, and employer names are not covered. It can miss identifiers.
+as stored. It can miss identifiers.
 A column's change is made inside the database, so its raw value never leaves it, except for
 text, JSON and binary columns: with the phi extra, pseudogate reads those raw and cleans them
 in its own process before any reply. Without it, text and JSON are withheld with the command
@@ -910,7 +910,7 @@ pseudogate logs the limit once at every start in PHI mode.
 
 | Column | Comes back as |
 | --- | --- |
-| Names, `id`, `*_id`, primary and foreign keys, and the identifiers Safe Harbor lists (phone, fax, email, SSN, medical record, health plan, account, license, vehicle, device, URL and IP numbers) | a made-up stand-in, see below |
+| Names, employer and company names, `id`, `*_id`, primary and foreign keys, and the identifiers Safe Harbor lists (phone, fax, email, SSN, medical record, health plan, account, license, vehicle, device, URL and IP numbers) | a made-up stand-in, see below |
 | `DATE` and `TIMESTAMP` | the year; a year 90 or more years back becomes one value, such as `1936 or earlier` |
 | a birth date or birth year | the year; years 90 or more years back become one value, such as `1936 or earlier` |
 | an age | the age; over 89 becomes `90 or older` |
@@ -927,8 +927,11 @@ pseudogate logs the limit once at every start in PHI mode.
 Health names join the name rules in PHI mode: `mrn`, `member_id`, `subscriber_id`,
 `policy_number`, `account_number`, `license_number`, `vin`, `plate`, `serial`, `udi`,
 `device_id`, `ip_address`, `url`, `fax`, admission, discharge and death dates, `age`, `zip`,
-`city` and `county`. A column labelled with `personal:`, dbt meta or a policy tag keeps its
-kind. Primary and foreign keys are read from the database, and a foreign key gets the kind
+`city` and `county`. So do `employer`, `employer_name`, `company`, `company_name` and
+`workplace`, since Safe Harbor lists the identifiers of a person's employers; a column for an
+employer's address, phone or number keeps the change of what it holds, and a company column
+that names no one's employer, such as an insurer, can be listed under `public:`. A column
+labelled with `personal:`, dbt meta or a policy tag keeps its kind. Primary and foreign keys are read from the database, and a foreign key gets the kind
 of the column it points to, so the two still join. Removed and withheld columns are left out
 of `SELECT *`, and naming one is refused with the reason. `list_tables` and
 `describe_table` say what each column becomes, and psql's `\d+` through `serve-pg` says it
@@ -946,13 +949,14 @@ agent reads `Marylynn Still` and `434-555-0196` rather than `PERSON_eceb0ea32637
 | Lan Steen | 31113308 | 273-555-0163 | 1937 | 89 | 000 | 1 |
 | Alexandra Fullerton | 82311225 | 731-555-0150 | 1965 | 61 | 100 | 1 |
 
-Some stand-ins use a range set aside so they reach no one. Names come from Census
-lists, and record numbers are random in a real shape, so those can match a real
-identifier:
+Some stand-ins use a range set aside so they reach no one. Names and company names come
+from Census lists, and record numbers are random in a real shape, so those can match a real
+person, company or identifier:
 
 | Kind | Stand-in |
 | --- | --- |
 | names | a first name and a surname from the 1990 Census name frequency lists |
+| employer and company names | a surname from the same lists, a trade such as `Supply` and an ending such as `Co.` |
 | phone and fax | an area code, then 555-0100 to 555-0199, the range kept for fiction |
 | email | `first.last` and a number at `example.com` ([RFC 2606](https://www.rfc-editor.org/rfc/rfc2606)) |
 | URL | a path on a host under `example.com` |
@@ -1052,17 +1056,17 @@ finder missed, and that miss is hard to spot. A year 90 or more years back comes
 clinical values and unmatched numbers come back as stored. It is not a promise that none is missed.
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
-Nemotron-PII and on 200 made-up agent traces. PHI mode left 47 of 5,960 identifiers raw on the
-health records (0.8%) and 0 of 6,002 on the traces. Of the 47, 7 are years alone (a year 90 or more years back is grouped, a later year is kept), 35 are labels in the test set that are not
-identifiers in the text, such as `Date of Service`, `Dr.` or a blank string, and 5 are
-identifiers the finder missed. The
+Nemotron-PII and on 200 made-up agent traces. PHI mode left 48 of 6,143 identifiers raw on the
+health records (0.8%) and 0 of 6,002 on the traces. Of the 48, 7 are years alone (a year 90 or more years back is grouped, a later year is kept), 35 are labels in the test set that are not
+identifiers in the text, such as `Date of Service`, `Dr.` or a blank string, and 6 are
+identifiers the finder missed, one of them among the 183 company names. The
 bench fails when a change leaves more raw than that (`bench/phi/phi-ceiling.json`). Per kind,
 the share removed on the health records by free-text cleaning (`clean_free_text`), then by PHI
 mode:
 
 | Identifier | In a column | In text and JSON | Removed by free-text cleaning → by PHI mode |
 | --- | --- | --- | --- |
-| Names | stand-in | model | 89% → 99.5% |
+| Names, employer names | stand-in | model | 82% → 99.5% |
 | Places smaller than a state | street, city and county removed; ZIP to 3 digits | model | 49% → 99% |
 | Dates other than the year, ages over 89 | year; a year 90 or more years back grouped; age over 89 grouped | model; a year 90 or more years back grouped | 1% → 97% |
 | Phone | stand-in | pattern, model | 99.5% → 100% |
@@ -1082,7 +1086,8 @@ mode:
 | Any other unique number or code | stand-in | code rule | 15% → 100% |
 
 The health records had no IP addresses; the IP row is from the made-up traces. Vehicle and
-device had 4 and 15 cases. A bench counts an identifier as removed when any part of it changed,
+device had 4 and 15 cases. Free-text cleaning does not look for company names and left all 183
+raw. A bench counts an identifier as removed when any part of it changed,
 and it reads one kind of synthetic record, so real notes can leave more raw.
 
 What this does and does not do:
