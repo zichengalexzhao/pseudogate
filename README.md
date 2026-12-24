@@ -710,6 +710,8 @@ each cell.
   that is new since is checked alone. A table whose rows could not be read is saved as
   `unreadable` and skipped on later starts, so the same columns stay raw or tokens
   every start, until `--rescan`. `--rescan` ignores the file and checks everything again.
+  A server closed while the scan runs stops it after the column it is checking and saves
+  the tables already checked; the next start checks the rest.
 - The sampled rows stay in memory and are dropped. They are never printed, logged,
   saved or sent anywhere; the log has table names, column names and kinds.
 - `list_tables` marks these columns "detected by values" and says what SQL can do with
