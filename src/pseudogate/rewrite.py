@@ -126,6 +126,11 @@ class Rewritten:
     # The text literals the client typed outside any filter. They can come back in a result,
     # where a cleaner would give a personal value in one the token or stand-in a column has.
     typed_text: tuple[str, ...] = ()
+    # For each output column, whether text the query typed can reach it: a literal, alone or
+    # built into a value with more, or a name the query writes that becomes data, such as a
+    # struct key. A cleaner must not give a value found there its token or stand-in. Empty when
+    # no typed text reaches any output; None when the select list cannot be traced.
+    typed_outputs: tuple[bool, ...] | None = ()
     # Each name the SQL gives a catalog table, its alias or else its own name, folded; a name
     # that stands for two different tables is left out. For naming the table of a missing column.
     references: dict[str, Table] = field(default_factory=dict)
@@ -179,6 +184,9 @@ def rewrite(
         _refuse_token_math(tree, token_column, sources, dialect)
         text_columns = _text_output_columns(tree, sources)
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
+    # After cut_pieces, which leaves a piece's whole column where its start and length were,
+    # and before the token subqueries, whose own SQL holds literals the client did not type.
+    typed_outputs = _typed_outputs(tree, sources, dialect, phi=phi is not None)
     columns = _read_columns(tree, sources)
     references = _references(sources)
     named_columns = frozenset(
@@ -220,6 +228,7 @@ def rewrite(
         settled_outputs=settled_outputs,
         text_pieces=text_pieces,
         typed_text=typed_text,
+        typed_outputs=typed_outputs,
         references=references,
         named_columns=named_columns,
     )
@@ -980,46 +989,21 @@ def _is_star(node: exp.Expression) -> bool:
     return isinstance(node, exp.Star) or (isinstance(node, exp.Column) and isinstance(node.this, exp.Star))
 
 
-class _TokenTrace:
-    """Which names and output positions of a query hand back a token column's value unchanged.
+class _OutputTrace:
+    """Follows a query's output columns, in order, through stars, CTEs, subqueries and set operations.
 
-    That is a token column itself, and each name the query gives one further on: an alias of
-    the bare column, a column list on a CTE, a subquery or a table, and the output name of a
-    set operation. A star over a catalog table, a CTE or a subquery stands for its columns in
-    FROM order, a catalog table's as the catalog lists them. Names are matched without
-    following scopes, as _token_column_finder matches them, so a name that carries a token
-    anywhere in the query counts everywhere in it.
+    A star over a catalog table, a CTE or a subquery stands for its columns in FROM order. A
+    subclass says what an output's entry is: ``_item`` for a select item, ``_catalog`` for each
+    column of a catalog table, ``_values`` for each column of a VALUES list.
     """
 
-    def __init__(self, tree: exp.Expression, token_column, sources: list[tuple[exp.Table, Table]], dialect: str):
-        self.token_column = token_column
-        self.reads_tokens = any(table.personal for _, table in sources)
+    def __init__(self, sources: list[tuple[exp.Table, Table]], dialect: str):
         self._dialect = dialect
         self._tables = {id(node): table for node, table in sources}
-        self._references = {ascii_lower(node.alias_or_name) for node, _ in sources}
-        self._names: dict[str, Column] = {}
         self._open: set[int] = set()  # CTEs being expanded, since a recursive one reads itself
-        changed = True
-        while changed:
-            changed = False
-            for name, column in list(self._renames(tree)):
-                if ascii_lower(name) not in self._names:
-                    self._names[ascii_lower(name)] = column
-                    changed = True
-
-    def column(self, node: exp.Column) -> Column | None:
-        found = self.token_column(node)
-        if found or (node.table and ascii_lower(node.table) in self._references):
-            return found
-        return self._names.get(ascii_lower(node.name))
-
-    def bare(self, node: exp.Expression | None) -> Column | None:
-        while isinstance(node, exp.Paren):
-            node = node.this
-        return self.column(node) if isinstance(node, exp.Column) else None
 
     def outputs(self, query: exp.Expression) -> list:
-        """Each output column of a query: its token column, None, or a last _UNKNOWN."""
+        """Each output column of a query: its entry, or a last _UNKNOWN."""
         while isinstance(query, (exp.Subquery, exp.Paren)):
             query = query.this
         if isinstance(query, exp.SetOperation):
@@ -1043,37 +1027,19 @@ class _TokenTrace:
             elif inner.find(exp.Columns):  # DuckDB COLUMNS(): one item, any number of outputs
                 entries.append(_UNKNOWN)
             else:
-                entries.append(self.bare(inner))
+                entries.append(self._item(inner))
             if _UNKNOWN in entries:
                 return entries[: entries.index(_UNKNOWN) + 1]
         return entries
 
-    def _renames(self, tree: exp.Expression):
-        for alias in tree.find_all(exp.Alias):
-            if isinstance(alias.parent, exp.Select):
-                found = self.bare(alias.this)
-                if found:
-                    yield alias.alias, found
-        for table_alias in tree.find_all(exp.TableAlias):
-            names = table_alias.args.get("columns") or []
-            if not names:
-                continue
-            for name, entry in zip(names, self._relation(table_alias.parent)):
-                if entry is _UNKNOWN:
-                    break
-                if entry is not None:
-                    yield name.name, entry
-        for operation in tree.find_all(exp.SetOperation):
-            first = operation
-            while isinstance(first, (exp.SetOperation, exp.Subquery, exp.Paren)):
-                first = first.this
-            if operation.args.get("by_name") or not isinstance(first, exp.Select):
-                continue
-            for item, entry in zip(first.expressions, self.outputs(operation)):
-                if entry is _UNKNOWN or _is_star(item):
-                    break
-                if entry is not None and item.alias_or_name:
-                    yield item.alias_or_name, entry
+    def _item(self, node: exp.Expression):
+        raise NotImplementedError
+
+    def _catalog(self, table: Table) -> list:
+        raise NotImplementedError
+
+    def _values(self, node: exp.Values) -> list:
+        return [_UNKNOWN]
 
     def _star(self, select: exp.Select, star: exp.Expression) -> list:
         from_ = select.args.get("from_")
@@ -1117,7 +1083,7 @@ class _TokenTrace:
         if isinstance(node, exp.Table):
             table = self._tables.get(id(node))
             if table is not None:
-                return [column if column.kind else None for column in table.columns]
+                return self._catalog(table)
             return self._relation(_cte_for(node, self._dialect))
         if isinstance(node, exp.CTE):
             if id(node) in self._open:
@@ -1128,8 +1094,243 @@ class _TokenTrace:
             finally:
                 self._open.discard(id(node))
         if isinstance(node, exp.Subquery):
-            return self._relation(node.this) if isinstance(node.this, exp.Table) else self.outputs(node.this)
+            inner = node.this
+            return self._relation(inner) if isinstance(inner, (exp.Table, exp.Values)) else self.outputs(inner)
+        if isinstance(node, exp.Values):
+            return self._values(node)
         return [_UNKNOWN]
+
+
+class _TokenTrace(_OutputTrace):
+    """Which names and output positions of a query hand back a token column's value unchanged.
+
+    That is a token column itself, and each name the query gives one further on: an alias of
+    the bare column, a column list on a CTE, a subquery or a table, and the output name of a
+    set operation. A catalog table's columns stand in a star as the catalog lists them. Names
+    are matched without following scopes, as _token_column_finder matches them, so a name that
+    carries a token anywhere in the query counts everywhere in it.
+    """
+
+    def __init__(self, tree: exp.Expression, token_column, sources: list[tuple[exp.Table, Table]], dialect: str):
+        super().__init__(sources, dialect)
+        self.token_column = token_column
+        self.reads_tokens = any(table.personal for _, table in sources)
+        self._references = {ascii_lower(node.alias_or_name) for node, _ in sources}
+        self._names: dict[str, Column] = {}
+        changed = True
+        while changed:
+            changed = False
+            for name, column in list(self._renames(tree)):
+                if ascii_lower(name) not in self._names:
+                    self._names[ascii_lower(name)] = column
+                    changed = True
+
+    def column(self, node: exp.Column) -> Column | None:
+        found = self.token_column(node)
+        if found or (node.table and ascii_lower(node.table) in self._references):
+            return found
+        return self._names.get(ascii_lower(node.name))
+
+    def bare(self, node: exp.Expression | None) -> Column | None:
+        while isinstance(node, exp.Paren):
+            node = node.this
+        return self.column(node) if isinstance(node, exp.Column) else None
+
+    def _item(self, node: exp.Expression) -> Column | None:
+        return self.bare(node)
+
+    def _catalog(self, table: Table) -> list:
+        return [column if column.kind else None for column in table.columns]
+
+    def _renames(self, tree: exp.Expression):
+        for alias in tree.find_all(exp.Alias):
+            if isinstance(alias.parent, exp.Select):
+                found = self.bare(alias.this)
+                if found:
+                    yield alias.alias, found
+        for table_alias in tree.find_all(exp.TableAlias):
+            names = table_alias.args.get("columns") or []
+            if not names:
+                continue
+            for name, entry in zip(names, self._relation(table_alias.parent)):
+                if entry is _UNKNOWN:
+                    break
+                if entry is not None:
+                    yield name.name, entry
+        for operation in tree.find_all(exp.SetOperation):
+            first = operation
+            while isinstance(first, (exp.SetOperation, exp.Subquery, exp.Paren)):
+                first = first.this
+            if operation.args.get("by_name") or not isinstance(first, exp.Select):
+                continue
+            for item, entry in zip(first.expressions, self.outputs(operation)):
+                if entry is _UNKNOWN or _is_star(item):
+                    break
+                if entry is not None and item.alias_or_name:
+                    yield item.alias_or_name, entry
+
+
+# The ways a query writes a value of its own. A number counts as well as text: a cast, a
+# concatenation or chr() turns one into text, such as 666 || '-' || 1 || '-' || 4821.
+_TYPED_VALUES = (
+    exp.Literal, exp.HexString, exp.ByteString, exp.BitString, exp.RawString, exp.National, exp.UnicodeString,
+)  # fmt: skip
+# Parts of an expression whose value never comes back in its result: a condition, which rows a
+# query, join or window reads and in what order, and where and how long a text function cuts.
+# Conditions, counts and types are left out whole in _TypedTrace.typed.
+_NOT_RETURNED = (
+    *_ROW_CHOOSING,
+    ((exp.Case, exp.If), frozenset({"this"})),
+    (exp.Filter, frozenset({"expression"})),
+    (exp.Substring, frozenset({"start", "length"})),
+    ((exp.Left, exp.Right, exp.Pad), frozenset({"expression"})),
+    (exp.Repeat, frozenset({"times"})),
+)
+
+
+def _typed_outputs(
+    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str, *, phi: bool
+) -> tuple[bool, ...] | None:
+    """For each output column, whether text the query typed can reach it; empty when none can,
+    None when the select list cannot be traced.
+
+    A cleaner gives a personal value it finds the token or stand-in the same value has in a
+    column. Typed text that reaches a result, even split across literals as in
+    'kenji.bauer' || '@example.com', or written as a struct key or a column name of a subquery
+    read whole, would then give anyone who knows a value the token that finds its row.
+    """
+    trace = _TypedTrace(tree, sources, dialect, phi)
+    if not trace.typed(tree):
+        return ()
+    outputs = trace.outputs(tree)
+    return None if _UNKNOWN in outputs else tuple(outputs)
+
+
+class _TypedTrace(_OutputTrace):
+    """Which output columns of a query text it typed can reach.
+
+    Text reaches an expression through a literal, a struct key the query names, or a column
+    of a CTE, subquery or VALUES list that it reaches, followed by name as _TokenTrace follows
+    tokens: a name typed text reaches anywhere in the query counts everywhere in it. A name
+    pseudogate cannot place counts too: the database names an unnamed expression itself, such
+    as Postgres's replace for replace(...) or BigQuery's f0_, and a CTE or subquery read whole,
+    as in to_json(t), puts the column names the query gave it in the value. A blank text, a date
+    part word, a type's size, and the position and length a text function cuts at do not count.
+    """
+
+    def __init__(self, tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str, phi: bool):
+        super().__init__(sources, dialect)
+        self._phi = phi
+        # The names of the CTEs, subqueries and VALUES lists a FROM reads: each can be read whole.
+        self._derived = {
+            ascii_lower(relation.alias_or_name)
+            for select in tree.find_all(exp.Select)
+            for relation in _from_relations(select)
+            if id(relation) not in self._tables
+        }
+        # A name that stands for a catalog table in one place and a CTE or subquery in another is neither.
+        self._catalog_tables = {ascii_lower(node.alias_or_name) for node, _ in sources} - self._derived
+        self._catalog_columns = {ascii_lower(c.name) for _, table in sources for c in table.columns}
+        self._names = {ascii_lower(a.alias) for a in tree.find_all(exp.Alias)} | {
+            ascii_lower(column.name) for a in tree.find_all(exp.TableAlias) for column in a.args.get("columns") or []
+        }
+        self._typed_names: set[str] = set()
+        changed = True
+        while changed:
+            changed = False
+            for name in list(self._renames(tree)):
+                if name not in self._typed_names:
+                    self._typed_names.add(name)
+                    changed = True
+
+    def typed(self, node: exp.Expression) -> bool:
+        queue = deque([node])
+        while queue:
+            node = queue.popleft()
+            if isinstance(node, exp.Column):
+                if self._column(node):
+                    return True
+                continue
+            if isinstance(node, _TYPED_VALUES):
+                blank = node.is_string and not str(node.this).strip() if isinstance(node, exp.Literal) else False
+                if not blank and not (isinstance(node, exp.Literal) and _is_date_part_unit(node)):
+                    return True
+                continue
+            if isinstance(node, exp.Star):
+                if self._star_reads_derived(node):
+                    return True
+                continue
+            if isinstance(node, (exp.Predicate, exp.Connector, exp.Not, exp.Count, exp.DataType)):
+                continue  # a boolean, a number or a type, never text the query typed
+            if isinstance(node, exp.PropertyEQ) or (isinstance(node, exp.Alias) and not isinstance(node.parent, exp.Select)):
+                return True  # a struct key the query names, as in {'k': 1}, struct_pack(k := 1) or STRUCT(1 AS k)
+            skipped = frozenset().union(*(keys for kinds, keys in _NOT_RETURNED if isinstance(node, kinds)))
+            queue.extend(child for child in node.iter_expressions() if child.arg_key not in skipped)
+        return False
+
+    def _item(self, node: exp.Expression) -> bool:
+        return self.typed(node)
+
+    def _catalog(self, table: Table) -> list:
+        served = _served_outputs(table) if self._phi else [c for c in table.columns if not c.hidden]
+        return [False] * len(served)
+
+    def _values(self, node: exp.Values) -> list:
+        if not node.expressions:
+            return [_UNKNOWN]
+        first = node.expressions[0]
+        return [self.typed(node)] * (len(first.expressions) if isinstance(first, exp.Tuple) else 1)
+
+    def _column(self, node: exp.Column) -> bool:
+        name = ascii_lower(node.name)
+        qualifier = ascii_lower(node.table) if node.table else ""
+        if isinstance(node.this, exp.Star):  # t.* inside an expression
+            return qualifier not in self._catalog_tables
+        if qualifier in self._catalog_tables:
+            return False
+        if name in self._typed_names or (not qualifier and name in self._derived):
+            return True
+        if qualifier in self._catalog_columns:
+            return False  # a field of a catalog column, such as a struct's
+        if name in self._catalog_columns or name in self._names:
+            return False
+        return qualifier != "" or name not in self._catalog_tables  # a catalog table read whole is not typed
+
+    def _star_reads_derived(self, star: exp.Star) -> bool:
+        """Whether a bare * outside COUNT, in a select list or a function's argument, reads a CTE or subquery."""
+        if isinstance(star.parent, exp.Count):
+            return False
+        select = star.find_ancestor(exp.Select)
+        return select is not None and any(id(relation) not in self._tables for relation in _from_relations(select))
+
+    def _renames(self, tree: exp.Expression):
+        """Each name, folded, that typed text reaches: an alias, a column list's name, a set operation's output name."""
+        for alias in tree.find_all(exp.Alias):
+            if isinstance(alias.parent, exp.Select) and self.typed(alias.this):
+                yield ascii_lower(alias.alias)
+        for table_alias in tree.find_all(exp.TableAlias):
+            names = table_alias.args.get("columns") or []
+            entries = self._relation(table_alias.parent) if names else []
+            for index, name in enumerate(names):
+                entry = _entry(entries, index)
+                if entry is _UNKNOWN or entry:
+                    yield ascii_lower(name.name)
+        for operation in tree.find_all(exp.SetOperation):
+            first = operation
+            while isinstance(first, (exp.SetOperation, exp.Subquery, exp.Paren)):
+                first = first.this
+            if operation.args.get("by_name") or not isinstance(first, exp.Select):
+                continue
+            for item, entry in zip(first.expressions, self.outputs(operation)):
+                if entry is _UNKNOWN or _is_star(item):
+                    break
+                if entry and item.alias_or_name:
+                    yield ascii_lower(item.alias_or_name)
+
+
+def _from_relations(select: exp.Select) -> list[exp.Expression]:
+    from_ = select.args.get("from_")
+    return [from_.this, *(join.this for join in select.args.get("joins") or [])] if from_ is not None else []
 
 
 def _typed_token_uses(tree: exp.Expression, token_column, dialect: str) -> list[Column]:

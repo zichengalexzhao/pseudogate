@@ -189,15 +189,15 @@ class _Timed:
         self.cleaner = cleaner
         self.seconds = 0.0
 
-    def clean(self, result, only=None):
+    def clean(self, result, only=None, **marks):
         started = time.perf_counter()
         try:
-            return self.cleaner.clean(result, only)
+            return self.cleaner.clean(result, only, **marks)
         finally:
             self.seconds += time.perf_counter() - started
 
-    def clean_text(self, text: str) -> str:
-        return self.cleaner.clean_text(text)
+    def clean_text(self, text: str, mark: str | None = None) -> str:
+        return self.cleaner.clean_text(text, mark)
 
 
 class PresidioAll:
@@ -211,11 +211,12 @@ class PresidioAll:
         self.analyzer = analyzer
         self.score = score
 
-    def clean(self, result, only=None):
+    # mark and mark_at are taken as the gateway passes them and left unused: every span is [X] already.
+    def clean(self, result, only=None, *, mark=None, mark_at=frozenset()):
         rows = [tuple(self.clean_value(v) if only is None or i in only else v for i, v in enumerate(row)) for row in result.rows]
         return Result(result.columns, rows, result.truncated, result.bytes_scanned)
 
-    def clean_text(self, text: str) -> str:
+    def clean_text(self, text: str, mark: str | None = None) -> str:
         return self.clean_value(text)
 
     def clean_value(self, value):

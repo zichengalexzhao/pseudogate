@@ -9,7 +9,8 @@ identifier columns get that column's change. LangGraph
 msgpack checkpoint blobs are decoded without importing classes; pickle, unknown bytes and base64
 pictures and sounds are removed. SQL may not compute on a text column, because the database holds
 its raw text. Without the extra, text stays withheld and the reply says what to install. Each
-rule's test fails with that rule off.
+rule's test fails with that rule off. A value found in an output column that text typed in the
+query reaches, even only once typed pieces are joined, shows [personal data] instead of a fake.
 
 The model is not loaded here: stub finders stand in for it, and the rules run themselves.
 """
@@ -35,7 +36,7 @@ from pseudogate.catalog import Column
 from pseudogate.cli import build_gateway, parse_args
 from pseudogate.demo import CLINIC_CONFIG, build_demo_duckdb
 from pseudogate.fakes import Fakes
-from pseudogate.gateway import ERROR_MARK, GatewayError
+from pseudogate.gateway import PERSONAL_MARK, GatewayError
 from pseudogate.phi import birth_cutoff, CLEAN, FAKE, REMOVED, ZIP3
 from pseudogate.phitext import WINDOW_CHARS, WINDOW_STEP, Cleaner, PhiFinder, Span, unpack_msgpack
 from pseudogate.tokens import TokenKey
@@ -1042,6 +1043,35 @@ def test_a_typed_value_in_the_select_list_does_not_come_back_as_its_stand_in(not
         gateway.backend.close()
 
 
+# Source: a review found that the check above cleans each literal on its own, so a name split
+# across literals, or typed as a column name of a subquery read whole, came back as its stand-in.
+BUILT_NAMES = (
+    "SELECT 'Ada ' || 'Lovelace' AS n",
+    "SELECT chr(65) || 'da Lovelace' AS n",
+    "WITH t AS (SELECT 'Ada ' AS a) SELECT a || 'Lovelace' AS n FROM t",
+    "SELECT col0 || col1 AS n FROM (VALUES ('Ada ', 'Lovelace'))",  # DuckDB names VALUES columns col0, col1
+    "SELECT body FROM notes UNION ALL SELECT 'Ada ' || 'Lovelace'",
+    'SELECT to_json(t) AS j FROM (SELECT 1 AS "Ada Lovelace") t',
+)
+
+
+def test_a_value_built_in_the_select_list_never_gets_its_stand_in(notes_db, tmp_path, monkeypatch):
+    gateway = _phi_gateway(*notes_db, Marks(**{"Ada Lovelace": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    try:
+        replies = [gateway.run_query(sql) for sql in BUILT_NAMES]
+        kept = gateway.run_query("SELECT code, 'tag' AS kind, body FROM notes")
+        stand_in = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Ada Lovelace"))
+    finally:
+        gateway.backend.close()
+    for sql, reply in zip(BUILT_NAMES, replies):
+        assert stand_in not in reply, sql
+        assert "Ada Lovelace" not in reply, sql
+        assert PERSONAL_MARK in reply, sql
+    # The text column beside a typed label is not reached by it, so it keeps its stand-in.
+    assert table_rows(kept)[0][2].startswith(f"Patient {stand_in}, MRN ")
+    assert PERSONAL_MARK not in kept
+
+
 def test_a_database_error_never_gives_a_typed_value_its_stand_in(notes_db, tmp_path, monkeypatch):
     # A conversion error quotes the text it failed on, and casts and filters are not checked as
     # typed values: a stand-in there would let a typed name be looked up in its column.
@@ -1064,5 +1094,5 @@ def test_a_database_error_never_gives_a_typed_value_its_stand_in(notes_db, tmp_p
         assert message.startswith("The database rejected the query: "), sql
         assert stand_in not in message, sql
         assert "Ada Lovelace" not in message, sql
-        assert ERROR_MARK in message, sql
+        assert PERSONAL_MARK in message, sql
 

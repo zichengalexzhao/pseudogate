@@ -520,7 +520,9 @@ pseudogate refuses, with a message saying what to do instead:
   stand-in the same value has in a column (reason `typed-value`). A date part word such as
   `date_part('dow', ordered_on)` is not counted, and a query whose reply has no cleaned text is
   not checked. A database error shows `[personal data]` in place of each personal value it
-  quotes, typed or stored, never its token or stand-in
+  quotes, typed or stored, never its token or stand-in. A value built from typed pieces, such
+  as `'kenji.bauer' || '@example.com'`, is not refused: a personal value found in a result
+  column that typed text reaches shows `[personal data]` too (see Free text)
 - anything but selecting, grouping, counting and testing for `NULL` on a text column
   found to hold personal data inside text, such as a function, a filter or a sort on it
   (see Detection by values)
@@ -792,6 +794,17 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   that quote a cell are cleaned too, with `[personal data]` in place of each value found
   rather than its token.
 - Dict keys, lists and structs are cleaned.
+- A personal value found in a result column that text typed in the query reaches shows
+  `[personal data]`, never its token, since the query could have built it from pieces, as
+  in `SELECT 'kenji.bauer' || '@example.com'`, and its token would name the row it matches.
+  pseudogate follows each output column back through CTEs, subqueries, `VALUES` and
+  `UNION`, and counts a literal, a struct key and a subquery column read whole, as in
+  `to_json(t)`, but not a filter, a condition, a sort or a `substr` position. A line after
+  the table says what the mark means. Other columns keep their tokens: in
+  `SELECT id, 'tag' AS kind, note`, `note` is cleaned as usual. A column computed from a
+  cleaned column and typed text, such as `coalesce(note, 'none')`, shows the mark, and so
+  does every cleaned column of a query holding typed text whose columns pseudogate cannot
+  follow, such as `* EXCLUDE (id)` beside a literal.
 - A match must be spelled the same as the stored value to give the same token:
   `Kenji.Bauer@example.com` and `kenji.bauer@example.com` get different tokens.
 - Cleaning is a guess, and it reads English only. Presidio can miss a name or tokenize
@@ -935,7 +948,9 @@ How they work:
 - The agent can name a stand-in it was shown, as in `WHERE mrn = '76271480'`: pseudogate
   swaps it back to its keyed token before the database sees the query. A value that is not a
   stand-in from this run is refused without being repeated. So is a value that holds
-  personal data when typed in the select list, as in `SELECT 'SSN 123-45-6789'`.
+  personal data when typed in the select list, as in `SELECT 'SSN 123-45-6789'`. A value
+  found only once typed pieces are put together, as in `SELECT 'Ada ' || 'Lovelace'`, shows
+  `[personal data]` instead of a stand-in, as in Free text.
 - A stand-in is never one of the identifier values already read when it is drawn: each one
   drawn is checked against the keyed tokens already read, and every token in a reply is read
   before any stand-in for it is drawn. A value read later can still equal an earlier
@@ -1596,8 +1611,10 @@ container.
   text cells. A city, a postcode and a date
   together can still point to one person.
 - Tokens are pseudonyms, not anonymous data. Anyone with the key can compute the token of a value
-  they already know. With free-text cleaning on, a literal in the select list can return that
-  token with no key. Keep the key secret, and change it to unlink old tokens.
+  they already know. With free-text cleaning on, a query can still get that token with no key
+  by cutting the value's letters out of other stored text, such as city names, and joining
+  them; a value typed in the select list, whole or in pieces, shows `[personal data]`
+  instead. Keep the key secret, and change it to unlink old tokens.
 - The key has to be kept apart from the agent. `pseudogate check` warns when a client
   settings file or a `.env` file in the agent's folder sets `PSEUDOGATE_TOKEN_KEY`. It does
   not move the key, and the warning has no key value. A program running as the same user

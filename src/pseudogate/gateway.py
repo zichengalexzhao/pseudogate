@@ -35,10 +35,15 @@ STORED_TEXT_NOTE = (
 # The SQL is the rewritten query, with its token subqueries and the $1 and $2 key pads, which
 # would only mislead the agent, so these lines never reach it.
 QUOTED_SQL_LINE = re.compile(r"^(?:LINE \d+: .*|QUERY: .*|\s*\^+\s*)$")
-# What a database error shows in place of each personal value found in it. An error can quote a
-# value the query typed, even one split across literals, as well as a cell, and nothing tells the
-# two apart: a token or stand-in there would let a typed value be looked up in its column.
-ERROR_MARK = "[personal data]"
+# What a database error shows in place of each personal value found in it, and so does a result
+# column that text the query typed can reach. Either can hold a value the query typed, even one
+# split across literals, as well as a cell, and nothing tells the two apart: a token or stand-in
+# there would let a typed value be looked up in its column.
+PERSONAL_MARK = "[personal data]"
+TYPED_MARK_NOTE = (
+    f"{PERSONAL_MARK} stands for a personal value found in a column that text typed in the query reaches, "
+    "which gets no token or stand-in. Select the stored column on its own to get its tokens or stand-ins."
+)
 FREE_TEXT_USES = (
     "Text columns marked detected by values are cleaned after the query runs; SQL can select, group, count "
     "and test them for NULL, and read a long cell in pieces with substr in the outermost select list, nothing else."
@@ -232,6 +237,8 @@ class Gateway:
             )
         else:
             lines.append(f"{len(result.rows)} row{'s' if len(result.rows) != 1 else ''}.")
+        if entry.typed_marks:
+            lines.append(TYPED_MARK_NOTE)
         if result.bytes_scanned is not None:
             lines.append(f"Scanned {human_bytes(result.bytes_scanned)}.")
         return self._checked("\n".join(lines))
@@ -314,10 +321,12 @@ class Gateway:
             if cleaner is None and self.column_cleaner and query.text_columns != frozenset():
                 cleaner, only = self.column_cleaner, query.text_columns
             entry.query = query
-            # Typed values are checked only where the rows will be cleaned; a database error
-            # shows ERROR_MARK for each value found in it, never a token or stand-in.
+            # Typed values are checked only where the rows will be cleaned. A value found in a
+            # column typed text reaches, even one split across literals, and in a database error
+            # shows PERSONAL_MARK, never a token or stand-in.
             self._refuse_typed_personal_data(query, self.phi_cleaner if self.phi else cleaner)
             result = self.backend.execute(query, self.key, max_rows)
+            typed = _typed_positions(query.typed_outputs, result.columns)
             if self.phi:
                 entry.kinds = token_kinds(result.rows)
                 if self.phi_cleaner:
@@ -327,7 +336,7 @@ class Gateway:
                     entry.outcome = "withheld"
                     self.phi.fakes.note_tokens([*result.columns, *(cell for row in result.rows for cell in row)])
                     marked = _phi_clean_positions(query.settled_outputs, result.columns)
-                    result = self._clean(result, self.phi_cleaner, marked)
+                    result = self._clean(result, self.phi_cleaner, marked, typed, entry)
                 columns, rows = self.phi.fakes.swap_rows(result.columns, result.rows)
                 result = replace(result, columns=columns, rows=rows)
                 if query.text_pieces is not None:
@@ -335,7 +344,7 @@ class Gateway:
             elif cleaner:
                 entry.outcome = "withheld"  # until cleaning succeeds
                 marked = only
-                result = self._clean(result, cleaner, only)
+                result = self._clean(result, cleaner, only, typed, entry)
                 if query.text_pieces is not None:
                     result = _cut_pieces(result, query.text_pieces, phi_rules.FREE_TEXT)
         except Refused as refusal:
@@ -363,7 +372,7 @@ class Gateway:
                 # The database can quote the SQL it ran, which holds keyed tokens, or a text cell.
                 if self.phi_cleaner:
                     try:
-                        message = self.phi_cleaner.clean_text(message, ERROR_MARK)
+                        message = self.phi_cleaner.clean_text(message, PERSONAL_MARK)
                     except Exception:
                         message = "(details withheld because pseudogate could not clean the free text in them)"
                 message = self.phi.fakes.swap_text(message)
@@ -465,14 +474,16 @@ class Gateway:
         if not cleaner:
             return message
         try:
-            return cleaner.clean_text(message, ERROR_MARK)
+            return cleaner.clean_text(message, PERSONAL_MARK)
         except Exception as error:
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
             return "(details withheld because pseudogate could not clean the free text in them)"
 
-    def _clean(self, result: Result, cleaner, only=None) -> Result:
+    def _clean(self, result: Result, cleaner, only, typed: frozenset[int] | None, entry: Entry) -> Result:
+        """The result cleaned at the positions in ``only``, with PERSONAL_MARK for each value found
+        at the positions in ``typed``; None in either means every position."""
         try:
-            return cleaner.clean(result, only)
+            cleaned = cleaner.clean(result, only, mark=PERSONAL_MARK, mark_at=typed)
         except Exception as error:
             # Fail closed, and say only the error's class: its message may quote the text.
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
@@ -480,6 +491,8 @@ class Gateway:
                 "The result was withheld because pseudogate could not clean the free text in it. "
                 "Select fewer text columns, or ask the person running pseudogate to check it."
             ) from None
+        entry.typed_marks = _gained_mark(result, cleaned, typed)
+        return cleaned
 
     def _checked(self, text: str) -> str:
         # The key never reaches the SQL text, so it cannot be in a result or error.
@@ -660,6 +673,28 @@ def _phi_clean_positions(settled: tuple[str | None, ...] | None, columns: list[s
     if any(name is not None and ascii_lower(name) != ascii_lower(column) for name, column in zip(settled, columns)):
         return None
     return frozenset(i for i, name in enumerate(settled) if name is None)
+
+
+def _typed_positions(typed: tuple[bool, ...] | None, columns: list[str]) -> frozenset[int] | None:
+    """The output positions text the query typed reaches: none when it reaches no output, and all
+    of them when the trace could not follow the select list or its outputs do not line up with the
+    reply's columns by count."""
+    if typed is not None and not any(typed):
+        return frozenset()
+    if typed is None or len(typed) != len(columns):
+        return None
+    return frozenset(i for i, reached in enumerate(typed) if reached)
+
+
+def _gained_mark(before: Result, after: Result, typed: frozenset[int] | None) -> bool:
+    """Whether cleaning put PERSONAL_MARK in a cell at one of the ``typed`` positions, None for all."""
+    if typed == frozenset():
+        return False
+    for old, new in zip(before.rows, after.rows):
+        for position, (was, now) in enumerate(zip(old, new)):
+            if (typed is None or position in typed) and was != now and PERSONAL_MARK in str(now):
+                return True
+    return False
 
 
 def _cut_pieces(result: Result, pieces: tuple[phi_rules.Piece | None, ...], rules: phi_rules.TextRules) -> Result:

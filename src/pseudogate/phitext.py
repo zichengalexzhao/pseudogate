@@ -456,8 +456,16 @@ class Cleaner:
         cell = self._prepare(value, msgpack=False)
         return self._finish(cell, self._found([cell]), mark)
 
-    def clean(self, result: Result, only: frozenset[int] | None = None) -> Result:
-        """Clean every column, or only the columns at the positions in ``only``."""
+    def clean(
+        self,
+        result: Result,
+        only: frozenset[int] | None = None,
+        *,
+        mark: str | None = None,
+        mark_at: frozenset[int] | None = frozenset(),
+    ) -> Result:
+        """Clean every column, or only the columns at the positions in ``only``. At the positions
+        in ``mark_at``, all of them when it is None, each identifier found becomes ``mark``."""
         rows = []
         for row in result.rows:
             # A row whose type cell says msgpack holds LangGraph checkpoint bytes. Other bytes,
@@ -466,7 +474,12 @@ class Cleaner:
             rows.append([self._prepare(cell, msgpack) if only is None or i in only else cell for i, cell in enumerate(row)])
         found = self._found(cell for row in rows for i, cell in enumerate(row) if only is None or i in only)
         cleaned = [
-            tuple(self._finish(cell, found) if only is None or i in only else cell for i, cell in enumerate(row))
+            tuple(
+                self._finish(cell, found, mark if mark_at is None or i in mark_at else None)
+                if only is None or i in only
+                else cell
+                for i, cell in enumerate(row)
+            )
             for row in rows
         ]
         return dataclasses.replace(result, rows=cleaned, cleaned=only)
