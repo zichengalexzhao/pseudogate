@@ -511,12 +511,15 @@ pseudogate refuses, with a message saying what to do instead:
   as into `*` over a `USING` join, is refused when the query reads a token
   column. Group, count, and a filter on a token already seen still work
 - anything but a single `SELECT`: writes, DDL, `SELECT INTO`, `FOR UPDATE`,
-  `SET`, `COPY`, several statements
+  `SET`, `COPY`, several statements. A statement that asks for the schema, such as
+  `DESCRIBE`, `SHOW TABLES`, `SHOW COLUMNS`, `SUMMARIZE` or `PRAGMA table_info`, is
+  answered with the `schema` and `describe_table` tools instead (reason `use-schema`)
 - tables it does not serve, system catalogs and statistics views (the Postgres endpoint
   answers catalog queries from a copy that holds only the served tables)
 - table functions, and functions sqlglot does not recognise unless they are on a
-  short list of pure ones (this stops `read_csv`, `query_to_xml`, `getenv` and
-  the like); add more with `allow_functions`
+  list of pure ones, which read only their arguments or the clock, such as `now()`,
+  `date_sub` and `regexp_split_to_array` (this stops `read_csv`, `query_to_xml`,
+  `getenv`, `current_setting`, `nextval` and the like); add more with `allow_functions`
 - query parameters (the Postgres endpoint puts a client's bound parameters into the
   query as typed values)
 
@@ -524,6 +527,19 @@ When the database rejects a query because it hands a token column to a function,
 arithmetic or comparison that needs the column's stored type, such as `year(birth_date)`
 on a date, pseudogate answers that the column comes back as tokens and what the agent can
 do with it instead, not the database's error.
+
+When the database reports a column that does not exist, such as `SELECT emial FROM
+customers`, pseudogate answers with the table that lacks it, that table's columns and the
+database's own close matches:
+
+```text
+The database rejected the query. Column emial is not in main.customers. Its columns: id,
+full_name, email, phone, birth_date, city, signed_up_on. The database's closest matches:
+email, birth_date.
+```
+
+Any other database error is passed on in the database's words, without the lines that
+quote the SQL it ran: that SQL is the rewritten query, not the one the agent wrote.
 
 ## Tokens
 

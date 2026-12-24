@@ -129,6 +129,33 @@ def test_phi_mode_follows_bigquery_foreign_keys():
     }
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT DATE_BUCKET(ordered_on, INTERVAL 7 DAY) AS week, COUNT(*) FROM orders GROUP BY week",
+        "SELECT DATETIME_BUCKET(DATETIME(ordered_on), INTERVAL 1 DAY) FROM orders",
+        "SELECT TIMESTAMP_BUCKET(TIMESTAMP(ordered_on), INTERVAL 1 HOUR) FROM orders",
+    ],
+)
+def test_bigquery_functions_allowed_by_name_reach_the_dry_run(stand_in_gateway, sql):
+    # From the SQL-errors work: BigQuery functions sqlglot does not know, which pseudogate allows by name
+    # because each reads only its arguments. The dry run is BigQuery's first look at the query.
+    client = DryRunOnly(scanned=5 * GIGABYTE)
+    with pytest.raises(GatewayError, match="Refused before running: this query would scan 5.0 GB"):
+        stand_in_gateway(client).run_query(sql)
+    assert [job.dry_run for job in client.jobs] == [True]
+
+
+@pytest.mark.parametrize("sql", ["SELECT ISERROR(total / 0) FROM orders", "SELECT IFERROR(total / 0, 0) FROM orders"])
+def test_functions_bigquery_lacks_are_refused_before_the_dry_run(stand_in_gateway, sql):
+    # A live BigQuery project answered Function not found for ISERROR and for IFERROR.
+    client = DryRunOnly(scanned=1)
+    with pytest.raises(GatewayError) as refusal:
+        stand_in_gateway(client).run_query(sql)
+    assert refusal.value.reason == "function"
+    assert client.jobs == []
+
+
 def test_dry_run_that_is_not_a_select_is_refused(stand_in_gateway):
     client = DryRunOnly(scanned=10, statement_type="SCRIPT")
     with pytest.raises(GatewayError, match="read-only"):
@@ -254,3 +281,28 @@ def test_live_null_records_and_json_stay_null(bigquery_client):
     job = bigquery_client.query(f"SELECT {select}", job_config=bigquery.QueryJobConfig(query_parameters=params))
     row = next(iter(job.result()))
     assert tuple(row.values()) == (None, None, expected_token("PII", '{"street":"1 Main St"}'))
+
+
+def test_live_misspelled_column_is_answered_with_the_table_and_its_columns(bigquery_demo):
+    # From the SQL-errors work: a misspelled column is answered with the table's columns and the
+    # database's close matches, on BigQuery as on DuckDB and Postgres.
+    gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
+    with pytest.raises(GatewayError) as rejected:
+        gateway.run_query("SELECT emial FROM customers")
+    assert str(rejected.value) == (
+        f"The database rejected the query. Column emial is not in {BIGQUERY_DATASET}.customers. "
+        "Its columns: id, full_name, email, phone, birth_date, city, signed_up_on. "
+        "The database's closest matches: email."
+    )
+
+
+def test_live_time_bucket_functions_run(bigquery_demo):
+    # From the SQL-errors work: functions refused as unknown though each reads only its arguments. 2025-01-08
+    # is a Wednesday; buckets of 7 days count from 1950-01-01, a Sunday, so its bucket starts 2025-01-05.
+    gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
+    rows = gateway.run_query(
+        "SELECT DATE_BUCKET(DATE '2025-01-08', INTERVAL 7 DAY), "
+        "DATETIME_BUCKET(DATETIME '2025-01-08 10:30:00', INTERVAL 1 HOUR), "
+        "TIMESTAMP_BUCKET(TIMESTAMP '2025-01-08 10:30:00 UTC', INTERVAL 1 HOUR)"
+    )
+    assert table_rows(rows) == [["2025-01-05", "2025-01-08T10:00:00", "2025-01-08T10:00:00+00:00"]]

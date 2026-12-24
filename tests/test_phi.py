@@ -539,13 +539,32 @@ def test_reply_holding_a_keyed_token_in_any_spelling_is_withheld(duckdb_clinic):
         duckdb_clinic.run_query("SELECT 'MRN_0123456789ABCDEF' AS copied")
 
 
-def test_database_error_shows_stand_ins_not_keyed_tokens(clinic):
+def test_database_error_keeps_its_words_without_keyed_tokens_or_the_rewritten_sql(clinic):
+    # The SQL the database ran holds the keyed token of the stand-in filtered on. From the SQL-errors work:
+    # in PHI mode too, the lines quoting that SQL are dropped and the error's first sentence stays.
     mrn = table_rows(clinic.run_query("SELECT mrn FROM patients WHERE deceased"))[0][0]
     with pytest.raises(GatewayError) as rejected:
-        clinic.run_query(f"SELECT mrn FROM patients WHERE mrn = '{mrn}' AND no_such_column = 1")
+        clinic.run_query(f"SELECT mrn, age FROM patients WHERE mrn = '{mrn}' GROUP BY mrn")
     message = str(rejected.value)
-    assert "The database rejected the query" in message
+    assert message.startswith("The database rejected the query: ")
+    assert "must appear in the GROUP BY clause" in message
     assert not LOOSE_TOKEN.search(message)
+    assert [quoted for quoted in ("LINE ", "^", "$1", "$2", "SHA256") if quoted in message] == []
+
+
+def test_a_misspelled_column_lists_only_the_columns_phi_mode_serves(clinic, clinic_source):
+    # From the SQL-errors work: a misspelled column is answered with the table's columns. Those removed or
+    # withheld in PHI mode (HIDDEN above) are not columns the agent can select, so are not listed.
+    schema = {"duckdb": "main", "postgres": CLINIC_SCHEMA}[clinic_source[0]]
+    with pytest.raises(GatewayError) as rejected:
+        clinic.run_query("SELECT nmae FROM patients")
+    head, _, matches = str(rejected.value).partition(" The database's closest matches: ")
+    assert head == (
+        f"The database rejected the query. Column nmae is not in {schema}.patients. Its columns: id, mrn, "
+        "first_name, last_name, full_name, ssn, drivers_license, birth_date, age, state, zip, email, phone, "
+        "fax, primary_provider_id, deceased, death_date."
+    )
+    assert [name for name in HIDDEN["patients"] if name in matches] == []
 
 
 # --- what the agent and the person running pseudogate are told -----------------------------

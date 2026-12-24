@@ -26,21 +26,38 @@ DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQue
 
 # Functions sqlglot does not recognise arrive as Anonymous. Those can read files,
 # settings or other tables by name (query_to_xml, pg_read_file, getenv, query, ...),
-# so only these known-pure ones pass unless the server owner allows more.
+# so only these known-pure ones pass unless the server owner allows more. Each reads only
+# its arguments, or the clock: none reads a file, a setting, another table, a sequence or
+# the network.
 DEFAULT_ALLOWED_FUNCTIONS = {
     "duckdb": frozenset({
-        "age", "bar", "bit_count", "damerau_levenshtein", "date_part", "entropy", "even",
-        "favg", "fsum", "gcd", "hamming", "hash", "histogram", "isfinite", "jaccard", "lcm",
-        "list_agg", "ord", "prefix", "product", "reservoir_quantile", "row_to_json", "suffix",
-        "to_json", "yearweek",
+        "age", "arbitrary", "bar", "bit_count", "century", "count_star", "current_localtime",
+        "damerau_levenshtein", "date_part", "date_sub", "datepart", "datesub", "element_at",
+        "entropy", "epoch_ns", "epoch_us", "even", "favg", "format_bytes", "fsum", "gcd",
+        "geomean", "geometric_mean", "get_current_timestamp", "hamming", "hash", "histogram",
+        "isfinite", "isoyear", "jaccard", "json_array_length", "json_group_array",
+        "json_group_object", "json_valid", "json_value", "kahan_sum", "lcm", "list_agg", "mad",
+        "map_extract", "mean", "now", "ord", "prefix", "product", "regexp_split_to_array",
+        "reservoir_quantile", "round_even", "row_to_json", "sem", "strip_accents", "suffix",
+        "sumkahan", "timezone", "to_hours", "to_json", "to_minutes", "to_months", "to_seconds",
+        "to_weeks", "to_years", "transaction_timestamp", "try_strptime", "weighted_avg",
+        "yearweek",
     }),
     "postgres": frozenset({
-        "age", "isfinite", "json_build_object", "jsonb_agg", "jsonb_array_length",
-        "jsonb_build_object", "jsonb_extract_path_text", "jsonb_typeof", "num_nonnulls",
-        "num_nulls", "octet_length", "pg_typeof", "regexp_matches", "regexp_split_to_array",
-        "row_to_json", "to_json", "to_jsonb",
+        "age", "array_lower", "array_positions", "array_replace", "array_to_json", "array_upper",
+        "clock_timestamp", "date_subtract", "gcd", "isfinite", "json_array_length",
+        "json_build_array", "json_build_object", "json_object_keys", "json_typeof", "jsonb_agg",
+        "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_array_length",
+        "jsonb_build_array", "jsonb_build_object", "jsonb_each", "jsonb_extract_path_text",
+        "jsonb_object_keys", "jsonb_path_exists", "jsonb_path_query_first", "jsonb_strip_nulls",
+        "jsonb_typeof", "lcm", "make_timestamptz", "num_nonnulls", "num_nulls", "octet_length",
+        "pg_typeof", "regexp_match", "regexp_matches", "regexp_split_to_array",
+        "regexp_split_to_table", "row_to_json", "scale", "statement_timestamp", "string_to_table",
+        "timeofday", "to_json", "to_jsonb", "transaction_timestamp", "trim_array", "trim_scale",
     }),
-    "bigquery": frozenset({"iferror"}),
+    "bigquery": frozenset({
+        "date_bucket", "datetime_bucket", "timestamp_bucket",
+    }),
 }
 
 # Recognised functions that read files or change state.
@@ -72,6 +89,16 @@ OUTER_TABLE_ARGS = ("alias", "pivots", "joins", "laterals")
 # The endpoint for Postgres clients swaps these for hints that name its own commands.
 UNKNOWN_TABLE_HINT = "Call list_tables to see the tables you can read."
 TABLE_FUNCTION_HINT = "query the tables that list_tables shows."
+USE_SCHEMA_HINT = "Call schema for every table's columns and types, or describe_table for one table's columns and sample rows."
+
+# Statements that ask which tables and columns there are, rather than read rows. They are
+# refused like every statement but SELECT (SUMMARIZE would read raw values), and their answer
+# names the tools that give the same facts. A PRAGMA or SHOW not listed here reads or
+# changes a setting, such as PRAGMA threads = 4 or SHOW search_path, and stays read-only.
+SCHEMA_PRAGMAS = frozenset({
+    "database_list", "show", "show_databases", "show_tables", "show_tables_expanded", "storage_info", "table_info",
+})
+SCHEMA_SHOW_WORDS = frozenset({"TABLES", "COLUMNS", "FIELDS", "DATABASES", "SCHEMAS"})
 
 
 @dataclass
@@ -101,6 +128,11 @@ class Rewritten:
     typed_text: tuple[str, ...] = ()
     # Every text literal of the query, filters included. A database error can quote one.
     all_text: tuple[str, ...] = ()
+    # Each name the SQL gives a catalog table, its alias or else its own name, folded; a name
+    # that stands for two different tables is left out. For naming the table of a missing column.
+    references: dict[str, Table] = field(default_factory=dict)
+    # The column names the client's SQL itself writes, folded.
+    named_columns: frozenset[str] = frozenset()
 
 
 def rewrite(
@@ -112,8 +144,8 @@ def rewrite(
     phi: phi_rules.Mode | None = None,
 ) -> Rewritten:
     dialect = catalog.dialect
-    tree = _parse_one(sql, dialect)
-    _check_nodes(tree, dialect, DEFAULT_ALLOWED_FUNCTIONS[dialect] | allow_functions)
+    tree = _parse_one(sql, catalog)
+    _check_nodes(tree, catalog, DEFAULT_ALLOWED_FUNCTIONS[dialect] | allow_functions)
 
     sources: list[tuple[exp.Table, Table]] = []
     for node in list(tree.find_all(exp.Table)):
@@ -155,6 +187,10 @@ def rewrite(
         text_columns = _text_output_columns(tree, sources)
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
     columns = _read_columns(tree, sources)
+    references = _references(sources)
+    named_columns = frozenset(
+        ascii_lower(node.name) for node in tree.find_all(exp.Column) if not isinstance(node.this, exp.Star)
+    )
 
     uses_key = False
     for node, table in sources:
@@ -191,7 +227,17 @@ def rewrite(
         text_pieces=text_pieces,
         typed_text=typed_text,
         all_text=all_text,
+        references=references,
+        named_columns=named_columns,
     )
+
+
+def _references(sources: list[tuple[exp.Table, Table]]) -> dict[str, Table]:
+    found: dict[str, Table | None] = {}
+    for node, table in sources:
+        name = ascii_lower(node.alias_or_name)
+        found[name] = table if found.get(name, table) is table else None
+    return {name: table for name, table in found.items() if table is not None}
 
 
 # Clauses that only choose rows: a literal there is never returned.
@@ -423,7 +469,8 @@ def _reads_settled(item: exp.Expression, relations: dict[str, Table | None], ali
     return bool(found) and all(found)
 
 
-def _parse_one(sql: str, dialect: str) -> exp.Expression:
+def _parse_one(sql: str, catalog: Catalog) -> exp.Expression:
+    dialect = catalog.dialect
     try:
         statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
     except ParseError as error:
@@ -437,13 +484,20 @@ def _parse_one(sql: str, dialect: str) -> exp.Expression:
         raise Refused("statements", "Send exactly one SELECT statement at a time.")
     tree = statements[0]
     if not isinstance(tree, (exp.Select, exp.SetOperation)):
+        words = _schema_statement(tree, catalog)
+        if words:
+            raise _schema_refusal(words)
         raise Refused("read-only", "pseudogate is read-only: only SELECT queries run.")
     return tree
 
 
-def _check_nodes(tree: exp.Expression, dialect: str, allowed: frozenset[str]) -> None:
+def _check_nodes(tree: exp.Expression, catalog: Catalog, allowed: frozenset[str]) -> None:
+    dialect = catalog.dialect
     for node in tree.walk():
         if isinstance(node, WRITE_NODES):
+            words = _schema_statement(node, catalog)
+            if words:
+                raise _schema_refusal(words)
             raise Refused(
                 "read-only",
                 "pseudogate is read-only: only SELECT queries run. "
@@ -470,6 +524,50 @@ def _check_nodes(tree: exp.Expression, dialect: str, allowed: frozenset[str]) ->
                 "table-function",
                 f"Table functions are not available through pseudogate; {TABLE_FUNCTION_HINT}",
             )
+
+
+def _schema_statement(node: exp.Expression, catalog: Catalog) -> str | None:
+    """The statement's leading words when it asks which tables and columns there are, such as
+    DESCRIBE or SHOW TABLES; None for any other statement."""
+    if isinstance(node, exp.Describe):
+        return "DESCRIBE"
+    if isinstance(node, exp.Summarize):
+        return "SUMMARIZE"
+    # Outside DuckDB, SUMMARIZE orders parses as a column named summarize under the alias orders.
+    if isinstance(node, exp.Alias) and isinstance(node.this, exp.Column) and not node.this.table:
+        named = node.this.this
+        if isinstance(named, exp.Identifier) and not named.quoted and named.name.upper() == "SUMMARIZE":
+            return "SUMMARIZE"
+    if isinstance(node, exp.Pragma):
+        # PRAGMA name = value sets a setting, whatever its name.
+        name = ascii_lower(node.this.name) if isinstance(node.this, (exp.Anonymous, exp.Column)) else ""
+        return f"PRAGMA {name}" if name in SCHEMA_PRAGMAS else None
+    if isinstance(node, exp.Show):
+        words = str(node.name).upper().split()
+    elif isinstance(node, exp.Command) and str(node.name).upper() == "SHOW":
+        rest = node.args.get("expression")
+        words = (rest.name if isinstance(rest, exp.Expression) else str(rest or "")).split()
+    else:
+        return None
+    for i, word in enumerate(words[:2]):
+        if word.upper() in SCHEMA_SHOW_WORDS:
+            return " ".join(["SHOW", *(w.upper() for w in words[: i + 1])])
+    # DuckDB's SHOW followed by a table's name describes that table.
+    if catalog.dialect == "duckdb" and len(words) == 1:
+        try:
+            named = exp.to_table(words[0], dialect=catalog.dialect)
+        except (ParseError, ValueError):
+            return None
+        if catalog.resolve(named) is not None:
+            return "SHOW"
+    return None
+
+
+def _schema_refusal(words: str) -> Refused:
+    message = f"{words} is not run: pseudogate runs only SELECT queries. {USE_SCHEMA_HINT}"
+    if words == "SUMMARIZE":
+        message += " For counts, averages and ranges, run a SELECT with count, avg, min and max."
+    return Refused("use-schema", message)
 
 
 def _cte_name(cte: exp.CTE, dialect: str) -> str | None:
