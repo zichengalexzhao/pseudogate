@@ -1765,9 +1765,10 @@ column `pseudogate reveal` searches for a token (see
 [Seeing the value behind a token](#seeing-the-value-behind-a-token)). When a
 Postgres client asks for a prepared statement's columns before binding its parameters,
 pseudogate writes one more line, for the query it sends to learn them: the statement
-with every parameter NULL and `LIMIT 0`. It sends that query again, with a line of its
+with every parameter a NULL cast to the type the client declared for it
+(a plain NULL for MySQL, MariaDB or a parameter with no type) and `LIMIT 0`. It sends that query again, with a line of its
 own, when a run of the statement comes back with column types other than the ones the
-client was told, such as `SELECT total * $1` with a `float8` parameter, to learn whether
+client was told, such as an `int8` parameter bound to a small number, to learn whether
 the statement's columns changed. The queries pseudogate sends on its own after
 startup, to detect personal data by values and to read `schema`'s value lists and date
 ranges, get no line. It is off unless set. A line holds:

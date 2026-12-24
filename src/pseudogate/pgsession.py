@@ -32,7 +32,7 @@ from .catalog import normalize
 from .gateway import Gateway, GatewayError
 from .phi import HIDDEN_COLUMN_HINT
 from .pgcatalog import CatalogCopy, CatalogError, catalog_query, parse_postgres, served_column_oid
-from .pgtypes import ARRAYS, SCALARS, TEXT, BadParameter, column_oid, parameter_literal, type_name
+from .pgtypes import ARRAYS, SCALARS, TEXT, BadParameter, column_oid, parameter_literal, parameter_null, type_name
 from .rewrite import PARAMETER_REFUSAL, TABLE_FUNCTION_HINT, UNKNOWN_TABLE_HINT, USE_SCHEMA_HINT
 
 logger = logging.getLogger("pseudogate")
@@ -436,8 +436,11 @@ class Session:
                     column.replace(exp.Placeholder(this=number.group(1)))
         return tree
 
-    def bind(self, prepared: Prepared, values: list[bytes | None], formats: list[int]) -> str:
-        """The statement's SQL with each bound parameter written in as a literal."""
+    def bind(
+        self, prepared: Prepared, values: list[bytes | None], formats: list[int], *, describing: bool = False
+    ) -> str:
+        """The statement's SQL with each bound parameter written in as a literal; a Describe
+        binds NULLs, each of its parameter's type where the database can cast to it."""
         self.in_hand = prepared.sql
         if len(values) != len(prepared.param_oids):
             raise PgError(
@@ -454,7 +457,7 @@ class Session:
         for number, (value, oid) in enumerate(zip(values, prepared.param_oids)):
             binary = (formats[number] if len(formats) > 1 else formats[0] if formats else 0) == 1
             try:
-                literals.append(parameter_literal(value, oid, binary, dialect))
+                literals.append(parameter_null(oid, dialect) if describing else parameter_literal(value, oid, binary, dialect))
             except BadParameter as error:
                 raise PgError("22P02", f"parameter ${number + 1} ({type_name(oid or TEXT)}): {error}") from None
         for node in _parameters(tree, dialect):
@@ -496,9 +499,9 @@ class Session:
         return prepared.fields
 
     def _columns(self, prepared: Prepared) -> list[tuple[str, int]]:
-        # Only the database knows the columns: ask it with every parameter NULL and LIMIT 0,
-        # so it reads no rows (and BigQuery stops at its free dry run).
-        sql = self.bind(prepared, [None] * len(prepared.param_oids), [0])
+        # Only the database knows the columns: ask it with every parameter a NULL of its type
+        # and LIMIT 0, so it reads no rows (and BigQuery stops at its free dry run).
+        sql = self.bind(prepared, [None] * len(prepared.param_oids), [0], describing=True)
         return self.run(prepared, _without_rows(sql, self._dialect(prepared)), max_rows=0).fields
 
     def refused(self, error: PgError) -> None:

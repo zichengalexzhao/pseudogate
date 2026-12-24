@@ -508,6 +508,23 @@ _CAST_TYPES = {
 }
 
 
+# Types a Describe can bind as CAST(NULL AS ...) with the same result type as Execute's literal.
+_NULL_CASTS = {
+    16: "BOOLEAN", 20: "BIGINT", 21: "SMALLINT", 23: "INT", 700: "REAL", 701: "DOUBLE", 1700: "DECIMAL",
+    1082: "DATE", 1083: "TIME", 1114: "TIMESTAMP", 1184: "TIMESTAMPTZ",
+}
+
+
+def parameter_null(oid: int, dialect: str) -> exp.Expression:
+    """A NULL standing for a parameter of type ``oid`` in a Describe, so a column that takes its
+    type from the parameter is announced as the client's type, not as text or the other operand's."""
+    target = _NULL_CASTS.get(oid)
+    # MySQL and MariaDB cannot cast to REAL, DOUBLE or BIGINT, so a NULL stays untyped there.
+    if target is None or dialect == "mysql":
+        return exp.Null()
+    return exp.cast(exp.Null(), target)
+
+
 def parameter_literal(data: bytes | None, oid: int, binary: bool, dialect: str) -> exp.Expression:
     """A bound parameter as a SQL literal, so it is checked and run like a value typed in the query."""
     if data is None:
