@@ -428,9 +428,12 @@ class PostgresBackend:
         options = conninfo_to_dict(dsn).get("options") or ""
         # DateStyle fixes the text form a date is hashed from, so a date gets the same
         # token here as on DuckDB and BigQuery whatever the server's default.
+        # jit is off because Postgres does not act on statement_timeout while it loads LLVM and
+        # compiles a costly query: on a CI runner whose disk had not read LLVM yet, a join sent
+        # with a 1 s limit was stopped only after 5.4 s, holding the connection all that time.
         options += (
             f" -c default_transaction_read_only=on -c statement_timeout={_milliseconds(timeout)}"
-            " -c DateStyle=ISO"
+            " -c DateStyle=ISO -c jit=off"
         )
         self._conninfo = make_conninfo(dsn, options=options.strip())
         self._conn = self._connect()
