@@ -370,35 +370,14 @@ def test_a_query_that_reaches_the_detected_column_by_a_shape_no_name_shows_is_re
 def test_a_scan_that_fails_closes_only_its_table_and_says_only_the_error_class(shop, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="pseudogate")
     sample = DuckDBBackend.sample
-    contacts_started, query_waits = threading.Event(), threading.Event()
-
-    class Watch(logging.Handler):
-        def emit(self, record):
-            if record.getMessage().startswith("a query waits"):
-                query_waits.set()
 
     def broken_for_notes(self, table, columns, rows, **options):
         if table.name == "support_notes":
-            query_waits.wait(10)  # the check fails while the query waits for it
             raise KeyError("Kenji Bauer")
-        contacts_started.set()
         return sample(self, table, columns, rows, **options)
 
     monkeypatch.setattr(DuckDBBackend, "sample", broken_for_notes)
-    watch = Watch()
-    logging.getLogger("pseudogate").addHandler(watch)
-    try:
-        # Only contacts and support_notes are left to check, and contacts' check starts before the
-        # query, so the failing check is the last: no later check ends to end the query's wait.
-        gateway = start(shop, monkeypatch, config="public: [customers.city, newsletter_signups.source, orders.status]\n")
-        gateway.scan.wait = 20
-        contacts_started.wait(10)
-        began = time.monotonic()
-        with pytest.raises(GatewayError, match="could not be checked for personal data"):
-            gateway.run_query("SELECT note FROM support_notes")
-        assert time.monotonic() - began < 10  # refused when the check failed, not when the wait ran out
-    finally:
-        logging.getLogger("pseudogate").removeHandler(watch)
+    gateway = start(shop, monkeypatch)
     gateway.scan.join()
     with pytest.raises(GatewayError, match="could not be checked for personal data"):
         gateway.run_query("SELECT note FROM support_notes")
@@ -406,6 +385,39 @@ def test_a_scan_that_fails_closes_only_its_table_and_says_only_the_error_class(s
     assert first_row(gateway, "SELECT who FROM contacts LIMIT 1")[0].startswith("PERSON_")
     assert ("main.contacts", "who") in read_saved(DETECTED_FILE[0]).detected
     assert "error=KeyError" in caplog.text and "Kenji" not in caplog.text
+
+
+def test_a_query_waiting_for_a_check_that_fails_is_refused_as_soon_as_it_fails(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="pseudogate")
+    path = tmp_path / "notes.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute(SHOP_SQL.read_text(encoding="utf-8"))
+        # support_notes is then the only table to check, so no other check ends the query's wait.
+        con.execute("DROP TABLE customers; DROP TABLE orders; DROP TABLE newsletter_signups")
+    query_waits = threading.Event()
+
+    class Watch(logging.Handler):
+        def emit(self, record):
+            if record.getMessage().startswith("a query waits"):
+                query_waits.set()
+
+    def broken(self, table, columns, rows, **options):
+        query_waits.wait(10)  # the check fails while the query waits for it
+        raise KeyError("Kenji Bauer")
+
+    monkeypatch.setattr(DuckDBBackend, "sample", broken)
+    watch = Watch()
+    logging.getLogger("pseudogate").addHandler(watch)
+    try:
+        gateway = start(path, monkeypatch)
+        gateway.scan.wait = 20
+        began = time.monotonic()
+        with pytest.raises(GatewayError, match="main.support_notes could not be checked for personal data"):
+            gateway.run_query("SELECT note FROM support_notes")
+        assert time.monotonic() - began < 10  # refused when the check failed, not when the wait ran out
+    finally:
+        logging.getLogger("pseudogate").removeHandler(watch)
+    gateway.scan.join()
 
 
 def test_a_table_with_a_nested_text_column_is_still_checked_for_its_plain_columns(tmp_path, monkeypatch):
