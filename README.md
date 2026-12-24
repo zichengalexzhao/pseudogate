@@ -690,7 +690,7 @@ reads the saved file and is ready in 0.7. A scratch database of 200 tables with 
 text columns and 1,000 rows each is ready to serve in 0.9 seconds and fully checked in
 29; the second start takes 1.6. On Postgres, a table's sample reads about 100 pages
 (800 kB) whatever its size: on a made-up table of 3 million rows (317 MB, 40,576 pages) it
-took 3 to 15 milliseconds, where sorting the whole table by `random()` read every page and
+took under 20 milliseconds, where sorting the whole table by `random()` read every page and
 took about 1 second. A Postgres view is still read whole, and on DuckDB the spread sample
 reads each whole table, so a view over a large join or a very large DuckDB table can hit
 `query_timeout` (30 seconds by default). The scan then checks the table's first rows instead,
