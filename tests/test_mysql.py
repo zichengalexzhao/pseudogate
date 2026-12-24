@@ -30,6 +30,7 @@ from pseudogate.detect import detect_columns
 from pseudogate.gateway import Gateway, GatewayError
 from pseudogate.labels import apply_labels, labels_from_config, read_dbt_manifest
 from pseudogate.refusal import Refused
+from pseudogate.reveal import look_up
 from pseudogate.rewrite import Rewritten, rewrite
 from pseudogate.tokens import TokenKey
 
@@ -215,6 +216,13 @@ def test_a_join_on_email_tokens_finds_the_signups_from_customers(gateway):
     """Tokens of one value match across tables, so a join on them counts as on the raw values."""
     reply = gateway.run_query("SELECT count(*) FROM newsletter_signups n JOIN customers c ON c.email = n.email")
     assert table_rows(reply) == [[str(SIGNUPS_FROM_CUSTOMERS)]]
+
+
+def test_reveal_finds_the_value_behind_a_token(server, gateway):
+    """Intent: the plan's token lookup, pseudogate reveal: the database computes each value's token
+    from the key's pads and returns the value whose token matches, as the text it hashed."""
+    found = look_up(gateway.backend, gateway.catalog, gateway.key, expected_token("EMAIL", TOP_CUSTOMER["email"]))
+    assert (found.values, found.where) == ([TOP_CUSTOMER["email"]], f"{server.database}.customers.email")
 
 
 @pytest.mark.parametrize("key_bytes", [32, 100])
