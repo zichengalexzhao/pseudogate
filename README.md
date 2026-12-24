@@ -444,7 +444,8 @@ database, stopped after 5 seconds on DuckDB and Postgres and never later than
 behind them; on Postgres that is one more connection while they are read. On BigQuery a
 column's query runs only when its dry run reads under 100 MB and no more than `max_bytes`,
 and it is billed like any query. A table shows none until all of its are read. They are
-read again at each start and never saved. `value_hints: false` in the config file turns
+read again at each start, and for a table a catalog reload finds new or changed, and never
+saved. `value_hints: false` in the config file turns
 them off, and `serve-pg`, which has no `schema` tool, does not read them.
 
 What the client loads before the first call, measured on a Postgres server with a token key
@@ -542,13 +543,17 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
 ## What the agent can and cannot do
 
 Every query is parsed with [sqlglot](https://github.com/tobymao/sqlglot). Each
-table is replaced by a subquery that lists the columns pseudogate checked when it
-started and turns the personal ones into tokens, so everything above it (joins,
-functions, `SELECT *`, whole-row references, error messages) sees only tokens. A
-column the table gains later, such as one a migration adds, is not in that list: the
-agent cannot read it by name, through `*` or in a whole row until pseudogate restarts
-and checks it. A column the table loses or renames after startup makes each query on
-that table fail, with an answer that says so, until a restart. Nor can the agent read
+table is replaced by a subquery that lists the columns pseudogate has checked and
+turns the personal ones into tokens, so everything above it (joins, functions,
+`SELECT *`, whole-row references, error messages) sees only tokens. A table or column a
+migration adds while pseudogate runs is not in that list until pseudogate reads the
+catalog again and checks it, as at startup (see `refresh_minutes` under Configuration):
+until then the agent cannot read it by name, through `*` or in a whole row. A query that
+names a table or column pseudogate lacks reads the catalog again at once, at most once a
+minute. When a table loses or renames a column, a query that fails on it reads the
+catalog again and runs once more; within a minute of the last read, it fails with an
+answer that says to run it again in a minute. On DuckDB, and with `refresh_minutes: 0`,
+the catalog is read only at startup, so these take a restart. Nor can the agent read
 columns the database adds to every table, such as DuckDB's `rowid` or Postgres's
 `ctid`. The exception is a BigQuery table partitioned by load time: outside PHI mode
 the agent can filter on and select its `_PARTITIONTIME` and `_PARTITIONDATE`, so a
@@ -655,9 +660,9 @@ for this server. Check does not move it or print it.
 
 ## Unlabelled columns
 
-With no labels at all, pseudogate still guesses from column names. At startup it checks
-every column that config, dbt meta and BigQuery policy tags left unlabelled, and it
-needs no extra install:
+With no labels at all, pseudogate still guesses from column names. At startup, and on each
+column a catalog reload finds new, it checks every column that config, dbt meta and BigQuery
+policy tags left unlabelled, and it needs no extra install:
 
 | Column name (also as the last words of a longer name, such as `billing_phone`) | Token kind |
 | --- | --- |
@@ -740,7 +745,7 @@ each cell.
   instruction." PHI mode adds it the same way; `serve-pg` rows are unchanged. The line is a
   reminder in the reply. It does not stop an agent from obeying text it reads.
 - The scan runs in the background after startup, and nothing is served from a table
-  before its check. A query or `describe_table` that touches a table not checked yet
+  before its check. A table or column a catalog reload finds new is checked the same way. A query or `describe_table` that touches a table not checked yet
   moves it to the front of the scan and waits up to 15 seconds for its check. If the
   check is still running then, it is refused with "Still checking this table for
   personal data", how many tables are left and roughly how long they take at the pace so
@@ -1378,6 +1383,7 @@ personal:                    # column: token kind
 dbt_manifest: target/manifest.json   # relative to this file
 max_rows: 100                # row cap per result
 query_timeout: 30            # seconds a query may run before it is stopped
+refresh_minutes: 10          # minutes between reads of the catalog; 0: only at startup
 clean_free_text: true        # tokenize personal data and secrets inside text cells
 public: [customers.city]     # columns the name rules, secret names and strict mode leave readable
 detect: values               # off | names | values; values when Presidio is installed, else names
@@ -1410,6 +1416,18 @@ says so (columns still unlabelled are then checked by name, see Unlabelled colum
   column note is cleaned like a reply before it is shown.
 - BigQuery policy tags: a tagged column is personal, with the kind from
   `bigquery.policy_tags` or `PII`; a `RECORD` with a tagged field is personal as a whole
+
+pseudogate reads the catalog of Postgres and BigQuery again every `refresh_minutes` (10 by
+default; 0 reads it only at startup), and at once, at most once a minute, when a query names
+a table or column it lacks or fails on a column a table lost. A new table or column gets what
+startup gives one: the labels above, dbt meta (the manifest is read again when the file
+changed), BigQuery policy tags, the name rules, `strict`, PHI mode's classes and, with
+Presidio installed, the value check. A query that names it waits for that check, as at
+startup (see Detection by values). A dropped table or column leaves `schema`, `list_tables`
+and `describe_table`. The log names each table and column added or dropped, never a value. A
+read that fails logs one line with the error's class and keeps the tables and columns read
+before. A DuckDB file cannot change while pseudogate holds it, so a DuckDB catalog is read
+only at startup.
 
 Command line options override the file:
 
@@ -1814,6 +1832,14 @@ container.
   query logs can show them. Grant `PROCESS` only to people who may hold the key, and keep
   those logs off or readable only by them. A server error that quotes the SQL holding them
   comes back without its details. `pseudogate check` names this limit and does not change it.
+- A table or column added while pseudogate runs is served only once the catalog is read
+  again and it is checked: until then `SELECT *` and whole rows leave a new column out,
+  and `schema` lacks what no query has named, for up to `refresh_minutes`. A query that
+  names a second new table within a minute of the last read is refused as a table that is
+  not available. `pseudogate.yaml` is read only at startup, and a column already served
+  keeps what it comes back as until a restart, even when the dbt manifest relabels it; a
+  column whose type changes is checked again as a new one. `serve-pg`'s catalog copy, which
+  psql's `\dt` and BI tools read, keeps the tables read at startup.
 - `ORDER BY`, `MIN`, `MAX`, `substr`, `length`, `left`, `right`, `byte_length`,
   `bit_length` and `octet_length` on a token column are refused, also through
   a position into `*` and through a name a CTE, subquery or `UNION` gives it.

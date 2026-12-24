@@ -6,8 +6,9 @@ writes status = 'shipped' rather than 'Shipped' and knows where the data ends.
 
 Only a column whose values come back as stored gets one: never a token, text cleaned in this
 process, or a column PHI mode changes. Each hint is one query, run in a background thread once
-the value scan has decided which columns are personal, so startup never waits for them. Nothing
-is saved: every start reads them again.
+the value scan has decided which columns are personal, so startup never waits for them. A table
+a catalog reload finds new or changed has its hints read again once its value check ends.
+Nothing is saved: every start reads them again.
 """
 
 from __future__ import annotations
@@ -105,6 +106,7 @@ class ValueHints:
         self._ready: dict[str, dict[str, Hint]] = {}
         self._done = threading.Event()
         self._stopped = threading.Event()
+        self._rereads: list[threading.Thread] = []  # add()'s threads
 
     def start(self) -> None:
         """Read the hints in a thread of their own. With a value scan, pass ``run`` to its start
@@ -117,7 +119,12 @@ class ValueHints:
             return self._ready.get(table.display_name)
 
     def join(self, timeout: float | None = None) -> bool:
-        return self._done.wait(timeout)
+        """Wait for startup's hints and every add() so far; ``timeout`` applies to each wait."""
+        if not self._done.wait(timeout):
+            return False
+        for thread in list(self._rereads):
+            thread.join(timeout)
+        return not any(thread.is_alive() for thread in self._rereads)
 
     def stop(self) -> None:
         """Read no further hint: call it before closing the backend."""
@@ -127,20 +134,54 @@ class ValueHints:
         count = 0
         try:
             for table in self._catalog.tables:
-                found = {}
-                for column in table.columns:
-                    if self._stopped.is_set():
-                        return
-                    hint = self._read(table, column)
-                    if hint is not None:
-                        found[column.name] = hint
-                with self._lock:
-                    self._ready[table.display_name] = found
+                found = self._read_table(table)
+                if found is None:
+                    return
                 count += len(found)
         finally:
             self._backend.end_hints()
             self._done.set()
         logger.info("value hints read for %d columns", count)
+
+    def add(self, tables: list[Table], scan=None) -> None:
+        """Read these tables' hints again in a thread of their own, once ``scan`` has checked them.
+
+        A table keeps the hints it had until its new ones are all read; schema shows a hint only
+        for a column of that name the table still has, and only while it comes back as stored.
+        """
+
+        def read() -> None:
+            if scan is not None:
+                scan.wait_checked(tables)
+            try:
+                for table in tables:
+                    if self._read_table(table) is None:
+                        return
+            finally:
+                self._backend.end_hints()
+
+        thread = threading.Thread(target=read, name="pseudogate-value-hints", daemon=True)
+        self._rereads = [t for t in self._rereads if t.is_alive()] + [thread]
+        thread.start()
+
+    def forget(self, names) -> None:
+        """Drop the hints of tables the database no longer has."""
+        with self._lock:
+            for name in names:
+                self._ready.pop(name, None)
+
+    def _read_table(self, table: Table) -> dict[str, Hint] | None:
+        """Read and keep one table's hints; None when stop() was called."""
+        found = {}
+        for column in table.columns:
+            if self._stopped.is_set():
+                return None
+            hint = self._read(table, column)
+            if hint is not None:
+                found[column.name] = hint
+        with self._lock:
+            self._ready[table.display_name] = found
+        return found
 
     def _read(self, table: Table, column: Column) -> Hint | None:
         kind = shape(column, self._phi)

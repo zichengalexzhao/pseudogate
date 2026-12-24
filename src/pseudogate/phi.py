@@ -350,13 +350,23 @@ def json_key_change(name: str) -> tuple[str, str | None] | None:
     return None
 
 
-def classify(tables: list[Table], public: list[Label], *, clean_text: bool = False, fix: str = PHI_EXTRA) -> None:
+def classify(
+    tables: list[Table],
+    public: list[Label],
+    *,
+    clean_text: bool = False,
+    fix: str = PHI_EXTRA,
+    served: Iterable[Table] = (),
+) -> None:
     """Give every column its PHI change.
 
     A labelled column keeps its kind, so stand-ins join where its tokens would; a label wins
     over ``public:``. A column listed under ``public:`` keeps its value. Columns joined by
     foreign keys share one kind, so a join between them still matches. With ``clean_text``,
     text, JSON and other binary columns pass through so this process can clean them.
+
+    ``served`` are tables already served when a catalog reload classifies new columns: a new
+    column joined to one of theirs takes its kind, and theirs never change.
     """
     for table in tables:
         for column in table.columns:
@@ -384,14 +394,16 @@ def classify(tables: list[Table], public: list[Label], *, clean_text: bool = Fal
                     column.why = PICTURE  # a photo stays removed: no checkpoint blob is named photo
                 else:
                     column.change, column.why = CLEAN, "bytes"
-    _share_key_kinds(tables)
+    _share_key_kinds(tables, list(served))
 
 
-def _share_key_kinds(tables: list[Table]) -> None:
+def _share_key_kinds(tables: list[Table], served: list[Table]) -> None:
     # A token's kind is part of it, so both sides of a join need one kind. Each group of
     # columns linked by foreign keys takes the kind of the column the links end at (the
-    # primary key), or of its first member by name when the links form a loop.
-    columns = {(ascii_lower(t.schema), ascii_lower(t.name), ascii_lower(c.name)): c for t in tables for c in t.columns}
+    # primary key), or of its first member by name when the links form a loop. A served
+    # column's stand-ins already reached the agent, so a group with one takes its kind.
+    fixed = {(ascii_lower(t.schema), ascii_lower(t.name), ascii_lower(c.name)): c for t in served for c in t.columns}
+    columns = {**fixed, **{(ascii_lower(t.schema), ascii_lower(t.name), ascii_lower(c.name)): c for t in tables for c in t.columns}}
     group: dict[tuple, tuple] = {name: name for name in columns}
 
     def root(name: tuple) -> tuple:
@@ -410,9 +422,9 @@ def _share_key_kinds(tables: list[Table]) -> None:
         if len(names) < 2:
             continue
         ends = sorted(n for n in names if not columns[n].references) or sorted(names)
-        kind = columns[ends[0]].kind
+        kind = columns[next((n for n in [*ends, *sorted(names)] if n in fixed), ends[0])].kind
         for name in names:
-            if columns[name].labelled not in LABELS:
+            if columns[name].labelled not in LABELS and name not in fixed:
                 columns[name].kind = kind
 
 

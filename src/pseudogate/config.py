@@ -11,7 +11,7 @@ import yaml
 from .detect import DETECT_MODES
 from .tokens import check_kind
 
-KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints"}
+KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 DEFAULT_MAX_ROWS = 100
 # Seconds: well under the minute after which MCP clients give up on a tool call and leave
@@ -21,6 +21,10 @@ DEFAULT_QUERY_TIMEOUT = 30.0
 # the timer that stops DuckDB queries can hold; past those the limit would fail to connect
 # or never fire.
 MAX_QUERY_TIMEOUT = 86_400
+DEFAULT_REFRESH_MINUTES = 10
+# One day, far under threading.TIMEOUT_MAX (about 49 days on Windows), past which the
+# thread that reloads the catalog could not wait.
+MAX_REFRESH_MINUTES = 1_440
 
 
 @dataclass
@@ -39,6 +43,7 @@ class Settings:
     audit_log: Path | None = None  # off unless set
     phi: bool = False  # PHI mode (phi.py): `phi: safe_harbor`
     value_hints: bool = True  # schema's value lists and date ranges (hints.py)
+    refresh_minutes: int = DEFAULT_REFRESH_MINUTES  # how often the catalog is read again (refresh.py); 0 never
     bigquery_datasets: list[str] = field(default_factory=list)
     bigquery_location: str | None = None
     bigquery_policy_tags: dict[str, str] = field(default_factory=dict)
@@ -79,6 +84,7 @@ def load_settings(path: str | Path | None) -> Settings:
             audit_log=(path.parent / audit_log) if audit_log else None,
             phi=_phi(data.get("phi")),
             value_hints=_flag(data.get("value_hints", True), "value_hints"),
+            refresh_minutes=_minutes(data.get("refresh_minutes", DEFAULT_REFRESH_MINUTES), "refresh_minutes"),
             bigquery_datasets=_strings(bigquery.get("datasets"), "bigquery.datasets"),
             bigquery_location=bigquery.get("location"),
             bigquery_policy_tags={str(k): check_kind(v) for k, v in policy_tags.items()},
@@ -118,6 +124,12 @@ def query_seconds(value, name: str) -> float:
     ):
         raise ValueError(f"{name} must be a number of seconds above 0 and at most {MAX_QUERY_TIMEOUT}")
     return float(value)
+
+
+def _minutes(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_REFRESH_MINUTES:
+        raise ValueError(f"{name} must be a whole number of minutes from 0 to {MAX_REFRESH_MINUTES}; 0 turns it off")
+    return value
 
 
 def _flag(value, name: str) -> bool:

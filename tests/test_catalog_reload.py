@@ -1,0 +1,309 @@
+"""The catalog is read again while pseudogate runs.
+
+Intent (the plan's "catalog refresh" part): after the checked-columns part, a table or column
+added after startup stayed unknown until a restart. Now the catalog is read again every
+refresh_minutes (pseudogate.yaml, default 10, 0 turns it off), and at once, at most once a
+minute, when a query names a table the catalog lacks. A new table or column goes through the
+labels, dbt manifest, name rules, strict mode, value check and PHI classes startup applies before
+it is served, and a query naming it gets the still-checking answer until then. Dropped tables and
+columns leave the catalog; schema, list_tables and describe_table show the current one. The log
+names what was added and dropped, never a value, and a failed reload keeps the last catalog and
+logs one line.
+
+DuckDB files cannot change while pseudogate holds them, so these tests run on Postgres, and they
+call the reload instead of waiting for it. The data is the made-up demo shop and clinic.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+
+import pytest
+from conftest import (
+    CLINIC_SCHEMA,
+    DETECTED_FILE,
+    ORDER_COUNT,
+    POSTGRES_DSN,
+    READER_PASSWORD,
+    READER_ROLE,
+    TEST_KEY,
+    TOP_CUSTOMER,
+    expected_token,
+    open_gateway,
+    table_rows,
+)
+
+from pseudogate.backends import PostgresBackend
+from pseudogate.cli import build_gateway, parse_args
+from pseudogate.demo import CLINIC_CONFIG, DEMO_CONFIG
+from pseudogate.gateway import GatewayError
+
+ORDER_COLUMNS = ["id", "customer_id", "ordered_on", "total", "status"]  # orders in src/pseudogate/demo/shop.sql
+GRANT = f"GRANT SELECT ON {{}} TO {READER_ROLE}"
+FAILED_RELOAD = "could not read the catalog again, so the tables and columns read before stay served: "
+
+
+def as_owner(*statements: str) -> None:
+    """Change the test database as its owner, as a migration would while pseudogate runs."""
+    import psycopg
+
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as owner:
+        owner.execute("SET lock_timeout = '10s'")
+        for statement in statements:
+            owner.execute(statement)
+
+
+def schema_line(gateway, table: str) -> str:
+    return next(line for line in gateway.schema().splitlines() if line.startswith(f"public.{table}("))
+
+
+@pytest.fixture
+def shop(postgres_demo, monkeypatch):
+    gateway = open_gateway("postgres", postgres_demo, monkeypatch=monkeypatch)
+    yield gateway
+    gateway.backend.close()
+
+
+def test_a_column_named_email_added_to_orders_comes_back_as_email_tokens_after_a_reload(shop, caplog):
+    # A constant default fills every row without rewriting the table, so the demo rows keep
+    # their order for the tests that follow.
+    as_owner(f"ALTER TABLE orders ADD COLUMN email VARCHAR DEFAULT '{TOP_CUSTOMER['email']}'")
+    try:
+        with caplog.at_level(logging.INFO, logger="pseudogate"):
+            changes = shop.refresh.reload()
+        rows = table_rows(shop.run_query("SELECT id, email FROM orders WHERE id = 1000"))
+        line = schema_line(shop, "orders")
+    finally:
+        as_owner("ALTER TABLE orders DROP COLUMN email")
+    assert changes.added_columns == ["public.orders.email"]
+    assert rows == [["1000", expected_token("EMAIL", TOP_CUSTOMER["email"])]]
+    assert "email charactervarying token:EMAIL" in line
+    assert "catalog read again: added columns public.orders.email" in caplog.text
+    assert TOP_CUSTOMER["email"] not in caplog.text
+
+
+def test_a_new_table_is_served_only_after_its_value_check(postgres_demo, monkeypatch, detector):
+    # payee matches no name rule, so only the value check can find the people in it.
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    gateway = open_gateway("postgres", postgres_demo, monkeypatch=monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    sample = PostgresBackend.sample
+
+    def held(self, table, columns, rows, **options):
+        entered.set()
+        release.wait(10)
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(PostgresBackend, "sample", held)
+    gateway.scan.wait = 0.5
+    as_owner(
+        "CREATE TABLE refunds AS SELECT o.id, o.customer_id, c.full_name AS payee, o.total AS amount "
+        "FROM orders o JOIN customers c ON c.id = o.customer_id",
+        GRANT.format("refunds"),
+    )
+    try:
+        changes = gateway.refresh.reload()
+        assert entered.wait(10)
+        with pytest.raises(GatewayError) as waiting:
+            gateway.run_query("SELECT payee FROM refunds")
+        listed_while_checking = gateway.list_tables()
+        release.set()
+        gateway.scan.join()
+        gateway.hints.join()
+        payees = table_rows(gateway.run_query(f"SELECT DISTINCT payee FROM refunds WHERE customer_id = {TOP_CUSTOMER['id']}"))
+        described = gateway.describe_table("refunds")
+        listed = gateway.list_tables()
+    finally:
+        release.set()
+        as_owner("DROP TABLE refunds")
+        gateway.backend.close()
+    assert changes.added_tables == ["public.refunds"]
+    assert waiting.value.reason == "still-checking"
+    assert "- public.refunds (4 columns); still checking this table for personal data" in listed_while_checking
+    assert payees == [[expected_token("PERSON", TOP_CUSTOMER["full_name"])]]
+    assert "payee (PERSON, detected by values)" in listed
+    assert "payee" in described and TOP_CUSTOMER["full_name"] not in described
+
+
+def test_a_new_table_gets_the_config_labels_the_changed_dbt_manifest_and_strict_mode(postgres_demo, monkeypatch, tmp_path):
+    manifest = json.loads((DEMO_CONFIG.parent / "manifest.json").read_text(encoding="utf-8"))
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(
+        f"personal:\n  gift_cards.holder: PERSON\ndbt_manifest: {manifest_path.name}\nstrict: true\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    gateway = build_gateway(
+        parse_args(["--postgres", postgres_demo, "--config", str(config), "--detected-file", str(DETECTED_FILE[0])])
+    )
+    as_owner(
+        "CREATE TABLE gift_cards (id INTEGER, holder VARCHAR, code VARCHAR, memo VARCHAR)",
+        f"INSERT INTO gift_cards VALUES (1, '{TOP_CUSTOMER['full_name']}', 'GC-7781', 'Wrapped in red paper')",
+        GRANT.format("gift_cards"),
+    )
+    # The manifest's next build documents the new table, after pseudogate read the first one.
+    manifest["sources"]["source.shop_demo.shop.gift_cards"] = {
+        "resource_type": "source",
+        "name": "gift_cards",
+        "identifier": "gift_cards",
+        "description": "Gift cards sold in the shop.",
+        "columns": {"code": {"name": "code", "description": "Code printed on the card.", "meta": {"pii": "ID"}}},
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    try:
+        gateway.refresh.reload()
+        row = table_rows(gateway.run_query("SELECT id, holder, code, memo FROM gift_cards"))
+        described = gateway.describe_table("gift_cards")
+    finally:
+        as_owner("DROP TABLE gift_cards")
+        gateway.backend.close()
+    assert row == [
+        ["1", expected_token("PERSON", TOP_CUSTOMER["full_name"]), expected_token("ID", "GC-7781"), expected_token("TEXT", "Wrapped in red paper")]
+    ]
+    assert "Gift cards sold in the shop." in described and "Code printed on the card." in described
+
+
+def test_a_dropped_table_and_column_leave_the_catalog(postgres_demo, monkeypatch, caplog):
+    as_owner(
+        "ALTER TABLE orders ADD COLUMN gift_note VARCHAR DEFAULT 'Happy birthday'",
+        "CREATE TABLE gift_wraps AS SELECT 1 AS id, 'red' AS colour",
+        GRANT.format("gift_wraps"),
+    )
+    gateway = None
+    try:
+        gateway = open_gateway("postgres", postgres_demo, monkeypatch=monkeypatch)
+        assert "gift_note" in schema_line(gateway, "orders") and "public.gift_wraps(" in gateway.schema()
+        as_owner("ALTER TABLE orders DROP COLUMN gift_note", "DROP TABLE gift_wraps")
+        with caplog.at_level(logging.INFO, logger="pseudogate"):
+            changes = gateway.refresh.reload()
+        schema = gateway.schema()
+        listed = gateway.list_tables()
+        star = gateway.query("SELECT * FROM orders", "run_query")
+        with pytest.raises(GatewayError) as gone:
+            gateway.describe_table("gift_wraps")
+    finally:
+        as_owner("ALTER TABLE orders DROP COLUMN IF EXISTS gift_note", "DROP TABLE IF EXISTS gift_wraps")
+        if gateway is not None:
+            gateway.backend.close()
+    assert (changes.dropped_tables, changes.dropped_columns) == (["public.gift_wraps"], ["public.orders.gift_note"])
+    assert "gift_note" not in schema and "gift_wraps" not in schema + listed
+    assert star.columns == ORDER_COLUMNS and len(star.rows) == 100  # max_rows in the demo config
+    assert str(gone.value) == "Table gift_wraps is not available. Call list_tables to see the tables you can read."
+    assert "catalog read again: dropped tables public.gift_wraps; dropped columns public.orders.gift_note" in caplog.text
+
+
+def test_a_query_naming_a_table_the_catalog_lacks_reads_it_again_at_most_once_a_minute(shop):
+    now = [1000.0]
+    shop.refresh.clock = lambda: now[0]
+    as_owner("CREATE TABLE gift_cards AS SELECT 1 AS id, 25.00 AS balance", GRANT.format("gift_cards"))
+    try:
+        first = table_rows(shop.run_query("SELECT balance FROM gift_cards"))
+        as_owner("CREATE TABLE gift_card_uses AS SELECT 1 AS card_id, 5.00 AS spent", GRANT.format("gift_card_uses"))
+        now[0] += 59
+        with pytest.raises(GatewayError) as within_the_minute:
+            shop.run_query("SELECT spent FROM gift_card_uses")
+        now[0] += 1
+        described = shop.describe_table("gift_card_uses")
+    finally:
+        as_owner("DROP TABLE gift_cards, gift_card_uses")
+    assert first == [["25.00"]]
+    assert within_the_minute.value.reason == "unknown-table"
+    assert "spent" in described
+
+
+def test_a_column_renamed_after_startup_is_read_again_instead_of_breaking_its_table(shop):
+    # Intent (the goal's on-demand reload, reaching columns too): the checked-columns part
+    # answered a renamed column by asking for a restart, and every query on its table failed
+    # until then.
+    now = [1000.0]
+    shop.refresh.clock = lambda: now[0]
+    as_owner("ALTER TABLE orders RENAME COLUMN status TO state")
+    try:
+        counted = table_rows(shop.run_query("SELECT count(*) FROM orders"))
+        as_owner("ALTER TABLE orders RENAME COLUMN state TO status")
+        now[0] += 30
+        with pytest.raises(GatewayError) as within_the_minute:
+            shop.run_query("SELECT count(*) FROM orders")
+        now[0] += 30
+        counted_again = table_rows(shop.run_query("SELECT count(*) FROM orders"))
+    finally:
+        as_owner("DO $$ BEGIN ALTER TABLE orders RENAME COLUMN state TO status; EXCEPTION WHEN undefined_column THEN END $$")
+    assert counted == counted_again == [[str(ORDER_COUNT)]]
+    assert str(within_the_minute.value) == (
+        "The database rejected the query. Column state of public.orders is no longer in the database: the table "
+        "changed after pseudogate last read the catalog, and pseudogate reads only the columns it checked. It "
+        "reads the catalog again at most once a minute: run the query again in a minute."
+    )
+
+
+def test_a_failed_reload_keeps_the_catalog_and_logs_one_line(shop, caplog):
+    import psycopg
+
+    as_owner("CREATE TABLE gift_cards AS SELECT 1 AS id, 25.00 AS balance", GRANT.format("gift_cards"))
+    before = shop.catalog
+    try:
+        # The server ends pseudogate's connection, as a restart or failover would, so the next
+        # read of the catalog fails.
+        with psycopg.connect(POSTGRES_DSN, autocommit=True) as owner:
+            owner.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s", [READER_ROLE])
+        with caplog.at_level(logging.INFO, logger="pseudogate"), pytest.raises(GatewayError) as unknown:
+            shop.run_query("SELECT balance FROM gift_cards")
+        counted = table_rows(shop.run_query("SELECT count(*) FROM orders"))
+    finally:
+        as_owner("DROP TABLE gift_cards")
+    assert unknown.value.reason == "unknown-table"
+    assert [record.getMessage() for record in caplog.records if "catalog" in record.getMessage()] == [
+        FAILED_RELOAD + "AdminShutdown"  # psycopg's class for a connection the server ended
+    ]
+    assert shop.catalog is before
+    assert counted == [[str(ORDER_COUNT)]]
+    assert READER_PASSWORD not in caplog.text
+
+
+def test_refresh_minutes_0_turns_the_reload_off(postgres_demo, monkeypatch, tmp_path):
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text("personal:\n  customers.email: EMAIL\nrefresh_minutes: 0\n", encoding="utf-8")
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    gateway = build_gateway(
+        parse_args(["--postgres", postgres_demo, "--config", str(config), "--detected-file", str(DETECTED_FILE[0])])
+    )
+    as_owner("CREATE TABLE gift_cards AS SELECT 1 AS id, 25.00 AS balance", GRANT.format("gift_cards"))
+    try:
+        with pytest.raises(GatewayError) as unknown:
+            gateway.run_query("SELECT balance FROM gift_cards")
+        schema = gateway.schema()
+    finally:
+        as_owner("DROP TABLE gift_cards")
+        gateway.backend.close()
+    assert gateway.refresh is None
+    assert unknown.value.reason == "unknown-table"
+    assert "gift_cards" not in schema
+
+
+def test_the_catalog_is_read_again_every_10_minutes_by_default(shop):
+    assert shop.refresh.minutes == 10
+
+
+def test_phi_mode_gives_a_phone_column_added_after_startup_stand_ins(postgres_clinic, monkeypatch):
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    monkeypatch.setattr("pseudogate.phitext.available", lambda: False)
+    gateway = build_gateway(
+        parse_args(["--postgres", postgres_clinic, "--config", str(CLINIC_CONFIG), "--schema", CLINIC_SCHEMA, "--phi"])
+    )
+    # Stand-ins are written 202-555-0147; the stored numbers are written another way, so none
+    # can equal one.
+    stored = "(202) 555-0147"
+    as_owner(f"ALTER TABLE {CLINIC_SCHEMA}.patients ADD COLUMN emergency_contact_phone VARCHAR DEFAULT '{stored}'")
+    try:
+        gateway.refresh.reload()
+        phones = [row[0] for row in table_rows(gateway.run_query("SELECT emergency_contact_phone FROM patients"))]
+        listed = gateway.list_tables()
+    finally:
+        as_owner(f"ALTER TABLE {CLINIC_SCHEMA}.patients DROP COLUMN emergency_contact_phone")
+        gateway.backend.close()
+    assert phones and all(re.fullmatch(r"[2-9]\d\d-555-01\d\d", phone) for phone in phones)
+    assert "primary_provider_id (KEY), emergency_contact_phone (PHONE);" in listed
