@@ -770,8 +770,8 @@ def test_a_text_cell_over_80_characters_carries_the_line_and_one_of_80_does_not(
 def test_a_short_free_text_column_gets_no_value_hint_and_hints_are_never_saved(tmp_path, monkeypatch):
     """Intent (the approved plan for value hints): schema's value hints never show a column cleaned
     as free text, they are read in the value scan's thread when it runs, recomputed at each start
-    and not saved in the detection file. The instructions are short, so only the free-text rule
-    keeps them out; carrier, beside them, gets its values."""
+    and not saved in the detection file. The instructions are short and few; carrier, beside them,
+    gets its values. They hold personal data, so the reply's cleaning would also drop their list."""
     path = tmp_path / "shop.duckdb"
     with duckdb.connect(str(path)) as con:
         con.execute(SHOP_SQL.read_text(encoding="utf-8"))

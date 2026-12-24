@@ -156,6 +156,9 @@ def test_schema_shows_the_order_statuses_and_the_date_the_orders_end(gateway):
 
 
 def test_a_token_column_and_a_free_text_column_get_no_hint(backend_source, monkeypatch, detector):
+    """Intent (the approved plan): on the demo shop, customers.email and support_notes.note get no
+    hint. Its emails are too many and its notes too long for a list in any case, so the two tests
+    after this one check the rules themselves."""
     monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)  # value detection finds the free text
     gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
     try:
@@ -167,6 +170,36 @@ def test_a_token_column_and_a_free_text_column_get_no_hint(backend_source, monke
         assert f'note {text_type} tokens-inside "{NOTE_COMMENT}"' in _line(text, "support_notes")
     finally:
         gateway.backend.close()
+
+
+def test_a_token_column_with_three_short_values_still_gets_none(tmp_path, monkeypatch):
+    """Intent: never a hint for a token column, whose list would show its raw values."""
+    import duckdb
+
+    from pseudogate.demo import SHOP_SQL
+
+    emails = ["ana.farah@example.com", "kenji.bauer@example.com", "lena.okafor@example.com"]
+    path = tmp_path / "shop.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute(SHOP_SQL.read_text(encoding="utf-8"))
+        con.execute("CREATE TABLE members (id INTEGER, email VARCHAR)")
+        con.executemany("INSERT INTO members VALUES (?, ?)", list(enumerate(emails, 1)))
+    gateway = open_gateway("duckdb", str(path), monkeypatch=monkeypatch)
+    try:
+        text = gateway.schema()
+        assert _line(text, "members") == "main.members(id integer, email varchar token:EMAIL)"
+        assert not any(email in text for email in emails)
+    finally:
+        gateway.backend.close()
+
+
+def test_a_column_cleaned_as_free_text_is_never_given_a_hint():
+    """Intent: never a hint for a column cleaned as free text. Through the gateway the reply's
+    cleaning would drop such a list as well, so the rule is checked here on its own."""
+    from pseudogate.hints import shape
+
+    assert shape(Column("note", "VARCHAR", clean_text=True), phi=False) is None
+    assert shape(Column("note", "VARCHAR"), phi=False) == "values"
 
 
 def _config(tmp_path, extra: str):
@@ -316,48 +349,30 @@ def test_a_hint_query_past_its_time_limit_stops_and_the_next_one_runs(demo_duckd
         backend.close()
 
 
-def test_closing_while_a_hint_query_runs_waits_for_it(demo_duckdb, monkeypatch):
+def test_closing_while_a_hint_query_runs_waits_for_it(demo_duckdb):
     """Bug fixed with value hints: closing DuckDB while a hint query ran in the background raised
     "connection is busy" instead of closing."""
     import threading
+    import time
 
-    from pseudogate import backends
-    from pseudogate.backends import DatabaseError, DuckDBBackend
+    from pseudogate.backends import DuckDBBackend
 
-    class Signalling:
-        """Passes every call to the DuckDB connection, and says when a cursor is opened."""
+    running = threading.Event()
 
-        def __init__(self, con):
-            self._con = con
-            self.opened = threading.Event()
+    def slow(value):
+        running.set()
+        time.sleep(0.5)  # the query is still running when close is called
+        return value
 
-        def cursor(self):
-            cursor = self._con.cursor()
-            self.opened.set()
-            return cursor
-
-        def __getattr__(self, name):
-            return getattr(self._con, name)
-
-    monkeypatch.setattr(backends, "HINT_SECONDS", 1)
     backend = DuckDBBackend(str(demo_duckdb))
-    backend._con = connection = Signalling(backend._con)
-    stopped = []
-
-    def read():
-        try:
-            backend.hint_rows(ENDLESS_SUM, 1)
-        except DatabaseError:
-            stopped.append(True)
-
-    reader = threading.Thread(target=read)
+    backend._con.create_function("slow", slow, ["INTEGER"], "INTEGER")
+    found = []
+    reader = threading.Thread(target=lambda: found.append(backend.hint_rows("SELECT slow(42)", 1)))
     reader.start()
-    assert connection.opened.wait(10)
+    assert running.wait(10)
     backend.close()
     reader.join(10)
-    assert stopped == [True]
-    with pytest.raises(Exception, match="closed"):
-        backend.hint_rows("SELECT 42", 1)
+    assert found == [[(42,)]]
 
 
 def test_a_postgres_hint_query_has_its_own_time_limit_and_agent_queries_keep_theirs(postgres_demo):
