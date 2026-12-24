@@ -5,6 +5,10 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- A container image, `ghcr.io/zichengalexzhao/pseudogate`, for `linux/amd64` and `linux/arm64`, published from each version tag with the version and `latest` tags. It runs as a non-root user and starts the MCP server over stdio; `serve-http` and `serve-pg` are commands to it. It holds no key or password: pass them with `-e` or `--env-file`. See the README's Docker section.
+
 ### Fixed
 
 - A comparison whose side only counts a token column or tests it for `NULL`, such as `HAVING count(DISTINCT email) > 1`, `CASE WHEN email IS NULL ...` or `count(*) FILTER (WHERE email IS NOT NULL)`, now runs instead of being refused as a typed filter. A token column that feeds the compared value is still refused.
