@@ -161,6 +161,59 @@ code --add-mcp '{"name":"pseudogate","command":"uvx","args":["--python","3.12","
 
 On [Glama](https://glama.ai/mcp/servers/zichengalexzhao/pseudogate), Try in Browser runs the made-up demo shop without a paid plan. A Glama deploy serves the same demo shop only, does not take a database password, and needs a paid Glama plan.
 
+## Docker
+
+The image `ghcr.io/zichengalexzhao/pseudogate` runs pseudogate without Python on the host. It
+holds the released package with the Postgres and BigQuery extras, runs as a user that is not
+root, and starts the MCP server over stdio. Tags are a version such as `0.3.1`, and `latest`,
+for `linux/amd64` and `linux/arm64`. It holds no key and no password: pass them with `-e` or
+`--env-file`, as the entry below does.
+
+The made-up demo shop, which needs no database and no key:
+
+```sh
+docker run -i --rm ghcr.io/zichengalexzhao/pseudogate --demo
+```
+
+An MCP client entry for your own database. `-e NAME` with no value passes the variable from the
+client's environment, so the key and the database address are set in the client's settings and
+are not in its arguments (see [The database from the environment](#the-database-from-the-environment)):
+
+```json
+{
+  "mcpServers": {
+    "pseudogate": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "-e", "PSEUDOGATE_SOURCE", "-e", "PSEUDOGATE_TOKEN_KEY",
+               "ghcr.io/zichengalexzhao/pseudogate"],
+      "env": { "PSEUDOGATE_SOURCE": "postgresql://pseudogate_reader@host.docker.internal:5432/shop",
+               "PSEUDOGATE_TOKEN_KEY": "<the output of: openssl rand -hex 32>" }
+    }
+  }
+}
+```
+
+Inside the container, `localhost` is the container. Use `host.docker.internal` for a database on
+the same machine, or its network name. For a Postgres password, add `-e PGPASSWORD`. For a DuckDB
+file, mount it read-only: `-v /data/shop.duckdb:/data/shop.duckdb:ro` with
+`PSEUDOGATE_SOURCE=duckdb:/data/shop.duckdb`. For BigQuery, mount the service account key outside
+the agent's folder and set `GOOGLE_APPLICATION_CREDENTIALS` to its path in the container.
+
+`serve-http` and `serve-pg` are commands to the image. They listen on `127.0.0.1` inside the
+container, so a published port needs `--host 0.0.0.0`:
+
+```sh
+docker run -d --rm --env-file pseudogate.env -p 127.0.0.1:8000:8000 \
+  ghcr.io/zichengalexzhao/pseudogate serve-http --host 0.0.0.0 \
+  --issuer https://login.example.com \
+  --public-url https://pseudogate.example.com/mcp
+```
+
+`pseudogate.env` holds `PSEUDOGATE_SOURCE` and `PSEUDOGATE_TOKEN_KEY` and is kept out of the
+repository and out of the agent's folder. Put a reverse proxy that terminates TLS in front of
+it (see [Serving over HTTP](#serving-over-http)). `serve-pg` works the same way with `-p 127.0.0.1:5433:5433`
+and `PSEUDOGATE_PG_PASSWORD` in the env file.
+
 ## Plugins
 
 The repository is also a plugin marketplace for Claude Code and Codex, and a Gemini CLI
