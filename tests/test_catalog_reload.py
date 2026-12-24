@@ -39,6 +39,7 @@ from conftest import (
     table_rows,
 )
 
+from pseudogate import phi
 from pseudogate.backends import PostgresBackend
 from pseudogate.cli import build_gateway, parse_args
 from pseudogate.demo import CLINIC_CONFIG, DEMO_CONFIG
@@ -362,6 +363,24 @@ def test_phi_mode_gives_a_phone_column_added_after_startup_stand_ins(postgres_cl
         gateway.backend.close()
     assert phones and all(re.fullmatch(r"[2-9]\d\d-555-01\d\d", phone) for phone in phones)
     assert "emergency_contact_phone (PHONE)" in listed
+
+
+def test_phi_mode_withholds_a_text_column_added_after_startup_with_the_startup_install_line(
+    postgres_clinic, monkeypatch
+):
+    """Without the phi extra a new text column is withheld, and its line names the same install
+    line as startup's, which names the source's extra too, so following it drops nothing."""
+    gateway = open_phi_clinic(postgres_clinic, monkeypatch)
+    as_owner(f"ALTER TABLE {CLINIC_SCHEMA}.patients ADD COLUMN visit_notes VARCHAR DEFAULT 'none'")
+    try:
+        gateway.refresh.reload()
+        described = gateway.describe_table("patients")
+    finally:
+        as_owner(f"ALTER TABLE {CLINIC_SCHEMA}.patients DROP COLUMN visit_notes")
+        gateway.backend.close()
+    rows = {row[0]: row[2] for row in table_rows(described.split("\n\n")[0])}
+    assert gateway.phi.fix != phi.PHI_EXTRA
+    assert rows["visit_notes"] == f"withheld: {phi.TEXT}: {gateway.phi.fix}"
 
 
 # Made-up chart numbers of five digits: key stand-ins have seven (fakes.py), so none can equal one.
