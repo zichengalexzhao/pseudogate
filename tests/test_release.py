@@ -102,8 +102,8 @@ def test_registry_repository_matches_the_project_url():
 def test_project_is_named_pseudogate_with_its_console_script_and_tagline():
     # Intent: the project was renamed to pseudogate, tagline "agent data gateway".
     # The summary and registry description no longer open with that tagline: the registry
-    # sentence is fixed, and the summary leads with the need words. The README still
-    # carries the tagline until the first screen changes.
+    # sentence is fixed, and the summary leads with the need words. The README keeps
+    # the tagline as the small label under its first line, which the last assertion holds.
     assert PROJECT["name"] == "pseudogate"
     assert PROJECT["scripts"] == {"pseudogate": "pseudogate.cli:main"}
     assert SERVER["name"].endswith("/pseudogate")

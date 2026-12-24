@@ -11,9 +11,48 @@
 [![License: Apache-2.0](https://img.shields.io/pypi/l/pseudogate)](https://github.com/zichengalexzhao/pseudogate/blob/main/LICENSE)
 [![pseudogate on Glama](https://glama.ai/mcp/servers/zichengalexzhao/pseudogate/badges/score.svg)](https://glama.ai/mcp/servers/zichengalexzhao/pseudogate)
 
-**Agent data gateway.**
+**Let your AI agent query your database without seeing the people in it.**
+
+<sub>Agent data gateway</sub>
 
 <!-- mcp-name: io.github.zichengalexzhao/pseudogate -->
+
+Other columns come back as stored, and through pseudogate the agent can only read.
+
+The question to the agent: *Which customers ordered most?* Straight to the database, it
+gets this:
+
+| full_name    | email                   | city     | orders |
+| ------------ | ----------------------- | -------- | ------ |
+| Kenji Bauer  | kenji.bauer@example.com | Milltown | 12     |
+| Amara Lee    | amara.lee@example.net   | Milltown | 10     |
+| Mo Mensah    | mo.mensah@example.net   | Lakeview | 9      |
+
+Through pseudogate, it gets this:
+
+| full_name                 | email                    | city     | orders |
+| ------------------------- | ------------------------ | -------- | ------ |
+| `PERSON_eceb0ea326370c7e` | `EMAIL_46f07896c99f4c28` | Milltown | 12     |
+| `PERSON_5f8307e627109c17` | `EMAIL_55a772f1cb5c0049` | Milltown | 10     |
+| `PERSON_07f0aaa04682305c` | `EMAIL_9cc81d6b17a55ee6` | Lakeview | 9      |
+
+*Both tables come from one run of the made-up demo shop with the fixed sample key
+`sample-key-for-the-readme-0123`, so the tokens repeat on every run. The customers are
+sample data. `city` is not a personal column, so it is the same in both.*
+
+Before the first command, what this does and does not do:
+
+- **Enforced.** The agent sends one read-only `SELECT` at a time, and pseudogate refuses
+  anything else before the database is called. A column labelled personal, or matched by
+  name, comes back as a token the database computes with a keyed hash, so its raw values
+  never leave the database.
+- **A guess.** A column nobody labelled is found by its name and, if you turn it on, by its
+  values and free-text cleaning, which can miss. A column it does not find comes back as
+  stored, and `pseudogate check` lists which is which.
+- **Not covered.** An agent, tool or script with its own database connection goes around
+  it. Tokens are pseudonyms, not anonymous data: the same person has the same token in every
+  query, and other columns can still point at someone. See
+  [Where the gateway stops](#where-the-gateway-stops).
 
 pseudogate is a gateway between an AI agent and your database. The agent connects
 to pseudogate, never to the database, and pseudogate decides what reaches it: one
@@ -26,12 +65,6 @@ inside this process. The agent can still join, group and count on the tokens.
 It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
 whatever language the agent or the client is written in, and with `pseudogate serve-pg`
 it also speaks the Postgres protocol, so psql, psycopg and other Postgres clients can too.
-
-| full_name                 | email                    | orders |
-| ------------------------- | ------------------------ | ------ |
-| `PERSON_afd1c68414659734` | `EMAIL_ede6d8b11ab23e6d` | 12     |
-| `PERSON_69474da55045901d` | `EMAIL_04066821811334fb` | 10     |
-| `PERSON_ed00f4473baf9592` | `EMAIL_59e00f8149655aec` | 9      |
 
 It works with DuckDB, Postgres and BigQuery, and it is read-only. Names, emails, phone
 numbers, addresses, card numbers, IP addresses and secrets inside free-text cells, such as
@@ -401,7 +434,7 @@ The agent can:
 
 - join on a personal column: `JOIN newsletter_signups n ON n.email = c.email`
 - count people: `COUNT(DISTINCT email)` is the real number
-- follow one person across queries: `WHERE email = 'EMAIL_ede6d8b11ab23e6d'`
+- follow one person across queries: `WHERE email = 'EMAIL_46f07896c99f4c28'`
 
 pseudogate refuses, with a message saying what to do instead:
 
@@ -740,7 +773,7 @@ names each column's change, never a value.
 ### Made-up stand-ins
 
 An identifier comes back as a realistic made-up value of its kind instead of a token, so an
-agent reads `Marylynn Still` and `434-555-0196` rather than `PERSON_afd1c68414659734`:
+agent reads `Marylynn Still` and `434-555-0196` rather than `PERSON_eceb0ea326370c7e`:
 
 | full_name | mrn | phone | birth_date | age | zip | visits |
 | --- | --- | --- | --- | --- | --- | --- |
