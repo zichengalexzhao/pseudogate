@@ -17,6 +17,7 @@ it. A substr of it in the outermost select list is cut from the cleaned text.
 
 from __future__ import annotations
 
+import os
 import sys
 from types import SimpleNamespace
 
@@ -473,3 +474,14 @@ def test_plain_literals_and_filters_still_run_with_cleaning_on(cleaning_gateway)
     assert table_rows(cleaning_gateway.run_query("SELECT 'hello' AS greeting")) == [["hello"]]
     assert table_rows(cleaning_gateway.run_query("SELECT DATE '2024-01-01' AS d")) == [["2024-01-01"]]
     assert table_rows(cleaning_gateway.run_query("SELECT 'x' AS tag FROM customers WHERE id = 1")) == [["x"]]
+
+
+def test_loading_the_analyzer_pins_blis_to_one_thread(monkeypatch):
+    # Task brief: stop the spaCy/thinc BLIS segfault on macOS by pinning BLIS and OpenMP threads.
+    from pseudogate import freetext
+
+    monkeypatch.delenv("BLIS_NUM_THREADS", raising=False)
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    freetext._single_thread_blas()
+    assert os.environ["BLIS_NUM_THREADS"] == "1"
+    assert os.environ["OMP_NUM_THREADS"] == "4"  # a value the user chose stays
