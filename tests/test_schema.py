@@ -368,6 +368,23 @@ def test_a_hint_query_past_its_time_limit_stops_and_the_next_one_runs(demo_duckd
         backend.close()
 
 
+def test_a_hint_query_stops_at_query_timeout_when_that_is_shorter(demo_duckdb):
+    """Intent: one bounded query per column, and query_timeout stops every query pseudogate
+    sends, a hint query included."""
+    import time
+
+    from pseudogate.backends import DatabaseError, DuckDBBackend
+
+    backend = DuckDBBackend(str(demo_duckdb), timeout=0.2)
+    try:
+        started = time.monotonic()
+        with pytest.raises(DatabaseError, match="Interrupted"):
+            backend.hint_rows(LONG_SUM, 1)
+        assert time.monotonic() - started < 3
+    finally:
+        backend.close()
+
+
 def test_closing_while_a_hint_query_runs_waits_for_it(demo_duckdb):
     """Bug fixed with value hints: closing DuckDB while a hint query ran in the background raised
     "connection is busy" instead of closing."""
@@ -442,16 +459,25 @@ def test_postgres_hint_queries_run_on_a_connection_of_their_own(postgres_demo):
         backend.close()
 
 
-def test_a_postgres_hint_query_has_its_own_time_limit_and_agent_queries_keep_theirs(postgres_demo):
-    """Intent: one bounded query per column; the bound is the hint's alone, and an agent's
-    query keeps the server's 30-second limit."""
+@pytest.mark.parametrize(
+    ("query_timeout", "hint_limit", "agent_limit"),
+    [
+        (30, "5s", "30s"),  # the default query_timeout: hints stop sooner
+        (2, "2s", "2s"),  # a shorter query_timeout stops hints too
+    ],
+)
+def test_a_postgres_hint_query_has_its_own_time_limit_and_agent_queries_keep_theirs(
+    postgres_demo, query_timeout, hint_limit, agent_limit
+):
+    """Intent: one bounded query per column; the bound is the hint's alone, never past
+    query_timeout, and an agent's query keeps query_timeout."""
     from pseudogate.backends import PostgresBackend
     from pseudogate.rewrite import Rewritten
 
-    backend = PostgresBackend(postgres_demo)
+    backend = PostgresBackend(postgres_demo, timeout=query_timeout)
     try:
-        assert backend.hint_rows("SHOW statement_timeout", 1) == [("5s",)]
+        assert backend.hint_rows("SHOW statement_timeout", 1) == [(hint_limit,)]
         result = backend.execute(Rewritten("SHOW statement_timeout", [], False), TokenKey(TEST_KEY.encode()), 5)
-        assert result.rows == [("30s",)]
+        assert result.rows == [(agent_limit,)]
     finally:
         backend.close()

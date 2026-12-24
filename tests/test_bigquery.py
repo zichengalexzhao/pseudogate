@@ -331,6 +331,14 @@ def test_a_hint_runs_only_when_its_dry_run_reads_under_100_mb_and_within_max_byt
         assert client.jobs[1].maximum_bytes_billed == billed
 
 
+def test_a_hint_job_stops_at_query_timeout_when_that_is_shorter():
+    """Intent: query_timeout stops every query pseudogate sends, a hint query included."""
+    client = Billed(scanned=10)
+    settings = BigQuerySettings(project="demo-project", datasets=["shop"], query_timeout=10)
+    BigQueryBackend(settings, client=client).hint_rows(HINT_SQL, 13)
+    assert client.jobs[1].job_timeout_ms == "10000"
+
+
 @pytest.fixture(scope="module")
 def bigquery_client():
     if not BIGQUERY_PROJECT:

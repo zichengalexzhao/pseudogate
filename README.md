@@ -404,13 +404,13 @@ for a token column, a column the owner hid or a column cleaned as free text, and
 mode only for a column it serves unchanged. A list whose values the reply's cleaning would
 change is left out.
 pseudogate reads them after startup in the background, one query per column in the
-database, stopped after 5 seconds on DuckDB and Postgres. They run on a connection of their
-own, so the agent's queries do not wait behind them; on Postgres that is one more connection
-while they are read. On BigQuery a column's query
-runs only when its dry run reads under 100 MB and no more than `max_bytes`, and it is
-billed like any query. A table shows none until all of its are read. They are read again
-at each start and never saved. `value_hints: false` in the config file turns them off,
-and `serve-pg`, which has no `schema` tool, does not read them.
+database, stopped after 5 seconds on DuckDB and Postgres and never later than
+`query_timeout`. They run on a connection of their own, so the agent's queries do not wait
+behind them; on Postgres that is one more connection while they are read. On BigQuery a
+column's query runs only when its dry run reads under 100 MB and no more than `max_bytes`,
+and it is billed like any query. A table shows none until all of its are read. They are
+read again at each start and never saved. `value_hints: false` in the config file turns
+them off, and `serve-pg`, which has no `schema` tool, does not read them.
 
 What the client loads before the first call, measured on a Postgres server with a token key
 set (a token is counted as 4 characters):
