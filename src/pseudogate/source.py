@@ -3,7 +3,7 @@
 The database comes from a command line option or, when none is given, from
 PSEUDOGATE_SOURCE, so an MCP client can keep it, password included, in the server's
 secret settings instead of in its arguments. Nothing here prints a password: a source is
-described by its role, host, port and database, and a driver's message is replaced by
+described by its role or user, host, port and database, and a driver's message is replaced by
 pseudogate's own wording wherever it could quote the connection string.
 """
 
@@ -15,22 +15,23 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from .credentials import parse_conninfo
+from .credentials import MYSQL_PASSWORD_ENV, parse_conninfo, parse_mysql_url
 
 SOURCE_ENV = "PSEUDOGATE_SOURCE"
 SOURCE_FORMS = (
-    "demo, duckdb:PATH, bigquery:PROJECT, a postgresql:// URL, "
+    "demo, duckdb:PATH, bigquery:PROJECT, a postgresql:// URL, a mysql:// or mariadb:// URL, "
     "or postgres to connect with the PGHOST, PGUSER, PGDATABASE and other libpq variables"
 )
-SOURCE_OPTIONS = "--duckdb, --postgres, --bigquery or --demo"
+SOURCE_OPTIONS = "--duckdb, --postgres, --mysql, --bigquery or --demo"
 SECRET_SETTINGS = "in this server's settings in the MCP client, marked secret, never in chat or a project file"
 
 # What every tool answers when no database is set. The agent reads it, so it says what to
 # ask the user for and where the user should put it.
 NO_DATABASE = (
     "No database is set for pseudogate. Ask the user to set one in this server's settings in their MCP "
-    f"client, never in this chat: {SOURCE_ENV} as duckdb:PATH, bigquery:PROJECT or a postgresql:// URL, "
-    "with a Postgres password in PGPASSWORD marked secret, then restart this server. To try pseudogate on "
+    f"client, never in this chat: {SOURCE_ENV} as duckdb:PATH, bigquery:PROJECT, a postgresql:// URL or a mysql:// URL, "
+    f"with a Postgres password in PGPASSWORD or a MySQL password in {MYSQL_PASSWORD_ENV} marked secret, then restart "
+    "this server. To try pseudogate on "
     f"a made-up shop first, they can set {SOURCE_ENV} to demo or start pseudogate with --demo."
 )
 NO_DATABASE_LOG = (
@@ -53,8 +54,8 @@ def not_serving(line: str) -> str:
 
 @dataclass(frozen=True)
 class Source:
-    kind: str  # duckdb, postgres, bigquery or demo
-    target: str = ""  # path, connection string, project or which demo; empty for Postgres from libpq variables
+    kind: str  # duckdb, postgres, mysql, bigquery or demo
+    target: str = ""  # path, connection string, URL, project or which demo; empty for Postgres from libpq variables
     origin: str = SOURCE_ENV  # where it was named, such as --duckdb, for messages
 
 
@@ -62,7 +63,7 @@ def from_args(args, environ: Mapping[str, str]) -> Source | None:
     """The database a command line option names, else the one PSEUDOGATE_SOURCE names, else None."""
     if getattr(args, "demo", None):
         return Source("demo", args.demo, "--demo")
-    for kind in ("duckdb", "postgres", "bigquery"):
+    for kind in ("duckdb", "postgres", "mysql", "bigquery"):
         value = getattr(args, kind, None)
         if value is not None:
             return Source(kind, value, f"--{kind}")
@@ -79,6 +80,8 @@ def parse(text: str) -> Source:
         return Source("postgres")
     if lowered.startswith(("postgres://", "postgresql://")):
         return Source("postgres", text)
+    if lowered.startswith(("mysql://", "mariadb://")):
+        return Source("mysql", text)
     scheme, colon, rest = text.partition(":")
     if colon and scheme.lower() in ("duckdb", "bigquery") and rest.strip():
         target = rest.strip()
@@ -113,6 +116,44 @@ def postgres_target(dsn: str, environ: Mapping[str, str]) -> PostgresTarget:
     )
 
 
+@dataclass(frozen=True)
+class MySQLTarget:
+    product: str  # MySQL or MariaDB, as the URL's scheme names it
+    user: str
+    host: str
+    port: str
+    database: str  # empty when the URL names none
+
+    @property
+    def server(self) -> str:
+        return f"{self.host}:{self.port}"
+
+
+def mysql_target(url: str) -> MySQLTarget:
+    """The user, server and database a MySQL URL names, with the client's defaults for the rest.
+
+    A URL that cannot be read gives the defaults; opening the database then says what is wrong.
+    """
+    try:
+        parts = parse_mysql_url(url) or {}
+    except ValueError:
+        parts = {}
+    return MySQLTarget(
+        product="MariaDB" if parts.get("scheme") == "mariadb" else "MySQL",
+        user=parts.get("user") or _login_name(),
+        host=parts.get("host") or "localhost",
+        port=str(parts.get("port") or 3306),
+        database=parts.get("database") or "",
+    )
+
+
+def _readable_mysql_url(url: str) -> bool:
+    try:
+        return parse_mysql_url(url) is not None
+    except ValueError:
+        return False
+
+
 def _login_name() -> str:
     try:
         return getpass.getuser()
@@ -120,8 +161,9 @@ def _login_name() -> str:
         return ""
 
 
-def describe(source: Source, environ: Mapping[str, str]) -> str:
-    """The source in words, with no password."""
+def describe(source: Source, environ: Mapping[str, str], product: str | None = None) -> str:
+    """The source in words, with no password. ``product`` names the MySQL or MariaDB server that
+    answered, which the URL's scheme may not."""
     if source.kind == "demo" and source.target == "clinic":
         text = "the demo clinic of made-up patients on DuckDB, served in PHI mode"
     elif source.kind == "demo":
@@ -131,6 +173,13 @@ def describe(source: Source, environ: Mapping[str, str]) -> str:
     elif source.kind == "postgres":
         target = postgres_target(source.target, environ)
         text = f"Postgres database {target.dbname} on {target.server} as role {target.user}"
+    elif source.kind == "mysql" and not _readable_mysql_url(source.target):
+        text = "a MySQL URL that cannot be read"
+    elif source.kind == "mysql":
+        found = mysql_target(source.target)
+        product = product or found.product
+        what = f"{product} database {found.database}" if found.database else f"{product} server"
+        text = f"{what} on {found.server} as user {found.user}"
     else:
         text = f"BigQuery project {source.target}"
     return f"{text} (from {source.origin})"
@@ -144,6 +193,8 @@ def explain(error: BaseException, source: Source, environ: Mapping[str, str]) ->
     module = type(error).__module__
     if module.startswith("psycopg"):
         return _postgres(error, source, environ)
+    if module.startswith("pymysql"):
+        return _mysql(error, source, environ)
     if module.startswith("google.auth"):
         return _google_auth(error, environ)
     if module.startswith("google.api_core"):
@@ -165,9 +216,13 @@ def hide_secrets(text: str, source: Source, environ: Mapping[str, str]) -> str:
     A driver's error can quote the string it was given, so a line built from an error passes
     through here before it is logged.
     """
-    secrets = [environ.get("PGPASSWORD")]
+    secrets = [environ.get("PGPASSWORD"), environ.get(MYSQL_PASSWORD_ENV)]
     if source.kind == "postgres":
         secrets += [source.target, (parse_conninfo(source.target) or {}).get("password")]
+    if source.kind == "mysql":
+        secrets.append(source.target)
+        if _readable_mysql_url(source.target):
+            secrets.append(parse_mysql_url(source.target)["password"])
     for secret in sorted(filter(None, secrets), key=len, reverse=True):
         text = text.replace(secret, "[hidden]")
     return text
@@ -208,6 +263,50 @@ def _postgres(error: BaseException, source: Source, environ: Mapping[str, str]) 
             )
     detail = hide_secrets(_first_line(text.rpartition(" failed: ")[2] if " failed: " in text else text), source, environ)
     return f"Postgres at {server} as role {user} failed: {detail}"
+
+
+# MySQL and MariaDB error numbers: a refused sign-in, a user that may not use the database it
+# named, an unknown database, a computer the server does not let in, and a server not reached,
+# not found, gone away or lost during the sign-in.
+MYSQL_ACCESS_DENIED = 1045
+MYSQL_DATABASE_DENIED = 1044
+MYSQL_UNKNOWN_DATABASE = 1049
+MYSQL_HOST_NOT_ALLOWED = 1130
+MYSQL_NOT_REACHED = frozenset({2003, 2005, 2006, 2013})
+# How the operating system says a host name was not found, on macOS, Linux and Windows.
+HOST_NOT_FOUND = ("nodename nor servname", "Name or service not known", "Temporary failure in name resolution",
+                  "No address associated", "getaddrinfo failed")  # fmt: skip
+
+
+def _mysql(error: BaseException, source: Source, environ: Mapping[str, str]) -> str:
+    target = mysql_target(source.target)
+    product, server, user = target.product, target.server, target.user
+    code = error.args[0] if error.args else None
+    text = str(error.args[1]) if len(error.args) > 1 else str(error)
+    if code == MYSQL_ACCESS_DENIED and "using password: NO" in text:
+        return f"{product} at {server} asks user {user} for a password and none is set; set it in {MYSQL_PASSWORD_ENV} {SECRET_SETTINGS}"
+    if code == MYSQL_ACCESS_DENIED:
+        return f"{product} at {server} refused the password for user {user}; set the right password in {MYSQL_PASSWORD_ENV} {SECRET_SETTINGS}"
+    if code == MYSQL_DATABASE_DENIED:
+        return (
+            f"{product} at {server} does not let user {user} use database {target.database}; grant it SELECT on the "
+            f"tables to serve there, or fix the database name in {source.origin}"
+        )
+    if code == MYSQL_UNKNOWN_DATABASE:
+        return f"{product} at {server} has no database {target.database}; fix the database name in {source.origin}"
+    if code == MYSQL_HOST_NOT_ALLOWED:
+        return f"{product} at {server} does not let user {user} connect from this computer; ask the database's owner to allow it"
+    if code in MYSQL_NOT_REACHED:
+        if any(cause in text for cause in HOST_NOT_FOUND):
+            return f"cannot reach {product} at {server}: the host name {target.host} was not found; fix the host in {source.origin}"
+        for cause in ("Connection refused", "timed out", "Network is unreachable", "No route to host"):
+            if cause in text:
+                return (
+                    f"cannot reach {product} at {server} ({cause.lower()}); start the database server, "
+                    f"or fix the host and port in {source.origin}"
+                )
+    detail = hide_secrets(_first_line(text), source, environ)
+    return f"{product} at {server} as user {user} failed: {detail}"
 
 
 def _duckdb(error: BaseException, source: Source) -> str:

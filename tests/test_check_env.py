@@ -4,7 +4,8 @@ Intent: the project's plan asks for `pseudogate check-env` and a startup warning
 database credentials the gateway uses can also be read in the agent's working folder or
 shell environment (DATABASE_URL or PGPASSWORD set for the client, .env files, ~/.pgpass,
 GOOGLE_APPLICATION_CREDENTIALS). Its check: the warning fires on a planted .env and not on
-a clean folder. A finding names where the credential is, never the secret itself.
+a clean folder. A finding names where the credential is, never the secret itself. The MySQL
+setup work adds MySQL's places: MYSQL_PWD, a mysql:// URL, ~/.my.cnf and ~/.mylogin.cnf.
 """
 
 from __future__ import annotations
@@ -121,6 +122,40 @@ def test_check_env_finds_the_gateways_entry_in_pgpass(shell, folder, capsys):
     )
     assert len(out) == 2
     assert PLANTED_PASSWORD not in "\n".join(out)
+
+
+MYSQL_GATEWAY_URL = "mysql://pseudogate_reader@db.internal:3306/shop"
+
+
+def test_check_env_finds_each_place_mysql_reads_a_password_from(shell, folder, capsys, monkeypatch):
+    (shell / ".my.cnf").write_text(
+        f'[mysqld]\npassword=server-side-only\n\n[client]\nuser=pseudogate_reader\npassword="{PLANTED_PASSWORD}"\n',
+        encoding="utf-8",
+    )
+    (shell / ".mylogin.cnf").write_bytes(b"\x00" * 24)  # its contents are scrambled; being there is the finding
+    (folder / ".env").write_text(f"DATABASE_URL=mysql://pseudogate_reader:{PLANTED_PASSWORD}@db.internal:3306/shop\n", encoding="utf-8")
+    monkeypatch.setenv("MYSQL_PWD", PLANTED_PASSWORD)
+    code, out = check_env(capsys, "--mysql", MYSQL_GATEWAY_URL, "--folder", str(folder))
+    assert code == 1
+    assert out[:4] == [
+        "FOUND environment variable MYSQL_PWD: a MySQL password that mysql and other MySQL and MariaDB tools send to "
+        "any server they connect to.",
+        "FOUND .env line 1 (DATABASE_URL): a password for user pseudogate_reader on db.internal:3306, the user "
+        "pseudogate signs in as.",
+        f"FOUND {Path('~') / '.my.cnf'} line 6 ([client]): a password for user pseudogate_reader on db.internal:3306, "
+        "the user pseudogate signs in as, which mysql reads without asking.",
+        f"FOUND the login path file {Path('~') / '.mylogin.cnf'}: it holds MySQL sign-ins that mysql uses without "
+        "asking, with passwords scrambled by a key kept in the same file, so whoever reads it can read them.",
+    ]
+    assert len(out) == 5
+    assert PLANTED_PASSWORD not in "\n".join(out)
+    assert "server-side-only" not in "\n".join(out)
+
+
+def test_check_env_names_the_places_it_read_for_mysql(shell, folder, capsys):
+    code, out = check_env(capsys, "--mysql", MYSQL_GATEWAY_URL, "--folder", str(folder))
+    assert code == 0
+    assert out[0] == f"{CLEAN} in this shell's environment, .env files in {folder.resolve()}, ~/.my.cnf or ~/.mylogin.cnf."
 
 
 def test_check_env_finds_google_credentials(shell, folder, capsys, monkeypatch):

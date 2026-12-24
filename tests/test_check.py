@@ -19,7 +19,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
-from conftest import READER_PASSWORD, READER_ROLE, TEST_KEY, role_dsn
+from conftest import MYSQL_POWERFUL_USERS, MYSQL_READER, READER_PASSWORD, READER_ROLE, TEST_KEY, role_dsn
 
 from pseudogate.cli import main
 from pseudogate.demo import DEMO_CONFIG, SHOP_SQL
@@ -414,3 +414,60 @@ def test_postgres_with_a_wrong_password_or_a_program_running_role_is_one_problem
     (problem,) = [line for line in out if line.startswith("problem")]
     assert problem.startswith("problem database: refusing to connect to Postgres as pseudogate_program_runner")
     assert READER_PASSWORD not in "\n".join(out)
+
+
+def test_mysql_is_ready_as_the_reader_user_with_the_password_in_mysql_pwd(capsys, monkeypatch, mysql_server):
+    """Intent (the MySQL setup work): check exits 0 on the demo shop in the MySQL CI service, with the
+    password in MYSQL_PWD as an MCP client's secret settings would hold it, and names the pad-logging limit."""
+    from pseudogate.backends import mysql_connect_args
+
+    args = mysql_connect_args(mysql_server.url(MYSQL_READER))
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    monkeypatch.setenv("MYSQL_PWD", args["password"])
+    url = f"mysql://{MYSQL_READER}@{args['host']}:{args['port']}/{args['database']}"
+    code, out = check(capsys, "--mysql", url, "--config", str(DEMO_CONFIG))
+    assert code == 0, out
+    assert out[0] == (
+        f"ok      source: {mysql_server.product} database {args['database']} on {args['host']}:{args['port']} "
+        f"as user {MYSQL_READER} (from --mysql)"
+    )
+    assert f"ok      token: {args['database']}.customers.email becomes EMAIL tokens, labelled in the config file" in out
+    assert [line for line in out if line.startswith("warn    logging: ")] == [
+        "warn    logging: the MySQL driver writes the pads into the statement text, so the process list (to users "
+        "with PROCESS), performance_schema's statement history and the general and slow query logs can show them; "
+        "grant PROCESS only to people who may hold the key and keep those logs off or private. This check does not "
+        "change logging"
+    ]
+    # The line names only the places check reads for MySQL.
+    assert (
+        "ok      credentials: none found in environment variables pseudogate does not read itself, this folder's .env "
+        "files, ~/.my.cnf or ~/.mylogin.cnf; run pseudogate check-env in the agent's shell to check its environment too"
+    ) in out
+    assert args["password"] not in "\n".join(out)
+
+
+def test_mysql_with_a_wrong_password_or_a_powerful_user_is_one_problem_line(capsys, monkeypatch, mysql_server):
+    """Intent (the MySQL setup work): a wrong password prints one line without it; serving as root or a
+    user holding FILE is refused as the server would refuse it."""
+    from pseudogate.backends import mysql_connect_args
+
+    args = mysql_connect_args(mysql_server.url(MYSQL_READER))
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    wrong = f"mysql://{MYSQL_READER}:wrong-password-5521@{args['host']}:{args['port']}/{args['database']}"
+    code, out = check(capsys, "--mysql", wrong)
+    assert code == 1
+    (problem,) = [line for line in out if line.startswith("problem")]
+    assert problem == (
+        f"problem database: MySQL at {args['host']}:{args['port']} refused the password for user {MYSQL_READER}; set the "
+        "right password in MYSQL_PWD in this server's settings in the MCP client, marked secret, never in chat or a project file"
+    )
+    assert "wrong-password-5521" not in "\n".join(out)
+
+    for user in ("root", "pseudogate_files"):
+        code, out = check(capsys, "--mysql", mysql_server.admin_url if user == "root" else mysql_server.url(user))
+        assert code == 1
+        (problem,) = [line for line in out if line.startswith("problem")]
+        why = "it is root" if user == "root" else MYSQL_POWERFUL_USERS[user]
+        assert problem.startswith(f"problem database: refusing to connect to {mysql_server.product} as {user}: {why}")
+        assert args["password"] not in "\n".join(out)
+        assert mysql_connect_args(mysql_server.admin_url)["password"] not in "\n".join(out)

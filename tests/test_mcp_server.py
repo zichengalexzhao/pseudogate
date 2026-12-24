@@ -230,7 +230,8 @@ def test_with_no_database_every_tool_says_to_ask_the_user_to_set_it_in_settings(
         assert result.is_error
         assert (
             "No database is set for pseudogate. Ask the user to set one in this server's settings in their MCP "
-            "client, never in this chat: PSEUDOGATE_SOURCE as duckdb:PATH, bigquery:PROJECT or a postgresql:// URL"
+            "client, never in this chat: PSEUDOGATE_SOURCE as duckdb:PATH, bigquery:PROJECT, a postgresql:// URL or a "
+            "mysql:// URL, with a Postgres password in PGPASSWORD or a MySQL password in MYSQL_PWD marked secret"
         ) in text_of(result)
     opening = session.instructions[:SELF_CONTAINED_CHARS]
     assert "none is set yet. Ask the user to set it in this server's settings, never in chat." in opening

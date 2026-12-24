@@ -166,23 +166,35 @@ _QUALIFIERS = {"number", "no", "num", "address"}
 # and company_number a key, not an employer's name.
 _NAME_KINDS = {"COMPANY", "FIRST_NAME", "LAST_NAME", "PERSON"}
 
+# MySQL and MariaDB add MEDIUMINT, YEAR, TINYBLOB, MEDIUMBLOB and the LINESTRING and MULTI...
+# geometry types.
 _NUMBER = re.compile(
-    r"^(TINYINT|SMALLINT|INTEGER|INT|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|UHUGEINT|VARINT"
+    r"^(TINYINT|SMALLINT|MEDIUMINT|INTEGER|INT|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|UHUGEINT|VARINT"
     r"|INT[1248]|INT16|INT32|INT64|INT128|SERIAL|BIGSERIAL|SMALLSERIAL|DECIMAL|NUMERIC|BIGNUMERIC|BIGDECIMAL"
     r"|DOUBLE|DOUBLE PRECISION|FLOAT|FLOAT4|FLOAT8|FLOAT64|REAL|MONEY)\s*(\(.*\))?$"
 )
 _DATE = re.compile(r"^(DATE|DATETIME|TIMESTAMP(\s.*|_S|_MS|_NS)?|TIMESTAMPTZ)$")
+# A year of a date, whatever the column's name, so a year 90 or more years back is grouped as in
+# a date column. It holds a number, so the SQL reads it as the year itself.
+_YEAR = re.compile(r"^YEAR\s*(\(4\))?$")
 _TIME = re.compile(r"^(TIME|TIMETZ|TIME_NS|TIME WITH(OUT)? TIME ZONE)\s*(\(.*\))?$")
-_BINARY = re.compile(r"^(BLOB|BYTEA|BYTES|BINARY|VARBINARY|LONGBLOB|BIT|BIT VARYING|BITSTRING|VARBIT)\s*(\(.*\))?$")
-_GEO = re.compile(r"^(GEOGRAPHY|GEOMETRY|POINT|LINE|LSEG|BOX|PATH|POLYGON|CIRCLE|WKB_BLOB|(POINT|LINESTRING|POLYGON|BOX)_[234]D)$")
+_BINARY = re.compile(
+    r"^(BLOB|TINYBLOB|MEDIUMBLOB|LONGBLOB|BYTEA|BYTES|BINARY|VARBINARY|BIT|BIT VARYING|BITSTRING|VARBIT)\s*(\(.*\))?$"
+)
+_GEO = re.compile(
+    r"^(GEOGRAPHY|GEOMETRY|POINT|LINE|LSEG|BOX|PATH|POLYGON|CIRCLE|WKB_BLOB|(POINT|LINESTRING|POLYGON|BOX)_[234]D"
+    r"|LINESTRING|MULTIPOINT|MULTILINESTRING|MULTIPOLYGON|GEOMETRYCOLLECTION|GEOMCOLLECTION)$"
+)
 
 
 def type_class(type_name: str) -> str:
-    """number, boolean, date, time, binary, geo, uuid, ip, mac, interval or text (anything else)."""
+    """number, boolean, date, year, time, binary, geo, uuid, ip, mac, interval or text (anything else)."""
     upper = type_name.upper().strip()
     if upper.endswith("]") or upper.startswith(("STRUCT", "MAP", "ARRAY", "RECORD", "LIST", "UNION")):
         return "text"
-    for name, pattern in (("number", _NUMBER), ("date", _DATE), ("time", _TIME), ("binary", _BINARY), ("geo", _GEO)):
+    for name, pattern in (
+        ("number", _NUMBER), ("date", _DATE), ("year", _YEAR), ("time", _TIME), ("binary", _BINARY), ("geo", _GEO),
+    ):
         if pattern.match(upper):
             return name
     if is_boolean_type(upper):
@@ -221,7 +233,7 @@ def _change_for_name(column: Column) -> tuple[str, str, str | None]:
         return REMOVED, TIME_OF_DAY, None
     if kind_of_type == "boolean":
         return VALUE, "", None  # a yes or no holds no identifier, whatever its name
-    if kind_of_type == "date":
+    if kind_of_type in ("date", "year"):
         return (BIRTH_YEAR if _ends_with(words, BIRTH_TERMS) else YEAR), "", None
     if _ends_with(words, ZIP_TERMS):
         return ZIP3, "", None
@@ -259,7 +271,7 @@ def _change_for_label(column: Column) -> tuple[str, str, str | None]:
     kind_of_type = type_class(column.type)
     if kind_of_type in ("binary", "geo", "time"):
         return _change_for_name(column)
-    if kind_of_type == "date":
+    if kind_of_type in ("date", "year"):
         # The DATE kind is how labels mark a date of birth.
         birth = column.kind == "DATE" or _ends_with(name_words(column.name), BIRTH_TERMS)
         return (BIRTH_YEAR if birth else YEAR), "", None
@@ -483,6 +495,8 @@ def column_sql(column: Column, value: exp.Expression, cutoff: int) -> exp.Expres
     if change in (VALUE, PUBLIC, CLEAN):
         return value
     numeric = type_class(column.type) == "number"
+    if type_class(column.type) == "year" and change in (YEAR, BIRTH_YEAR):
+        return _grouped(value, cutoff)
     if change == YEAR:
         return _grouped(_year(value), cutoff)
     if change == BIRTH_YEAR:

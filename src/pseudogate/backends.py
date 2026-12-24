@@ -8,10 +8,10 @@ from __future__ import annotations
 import concurrent.futures
 import logging
 import math
+import os
 import re
 import threading
 import time
-import urllib.parse
 from dataclasses import dataclass, field
 
 from sqlglot import exp
@@ -20,6 +20,7 @@ from sqlglot.tokens import TokenType
 
 from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table
 from .config import DEFAULT_QUERY_TIMEOUT
+from .credentials import MYSQL_PASSWORD_ENV, parse_mysql_url
 from .extras import MissingExtra
 from .labels import GENERIC_KIND
 from .refusal import Refused
@@ -700,24 +701,25 @@ class PostgresBackend:
         self._conn.close()
 
 
-def mysql_connect_args(url: str) -> dict:
+def mysql_connect_args(url: str, environ=os.environ) -> dict:
     """PyMySQL's connection arguments from a mysql:// or mariadb:// URL.
 
-    Errors name the part that is wrong, never the URL, which can hold a password.
+    The password is the URL's, else MYSQL_PWD's, as the mysql client takes it; PyMySQL reads
+    neither variable nor option file itself. Errors name the part that is wrong, never the URL,
+    which can hold a password.
     """
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("mysql", "mariadb"):
+    scheme = url.strip().partition("://")[0].lower()
+    parts = parse_mysql_url(url) if scheme in ("mysql", "mariadb") else None
+    if parts is None:
         raise ValueError("a MySQL URL starts with mysql:// or mariadb://")
-    options = sorted(urllib.parse.parse_qs(parts.query, keep_blank_values=True))
-    if options:
-        raise ValueError(f"the MySQL URL has options pseudogate does not read: {', '.join(options)}")
-    database = urllib.parse.unquote(parts.path.lstrip("/"))
+    if parts["options"]:
+        raise ValueError(f"the MySQL URL has options pseudogate does not read: {', '.join(parts['options'])}")
     return {
-        "host": parts.hostname or "localhost",
-        "port": parts.port or 3306,
-        "user": urllib.parse.unquote(parts.username or ""),
-        "password": urllib.parse.unquote(parts.password or ""),
-        "database": database or None,
+        "host": parts["host"],
+        "port": parts["port"],
+        "user": parts["user"],
+        "password": parts["password"] or environ.get(MYSQL_PASSWORD_ENV) or "",
+        "database": parts["database"],
     }
 
 
@@ -791,12 +793,16 @@ class MySQLBackend:
         self.mariadb = False
         self._conn = self._connect()
         self._lock = threading.Lock()
+        self._hint_conn = None  # opened for schema hints and closed once they are read
+        self._hint_lock = threading.Lock()
 
     @property
     def product(self) -> str:
         return "MariaDB" if self.mariadb else "MySQL"
 
-    def _connect(self):
+    def _connect(self, seconds: float | None = None):
+        """A read-only session whose statements stop after ``seconds``, query_timeout by default."""
+        limit = _milliseconds(self.timeout if seconds is None else seconds)
         # Autocommit, so the session settings below start no transaction; every query then
         # runs in a transaction of its own that _begin starts and _end_transaction rolls back.
         conn = self._pymysql.connect(**self._args, charset="utf8mb4", autocommit=True)
@@ -809,9 +815,9 @@ class MySQLBackend:
                 cursor.execute("SET SESSION sql_mode = %s", [",".join(kept)])
                 cursor.execute("SET SESSION TRANSACTION READ ONLY")
                 if self.mariadb:
-                    cursor.execute("SET SESSION max_statement_time = %s", [_milliseconds(self.timeout) / 1000])
+                    cursor.execute("SET SESSION max_statement_time = %s", [limit / 1000])
                 else:
-                    cursor.execute("SET SESSION max_execution_time = %s", [_milliseconds(self.timeout)])
+                    cursor.execute("SET SESSION max_execution_time = %s", [limit])
         except BaseException:
             conn.close()
             raise
@@ -925,9 +931,15 @@ class MySQLBackend:
                 if not wanted:
                     raise ValueError("name a database in the MySQL URL, or the databases to serve as schemas")
                 marks = ", ".join(["%s"] * len(wanted))
+                # MySQL and MariaDB keep BOOLEAN as TINYINT(1), the width connectors read as a yes
+                # or no, so the catalog names it boolean, as the other databases do. PHI mode then
+                # serves it unchanged rather than withholding a number named like a date, such as
+                # deceased.
                 cursor.execute(
                     f"""
-                    SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_COMMENT
+                    SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME,
+                           CASE WHEN LOWER(COLUMN_TYPE) = 'tinyint(1)' THEN 'boolean' ELSE DATA_TYPE END,
+                           COLUMN_COMMENT
                     FROM information_schema.COLUMNS
                     WHERE TABLE_SCHEMA IN ({marks})
                     ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION
@@ -1004,6 +1016,33 @@ class MySQLBackend:
             finally:
                 self._end_transaction()
 
+    def hint_rows(self, sql: str, rows: int) -> list[tuple]:
+        """Up to ``rows`` rows of a schema hint query, stopped after HINT_SECONDS or query_timeout.
+
+        It runs on a connection of its own, read-only like the agent's and with that shorter time
+        limit, so an agent's query never waits behind it; end_hints() closes that connection.
+        """
+        with self._hint_lock:
+            try:
+                if self._hint_conn is None or not self._hint_conn.open:
+                    self._hint_conn = self._connect(min(HINT_SECONDS, self.timeout))
+                with self._hint_conn.cursor() as cursor:
+                    cursor.execute("START TRANSACTION READ ONLY")
+                    cursor.execute(sql)
+                    return list(cursor.fetchmany(rows))
+            except self._pymysql.MySQLError as error:
+                raise DatabaseError(str(error)) from None
+            finally:
+                if self._hint_conn is not None and self._hint_conn.open:
+                    self._hint_conn.rollback()
+
+    def end_hints(self) -> None:
+        """Close the hint connection, waiting for a hint query that runs on it."""
+        with self._hint_lock:
+            if self._hint_conn is not None:
+                self._hint_conn.close()
+                self._hint_conn = None
+
     def _error(self, error) -> DatabaseError:
         code = error.args[0] if error.args else None
         if code in MYSQL_TIMEOUTS:
@@ -1021,6 +1060,7 @@ class MySQLBackend:
         return DatabaseError(message, missing_column=missing)
 
     def close(self) -> None:
+        self.end_hints()
         self._conn.close()
 
 
