@@ -12,7 +12,8 @@
 - [Install](https://github.com/zichengalexzhao/pseudogate#install): the demo server for Claude Code, Claude Desktop, Cursor and VS Code
 - [Docker](https://github.com/zichengalexzhao/pseudogate#docker): the container image for stdio, `serve-http` and `serve-pg`, with keys and passwords passed at run time
 - [Plugins](https://github.com/zichengalexzhao/pseudogate#plugins): the Claude Code and Codex plugins and the Gemini CLI extension, pinned to a released version, with the settings for a database and secrets
-- [Try it](https://github.com/zichengalexzhao/pseudogate#try-it): serving the demo shop on DuckDB, Postgres and BigQuery, and your own database with no config
+- [Try it](https://github.com/zichengalexzhao/pseudogate#try-it): serving the demo shop on DuckDB, Postgres, MySQL, MariaDB and BigQuery, and your own database with no config
+- [MySQL and MariaDB](https://github.com/zichengalexzhao/pseudogate#mysql-and-mariadb): the demo shop on a MySQL or MariaDB server, served as a user that can only read it, with the password in `MYSQL_PWD`
 - [Tools](https://github.com/zichengalexzhao/pseudogate#tools): schema, list_tables, describe_table and run_query
 - [Postgres endpoint](https://github.com/zichengalexzhao/pseudogate#postgres-endpoint): `pseudogate serve-pg`, the same read-only, tokenized queries for psql, psycopg, JDBC and BI tools
 - [What the agent can and cannot do](https://github.com/zichengalexzhao/pseudogate#what-the-agent-can-and-cannot-do): how each query is rewritten so it sees only tokens

@@ -3,7 +3,8 @@
 Intent: the project's plan asks for an audit log, turned on by a config path, holding one
 JSON line per query with the time, the client's name, the original and rewritten SQL, the
 tables and columns touched, the token kinds, how each column was labelled or detected and
-the row count, and never a result value. Its check: the log holds no values.
+the row count, and never a result value. Its check: the log holds no values. The plan's MySQL
+proof part runs that check on MySQL and MariaDB too.
 """
 
 from __future__ import annotations
@@ -30,6 +31,13 @@ TOP_CUSTOMERS_SQL = (
 )
 TYPED_FILTER_SQL = "SELECT id FROM customers WHERE email = 'a@b.com'"
 REJECTED_SQL = "SELECT CAST(city AS INTEGER) FROM customers"  # the database's error quotes a city
+# Queries the database rejects over stored text. MySQL and MariaDB read text that is not a number
+# as 0 instead of failing, so there the subtraction after the cast fails.
+REJECTED_OVER_TEXT = {
+    "duckdb": (REJECTED_SQL, "SELECT CAST(note AS INTEGER) FROM support_notes"),
+    "postgres": (REJECTED_SQL, "SELECT CAST(note AS INTEGER) FROM support_notes"),
+    "mysql": ("SELECT CAST(city AS UNSIGNED) - 1 FROM customers", "SELECT CAST(note AS UNSIGNED) - 1 FROM support_notes"),
+}
 FIELDS = [
     "time", "client", "user", "tool", "outcome", "reason", "sql", "rewritten_sql", "tables", "columns",
     "token_kinds", "rows", "truncated", "ms",
@@ -126,15 +134,20 @@ def test_each_query_writes_one_line(audited, backend_source):
     assert len(sent) == 3
 
 
-def test_the_log_holds_no_stored_value(audited):
-    gateway, log, _ = audited
-    for table in ("customers", "orders", "newsletter_signups", "support_notes"):
-        gateway.describe_table(table)
-        gateway.run_query(f"SELECT * FROM {table}")
-    gateway.run_query(f"SELECT full_name, email, phone, birth_date, city FROM customers WHERE id = {TOP_CUSTOMER['id']}")
-    for rejected in (REJECTED_SQL, "SELECT CAST(note AS INTEGER) FROM support_notes"):
-        with pytest.raises(GatewayError, match="The database rejected the query"):
-            gateway.run_query(rejected)
+def test_the_log_holds_no_stored_value(shop_source, monkeypatch, tmp_path):
+    log = tmp_path / "audit.jsonl"
+    gateway = open_gateway(*shop_source, "--audit-log", str(log), monkeypatch=monkeypatch)
+    try:
+        for table in ("customers", "orders", "newsletter_signups", "support_notes"):
+            gateway.describe_table(table)
+            gateway.run_query(f"SELECT * FROM {table}")
+        gateway.run_query(f"SELECT full_name, email, phone, birth_date, city FROM customers WHERE id = {TOP_CUSTOMER['id']}")
+        for rejected in REJECTED_OVER_TEXT[shop_source[0]]:
+            with pytest.raises(GatewayError, match="The database rejected the query"):
+                gateway.run_query(rejected)
+    finally:
+        gateway.backend.close()
+        gateway.audit.close()
 
     written = lines(log)
     assert [line["outcome"] for line in written] == ["ok"] * 9 + ["error"] * 2

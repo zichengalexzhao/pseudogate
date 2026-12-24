@@ -47,6 +47,7 @@ from conftest import (
     open_gateway,
     stopped_after,
     table_rows,
+    watch_database,
 )
 from psycopg.conninfo import make_conninfo
 from test_free_text import KENJI_NOTE, RAW_TEXT_QUERIES
@@ -109,19 +110,6 @@ def endpoint(gateway):
     served.server.close()
 
 
-def watch_database(gateway, monkeypatch) -> list[str]:
-    """The SQL of every query the gateway sends to the database from now on."""
-    sent = []
-    execute = gateway.backend.execute
-
-    def watched(query, *rest):
-        sent.append(query.sql)
-        return execute(query, *rest)
-
-    monkeypatch.setattr(gateway.backend, "execute", watched)
-    return sent
-
-
 @pytest.fixture
 def sent_to_database(gateway, monkeypatch) -> list[str]:
     return watch_database(gateway, monkeypatch)
@@ -156,7 +144,13 @@ def test_the_top_customer_question_works_through_the_endpoint(endpoint):
 
 
 @pytest.mark.skipif(shutil.which("psql") is None, reason="psql is not installed")
-def test_psql_reads_tokens_and_lists_the_served_tables(endpoint):
+def test_psql_reads_tokens_and_lists_the_served_tables(shop_source, monkeypatch):
+    """Also over MySQL and MariaDB, from the plan's MySQL proof part, which asks to try serve-pg
+    with psql there. pseudogate reads no column types from their results, so an integer column
+    comes back, and is listed, as bigint."""
+    integer = "bigint" if shop_source[0] == "mysql" else "integer"
+    gateway = open_gateway(*shop_source, monkeypatch=monkeypatch)
+    endpoint = serve(gateway)
     env = dict(os.environ, PGPASSWORD=endpoint.password, PGCONNECT_TIMEOUT="5")
 
     def psql(command: str) -> str:
@@ -168,10 +162,16 @@ def test_psql_reads_tokens_and_lists_the_served_tables(endpoint):
         assert done.returncode == 0, done.stderr
         return done.stdout
 
-    assert psql("SELECT full_name, email FROM customers WHERE id = 7").split() == [f"{KENJI}|{KENJI_EMAIL}"]
-    assert [line.split("|")[1] for line in psql(r"\dt").split()] == SERVED
-    described = [line.split("|")[:2] for line in psql(r"\d customers").split()]
-    assert described[:3] == [["id", "integer"], ["full_name", "text"], ["email", "text"]]
+    try:
+        assert psql("SELECT full_name, email FROM customers WHERE id = 7").split() == [f"{KENJI}|{KENJI_EMAIL}"]
+        assert [line.split("|")[1] for line in psql(r"\dt").split()] == SERVED
+        described = [line.split("|")[:2] for line in psql(r"\d customers").split()]
+        assert described[:3] == [["id", integer], ["full_name", "text"], ["email", "text"]]
+        described = [line.split("|")[:2] for line in psql(r"\d orders").split()]
+        assert described[2:4] == [["ordered_on", "date"], ["total", "numeric"]]
+    finally:
+        endpoint.server.close()
+        gateway.backend.close()
 
 
 # ---- bound parameters --------------------------------------------------------------------

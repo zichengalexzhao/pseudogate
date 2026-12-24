@@ -68,13 +68,15 @@ def test_registry_entry_starts_without_arguments_and_keeps_passwords_in_secret_v
     # Intent (agent-ready plan): a client installs from the registry with no required
     # argument, the database comes from PSEUDOGATE_SOURCE, and every variable that can hold
     # a password is marked secret so the client keeps it out of plain settings.
+    from pseudogate.credentials import MYSQL_PWD_ENV
     from pseudogate.source import SOURCE_ENV
     from pseudogate.tokens import KEY_ENV
 
     (package,) = SERVER["packages"]
     assert [a for a in package.get("packageArguments", []) if a.get("isRequired")] == []
     variables = {v["name"]: v for v in package["environmentVariables"]}
-    assert {name for name, v in variables.items() if v.get("isSecret")} == {SOURCE_ENV, "PGPASSWORD", KEY_ENV}
+    secret = {name for name, v in variables.items() if v.get("isSecret")}
+    assert secret == {SOURCE_ENV, "PGPASSWORD", MYSQL_PWD_ENV, KEY_ENV}
     assert not any(v.get("isRequired") for v in variables.values())
 
 

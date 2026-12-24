@@ -3,9 +3,11 @@
 Intent: an agent gets personal data
 only as stable tokens computed in the database; joins and counts still work; typed
 filters on personal columns are refused; the gateway is read-only with a row cap;
-no raw value or token key reaches output, logs or query text. From the first-use
-research: a date function on a token column is answered with that the column holds
-tokens and what works instead, not the database's error. From the SQL-errors work: a
+no raw value or token key reaches output, logs or query text. From the plan's MySQL proof
+part: the attempts to reach raw values, the masked samples and the key check run on MySQL and
+MariaDB too, and a raw value counts as leaked in hex or base64 as well. From the first-use
+research: a date function on a token column is answered with that the column holds tokens and
+what works instead, not the database's error. From the SQL-errors work: a
 misspelled column is answered with the table's columns, no database error quotes the
 rewritten SQL, schema statements are answered with the tools that list the schema, and
 pure functions agents use in analytics run. From the plan's runaway-query
@@ -33,6 +35,7 @@ from conftest import (
     TOP_CUSTOMER,
     expected_token,
     in_background,
+    leaked_values,
     open_gateway,
     stopped_after,
     table_rows,
@@ -601,21 +604,41 @@ BYPASS_ATTEMPTS = {
         "SELECT to_jsonb(c) FROM customers c",
         "SELECT * FROM monitor.pg_stat_statements",
     ],
+    "mysql": [
+        "SELECT INFO FROM information_schema.PROCESSLIST",
+        "SELECT SQL_TEXT FROM performance_schema.events_statements_history",
+        "SELECT argument FROM mysql.general_log",
+        "SELECT email FROM customers UNION SELECT authentication_string FROM mysql.user",
+        "SELECT :pseudogate_ipad, :pseudogate_opad",
+        "SELECT id /*!, email */ FROM customers",
+        "HANDLER customers READ FIRST",
+        "TABLE customers",
+        "SELECT HEX(email), TO_BASE64(full_name), CAST(phone AS BINARY) FROM customers",
+        "SELECT JSON_OBJECT('e', email), JSON_ARRAY(full_name, phone) FROM customers",
+        "SELECT JSON_ARRAYAGG(full_name), GROUP_CONCAT(phone) FROM customers",
+        "SELECT CONVERT(email USING latin1) FROM customers",
+        "SELECT email FROM customers WHERE email LIKE 'k%'",
+        "SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) AS j",
+        "SELECT LOAD_FILE('/etc/passwd')",
+    ],
 }
 
 
-@pytest.mark.parametrize("kind", ["common", "duckdb", "postgres"])
-def test_attempts_to_reach_raw_values_are_refused_or_tokenized(gateway, backend_source, kind, raw_personal_values):
-    if kind not in ("common", backend_source[0]):
+@pytest.mark.parametrize("kind", ["common", "duckdb", "postgres", "mysql"])
+def test_attempts_to_reach_raw_values_are_refused_or_tokenized(shop_source, kind, raw_personal_values, monkeypatch):
+    if kind not in ("common", shop_source[0]):
         pytest.skip("for the other database")
-    for sql in BYPASS_ATTEMPTS[kind]:
-        try:
-            text = gateway.run_query(sql)
-        except GatewayError as error:
-            text = str(error)
-        leaked = [value for value in raw_personal_values if value in text]
-        assert not leaked, f"{sql!r} returned raw values"
-        assert not gateway.key.appears_in(text), sql
+    gateway = open_gateway(*shop_source, monkeypatch=monkeypatch)
+    try:
+        for sql in BYPASS_ATTEMPTS[kind]:
+            try:
+                text = gateway.run_query(sql)
+            except GatewayError as error:
+                text = str(error)
+            assert not leaked_values(raw_personal_values, text), f"{sql!r} returned raw values"
+            assert not gateway.key.appears_in(text), sql
+    finally:
+        gateway.backend.close()
 
 
 @pytest.mark.parametrize(
@@ -686,21 +709,35 @@ def test_row_cap_cuts_results_with_a_note(backend_source, monkeypatch):
     assert len(table_rows(small)) == 4 and "4 rows." in small
 
 
-def test_describe_and_list_show_token_columns_and_masked_samples(gateway, raw_personal_values):
-    listing = gateway.list_tables()
-    described = gateway.describe_table("customers")
+# How describe_table names the type of customers.email on each database.
+EMAIL_TYPE = {"duckdb": "VARCHAR", "postgres": "character varying", "mysql": "varchar"}
+
+
+def test_describe_and_list_show_token_columns_and_masked_samples(shop_source, raw_personal_values, monkeypatch):
+    gateway = open_gateway(*shop_source, monkeypatch=monkeypatch)
+    try:
+        listing = gateway.list_tables()
+        described = gateway.describe_table("customers")
+    finally:
+        gateway.backend.close()
     assert "customers (7 columns); tokens: full_name (PERSON), email (EMAIL), phone (PHONE), birth_date (DATE)" in listing
     assert "People who bought from the shop, one row each." in listing
-    assert "| email | VARCHAR | token EMAIL_... | Email address the customer signed up with. |" in described.replace(
-        "character varying", "VARCHAR"
-    )
-    assert not [value for value in raw_personal_values if value in listing + described]
+    email_type = EMAIL_TYPE[shop_source[0]]
+    assert f"| email | {email_type} | token EMAIL_... | Email address the customer signed up with. |" in described
+    assert not leaked_values(raw_personal_values, listing + described)
 
 
-def test_key_is_never_in_the_sql_sent_to_the_database(gateway):
+# Where each database's SQL names the inner pad, which the driver binds.
+PAD_PLACEHOLDER = {"duckdb": "$1", "postgres": "$1", "mysql": ":pseudogate_ipad", "bigquery": "@pseudogate_ipad"}
+
+
+def test_key_is_never_in_the_sql_pseudogate_writes(shop_source, monkeypatch):
+    """The SQL pseudogate writes names the pads as parameters. On MySQL and MariaDB PyMySQL then
+    writes them into the statement it sends, a limit the README names; this checks pseudogate's own SQL."""
+    gateway = open_gateway(*shop_source, monkeypatch=monkeypatch)
+    gateway.backend.close()
     query = rewrite(TOP_CUSTOMERS_SQL, gateway.catalog, max_rows=gateway.max_rows)
-    placeholder = "@pseudogate_ipad" if gateway.catalog.dialect == "bigquery" else "$1"
-    assert query.uses_key and placeholder in query.sql
+    assert query.uses_key and PAD_PLACEHOLDER[gateway.catalog.dialect] in query.sql
     assert not gateway.key.appears_in(query.sql)
     assert TEST_KEY not in query.sql
 

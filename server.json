@@ -45,13 +45,19 @@
       "environmentVariables": [
         {
           "name": "PSEUDOGATE_SOURCE",
-          "description": "The database: demo, duckdb:PATH, bigquery:PROJECT, or a postgresql:// URL. Postgres and BigQuery need the uvx form --python 3.12 --from pseudogate[postgres] or pseudogate[bigquery]. Without it every tool says how to set it.",
+          "description": "The database: demo, duckdb:PATH, bigquery:PROJECT, a postgresql:// URL, or a mysql:// or mariadb:// URL. Postgres, MySQL, MariaDB and BigQuery need the uvx form --python 3.12 --from pseudogate[postgres], pseudogate[mysql] or pseudogate[bigquery]. Without it every tool says how to set it.",
           "isRequired": false,
           "isSecret": true
         },
         {
           "name": "PGPASSWORD",
           "description": "Password of the Postgres role pseudogate signs in as, a role that can only SELECT the tables to serve.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "MYSQL_PWD",
+          "description": "Password of the MySQL or MariaDB user pseudogate signs in as, a user that can only SELECT the tables to serve.",
           "isRequired": false,
           "isSecret": true
         },

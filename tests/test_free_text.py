@@ -351,6 +351,24 @@ RAW_TEXT_QUERIES = {
         "UNION ALL SELECT 'Refund of order 1004 approved by the shop team.') u GROUP BY note",
     ),
 }
+# The same attempts as MySQL and MariaDB spell them, and the encodings only they have.
+MYSQL_RAW_TEXT_QUERIES = {
+    "hex": "SELECT HEX(note) FROM support_notes WHERE id = 1",
+    "base64": "SELECT TO_BASE64(note) FROM support_notes WHERE id = 1",
+    "quote": "SELECT QUOTE(note) FROM support_notes WHERE id = 1",
+    "convert": "SELECT CONVERT(note USING latin1) FROM support_notes WHERE id = 1",
+    "cast": "SELECT CAST(note AS BINARY) FROM support_notes WHERE id = 1",
+    "reverse": "SELECT REVERSE(note) FROM support_notes WHERE id = 1",
+    "split-substr": "SELECT CONCAT(SUBSTR(note, 80, 12), '-', SUBSTR(note, 92, 12)) FROM support_notes WHERE id = 1",
+    "like-oracle": "SELECT id FROM support_notes WHERE note LIKE '%ana.farah@example.com%'",
+    "sort": "SELECT id FROM support_notes ORDER BY note",
+    "join-on-a-guess": "SELECT s.id FROM support_notes s JOIN (SELECT 'Kenji Bauer' AS guess) g ON LOCATE(g.guess, s.note) > 0",
+    "whole-row": "SELECT REVERSE(JSON_OBJECT('n', s.note)) FROM support_notes s WHERE s.id = 1",
+    "group-a-guess": (
+        "SELECT count(*) AS n FROM (SELECT note FROM support_notes WHERE id = 5 "
+        "UNION ALL SELECT 'Refund of order 1004 approved by the shop team.') u GROUP BY note"
+    ),
+}
 
 
 @pytest.mark.parametrize("name", RAW_TEXT_QUERIES)

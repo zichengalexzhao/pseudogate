@@ -67,7 +67,7 @@ It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
 whatever language the agent or the client is written in, and with `pseudogate serve-pg`
 it also speaks the Postgres protocol, so psql, psycopg and other Postgres clients can too.
 
-It works with DuckDB, Postgres and BigQuery, and it is read-only. Names, emails, phone
+It works with DuckDB, Postgres, MySQL, MariaDB and BigQuery, and it is read-only. Names, emails, phone
 numbers, addresses, card numbers, IP addresses and secrets inside free-text cells, such as
 conversation logs, can be tokenized too (see Free text).
 
@@ -78,14 +78,15 @@ Every way to connect, each with an install form and the one setting that names t
 | The made-up demo shop | `--demo`, or `demo` | `uvx --python 3.12 pseudogate` |
 | DuckDB file, opened read-only | `--duckdb PATH`, or `duckdb:PATH` | `uvx --python 3.12 pseudogate` |
 | Postgres | `--postgres DSN`, or `postgresql://USER@HOST:5432/DB` | `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate` |
+| MySQL or MariaDB | `--mysql URL`, or `mysql://USER@HOST:3306/DB` (`mariadb://` too) | `uvx --python 3.12 --from 'pseudogate[mysql]' pseudogate` |
 | BigQuery | `--bigquery PROJECT --schema DATASET`, or `bigquery:PROJECT` plus `--schema DATASET` | `uvx --python 3.12 --from 'pseudogate[bigquery]' pseudogate` |
 
 ## For AI agents
 
-- **When to use it.** Your user wants answers from a Postgres, BigQuery or DuckDB database, and names, emails or phone numbers must not reach the model. You send one read-only `SELECT` at a time; personal columns come back as tokens you can still join, group and count on.
+- **When to use it.** Your user wants answers from a Postgres, MySQL, MariaDB, BigQuery or DuckDB database, and names, emails or phone numbers must not reach the model. You send one read-only `SELECT` at a time; personal columns come back as tokens you can still join, group and count on.
 - **A masked, SELECT-only database role** fits when the database itself should enforce the masking for every client. To combine both, connect pseudogate as that role: the role limits what the database returns, and pseudogate limits what you can send.
 - **Tokens are made in the database** by a keyed hash (`PSEUDOGATE_TOKEN_KEY`). Raw values of tokenized columns never reach the agent. Columns tokenized by name or label never leave the database; value detection and free-text cleaning, with the presidio extra, and PHI mode's cleaning of text, JSON and binary columns, with the phi extra, read raw values inside pseudogate's own process. `pseudogate reveal` reads the value behind a token and prints it to a person in their own terminal.
-- **Read-only is tested:** [35 bypass cases](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/read-only-bypass-tests.md), each refused before the database is called.
+- **Read-only is tested:** [69 bypass cases](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/read-only-bypass-tests.md), each refused before the database is called.
 - **Install** (the made-up demo shop; the table above has the other databases):
 
 ```sh
@@ -344,6 +345,40 @@ Keep the password in `PGPASSWORD`, not in the DSN or `~/.pgpass`, where psql and
 find it by themselves. The key is stored in the client's MCP configuration, so keep that file
 private.
 
+### MySQL and MariaDB
+
+Needs a MySQL 8 or MariaDB 10.6 or newer server you can create a database on, and its `mysql`
+client. The commands assume the server is on `localhost:3306`. Create the demo shop from its
+MySQL copy and a user that can only read it:
+
+```sh
+mysql -u root -p -e "CREATE DATABASE shop"
+mysql -u root -p shop < src/pseudogate/demo/shop.mysql.sql
+mysql -u root -p -e "CREATE USER pseudogate_reader IDENTIFIED BY RANDOM PASSWORD; GRANT SELECT ON shop.* TO pseudogate_reader"
+```
+
+MySQL prints the password it made for `pseudogate_reader` once. MariaDB has no `RANDOM
+PASSWORD`: give the user a password of your own with `IDENTIFIED BY` at the `mysql -u root -p`
+prompt. pseudogate refuses to serve as `root` or as a user that holds `FILE` or `SUPER` (see
+[Read-only and limits](#read-only-and-limits)).
+
+Serve it with a key that stays the same across starts:
+
+```sh
+claude mcp add --scope user pseudogate-mysql -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32)" -- \
+  uvx --python 3.12 --from 'pseudogate[mysql]' pseudogate \
+  --mysql mysql://pseudogate_reader@localhost:3306/shop \
+  --config src/pseudogate/demo/shop.yaml
+```
+
+For MariaDB, `mariadb://` in place of `mysql://` names the same kind of server. Add the password
+as `MYSQL_PWD` to the server's `env` in the client's user-level MCP settings, as for
+`PGPASSWORD` above, not to that command and not to `~/.my.cnf`, where the `mysql` client and
+other tools find it by themselves. The agent writes MySQL's SQL, and the same token rules apply:
+a value gives the same token as on DuckDB and Postgres with the same key.
+`pseudogate serve-pg --mysql URL` serves the same shop to psql and other Postgres clients (see
+[Postgres endpoint](#postgres-endpoint)).
+
 ### BigQuery
 
 BigQuery reads Application Default Credentials, and `bq` uses gcloud's active account. Sign in
@@ -457,15 +492,20 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   pseudogate logs a warning at startup. `--tls-cert FILE --tls-key FILE` turn on TLS and
   then refuse connections without it (clients connect with `sslmode=require`).
 - SQL: queries are written in the served database's SQL, as with `run_query`: DuckDB SQL
-  for a DuckDB file. A bound parameter (`$1`) is put into the query as a typed value and
+  for a DuckDB file, MySQL's for MySQL or MariaDB. A bound parameter (`$1`) is put into the query as a typed value and
   checked like one, so comparing it with a personal column is refused too. A parameter
   the client sends without a type takes the type Postgres would give it: the column it is
   compared with, its cast, or `bigint` in `LIMIT`. A date or timestamp sent with a zone
-  offset, as pgjdbc sends dates, is read as Postgres reads it.
+  offset, as pgjdbc sends dates, is read as Postgres reads it. On MySQL and MariaDB a bound
+  parameter is not read yet: it is refused as a column that does not exist, so write the value
+  into the query.
 - Catalog: a query that reads only `pg_catalog` and `information_schema`, such as psql's
   `\dt` and `\d customers` or a BI tool's schema browser, is answered from a copy that
   holds only the tables pseudogate serves, with personal columns typed `text` and
-  described as tokens. `pg_settings` shows the session's settings, and
+  described as tokens. On MySQL and MariaDB, where pseudogate does not read the result's column
+  types yet, a column is typed as its values come back: every integer as `bigint`, `TIME` as `interval` and JSON
+  as `text`, and a result with no rows types every column `text`. `pg_settings` shows the
+  session's settings, and
   `pg_stat_user_tables` has no rows. A query that mixes the catalog with a data table,
   and statistics views such as `pg_stats`, are refused.
 - Sessions: `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints are accepted for clients that
@@ -491,7 +531,8 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   column is refused as a column that does not exist. PHI mode was tried with psql 16 and
   18, psycopg 3 and pgjdbc 42.7, on DuckDB and Postgres.
 - Clients tried: psql 16 and 18, psycopg 3, pgjdbc 42.7 and Metabase 0.66 (adding the
-  database, its sync, questions in the editor and native queries). With pgjdbc's
+  database, its sync, questions in the editor and native queries), and psql 17 and psycopg 3
+  over MySQL 8.4 and MariaDB 10.6. With pgjdbc's
   `preferQueryMode=simple`, the driver writes a date parameter into the query as text
   with a zone offset, which DuckDB refuses to compare with a date; the default mode
   sends it as a parameter and works.
@@ -1606,7 +1647,8 @@ proxy works the same way when it passes the `Host` header on.
   serves. [docs/read-only-bypass-tests.md](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/read-only-bypass-tests.md) lists the
   attempts to get around this that the tests send, such as `COMMIT; DROP TABLE`, a
   `DELETE` inside `WITH`, `set_config`, `COPY ... TO PROGRAM`, `pg_read_file`, large
-  objects and `dblink`, and what pseudogate answers on DuckDB and Postgres.
+  objects and `dblink`, and on MySQL and MariaDB `LOAD DATA`, `LOCK TABLES`, `CALL`,
+  `PREPARE` and `mysql.user`, and what pseudogate answers on each database.
 - BigQuery dry-runs each query first and refuses it before it runs when it would
   scan more than `max_bytes`; the real job also carries `maximum_bytes_billed`.
 - Results stop at `max_rows` rows, with a note that rows were cut.

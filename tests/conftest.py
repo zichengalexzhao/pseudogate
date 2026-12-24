@@ -20,6 +20,7 @@ the other users hold FILE, SUPER, or FILE through a role, which the backend must
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import os
@@ -336,6 +337,19 @@ def mysql_server(request) -> MySQLServer:
     return request.getfixturevalue(f"{request.param}_shop")
 
 
+@pytest.fixture(params=["duckdb", "postgres", "mysql", "mariadb"])
+def shop_source(request, demo_duckdb):
+    """The demo shop on each database the tests can start, as (option, source) for open_gateway.
+
+    MySQL and MariaDB serve shop.mysql.sql through --mysql, signed in as the reader user.
+    """
+    if request.param == "duckdb":
+        return "duckdb", str(demo_duckdb)
+    if request.param == "postgres":
+        return "postgres", request.getfixturevalue("postgres_demo")
+    return "mysql", request.getfixturevalue(f"{request.param}_shop").url(MYSQL_READER)
+
+
 @pytest.fixture(scope="session")
 def mysql_clinic(mysql_shop):
     yield from _mysql_clinic(mysql_shop)
@@ -379,6 +393,32 @@ def gateway(backend_source, monkeypatch):
     gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
     yield gateway
     gateway.backend.close()
+
+
+def leaked_values(values: list[str], text: str) -> list[str]:
+    """The values that show up in text as they are, as hex in either case or as base64.
+
+    A raw value can come back encoded: as a bytes cell (0x and lowercase hex), from HEX() or
+    encode(..., 'hex'), or from TO_BASE64(), and a plain match misses each of those.
+    """
+    def forms(value: str) -> tuple[str, ...]:
+        raw = value.encode()
+        return value, raw.hex(), raw.hex().upper(), base64.b64encode(raw).decode()
+
+    return [value for value in values if any(form in text for form in forms(value))]
+
+
+def watch_database(gateway, monkeypatch) -> list[str]:
+    """The SQL of every query the gateway sends to the database from now on."""
+    sent = []
+    execute = gateway.backend.execute
+
+    def watched(query, *rest):
+        sent.append(query.sql)
+        return execute(query, *rest)
+
+    monkeypatch.setattr(gateway.backend, "execute", watched)
+    return sent
 
 
 def table_rows(text: str) -> list[list[str]]:
