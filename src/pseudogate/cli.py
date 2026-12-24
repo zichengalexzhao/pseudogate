@@ -25,6 +25,7 @@ from .extras import MissingExtra, install_fix
 from .fakes import Fakes
 from .freetext import Cleaner, Detector
 from .gateway import Gateway
+from .hints import ValueHints
 from .catalog import Catalog
 from .labels import apply_labels, labels_from_config, read_dbt_manifest
 from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, PgServer, open_tls
@@ -731,14 +732,19 @@ def _value_detector(settings: Settings, wanted: bool):
         return None
 
 
-def build_gateway(args: argparse.Namespace) -> Gateway:
+def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gateway:
+    """The gateway the arguments describe. ``value_hints`` False skips schema's value hints, for
+    serve-pg, which has no schema tool; ``value_hints: false`` in the config skips them too."""
     settings, backend, catalog = _prepare(args)
+    value_hints = value_hints and settings.value_hints
     if args.phi or settings.phi:
         # A key of its own for every run, never PSEUDOGATE_TOKEN_KEY: with the key a server in
         # normal mode uses, an agent could match a stand-in column against a keyed token that
         # server showed, as in mrn = (SELECT 'MRN_...'), and link the row to its exact values.
         try:
-            return _build_phi_gateway(args, settings, backend, catalog, TokenKey(secrets.token_bytes(32)))
+            return _build_phi_gateway(
+                args, settings, backend, catalog, TokenKey(secrets.token_bytes(32)), value_hints=value_hints
+            )
         except Exception:
             backend.close()
             raise
@@ -749,6 +755,7 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
     if generated:
         logger.warning("%s is not set; tokens stay the same only until this server restarts", KEY_ENV)
     cleaner = column_cleaner = scan = None
+    hints = ValueHints(backend, catalog) if value_hints else None
     wanted = args.clean_free_text or settings.clean_free_text
     try:
         detector = _value_detector(settings, wanted)
@@ -763,7 +770,8 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         saved = _detected_path(args)
         try:
             scan = ValueScan(backend, catalog, detector, _public_labels(settings), saved, rescan=args.rescan)
-            scan.start()
+            # Hints are read once the scan has decided which columns are personal.
+            scan.start(then=hints.run if hints else None)
         except (ValueError, OSError):
             backend.close()
             raise
@@ -785,6 +793,8 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
     except OSError:
         backend.close()
         raise
+    if hints is not None and scan is None:
+        hints.start()
     gateway = Gateway(
         backend,
         catalog,
@@ -796,6 +806,7 @@ def build_gateway(args: argparse.Namespace) -> Gateway:
         scan=scan,
         audit=audit,
         random_key=generated,
+        hints=hints,
     )
     return gateway
 
@@ -812,7 +823,9 @@ def _open_audit(args: argparse.Namespace, settings: Settings) -> AuditLog | None
     return audit
 
 
-def _build_phi_gateway(args: argparse.Namespace, settings: Settings, backend, catalog: Catalog, key: TokenKey) -> Gateway:
+def _build_phi_gateway(
+    args: argparse.Namespace, settings: Settings, backend, catalog: Catalog, key: TokenKey, *, value_hints: bool
+) -> Gateway:
     """A gateway in PHI mode: columns it classifies get a change drawn from the Safe Harbor list (phi.py).
 
     ``key`` is drawn for this run alone: stand-ins are drawn anew each run, so keyed tokens never
@@ -833,6 +846,7 @@ def _build_phi_gateway(args: argparse.Namespace, settings: Settings, backend, ca
     finder = phitext.load_finder() if clean_text else None
     cleaner = phitext.Cleaner(fakes, finder, cutoff=mode.cutoff) if finder else None
     scan = None
+    hints = ValueHints(backend, catalog, phi=True) if value_hints else None
     if finder is not None and settings.detect not in ("off", "names"):
         try:
             scan = ValueScan(
@@ -844,22 +858,26 @@ def _build_phi_gateway(args: argparse.Namespace, settings: Settings, backend, ca
                 rescan=args.rescan,
                 on_kind=phitext.apply_detected,
             )
-            scan.start()
+            scan.start(then=hints.run if hints else None)
         except (ValueError, OSError):
             backend.close()
             raise
     _warn_about_credentials(args)
     logger.info("serving %d tables in PHI mode from %s", len(catalog.tables), backend.dialect)
+    audit = _open_audit(args, settings)
+    if hints is not None and scan is None:
+        hints.start()
     return Gateway(
         backend,
         catalog,
         key,
         max_rows=settings.max_rows,
         allow_functions=settings.allow_functions,
-        audit=_open_audit(args, settings),
+        audit=audit,
         phi=mode,
         phi_cleaner=cleaner,
         scan=scan,
+        hints=hints,
     )
 
 
@@ -938,7 +956,7 @@ def build_endpoint(args: argparse.Namespace) -> PgServer:
     if bool(args.tls_cert) != bool(args.tls_key):
         raise ValueError("give --tls-cert and --tls-key together")
     tls = open_tls(args.tls_cert, args.tls_key) if args.tls_cert else None
-    gateway = build_gateway(args)
+    gateway = build_gateway(args, value_hints=False)
     try:
         return PgServer(gateway, password=password, host=args.host, port=args.port, tls=tls)
     except (OSError, ValueError):
@@ -1036,6 +1054,8 @@ def _open_gateway(args: argparse.Namespace, source: Source) -> Gateway:
 
 
 def _close(gateway: Gateway) -> None:
+    if gateway.hints is not None:
+        gateway.hints.stop()
     gateway.backend.close()
     if gateway.audit:
         gateway.audit.close()

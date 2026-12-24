@@ -133,8 +133,12 @@ class ValueScan:
         self._checks = 0  # checks ended so far,
         self._spent = 0.0  # and the seconds they took
 
-    def start(self) -> None:
-        """Apply the saved decisions, then check the other tables in a background thread."""
+    def start(self, then=None) -> None:
+        """Apply the saved decisions, then check the other tables in a background thread.
+
+        ``then`` runs in that thread once every table is checked, or in a thread of its own when
+        none needs checking; join() waits for it either way.
+        """
         for table in self._catalog.tables:
             columns = candidate_columns(table, self._public)
             done = self._saved.scanned.get(table.display_name, frozenset())
@@ -150,10 +154,13 @@ class ValueScan:
                 self._pending.add(table.display_name)
         if self._todo:
             logger.info("checking values in %d tables; queries that touch them wait until they are checked", len(self._todo))
-            self._thread = threading.Thread(target=self._run, name="pseudogate-value-scan", daemon=True)
+            self._thread = threading.Thread(target=self._run, args=(then,), name="pseudogate-value-scan", daemon=True)
             self._thread.start()
         else:
             logger.info("values were checked on an earlier start: read %s", self._path.name)
+            if then is not None:
+                self._thread = threading.Thread(target=then, name="pseudogate-value-hints", daemon=True)
+                self._thread.start()
 
     def waiting(self) -> frozenset[str]:
         """Tables whose columns have not been checked, which queries may not touch."""
@@ -242,7 +249,14 @@ class ValueScan:
         if self._on_kind:
             self._on_kind(column, kind)
 
-    def _run(self) -> None:
+    def _run(self, then) -> None:
+        try:
+            self._scan_all()
+        finally:
+            if then is not None:
+                then()
+
+    def _scan_all(self) -> None:
         scanned = dict(self._saved.scanned)
         detected = dict(self._saved.detected)
         unreadable = set(self._saved.unreadable)

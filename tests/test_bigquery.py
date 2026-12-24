@@ -283,6 +283,51 @@ def test_asking_for_the_columns_only_stops_at_the_dry_run(stand_in_gateway):
     assert [job.dry_run for job in client.jobs] == [True]
 
 
+class Billed:
+    """Stands in for the BigQuery client: its dry run reports ``scanned`` bytes, and a query that
+    runs returns the statuses of the demo shop's orders."""
+
+    def __init__(self, scanned: int):
+        self.scanned = scanned
+        self.jobs = []
+
+    def query(self, sql, job_config):
+        from google.cloud.bigquery.table import Row
+
+        self.jobs.append(job_config)
+        if job_config.dry_run:
+            return SimpleNamespace(total_bytes_processed=self.scanned)
+        rows = [Row((status,), {"status": 0}) for status in ("shipped", "delivered", "returned")]
+        return SimpleNamespace(result=lambda max_results, timeout: rows[:max_results])
+
+
+HINT_SQL = "SELECT DISTINCT SUBSTRING(status, 1, 41) FROM `demo-project`.shop.orders WHERE NOT status IS NULL LIMIT 13"
+
+
+@pytest.mark.parametrize(
+    ("scanned", "max_bytes", "billed"),
+    [
+        (99_999_999, GIGABYTE, 100_000_000),  # under 100 MB: runs, billed at most 100 MB
+        (100_000_000, GIGABYTE, None),  # 100 MB: not run
+        (50_000_000, 50_000_000, 50_000_000),  # at max_bytes: runs, billed at most max_bytes
+        (50_000_001, 50_000_000, None),  # over max_bytes: not run
+    ],
+)
+def test_a_hint_runs_only_when_its_dry_run_reads_under_100_mb_and_within_max_bytes(scanned, max_bytes, billed):
+    """Intent: on BigQuery a schema hint is computed only when its dry run is under 100 MB and
+    within max_bytes."""
+    client = Billed(scanned)
+    backend = BigQueryBackend(BigQuerySettings(project="demo-project", datasets=["shop"], max_bytes=max_bytes), client=client)
+    rows = backend.hint_rows(HINT_SQL, 13)
+    if billed is None:
+        assert rows is None
+        assert [job.dry_run for job in client.jobs] == [True]
+    else:
+        assert rows == [("shipped",), ("delivered",), ("returned",)]
+        assert [bool(job.dry_run) for job in client.jobs] == [True, False]
+        assert client.jobs[1].maximum_bytes_billed == billed
+
+
 @pytest.fixture(scope="module")
 def bigquery_client():
     if not BIGQUERY_PROJECT:

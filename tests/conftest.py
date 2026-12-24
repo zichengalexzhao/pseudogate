@@ -191,6 +191,8 @@ def open_gateway(backend: str, source: str, *extra: str, monkeypatch, key: str =
     gateway = build_gateway(parse_args(args))
     if gateway.scan:
         gateway.scan.join()  # the value scan runs in the background; most tests want it finished
+    if gateway.hints:
+        gateway.hints.join()  # and so do schema's value hints
     return gateway
 
 

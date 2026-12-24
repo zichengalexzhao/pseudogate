@@ -1,14 +1,15 @@
 """The compact schema call.
 
 Intent: schema-one-call. One call returns table names, column names and types, token
-kinds, primary keys and foreign keys, and any table note, with no sample values.
+kinds, primary keys and foreign keys, and any table note, with no sample rows.
 The server instructions tell the agent to start with that call. A result that omits
 a foreign key the catalog holds fails.
 """
 
 from __future__ import annotations
 
-from conftest import open_gateway
+import pytest
+from conftest import TEST_KEY, open_gateway
 
 from pseudogate.catalog import Catalog, Column, Table
 from pseudogate.gateway import Gateway
@@ -16,8 +17,8 @@ from pseudogate.server import SELF_CONTAINED_CHARS, instructions
 from pseudogate.tokens import TokenKey
 
 FOREIGN_KEY = "fk:clinic.patients.id"
-# A city stored in src/pseudogate/demo/shop.sql. describe_table returns it in a sample row.
-SAMPLE_CITY = "Lakeview"
+# The total of the first order in src/pseudogate/demo/shop.sql. describe_table returns it in a sample row.
+SAMPLE_TOTAL = "158.21"
 # The customers table note in src/pseudogate/demo/manifest.json.
 CUSTOMERS_NOTE = "People who bought from the shop, one row each."
 
@@ -48,7 +49,7 @@ def test_schema_includes_every_foreign_key_the_catalog_holds():
     assert "Sample rows" not in text
 
 
-def test_demo_shop_schema_has_keys_and_notes_and_no_sample_values(demo_duckdb, monkeypatch):
+def test_demo_shop_schema_has_keys_and_notes_and_no_sample_rows(demo_duckdb, monkeypatch):
     gateway = open_gateway("duckdb", str(demo_duckdb), monkeypatch=monkeypatch)
     text = gateway.schema()
     customers = next(line for line in text.splitlines() if line.startswith("main.customers("))
@@ -56,8 +57,8 @@ def test_demo_shop_schema_has_keys_and_notes_and_no_sample_values(demo_duckdb, m
     assert "full_name varchar token:PERSON" in customers
     assert "id integer pk" in customers
     assert CUSTOMERS_NOTE in customers
-    assert SAMPLE_CITY not in text
-    assert SAMPLE_CITY in gateway.describe_table("customers")
+    assert SAMPLE_TOTAL not in text
+    assert SAMPLE_TOTAL in gateway.describe_table("orders")
     assert "tokens: full_name (PERSON), email (EMAIL), phone (PHONE), birth_date (DATE)" in gateway.list_tables()
     gateway.backend.close()
 
@@ -122,3 +123,253 @@ def test_a_column_note_goes_through_the_free_text_cleaner():
     gateway = Gateway(None, Catalog("duckdb", [table], ["main"]), TokenKey(b"k" * 32), cleaner=Masker())
 
     assert 'a varchar "Ask EMAIL_0123456789abcdef first."' in gateway.schema()
+
+
+# Value hints. Intent (the approved plan for value hints, from one agent session on the demo shop):
+# WHERE status = 'Shipped' returned 0 rows while 22 orders are stored as shipped, and "orders in
+# the last 30 days" returned 0 because the data ends 2025-11-07. schema shows a short text
+# column's values and a date column's range, only for columns that come back as stored.
+# The values and dates are typed from src/pseudogate/demo/shop.sql and clinic.sql.
+STATUS_VALUES = "values:delivered|returned|shipped"
+ORDER_DATES = "range:2023-02-09..2025-11-07"
+CITY_VALUES = "values:Brookside|Fairview|Hillcrest|Lakeview|Milltown|Oakdale|Riverton|Springfield"
+NOTE_COMMENT = "Free text a support agent wrote about the shopper."  # shop.sql's comment on support_notes.note
+
+
+def _line(text: str, table: str) -> str:
+    return next(line for line in text.splitlines() if f".{table}(" in line)
+
+
+def _types(gateway) -> tuple[str, str]:
+    """How schema writes a text type and a timestamp type on this database."""
+    if gateway.catalog.dialect == "duckdb":
+        return "varchar", "timestamp"
+    return "charactervarying", "timestampwithouttimezone"
+
+
+def test_schema_shows_the_order_statuses_and_the_date_the_orders_end(gateway):
+    text_type, _ = _types(gateway)
+    orders = _line(gateway.schema(), "orders")
+
+    assert f"status {text_type} {STATUS_VALUES} " in orders
+    assert f"ordered_on date {ORDER_DATES} " in orders
+
+
+def test_a_token_column_and_a_free_text_column_get_no_hint(backend_source, monkeypatch, detector):
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)  # value detection finds the free text
+    gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
+    try:
+        text_type, _ = _types(gateway)
+        text = gateway.schema()
+        customers = _line(text, "customers")
+        assert f'email {text_type} token:EMAIL "{DBT_EMAIL_NOTE}"' in customers
+        assert f"city {text_type} {CITY_VALUES} " in customers  # the table's hints were read
+        assert f'note {text_type} tokens-inside "{NOTE_COMMENT}"' in _line(text, "support_notes")
+    finally:
+        gateway.backend.close()
+
+
+def _config(tmp_path, extra: str):
+    """The demo shop's config with ``extra`` lines added."""
+    from pseudogate.demo import DEMO_CONFIG
+
+    text = DEMO_CONFIG.read_text(encoding="utf-8").replace(
+        "dbt_manifest: manifest.json", f"dbt_manifest: {DEMO_CONFIG.parent / 'manifest.json'}"
+    )
+    path = tmp_path / "pseudogate.yaml"
+    path.write_text(text + extra, encoding="utf-8")
+    return path
+
+
+def test_strict_mode_makes_the_status_a_token_with_no_values(demo_duckdb, monkeypatch, tmp_path):
+    gateway = open_gateway("duckdb", str(demo_duckdb), "--config", str(_config(tmp_path, "strict: true\n")), monkeypatch=monkeypatch)
+    try:
+        orders = _line(gateway.schema(), "orders")
+        assert 'status varchar token:TEXT "shipped, delivered or returned."' in orders
+        assert f"ordered_on date {ORDER_DATES} " in orders  # strict leaves dates as stored
+    finally:
+        gateway.backend.close()
+
+
+def test_value_hints_false_in_the_config_turns_them_off(demo_duckdb, monkeypatch, tmp_path):
+    gateway = open_gateway(
+        "duckdb", str(demo_duckdb), "--config", str(_config(tmp_path, "value_hints: false\n")), monkeypatch=monkeypatch
+    )
+    try:
+        text = gateway.schema()
+        assert gateway.hints is None
+        assert "values:" not in text and "range:" not in text
+        assert f'"{CITY_COMMENT}"' in text
+    finally:
+        gateway.backend.close()
+
+
+def test_value_hints_takes_only_true_or_false(tmp_path):
+    from pseudogate.config import load_settings
+
+    with pytest.raises(ValueError, match="value_hints must be true or false"):
+        load_settings(_config(tmp_path, "value_hints: sometimes\n"))
+    assert load_settings(_config(tmp_path, "value_hints: false\n")).value_hints is False
+
+
+def test_phi_mode_shows_hints_only_for_columns_served_unchanged(clinic_source, monkeypatch):
+    from test_phi import open_clinic
+
+    gateway = open_clinic(*clinic_source, monkeypatch=monkeypatch)
+    try:
+        assert gateway.hints.join(10)
+        text_type, timestamp = _types(gateway)
+        text = gateway.schema()
+        patients = _line(text, "patients")
+        assert f"state {text_type} values:DC|MA|NY|OR|VT|WY, " in patients  # listed as public
+        assert f"specialty {text_type} values:cardiology|'family medicine'|pulmonology " in _line(text, "providers")
+        visits = _line(text, "visits")
+        assert f"reason_code {text_type} values:I50.9|J44.9|J45.909|R07.9|Z00.00 " in visits
+        # Sex holds two short values and dates hold ranges, but PHI mode withholds sex and keeps
+        # only the year of a date, so none of them gets a hint.
+        assert f"sex {text_type} withheld, " in patients
+        assert f"admit_date {timestamp} year, " in visits
+        assert "range:" not in text
+    finally:
+        gateway.backend.close()
+
+
+def test_startup_does_not_wait_and_a_table_shows_hints_once_all_are_read(demo_duckdb, monkeypatch):
+    """Intent: hints are read after startup in the background, so startup never waits, and a table
+    shows none until all of its are read."""
+    import threading
+
+    from pseudogate.backends import DuckDBBackend
+    from pseudogate.cli import build_gateway, parse_args
+    from pseudogate.demo import DEMO_CONFIG
+
+    reached, release = threading.Event(), threading.Event()
+    threads = set()
+    read = DuckDBBackend.hint_rows
+
+    def held(self, sql, rows):
+        threads.add(threading.current_thread().name)
+        if '"status"' in sql:  # orders' last hint; its ordered_on range is read before it
+            reached.set()
+            release.wait(10)
+        return read(self, sql, rows)
+
+    monkeypatch.setattr(DuckDBBackend, "hint_rows", held)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    gateway = build_gateway(parse_args(["--duckdb", str(demo_duckdb), "--config", str(DEMO_CONFIG)]))
+    try:
+        assert reached.wait(10)
+        text = gateway.schema()
+        assert f"city varchar {CITY_VALUES} " in _line(text, "customers")
+        orders = _line(text, "orders")
+        assert "range:" not in orders and "values:" not in orders
+    finally:
+        release.set()
+    assert gateway.hints.join(10)
+    orders = _line(gateway.schema(), "orders")
+    assert ORDER_DATES in orders and STATUS_VALUES in orders
+    assert threads == {"pseudogate-value-hints"}  # no value scan runs without Presidio
+    gateway.backend.close()
+
+
+def test_a_hint_the_reply_cleaning_would_change_is_left_out(demo_duckdb, monkeypatch):
+    """Intent: hints go through the reply's cleaning; a list it would change is not shown at all."""
+
+    class Masker:
+        """Stands in for a cleaner that finds Milltown to be personal data."""
+
+        def clean_text(self, text):
+            return text.replace("Milltown", "PERSON_0123456789abcdef")
+
+    gateway = open_gateway("duckdb", str(demo_duckdb), monkeypatch=monkeypatch)
+    try:
+        gateway.cleaner = Masker()
+        text = gateway.schema()
+        assert f'city varchar "{CITY_COMMENT}"' in _line(text, "customers")
+        assert "PERSON_0123456789abcdef" not in text
+        assert STATUS_VALUES in _line(text, "orders")
+    finally:
+        gateway.backend.close()
+
+
+
+# A query that runs for hours on DuckDB unless something stops it.
+ENDLESS_SUM = "SELECT sum(i) FROM range(10000000000000) t(i)"
+
+
+def test_a_hint_query_past_its_time_limit_stops_and_the_next_one_runs(demo_duckdb, monkeypatch):
+    """Intent: one bounded query per column, so a slow column cannot hold the others."""
+    import time
+
+    from pseudogate import backends
+    from pseudogate.backends import DatabaseError, DuckDBBackend
+
+    monkeypatch.setattr(backends, "HINT_SECONDS", 0.2)
+    backend = DuckDBBackend(str(demo_duckdb))
+    try:
+        started = time.monotonic()
+        with pytest.raises(DatabaseError, match="Interrupted"):
+            backend.hint_rows(ENDLESS_SUM, 1)
+        assert time.monotonic() - started < 3
+        assert backend.hint_rows("SELECT 42", 1) == [(42,)]
+    finally:
+        backend.close()
+
+
+def test_closing_while_a_hint_query_runs_waits_for_it(demo_duckdb, monkeypatch):
+    """Bug fixed with value hints: closing DuckDB while a hint query ran in the background raised
+    "connection is busy" instead of closing."""
+    import threading
+
+    from pseudogate import backends
+    from pseudogate.backends import DatabaseError, DuckDBBackend
+
+    class Signalling:
+        """Passes every call to the DuckDB connection, and says when a cursor is opened."""
+
+        def __init__(self, con):
+            self._con = con
+            self.opened = threading.Event()
+
+        def cursor(self):
+            cursor = self._con.cursor()
+            self.opened.set()
+            return cursor
+
+        def __getattr__(self, name):
+            return getattr(self._con, name)
+
+    monkeypatch.setattr(backends, "HINT_SECONDS", 1)
+    backend = DuckDBBackend(str(demo_duckdb))
+    backend._con = connection = Signalling(backend._con)
+    stopped = []
+
+    def read():
+        try:
+            backend.hint_rows(ENDLESS_SUM, 1)
+        except DatabaseError:
+            stopped.append(True)
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    assert connection.opened.wait(10)
+    backend.close()
+    reader.join(10)
+    assert stopped == [True]
+    with pytest.raises(Exception, match="closed"):
+        backend.hint_rows("SELECT 42", 1)
+
+
+def test_a_postgres_hint_query_has_its_own_time_limit_and_agent_queries_keep_theirs(postgres_demo):
+    """Intent: one bounded query per column; the bound is the hint's alone, and an agent's
+    query keeps the server's 30-second limit."""
+    from pseudogate.backends import PostgresBackend
+    from pseudogate.rewrite import Rewritten
+
+    backend = PostgresBackend(postgres_demo)
+    try:
+        assert backend.hint_rows("SHOW statement_timeout", 1) == [("5s",)]
+        result = backend.execute(Rewritten("SHOW statement_timeout", [], False), TokenKey(TEST_KEY.encode()), 5)
+        assert result.rows == [("30s",)]
+    finally:
+        backend.close()

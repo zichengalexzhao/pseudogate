@@ -125,6 +125,14 @@ BIGQUERY_TYPE_ERRORS = (
 # reply and is not retried after this many, so it ends within about twice this.
 CANCEL_SECONDS = 30.0
 
+# A schema hint query (hints.py) holds the DuckDB or Postgres connection, so an agent's query
+# waits behind it; it is stopped after this many seconds and that column gets no hint.
+HINT_SECONDS = 5
+# A schema hint query on BigQuery runs only when its dry run reads less than this, and no more
+# than max_bytes. BigQuery shares no connection, so its time limit is longer.
+HINT_BYTES = 100_000_000
+BIGQUERY_HINT_SECONDS = 30
+
 
 @dataclass
 class Result:
@@ -376,8 +384,28 @@ class DuckDBBackend:
                     raise QueryTimeout(self.timeout) from None
                 raise DatabaseError(str(error)) from None
 
+    def hint_rows(self, sql: str, rows: int) -> list[tuple]:
+        """Up to ``rows`` rows of a schema hint query, stopped after HINT_SECONDS."""
+        with self._lock:
+            # A cursor of its own, closed only once the timer is done: an interrupt that fires as
+            # the query ends then reaches no other query and no closed cursor.
+            cursor = self._con.cursor()
+            timer = threading.Timer(HINT_SECONDS, cursor.interrupt)
+            timer.start()
+            try:
+                return cursor.execute(sql).fetchmany(rows)
+            except self._duckdb.Error as error:
+                raise DatabaseError(str(error)) from None
+            finally:
+                timer.cancel()
+                timer.join()
+                cursor.close()
+
     def close(self) -> None:
-        self._con.close()
+        # DuckDB refuses to close a connection while a background query, such as a schema
+        # hint, runs on it; the lock waits for that query, which HINT_SECONDS bounds.
+        with self._lock:
+            self._con.close()
 
 
 class PostgresBackend:
@@ -616,6 +644,20 @@ class PostgresBackend:
         pages = found[1] or 0
         return min(100.0, 100.0 * rows * SAMPLE_PAGES_PER_ROW / pages) if pages else 100.0
 
+    def hint_rows(self, sql: str, rows: int) -> list[tuple]:
+        """Up to ``rows`` rows of a schema hint query, stopped after HINT_SECONDS."""
+        with self._lock:
+            try:
+                with self._open().cursor() as cursor:
+                    # SET LOCAL lasts until the rollback below, so agent queries keep the server's limit.
+                    cursor.execute(f"SET LOCAL statement_timeout = {HINT_SECONDS * 1000}")
+                    cursor.execute(sql)
+                    return cursor.fetchmany(rows)
+            except self._psycopg.Error as error:
+                raise DatabaseError(str(error).strip(), error.sqlstate) from None
+            finally:
+                self._end_transaction()
+
     def _end_transaction(self) -> None:
         # A lost connection is already closed; rolling it back would raise over the
         # error that reported the loss.
@@ -623,7 +665,9 @@ class PostgresBackend:
             self._conn.rollback()
 
     def close(self) -> None:
-        self._conn.close()
+        # Waits for a background query, such as a schema hint, rather than closing under it.
+        with self._lock:
+            self._conn.close()
 
 
 @dataclass
@@ -845,6 +889,30 @@ class BigQueryBackend:
             return [tuple(row.values()) for row in listed]
         except RetryError:
             raise QueryTimeout(seconds) from None
+        except GoogleAPICallError as error:
+            raise DatabaseError(getattr(error, "message", None) or str(error)) from None
+
+    def hint_rows(self, sql: str, rows: int) -> list[tuple] | None:
+        """Up to ``rows`` rows of a schema hint query, or None when its dry run reads HINT_BYTES or
+        more, or more than max_bytes, and it is not run."""
+        from google.api_core.exceptions import GoogleAPICallError
+
+        bigquery = self._bigquery
+        cap = self.settings.max_bytes
+        try:
+            dry = self._client.query(sql, job_config=bigquery.QueryJobConfig(dry_run=True, use_query_cache=False, use_legacy_sql=False))
+            scanned = dry.total_bytes_processed or 0
+            if scanned >= HINT_BYTES or scanned > cap:
+                return None
+            job = self._client.query(
+                sql,
+                job_config=bigquery.QueryJobConfig(
+                    use_legacy_sql=False,
+                    maximum_bytes_billed=min(HINT_BYTES, cap),
+                    job_timeout_ms=BIGQUERY_HINT_SECONDS * 1000,
+                ),
+            )
+            return [tuple(row.values()) for row in job.result(max_results=rows, timeout=BIGQUERY_HINT_SECONDS)]
         except GoogleAPICallError as error:
             raise DatabaseError(getattr(error, "message", None) or str(error)) from None
 

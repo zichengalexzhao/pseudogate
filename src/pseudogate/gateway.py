@@ -16,6 +16,7 @@ from .catalog import Catalog, Column, Table, ascii_lower
 from .config import DEFAULT_MAX_ROWS
 from .fakes import has_token
 from .freetext import WITHHELD as TEXT_WITHHELD
+from .hints import shape as hint_shape
 from .refusal import Refused
 from .rewrite import DIALECT_NAMES, Rewritten, rewrite
 from .tokens import RANDOM_KEY_NOTE, TokenKey
@@ -71,6 +72,7 @@ class Gateway:
         phi: phi_rules.Mode | None = None,
         random_key: bool = False,
         phi_cleaner=None,
+        hints=None,
     ):
         self.backend = backend
         self.catalog = catalog
@@ -84,6 +86,7 @@ class Gateway:
         self.phi = phi  # PHI mode: columns it classifies get a Safe Harbor-style change, identifiers it finds come back as stand-ins
         self.random_key = random_key  # PSEUDOGATE_TOKEN_KEY is unset: tokens last only until a restart
         self.phi_cleaner = phi_cleaner  # cleans text, JSON and msgpack in this process before the reply
+        self.hints = hints  # value lists and date ranges for schema, read in the background (hints.ValueHints)
 
     def list_tables(self) -> str:
         if self.phi:
@@ -124,7 +127,9 @@ class Gateway:
         if not self.catalog.tables:
             return "No tables you can read."
         waiting = self.scan.waiting() if self.scan else frozenset()
-        lines = [_schema_line(table, self, waiting, self._note) for table in self.catalog.tables]
+        lines = [
+            _schema_line(table, self, waiting, self._note, self._hints(table, waiting)) for table in self.catalog.tables
+        ]
         logger.info("schema ok tables=%d", len(self.catalog.tables))
         return self._checked("\n".join(lines))
 
@@ -423,6 +428,44 @@ class Gateway:
             return "(note withheld because pseudogate could not clean it)"
         return text
 
+    def _hints(self, table, waiting: frozenset[str]) -> dict[str, str]:
+        """The table's value hints as schema shows them, by column name; none while it waits for its check."""
+        found = self.hints.get(table) if self.hints and table.display_name not in waiting else None
+        if not found:
+            return {}
+        phi = self.phi is not None
+        shown = {}
+        for column in table.columns:
+            hint = found.get(column.name)
+            # Checked at each call as well as when read, so a hint shows only while its column comes back as stored.
+            if hint is not None and hint_shape(column, phi) == hint.kind and self._unchanged_by_cleaning(hint.parts):
+                shown[column.name] = hint.text
+        return shown
+
+    def _unchanged_by_cleaning(self, parts: tuple[str, ...]) -> bool:
+        """Whether the reply's cleaning leaves each value as it is.
+
+        Each value is cleaned on its own, as a cell is; read together, one value can look like a
+        name beside the next. A hint with a value that cleaning would change is left out whole:
+        its token or stand-in matches nothing in a filter, and the typed value is refused.
+        """
+        cleaner = self.phi_cleaner if self.phi else self.cleaner or self.column_cleaner
+        try:
+            for text in parts:
+                cleaned = text
+                if cleaner:
+                    if self.phi:
+                        self.phi.fakes.note_tokens([text])
+                    cleaned = cleaner.clean_text(cleaned)
+                if self.phi:
+                    cleaned = self.phi.fakes.swap_text(cleaned)
+                if cleaned != text:
+                    return False
+        except Exception as error:
+            logger.error("free-text cleaning failed error=%s", type(error).__name__)
+            return False
+        return True
+
     def _clean_error(self, message: str, cleaner, query=None) -> str:
         # A conversion error quotes the cell it failed on, so it is cleaned like a cell.
         # With the scoped cleaner it is always cleaned: the failing query may not have named the column.
@@ -477,8 +520,9 @@ _PHI_MARK = {
 }
 
 
-def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda text: text) -> str:
-    columns = ", ".join(_schema_column(column, gateway, note) for column in table.columns)
+def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda text: text, hints=None) -> str:
+    hints = hints or {}
+    columns = ", ".join(_schema_column(column, gateway, note, hints.get(column.name, "")) for column in table.columns)
     line = f"{table.display_name}({columns})"
     if waiting and table.display_name in waiting:
         line += " (still checking)"
@@ -495,7 +539,7 @@ def _schema_note(text: str) -> str:
     return f'"{text}"' if text else ""
 
 
-def _schema_column(column: Column, gateway: Gateway, note=lambda text: text) -> str:
+def _schema_column(column: Column, gateway: Gateway, note=lambda text: text, hint: str = "") -> str:
     parts = [column.name, column.type.lower().replace(" ", "")]
     if column.kind:
         parts.append(f"token:{column.kind}")
@@ -512,6 +556,8 @@ def _schema_column(column: Column, gateway: Gateway, note=lambda text: text) -> 
         parts.append("hidden")  # marked, so the agent does not select it and learn that only from a refusal
     elif column.clean_text and not column.kind:
         parts.append("tokens-inside")
+    if hint:
+        parts.append(hint)
     shown = _schema_note(note(column.description))
     if shown:
         parts.append(shown)
