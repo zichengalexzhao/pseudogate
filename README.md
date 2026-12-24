@@ -1906,8 +1906,9 @@ those are installed, and skip those checks when not. Optional suites:
   `pg_stat_statements` extension installed in a schema of its own (CI uses `monitor`) they also
   read query history; in the default schema it would be sampled by the `suggest` tests. The
   value scan's sampling tests also create a `scan_sample` schema there, with two tables of
-  200,000 rows copied from the demo customers (one with autovacuum off) and a view, and drop
-  it when they end. PHI mode's tests
+  200,000 rows copied from the demo customers (one with autovacuum off), a view, and a small
+  `badges` table of the demo customers keyed by a UUID, and drop it when they end.
+  PHI mode's tests
   load the demo clinic into a `clinic` schema there and drop it when they end. The catalog
   reload tests create and drop the tables `refunds`, `gift_cards`, `gift_card_uses` and
   `gift_wraps` in the default schema, add, rename and drop columns of `orders` and
