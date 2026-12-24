@@ -32,6 +32,13 @@
       "identifier": "pseudogate",
       "version": "0.3.1",
       "runtimeHint": "uvx",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--python",
+          "value": "3.12"
+        }
+      ],
       "transport": {
         "type": "stdio"
       },

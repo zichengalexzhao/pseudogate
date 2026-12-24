@@ -159,7 +159,7 @@ def test_every_eval_case_has_a_prompt_and_a_grader():
 
 def test_root_mcp_json_runs_the_demo_server_for_directories_that_read_it():
     server = load(ROOT / ".mcp.json")["mcpServers"]["pseudogate"]
-    assert (server["command"], server["args"]) == ("uvx", ["pseudogate", "--demo"])
+    assert (server["command"], server["args"]) == ("uvx", ["--python", "3.12", "pseudogate", "--demo"])
 
 
 SKILLS_ONLY = ROOT / "plugins" / "pseudogate-skills"

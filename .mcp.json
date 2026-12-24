@@ -2,7 +2,7 @@
   "mcpServers": {
     "pseudogate": {
       "command": "uvx",
-      "args": ["pseudogate", "--demo"]
+      "args": ["--python", "3.12", "pseudogate", "--demo"]
     }
   }
 }

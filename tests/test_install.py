@@ -86,7 +86,7 @@ def test_each_client_saves_an_absolute_command_for_a_relative_duckdb_path(home, 
     assert "shop.duckdb" not in args
 
 
-def test_postgres_passes_python_312_and_the_demo_does_not(home, capsys):
+def test_every_entry_passes_python_312(home, capsys):
     code, out, _ = install(capsys, "--client", "gemini", "--postgres", "postgresql://reader@127.0.0.1:1/shop?connect_timeout=2")
     saved = server(home, "gemini", "pseudogate-postgres")
     assert saved["args"][:4] == ["--python", "3.12", "--from", "pseudogate[postgres]"]
@@ -94,8 +94,25 @@ def test_postgres_passes_python_312_and_the_demo_does_not(home, capsys):
     assert NEW_SESSION in out
     code, _, _ = install(capsys, "--client", "gemini", "--demo")
     demo = server(home, "gemini", "pseudogate")
-    assert demo["args"] == ["pseudogate", "--demo"]
+    assert demo["args"] == ["--python", "3.12", "pseudogate", "--demo"]
     assert code == 0
+
+
+def test_a_rerun_over_a_duckdb_entry_saved_before_the_python_pin_keeps_its_settings(home, capsys):
+    database = Path.cwd() / "shop.duckdb"
+    duckdb.connect(str(database)).close()
+    install(capsys, "--client", "gemini", "--duckdb", "shop.duckdb")
+    path = home / ".gemini" / "settings.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    saved = data["mcpServers"]["pseudogate-duckdb"]
+    saved["args"] = ["pseudogate", "--duckdb", str(database.resolve())]
+    saved["env"]["MINE"] = "kept"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    _, out, _ = install(capsys, "--client", "gemini", "--duckdb", "shop.duckdb")
+    now = server(home, "gemini", "pseudogate-duckdb")
+    assert now["args"][:3] == ["--python", "3.12", "pseudogate"]
+    assert now["env"]["MINE"] == "kept"
+    assert "replaced" not in out
 
 
 def test_the_token_key_is_written_and_absent_from_the_transcript(home, capsys, caplog):
@@ -159,7 +176,7 @@ def test_install_runs_check_on_the_demo_and_prints_no_shop_value(home, capsys):
     assert "ana.farah@example.com" not in out + err
     saved = server(home, "claude-code", "pseudogate")
     assert saved["type"] == "stdio"
-    assert saved["args"] == ["pseudogate", "--demo"]
+    assert saved["args"] == ["--python", "3.12", "pseudogate", "--demo"]
 
 
 def test_a_relative_config_path_is_saved_absolute(home, capsys):
@@ -184,7 +201,7 @@ def test_an_existing_server_and_comment_are_kept(home, capsys):
     assert 'model = "kept"' in text
     data = tomllib.loads(text)
     assert data["mcp_servers"]["other"]["command"] == "other"
-    assert data["mcp_servers"]["pseudogate"]["args"] == ["pseudogate", "--demo"]
+    assert data["mcp_servers"]["pseudogate"]["args"] == ["--python", "3.12", "pseudogate", "--demo"]
 
 
 def test_claude_keeps_other_keys_in_the_user_file(home, capsys):
@@ -343,7 +360,7 @@ def test_an_existing_client_file_keeps_everything_else(home, capsys, client):
     install(capsys, "--client", client, "--demo")
     servers = entry(home, client)
     assert servers["other"] == {"command": "other", "env": {"A": "1"}}
-    assert servers["pseudogate"]["args"] == ["pseudogate", "--demo"]
+    assert servers["pseudogate"]["args"] == ["--python", "3.12", "pseudogate", "--demo"]
     text = path.read_text(encoding="utf-8")
     assert ("model = \"kept\"" in text and "# my notes" in text) if client == "codex" else json.loads(text)["theme"] == "kept"
 
@@ -369,7 +386,7 @@ def test_a_codex_array_table_after_the_server_is_kept(home, capsys):
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     assert data["hooks"] == [{"name": "kept"}]
     assert data["mcp_servers"]["pseudogate-duckdb"]["command"] == "sibling"
-    assert data["mcp_servers"]["pseudogate"]["args"] == ["pseudogate", "--demo"]
+    assert data["mcp_servers"]["pseudogate"]["args"] == ["--python", "3.12", "pseudogate", "--demo"]
 
 
 def test_a_dotted_key_for_this_server_is_replaced_and_a_sibling_name_is_kept(home, capsys):
@@ -383,7 +400,7 @@ def test_a_dotted_key_for_this_server_is_replaced_and_a_sibling_name_is_kept(hom
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     assert code == 0
     assert data["mcp_servers"]["pseudogate-duckdb"]["command"] == "sibling"
-    assert data["mcp_servers"]["pseudogate"]["args"] == ["pseudogate", "--demo"]
+    assert data["mcp_servers"]["pseudogate"]["args"] == ["--python", "3.12", "pseudogate", "--demo"]
 
 
 def test_adding_a_config_file_on_a_rerun_keeps_the_password_and_says_nothing_was_replaced(home, capsys):
