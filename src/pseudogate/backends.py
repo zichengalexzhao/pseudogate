@@ -745,9 +745,8 @@ class BigQueryBackend:
         try:
             return answer.result(timeout=max(0.0, deadline - time.monotonic()))
         except (concurrent.futures.TimeoutError, RetryError):
-            # A RetryError comes only past the deadline: each retry counts the limit from a request
-            # or poll that began after the deadline's clock. The agent's answer does not wait for
-            # the cancel request's round trip.
+            # A RetryError means no retry could start before the deadline, so the agent gets the
+            # answer it would get there. The answer does not wait for the cancel's round trip.
             threading.Thread(target=self._cancel, args=(job,), name="bigquery-cancel", daemon=True).start()
             raise QueryTimeout(seconds) from None
 
