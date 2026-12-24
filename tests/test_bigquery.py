@@ -300,7 +300,8 @@ def test_live_time_bucket_functions_run(bigquery_demo):
 
 
 def test_live_iferror_runs(bigquery_demo):
-    # IFERROR is on the BigQuery allow-list, while ISERROR and NULLIFERROR were not found on a live project.
+    # IFERROR is on the BigQuery allow-list. A live project answered Function not found for ISERROR, and
+    # NULLIFERROR, from the same family, left the list with it without being tried.
     gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
     rows = gateway.run_query("SELECT IFERROR(CAST('abc' AS INT64), 0) AS n")
     assert table_rows(rows) == [["0"]]
