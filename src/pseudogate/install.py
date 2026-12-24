@@ -110,14 +110,16 @@ def run_install(args: argparse.Namespace, environ: dict[str, str], cwd: Path, ho
 
 
 def _database_args(args) -> list | None:
-    """The saved start line without --config: a config file changes what is served, not which database."""
+    """The saved start line without --config and --python: a config file changes what is served, and
+    the Python pin which interpreter serves it, not which database. Entries written before the pin
+    still count as the same database."""
     if not isinstance(args, list):
         return None
     kept, skip = [], False
     for item in args:
         if skip:
             skip = False
-        elif item == "--config":
+        elif item in ("--config", "--python"):
             skip = True
         else:
             kept.append(item)
@@ -163,11 +165,11 @@ def _uvx() -> Path:
 
 
 def _launch_args(kind: str, target: str, config: Path | None) -> list[str]:
-    # Postgres needs the postgres extra, and an extra needs --python 3.12 or uvx fails
-    # on a machine whose only Python is older than 3.11. The demo and a DuckDB file do not.
-    args: list[str] = []
+    # --python 3.12 keeps uvx from failing on a machine whose only Python is older than 3.11
+    # (the postgres extra needs it, and the plain package resolves the same way).
+    args: list[str] = ["--python", "3.12"]
     if kind == "postgres":
-        args += ["--python", "3.12", "--from", "pseudogate[postgres]"]
+        args += ["--from", "pseudogate[postgres]"]
     args.append("pseudogate")
     if kind == "demo":
         args.append("--demo")

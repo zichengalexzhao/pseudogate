@@ -57,6 +57,13 @@ def test_registry_entry_names_the_pypi_package_at_this_version():
     assert package["registryType"] == "pypi"
 
 
+def test_registry_entry_launches_with_python_312():
+    # Intent: uvx fails on a machine whose only Python is older than 3.11 unless it is told 3.12.
+    (package,) = SERVER["packages"]
+    assert package["runtimeHint"] == "uvx"
+    assert package["runtimeArguments"] == [{"type": "named", "name": "--python", "value": "3.12"}]
+
+
 def test_registry_entry_starts_without_arguments_and_keeps_passwords_in_secret_variables():
     # Intent (agent-ready plan): a client installs from the registry with no required
     # argument, the database comes from PSEUDOGATE_SOURCE, and every variable that can hold
