@@ -447,12 +447,14 @@ class Cleaner:
     def cutoff(self) -> int:
         return self._cutoff() if callable(self._cutoff) else self._cutoff
 
-    def clean_text(self, text: str) -> str:
-        return self.clean_value(text)
+    def clean_text(self, text: str, mark: str | None = None) -> str:
+        return self.clean_value(text, mark)
 
-    def clean_value(self, value):
+    def clean_value(self, value, mark: str | None = None):
+        """A cell cleaned. With ``mark``, each identifier found becomes the mark instead of its
+        stand-in; dates, ages and ZIP codes still get their changes."""
         cell = self._prepare(value, msgpack=False)
-        return self._finish(cell, self._found([cell]))
+        return self._finish(cell, self._found([cell]), mark)
 
     def clean(self, result: Result, only: frozenset[int] | None = None) -> Result:
         """Clean every column, or only the columns at the positions in ``only``."""
@@ -519,13 +521,13 @@ class Cleaner:
                     self.fakes.note(span.kind, text[span.start : span.end])
         return found
 
-    def _finish(self, cell, found: dict[str, list[Span]]):
+    def _finish(self, cell, found: dict[str, list[Span]], mark: str | None = None):
         if cell is WITHHELD:
             return cell
 
         def replace(text: str, secret: bool) -> str:
             if secret:
-                return self.fakes.for_value("SECRET", text)
+                return self.fakes.for_value("SECRET", text) if mark is None else mark
             stripped = _strip_media(text)
             if stripped != text and not stripped.strip():
                 return ""
@@ -534,15 +536,15 @@ class Cleaner:
             spans = found.get(stripped)
             if spans is None:
                 spans = spans_in(stripped, self.finder.find_batch([stripped])[0] if self.finder is not None else [])
-            return self._replace(stripped, spans)
+            return self._replace(stripped, spans, mark)
 
         def keyed(key, value):
             change = _key_change(key, value)
-            return WALK_ON if change is None else self._keyed(change, value)
+            return WALK_ON if change is None else self._keyed(change, value, mark)
 
         return walk(cell, replace, keyed, every_key=True, keep_key=_field_key)
 
-    def _keyed(self, change: tuple[str, str | None], value):
+    def _keyed(self, change: tuple[str, str | None], value, mark: str | None = None):
         """A JSON field named like an identifier column: its whole value gets that column's change."""
         action, kind = change
         if action == REMOVED:
@@ -555,19 +557,19 @@ class Cleaner:
             return birth_year_text(value, self.cutoff) or None
         if action == AGE:
             return age_value(value)
-        return self.fakes.for_value(kind, _as_text(value))
+        return self.fakes.for_value(kind, _as_text(value)) if mark is None else mark
 
-    def _replace(self, text: str, spans: list[Span]) -> str:
+    def _replace(self, text: str, spans: list[Span], mark: str | None = None) -> str:
         kept = [span for span in spans if not _hits_token(text, span)]
         out, last = [], 0
         for span in kept:
             out.append(text[last : span.start])
-            out.append(self._replacement(text[span.start : span.end], span.kind))
+            out.append(self._replacement(text[span.start : span.end], span.kind, mark))
             last = span.end
         out.append(text[last:])
         return "".join(out)
 
-    def _replacement(self, text: str, kind: str) -> str:
+    def _replacement(self, text: str, kind: str, mark: str | None = None) -> str:
         if kind in ("DATE", "YEAR"):
             return birth_year_text(text, self.cutoff)
         if kind == "AGE":
@@ -576,7 +578,7 @@ class Cleaner:
             return zip3_text(text)
         if kind == "REMOVE":
             return ""
-        return self.fakes.for_value(kind, text)
+        return self.fakes.for_value(kind, text) if mark is None else mark
 
 
 def unpack_msgpack(data: bytes):

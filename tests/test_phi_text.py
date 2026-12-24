@@ -35,7 +35,7 @@ from pseudogate.catalog import Column
 from pseudogate.cli import build_gateway, parse_args
 from pseudogate.demo import CLINIC_CONFIG, build_demo_duckdb
 from pseudogate.fakes import Fakes
-from pseudogate.gateway import GatewayError
+from pseudogate.gateway import ERROR_MARK, GatewayError
 from pseudogate.phi import birth_cutoff, CLEAN, FAKE, REMOVED, ZIP3
 from pseudogate.phitext import WINDOW_CHARS, WINDOW_STEP, Cleaner, PhiFinder, Span, unpack_msgpack
 from pseudogate.tokens import TokenKey
@@ -1040,3 +1040,29 @@ def test_a_typed_value_in_the_select_list_does_not_come_back_as_its_stand_in(not
         assert table_rows(gateway.run_query("SELECT 'hello' AS greeting")) == [["hello"]]
     finally:
         gateway.backend.close()
+
+
+def test_a_database_error_never_gives_a_typed_value_its_stand_in(notes_db, tmp_path, monkeypatch):
+    # A conversion error quotes the text it failed on, and casts and filters are not checked as
+    # typed values: a stand-in there would let a typed name be looked up in its column.
+    gateway = _phi_gateway(*notes_db, Marks(**{"Ada Lovelace": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    queries = (
+        "SELECT CAST('Ada Lovelace' AS INTEGER)",
+        "SELECT CAST('Ada ' || 'Lovelace' AS INTEGER)",
+        "SELECT code FROM notes WHERE 1 = 'Ada ' || 'Lovelace'",
+    )
+    try:
+        stand_in = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Ada Lovelace"))
+        messages = []
+        for sql in queries:
+            with pytest.raises(GatewayError) as failure:
+                gateway.run_query(sql)
+            messages.append(str(failure.value))
+    finally:
+        gateway.backend.close()
+    for sql, message in zip(queries, messages):
+        assert message.startswith("The database rejected the query: "), sql
+        assert stand_in not in message, sql
+        assert "Ada Lovelace" not in message, sql
+        assert ERROR_MARK in message, sql
+

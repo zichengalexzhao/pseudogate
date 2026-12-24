@@ -405,14 +405,15 @@ class Cleaner:
         self._cache: OrderedDict[bytes, tuple[Span, ...]] = OrderedDict()
         self._lock = threading.Lock()
 
-    def clean_text(self, text: str) -> str:
-        return self.clean_value(text)
+    def clean_text(self, text: str, mark: str | None = None) -> str:
+        return self.clean_value(text, mark)
 
-    def clean_value(self, value):
+    def clean_value(self, value, mark: str | None = None):
         """A cell with its text, nested text and JSON cleaned; a cell over MAX_CELL_CHARS is withheld whole.
 
         The cell is read twice: first to find every full name in it, then to replace, so a lone
-        first or last name anywhere in the cell takes the token of its full name.
+        first or last name anywhere in the cell takes the token of its full name. With ``mark``,
+        each value found becomes the mark instead of its token.
         """
         if _text_size(value) > MAX_CELL_CHARS:
             return WITHHELD
@@ -429,8 +430,8 @@ class Cleaner:
 
         def replace(text: str, secret: bool) -> str:
             if secret:
-                return self.key.token("SECRET", text)
-            return self._replace(text, found[text], names)
+                return self.key.token("SECRET", text) if mark is None else mark
+            return self._replace(text, found[text], names, mark)
 
         walk(value, collect)
         return walk(value, replace)
@@ -470,7 +471,7 @@ class Cleaner:
                 found.append(Span(start + span.start, start + span.end, span.kind))
         return _merge(found, text)
 
-    def _replace(self, text: str, spans: tuple[Span, ...], names: _Names) -> str:
+    def _replace(self, text: str, spans: tuple[Span, ...], names: _Names, mark: str | None = None) -> str:
         taken = [(s.start, s.end) for s in spans]
         protected = sorted(taken + [m.span() for m in TOKEN_IN_TEXT.finditer(text)])
         alone = [s for s in names.mentions(text) if not _overlaps(s, protected)]
@@ -480,7 +481,7 @@ class Cleaner:
             if span.kind == "PERSON":
                 value = names.value(value)
             out.append(text[last : span.start])
-            out.append(self.key.token(span.kind, value))
+            out.append(self.key.token(span.kind, value) if mark is None else mark)
             last = span.end
         out.append(text[last:])
         return "".join(out)

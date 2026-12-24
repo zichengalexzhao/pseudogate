@@ -35,6 +35,10 @@ STORED_TEXT_NOTE = (
 # The SQL is the rewritten query, with its token subqueries and the $1 and $2 key pads, which
 # would only mislead the agent, so these lines never reach it.
 QUOTED_SQL_LINE = re.compile(r"^(?:LINE \d+: .*|QUERY: .*|\s*\^+\s*)$")
+# What a database error shows in place of each personal value found in it. An error can quote a
+# value the query typed, even one split across literals, as well as a cell, and nothing tells the
+# two apart: a token or stand-in there would let a typed value be looked up in its column.
+ERROR_MARK = "[personal data]"
 FREE_TEXT_USES = (
     "Text columns marked detected by values are cleaned after the query runs; SQL can select, group, count "
     "and test them for NULL, and read a long cell in pieces with substr in the outermost select list, nothing else."
@@ -310,8 +314,8 @@ class Gateway:
             if cleaner is None and self.column_cleaner and query.text_columns != frozenset():
                 cleaner, only = self.column_cleaner, query.text_columns
             entry.query = query
-            # Typed values are checked only where the rows will be cleaned; a database error is
-            # cleaned in any case, and _clean_error withholds one that quotes a changed literal.
+            # Typed values are checked only where the rows will be cleaned; a database error
+            # shows ERROR_MARK for each value found in it, never a token or stand-in.
             self._refuse_typed_personal_data(query, self.phi_cleaner if self.phi else cleaner)
             result = self.backend.execute(query, self.key, max_rows)
             if self.phi:
@@ -358,14 +362,13 @@ class Gateway:
             if self.phi:
                 # The database can quote the SQL it ran, which holds keyed tokens, or a text cell.
                 if self.phi_cleaner:
-                    self.phi.fakes.note_tokens([message])
                     try:
-                        message = self.phi_cleaner.clean_text(message)
+                        message = self.phi_cleaner.clean_text(message, ERROR_MARK)
                     except Exception:
                         message = "(details withheld because pseudogate could not clean the free text in them)"
                 message = self.phi.fakes.swap_text(message)
             else:
-                message = self._clean_error(message, cleaner, entry.query)
+                message = self._clean_error(message, cleaner)
             raise GatewayError(
                 self._checked(f"The database rejected the query: {message}"), sqlstate=error.sqlstate
             ) from None
@@ -456,18 +459,13 @@ class Gateway:
             verdict = self._clean_hints[hint] = all(self._note(value) == value for value in hint.parts)
         return verdict
 
-    def _clean_error(self, message: str, cleaner, query=None) -> str:
-        # A conversion error quotes the cell it failed on, so it is cleaned like a cell.
+    def _clean_error(self, message: str, cleaner) -> str:
         # With the scoped cleaner it is always cleaned: the failing query may not have named the column.
         cleaner = cleaner or self.column_cleaner
         if not cleaner:
             return message
         try:
-            # A literal typed in the query that the cleaner would change must not come back as
-            # the token its column holds, so an error quoting one gives no details.
-            if query is not None and any(t in message and cleaner.clean_text(t) != t for t in query.all_text):
-                return "(details withheld because they quote text typed in the query that holds personal data)"
-            return cleaner.clean_text(message)
+            return cleaner.clean_text(message, ERROR_MARK)
         except Exception as error:
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
             return "(details withheld because pseudogate could not clean the free text in them)"

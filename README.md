@@ -519,7 +519,8 @@ pseudogate refuses, with a message saying what to do instead:
   PHI mode is on, such as `SELECT 'a@b.com'`, since the answer would be the token or
   stand-in the same value has in a column (reason `typed-value`). A date part word such as
   `date_part('dow', ordered_on)` is not counted, and a query whose reply has no cleaned text is
-  not checked. Outside PHI mode, a database error that quotes such a value gives no details
+  not checked. A database error shows `[personal data]` in place of each personal value it
+  quotes, typed or stored, never its token or stand-in
 - anything but selecting, grouping, counting and testing for `NULL` on a text column
   found to hold personal data inside text, such as a function, a filter or a sort on it
   (see Detection by values)
@@ -788,7 +789,8 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   it: a query that changes its text first, such as `CAST(note AS BLOB)`, `hex(note)`,
   `lower(note)` or splitting it into characters, gets names past cleaning. With
   `detect: names` or `detect: off`, that is every text column. Database error messages
-  that quote a cell are cleaned too.
+  that quote a cell are cleaned too, with `[personal data]` in place of each value found
+  rather than its token.
 - Dict keys, lists and structs are cleaned.
 - A match must be spelled the same as the stored value to give the same token:
   `Kenji.Bauer@example.com` and `kenji.bauer@example.com` get different tokens.

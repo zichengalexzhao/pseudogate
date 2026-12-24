@@ -28,7 +28,7 @@ from pseudogate.cli import build_gateway, parse_args
 from pseudogate.config import load_settings
 from pseudogate.demo import DEMO_CONFIG
 from pseudogate.freetext import MAX_CELL_CHARS, WITHHELD, Cleaner, DetectionError, Detector
-from pseudogate.gateway import GatewayError
+from pseudogate.gateway import ERROR_MARK, GatewayError
 from pseudogate.tokens import TokenKey
 
 KENJI = expected_token("PERSON", "Kenji Bauer")
@@ -189,9 +189,10 @@ def test_config_turns_cleaning_on_and_checks_its_shape(tmp_path):
         load_settings(path)
 
 
-def test_a_database_error_that_quotes_a_note_is_cleaned(backend_source, tmp_path, monkeypatch, detector):
+def test_a_database_error_that_quotes_a_note_marks_its_personal_data(backend_source, tmp_path, monkeypatch, detector):
     # A cast of a column found by its values is refused before the database runs it, so this
     # note is one value detection did not find: the database runs the cast and quotes the note.
+    # The error shows a mark, not the token, as it would for a value the query typed.
     monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
     gateway = names_only_gateway(*backend_source, tmp_path, monkeypatch)
     try:
@@ -200,7 +201,8 @@ def test_a_database_error_that_quotes_a_note_is_cleaned(backend_source, tmp_path
     finally:
         gateway.backend.close()
     assert "rejected the query" in str(refusal.value)
-    assert KENJI in str(refusal.value)
+    assert ERROR_MARK in str(refusal.value)
+    assert KENJI not in str(refusal.value)
     assert not [raw for raw in NOTE_RAW if raw in str(refusal.value)]
 
 
@@ -408,13 +410,13 @@ def test_an_email_typed_as_a_format_string_is_still_refused(cleaning_gateway):
     assert refusal.value.reason == "typed-value"
 
 
-def test_an_error_quoting_a_typed_email_gives_no_details_when_no_cleaned_column_is_read(detected_gateway):
+def test_an_error_quoting_a_typed_email_marks_it_when_no_cleaned_column_is_read(detected_gateway):
     # Both databases quote the text they failed to convert in the error's first sentence.
     with pytest.raises(GatewayError) as failure:
         detected_gateway.run_query(f"SELECT CAST('{TOP_CUSTOMER['email']}' AS INTEGER) FROM orders")
     assert TOP_CUSTOMER["email"] not in str(failure.value)
     assert "EMAIL" not in str(failure.value)
-    assert "withheld" in str(failure.value)
+    assert ERROR_MARK in str(failure.value)
 
 
 def test_an_error_that_quoted_a_typed_email_only_in_its_sql_line_keeps_its_first_sentence(detected_gateway):
@@ -427,6 +429,36 @@ def test_an_error_that_quoted_a_typed_email_only_in_its_sql_line_keeps_its_first
     assert TOP_CUSTOMER["email"] not in str(failure.value)
     assert "EMAIL" not in str(failure.value)
     assert "Could not choose a best candidate function" in str(failure.value)
+
+
+# Source: a review found that a database error quoting a value the query typed came back with
+# that value's column token, which is the lookup the typed-value check stops. Comparing each
+# literal with the error missed a value split across literals, as in the second query.
+TYPED_IN_ERRORS = [
+    f"SELECT CAST('{TOP_CUSTOMER['email']}' AS INTEGER)",
+    "SELECT CAST('kenji.bauer' || '@example.com' AS INTEGER)",
+    "SELECT id FROM orders WHERE total = 'kenji.bauer' || '@example.com'",
+    "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id AND o.total = 'kenji.' || 'bauer@example.com'",
+]
+
+
+def assert_error_holds_no_typed_token(gateway, sql: str) -> None:
+    with pytest.raises(GatewayError) as failure:
+        gateway.run_query(sql)
+    message = str(failure.value)
+    assert message.startswith("The database rejected the query: ")
+    assert KENJI_EMAIL not in message
+    assert TOP_CUSTOMER["email"] not in message
+
+
+@pytest.mark.parametrize("sql", TYPED_IN_ERRORS)
+def test_a_database_error_never_gives_a_typed_value_its_token_with_cleaning_on(cleaning_gateway, sql):
+    assert_error_holds_no_typed_token(cleaning_gateway, sql)
+
+
+@pytest.mark.parametrize("sql", TYPED_IN_ERRORS)
+def test_a_database_error_never_gives_a_typed_value_its_token_with_value_detection(detected_gateway, sql):
+    assert_error_holds_no_typed_token(detected_gateway, sql)
 
 
 def test_an_error_on_a_date_part_query_keeps_its_hint(detected_gateway):
