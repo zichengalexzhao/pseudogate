@@ -1,8 +1,8 @@
 """PHI mode: a change drawn from the Safe Harbor list for the columns it classifies, made inside the database where it can be.
 
-With ``phi: safe_harbor`` (or ``--phi``) each column gets one change, decided once at startup
-from its type, its name and its labels, and written into the subquery that replaces each
-table in the agent's SQL (rewrite.py). Only changed values leave the database, except text,
+With ``phi: safe_harbor`` (or ``--phi``) each column gets one change, decided once, at startup
+or when a catalog reload finds the column new (refresh.py), from its type, its name and its
+labels, and written into the subquery that replaces each table in the agent's SQL (rewrite.py). Only changed values leave the database, except text,
 JSON and binary columns, which no database can clean: this process reads them raw and cleans
 them before any reply (phitext.py), and SQL cannot compute on them meanwhile:
 

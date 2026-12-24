@@ -181,7 +181,7 @@ class Refresh:
         if not changes:
             return changes
         if new_parts:
-            self._check_new(new_parts, kept_parts, fresh)
+            self._check_new(new_parts, kept_parts, current)
         # Queued for their value check before the catalog serves them: a query reads the catalog
         # before it reads which tables wait, so it never takes a new table as checked.
         if gateway.scan is not None:
@@ -189,18 +189,21 @@ class Refresh:
         if gateway.hints is not None:
             gateway.hints.forget(changes.dropped_tables)
             gateway.hints.add(changed, gateway.scan)
-        gateway.catalog = Catalog(fresh.dialect, tables, search_schemas=fresh.search_schemas, database=fresh.database)
+        # Where unqualified names are looked up stays as at startup: on BigQuery with no datasets
+        # set, a fresh read would take whichever dataset sorts first now, so a dataset made later
+        # could change which table a name like orders reads.
+        gateway.catalog = Catalog(current.dialect, tables, search_schemas=current.search_schemas, database=current.database)
         logger.info("catalog read again: %s", changes.line())
         return changes
 
-    def _check_new(self, parts: list[Table], kept: list[Table], fresh: Catalog) -> None:
+    def _check_new(self, parts: list[Table], kept: list[Table], current: Catalog) -> None:
         """Apply what startup applies to the new columns, which are all of ``parts``' columns."""
         rules = self._rules
         gateway = self._gateway
         docs = self._docs()
         apply_labels(parts, rules.labels + (docs.labels if docs else []), docs)
         detect_columns(parts, rules.public, rules.detect, rules.strict)
-        gateway.backend.load_keys(Catalog(fresh.dialect, parts, search_schemas=fresh.search_schemas, database=fresh.database))
+        gateway.backend.load_keys(Catalog(current.dialect, parts, search_schemas=current.search_schemas, database=current.database))
         if gateway.phi is not None:
             phi_rules.classify(parts, rules.public, clean_text=rules.phi_clean_text, fix=rules.phi_fix, served=kept)
             phi_rules.log_changes(parts)

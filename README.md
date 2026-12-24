@@ -1888,8 +1888,11 @@ those are installed, and skip those checks when not. Optional suites:
   value scan's sampling tests also create a `scan_sample` schema there, with two tables of
   200,000 rows copied from the demo customers (one with autovacuum off) and a view, and drop
   it when they end. PHI mode's tests
-  load the demo clinic into a `clinic` schema there and drop it when they end. CI
-  runs them against a Postgres on the runner.
+  load the demo clinic into a `clinic` schema there and drop it when they end. The catalog
+  reload tests create and drop the tables `refunds`, `gift_cards`, `gift_card_uses` and
+  `gift_wraps` in the default schema, add, rename and drop columns of `orders` and
+  `clinic.patients` and put them back, and end every `pseudogate_reader` session with
+  `pg_terminate_backend`. CI runs them against a Postgres on the runner.
 - MySQL and MariaDB: set `PSEUDOGATE_TEST_MYSQL_URL` and `PSEUDOGATE_TEST_MARIADB_URL`
   to a throwaway database as `root` of its server, such as
   `mysql://root:password@127.0.0.1:3306/pseudogate_test`. The tests drop and recreate the
