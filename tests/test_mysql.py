@@ -442,7 +442,8 @@ def test_a_hint_query_has_its_own_time_limit_and_agent_queries_keep_theirs(mysql
 
 
 def test_a_hint_query_past_its_limit_is_stopped_while_an_agent_query_answers(mysql_server):
-    backend = MySQLBackend(mysql_server.url(MYSQL_READER), timeout=1)
+    """The MySQL setup work: a hint query past its limit is stopped, and an agent's query answers while it runs."""
+    backend =MySQLBackend(mysql_server.url(MYSQL_READER), timeout=1)
     started = time.monotonic()
     hint = in_background(backend.hint_rows, JOIN_OF_FIVE, 1)
     wait_until_running(backend, lock="_hint_lock")

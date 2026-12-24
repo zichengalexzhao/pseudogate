@@ -667,7 +667,9 @@ For each table it samples 20 rows into memory, spread through the table. On Duck
 uses `USING SAMPLE`. On Postgres it picks about 100 pages of a table with
 `TABLESAMPLE SYSTEM` and takes 20 rows from them at random; a view, or a table whose
 sample comes back short because most of its rows were deleted, is sampled with
-`ORDER BY random() LIMIT 20`, which reads all of it. On BigQuery it reads the first 20 rows
+`ORDER BY random() LIMIT 20`, which reads all of it. MySQL and MariaDB have no
+`TABLESAMPLE`, so there every table is sampled with `ORDER BY RAND() LIMIT 20`, which also
+reads all of it. On BigQuery it reads the first 20 rows
 through the table data API, which bills no bytes. A table whose rows cannot be
 read, such as a BigQuery view, is skipped and logged. It checks only unlabelled text
 columns that you have not listed under `public:`, and only the first 1,000 characters of
@@ -1280,9 +1282,9 @@ says so (columns still unlabelled are then checked by name, see Unlabelled colum
 - dbt column meta in `manifest.json`: `pii: EMAIL` sets that kind and `pii: true`
   sets `PII`; table and column descriptions show in `list_tables`,
   `describe_table` and, for columns, `schema`. Table and column comments in Postgres
-  (`COMMENT ON`) and DuckDB are read when the catalog loads, and a dbt description fills only
-  a description the database left empty. A column note is cleaned like a reply before it
-  is shown.
+  (`COMMENT ON`), MySQL and MariaDB (`COMMENT`) and DuckDB are read when the catalog
+  loads, and a dbt description fills only a description the database left empty. A
+  column note is cleaned like a reply before it is shown.
 - BigQuery policy tags: a tagged column is personal, with the kind from
   `bigquery.policy_tags` or `PII`; a `RECORD` with a tagged field is personal as a whole
 
