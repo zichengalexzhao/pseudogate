@@ -15,6 +15,9 @@ import hashlib
 import hmac
 import os
 import secrets
+import threading
+import time
+from concurrent.futures import Future
 from pathlib import Path
 
 import duckdb
@@ -45,6 +48,38 @@ TOP_CUSTOMER = {
 CUSTOMER_COUNT = 40
 ORDER_COUNT = 146
 SIGNUPS_FROM_CUSTOMERS = 18  # newsletter_signups rows whose email belongs to a customer
+# From the runaway-query probe behind query_timeout: it passes every check, and on the demo
+# shop's 146 orders it would run for hours.
+JOIN_OF_FIVE = "SELECT sum(a.total+b.total+c.total+d.total+e.total) FROM orders a, orders b, orders c, orders d, orders e"
+
+
+def stopped_after(seconds) -> str:
+    """What the agent is told when a query runs past query_timeout, typed from the plan."""
+    return f"The query ran longer than {seconds} s and was stopped. Add filters, aggregate first or use a smaller LIMIT."
+
+
+def in_background(call, *args) -> Future:
+    """Run a call in a daemon thread: a query that is never stopped fails its test's wait
+    instead of holding the test run open at exit."""
+    done: Future = Future()
+
+    def run():
+        try:
+            done.set_result(call(*args))
+        except BaseException as error:
+            done.set_exception(error)
+
+    threading.Thread(target=run, daemon=True).start()
+    return done
+
+
+def wait_until_running(backend, timeout: float = 10.0) -> None:
+    """Wait until a query holds the backend's connection, so the next one is sent while it runs."""
+    deadline = time.monotonic() + timeout
+    while not backend._lock.locked():
+        if time.monotonic() > deadline:
+            raise AssertionError("no query took the connection")
+        time.sleep(0.01)
 
 
 def expected_token(kind: str, value: str, key: str = TEST_KEY) -> str:

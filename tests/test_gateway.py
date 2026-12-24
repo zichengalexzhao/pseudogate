@@ -8,29 +8,38 @@ research: a date function on a token column is answered with that the column hol
 tokens and what works instead, not the database's error. From the SQL-errors work: a
 misspelled column is answered with the table's columns, no database error quotes the
 rewritten SQL, schema statements are answered with the tools that list the schema, and
-pure functions agents use in analytics run.
+pure functions agents use in analytics run. From the plan's runaway-query
+probe: a query that runs past query_timeout is stopped with a message that says how to
+narrow it, its audit line says why, and the next query runs.
 """
 
 from __future__ import annotations
 
 import datetime
+import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import duckdb
 import pytest
 from conftest import (
     CUSTOMER_COUNT,
+    JOIN_OF_FIVE,
     ORDER_COUNT,
     POSTGRES_DSN,
     SIGNUPS_FROM_CUSTOMERS,
     TEST_KEY,
     TOP_CUSTOMER,
     expected_token,
+    in_background,
     open_gateway,
+    stopped_after,
     table_rows,
+    wait_until_running,
 )
 
+from pseudogate.demo import SHOP_SQL
 from pseudogate.gateway import GatewayError
 from pseudogate.rewrite import rewrite
 
@@ -770,3 +779,35 @@ def test_logs_hold_no_raw_values_sql_or_key(gateway, caplog, raw_personal_values
     assert "run_query ok rows=3" in logged and "run_query refused reason=typed-filter" in logged
     assert not [value for value in raw_personal_values if value in logged]
     assert not gateway.key.appears_in(logged) and "SELECT" not in logged
+
+
+def test_a_query_past_the_time_limit_is_stopped_and_the_next_one_answers(backend_source, monkeypatch, tmp_path):
+    """Before query_timeout, a count sent while this join ran waited over 20 s on DuckDB."""
+    audit = tmp_path / "audit.jsonl"
+    gateway = open_gateway(*backend_source, "--query-timeout", "1", "--audit-log", str(audit), monkeypatch=monkeypatch)
+    started = time.monotonic()
+    join = in_background(gateway.run_query, JOIN_OF_FIVE)
+    wait_until_running(gateway.backend)
+    count = in_background(gateway.run_query, "SELECT count(*) FROM orders")
+    stopped = join.exception(timeout=1 + 2)
+    stopped_at = time.monotonic() - started
+    answered = count.result(timeout=1 + 2)
+    gateway.backend.close()
+    assert isinstance(stopped, GatewayError) and str(stopped) == stopped_after(1)
+    assert stopped_at < 1 + 2
+    assert table_rows(answered) == [[str(ORDER_COUNT)]]
+    lines = {line["sql"]: line for line in map(json.loads, audit.read_text(encoding="utf-8").splitlines())}
+    assert (lines[JOIN_OF_FIVE]["outcome"], lines[JOIN_OF_FIVE]["reason"]) == ("error", "timeout")
+
+
+def test_describe_tables_sample_stops_at_the_time_limit(tmp_path, monkeypatch):
+    """A view whose first sample row needs the whole join, as a summary view over a big table can."""
+    path = tmp_path / "shop.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute(SHOP_SQL.read_text(encoding="utf-8"))
+        con.execute(f"CREATE VIEW order_totals AS {JOIN_OF_FIVE}")
+    gateway = open_gateway("duckdb", str(path), "--query-timeout", "1", monkeypatch=monkeypatch)
+    with pytest.raises(GatewayError) as stopped:
+        in_background(gateway.describe_table, "order_totals").result(timeout=1 + 2)
+    gateway.backend.close()
+    assert str(stopped.value) == stopped_after(1)

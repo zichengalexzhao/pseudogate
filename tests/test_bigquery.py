@@ -1,7 +1,9 @@
 """BigQuery: the dry-run byte cap and tokens computed by BigQuery itself.
 
 Intent: a BigQuery query over the byte cap is
-refused before it runs, and PHI mode reads BigQuery's keys. The stand-in tests show the order of jobs the gateway sends;
+refused before it runs, PHI mode reads BigQuery's keys, and (the plan's query time limit) a
+job that runs past query_timeout is answered at the limit, carries BigQuery's own job timeout
+and is cancelled. The stand-in tests show the order of jobs the gateway sends;
 the live tests run against a real BigQuery project and are skipped unless
 PSEUDOGATE_TEST_BIGQUERY_PROJECT names one (a free sandbox project is enough). Set
 PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an access token instead of Application
@@ -11,13 +13,25 @@ Default Credentials.
 from __future__ import annotations
 
 import os
+import threading
+import time
 import uuid
 from types import SimpleNamespace
 
 import duckdb
 import pytest
 import sqlglot
-from conftest import CUSTOMER_COUNT, SIGNUPS_FROM_CUSTOMERS, TEST_KEY, TOP_CUSTOMER, expected_token, table_rows
+from conftest import (
+    CUSTOMER_COUNT,
+    JOIN_OF_FIVE,
+    ORDER_COUNT,
+    SIGNUPS_FROM_CUSTOMERS,
+    TEST_KEY,
+    TOP_CUSTOMER,
+    expected_token,
+    stopped_after,
+    table_rows,
+)
 
 from pseudogate import phi
 from pseudogate.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend
@@ -56,17 +70,87 @@ class DryRunOnly:
         )
 
 
+class StillRunning(DryRunOnly):
+    """Stands in for the BigQuery client: dry runs pass, and each job runs until it is cancelled.
+    As with BigQuery, the wait for a job's rows ends only when the job does, whatever its
+    timeout, and a cancel request is answered only once the test lets it."""
+
+    def __init__(self):
+        super().__init__(scanned=10)
+        self.cancelled = []
+        self.job_ended = threading.Event()
+        self.answer_cancel = threading.Event()
+
+    def query(self, sql, job_config):
+        if job_config.dry_run:
+            return super().query(sql, job_config)
+        self.jobs.append(job_config)
+        ended = self.job_ended
+
+        class Job:
+            job_id, project, location = "stop_job", "demo-project", "US"
+
+            def result(self, **options):
+                from google.api_core.exceptions import BadRequest
+
+                ended.wait(10)
+                raise BadRequest("Job execution was cancelled: User requested cancellation")
+
+        return Job()
+
+    def cancel_job(self, job_id, **options):
+        self.cancelled.append(job_id)
+        self.answer_cancel.wait(10)
+        self.job_ended.set()
+
+
+class FinishesInTime(DryRunOnly):
+    """Stands in for the BigQuery client: dry runs pass, and each job counts the demo orders in
+    0.2 s, as BigQuery names an unnamed count."""
+
+    def __init__(self):
+        super().__init__(scanned=10)
+        self.cancelled = []
+
+    def query(self, sql, job_config):
+        if job_config.dry_run:
+            return super().query(sql, job_config)
+        self.jobs.append(job_config)
+
+        class Job:
+            job_id, project, location = "count_job", "demo-project", "US"
+
+            def result(self, **options):
+                from google.cloud.bigquery import SchemaField
+                from google.cloud.bigquery.table import Row
+
+                class Rows(list):
+                    schema = [SchemaField("f0_", "INTEGER")]
+
+                # A job takes time: one already done when the wait starts would hide a deadline
+                # that has already passed.
+                time.sleep(0.2)
+                return Rows([Row((ORDER_COUNT,), {"f0_": 0})])
+
+        return Job()
+
+    def cancel_job(self, job_id, **options):
+        self.cancelled.append(job_id)
+
+
 @pytest.fixture
 def stand_in_gateway(demo_duckdb):
-    def build(client):
+    def build(client, **settings):
         backend = DuckDBBackend(str(demo_duckdb))
         tables = backend.load_catalog([]).tables
         backend.close()
         for table in tables:
             table.schema, table.database = "shop", "demo-project"
         catalog = Catalog("bigquery", labelled(tables), search_schemas=["shop"], database="demo-project")
-        settings = BigQuerySettings(project="demo-project", datasets=["shop"], max_bytes=GIGABYTE)
-        return Gateway(BigQueryBackend(settings, client=client), catalog, TokenKey(TEST_KEY.encode()))
+        backend = BigQueryBackend(
+            BigQuerySettings(project="demo-project", datasets=["shop"], max_bytes=GIGABYTE, **settings), client=client
+        )
+        return Gateway(backend, catalog, TokenKey(TEST_KEY.encode()))
 
     return build
 
@@ -156,6 +240,30 @@ def test_functions_bigquery_lacks_are_refused_before_the_dry_run(stand_in_gatewa
     assert client.jobs == []
 
 
+def test_a_job_past_the_time_limit_is_answered_at_the_limit_and_then_cancelled(stand_in_gateway):
+    client = StillRunning()
+    started = time.monotonic()
+    with pytest.raises(GatewayError) as stopped:
+        stand_in_gateway(client, query_timeout=1).run_query(JOIN_OF_FIVE)
+    elapsed = time.monotonic() - started
+    # A live run answered over two seconds late: the wait for the job's rows lasted until
+    # BigQuery ended the job, and the cancel request's round trip came before the answer.
+    assert 1 <= elapsed < 1 + 0.5
+    client.answer_cancel.set()
+    assert str(stopped.value) == stopped_after(1)
+    # The client library keeps the setting as the API's int64 string.
+    assert [job.job_timeout_ms for job in client.jobs if not job.dry_run] == ["1000"]
+    assert client.job_ended.wait(5)
+    assert client.cancelled == ["stop_job"]
+
+
+def test_a_job_that_finishes_within_the_limit_returns_its_rows_and_is_not_cancelled(stand_in_gateway):
+    client = FinishesInTime()
+    reply = stand_in_gateway(client, query_timeout=1).run_query("SELECT count(*) FROM orders")
+    assert table_rows(reply) == [[str(ORDER_COUNT)]]
+    assert client.cancelled == []
+
+
 def test_dry_run_that_is_not_a_select_is_refused(stand_in_gateway):
     client = DryRunOnly(scanned=10, statement_type="SCRIPT")
     with pytest.raises(GatewayError, match="read-only"):
@@ -217,8 +325,10 @@ def bigquery_demo(bigquery_client, tmp_path_factory):
     return bigquery_client
 
 
-def live_gateway(client, max_bytes: int) -> Gateway:
-    settings = BigQuerySettings(project=BIGQUERY_PROJECT, datasets=[BIGQUERY_DATASET], location="US", max_bytes=max_bytes)
+def live_gateway(client, max_bytes: int, **options) -> Gateway:
+    settings = BigQuerySettings(
+        project=BIGQUERY_PROJECT, datasets=[BIGQUERY_DATASET], location="US", max_bytes=max_bytes, **options
+    )
     backend = BigQueryBackend(settings, client=client)
     catalog = backend.load_catalog([])
     labelled(catalog.tables)
@@ -262,6 +372,40 @@ def test_live_tokens_match_duckdb_and_postgres(bigquery_demo):
     jobs = query_jobs_holding(bigquery_demo, marker)
     assert len(jobs) == 1 and "@pseudogate_ipad" in jobs[0].query
     assert not gateway.key.appears_in(jobs[0].query)
+
+
+# A live run of the five-way join was ended by BigQuery itself about 3.5 s in, with
+# billingTierLimitExceeded, since it spends much CPU on few bytes; that hides whether the time
+# limit stopped it. Each step of a recursive query runs as a stage of its own, so 400 steps
+# outlast the limit on little CPU. BigQuery stops a recursive query at 500 steps.
+SLOW_COUNT = (
+    "WITH RECURSIVE steps AS (SELECT 1 AS step UNION ALL SELECT step + 1 FROM steps WHERE step < 400) "
+    "SELECT count(*) AS {marker} FROM steps, orders"
+)
+
+
+def test_live_job_past_the_time_limit_is_stopped_and_the_next_query_answers(bigquery_demo):
+    from google.api_core.exceptions import GoogleAPICallError
+
+    marker = f"stop_{uuid.uuid4().hex[:12]}"
+    gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE, query_timeout=2)
+    started = time.monotonic()
+    with pytest.raises(GatewayError) as stopped:
+        gateway.run_query(SLOW_COUNT.format(marker=marker))
+    stopped_at = time.monotonic() - started
+    assert str(stopped.value) == stopped_after(2)
+    # The margin covers the dry run, which checks the byte cap before the limit's clock starts.
+    assert stopped_at < 2 + 2
+    [job] = query_jobs_holding(bigquery_demo, marker)
+    # Waits for the job to end, cancelled by pseudogate or stopped by BigQuery's job timeout.
+    with pytest.raises(GoogleAPICallError):
+        job.result(timeout=60)
+    # result() last read the job while it ran, then raises its failure from the wait for its
+    # rows, so the job's error result is still None until it is reloaded.
+    job.reload()
+    assert job.error_result["reason"] in {"stopped", "timeout"}
+    assert job._properties["configuration"]["jobTimeoutMs"] == "2000"
+    assert table_rows(gateway.run_query("SELECT count(*) FROM orders")) == [[str(ORDER_COUNT)]]
 
 
 def test_live_null_records_and_json_stay_null(bigquery_client):

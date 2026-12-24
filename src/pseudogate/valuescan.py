@@ -16,7 +16,7 @@ from pathlib import Path
 
 import yaml
 
-from .backends import DatabaseError
+from .backends import DatabaseError, QueryTimeout
 from .catalog import Catalog, Table, ascii_lower
 from .detect import NO_PERSONAL_WARNING, is_nested_type, is_text_type
 from .freetext import Detector
@@ -181,6 +181,14 @@ class ValueScan:
             name = table.display_name
             try:
                 self._check(table, columns, scanned, detected)
+            except QueryTimeout as stopped:
+                logger.warning(
+                    "could not read rows from %s within query_timeout (%g s), so its text columns were not checked by value",
+                    name,
+                    stopped.seconds,
+                )
+                unreadable.add(name)
+                self._finish(name)
             except DatabaseError:
                 # A view the database cannot read row by row; the error text may quote data, so it is left out.
                 logger.warning("could not read rows from %s, so its text columns were not checked by value", name)
@@ -204,7 +212,14 @@ class ValueScan:
 
     def _check(self, table: Table, columns: list[str], scanned: dict, detected: dict) -> None:
         name = table.display_name
-        rows = self._backend.sample(table, columns, self._rows, spread=True, cell_chars=CELL_CHARS)
+        try:
+            rows = self._backend.sample(table, columns, self._rows, spread=True, cell_chars=CELL_CHARS)
+        except QueryTimeout:
+            # Rows spread across a table are picked from all of it, while the first rows of a
+            # large table, or of a view over a join, often read at once. Checking those beats
+            # serving the table on name rules alone. BigQuery reads first rows both times.
+            logger.info("value scan table=%s ran past query_timeout picking rows, so its first rows are checked", name)
+            rows = self._backend.sample(table, columns, self._rows, cell_chars=CELL_CHARS)
         for index, column in enumerate(columns):
             values = [r[index][:CELL_CHARS] for r in rows if isinstance(r[index], str) and r[index].strip()]
             found = classify_values(self._detector, values) if values else None
