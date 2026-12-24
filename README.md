@@ -1706,9 +1706,10 @@ those are installed, and skip those checks when not. Optional suites:
   load the demo clinic into a `clinic` schema there and drop it when they end. CI
   runs them against a Postgres on the runner.
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
-  works). The tests load the demo tables into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
-  (default `pseudogate_demo`). They use Application Default Credentials, or an access
-  token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
+  works). The tests load the demo tables, and two copies of `orders` partitioned by
+  `customer_id` ranges and by load day, into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
+  (default `pseudogate_demo`), and leave the dataset in place for the next run. They use
+  Application Default Credentials, or an access token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
 
 The PHI accuracy bench measures, for each of the 18 Safe Harbor identifier kinds, how many
 identifiers free-text cleaning leaves raw in text and JSON, on public synthetic health records
