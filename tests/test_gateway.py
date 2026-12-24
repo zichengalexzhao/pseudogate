@@ -800,6 +800,29 @@ def test_a_query_past_the_time_limit_is_stopped_and_the_next_one_answers(backend
     assert (lines[JOIN_OF_FIVE]["outcome"], lines[JOIN_OF_FIVE]["reason"]) == ("error", "timeout")
 
 
+def test_postgres_runs_the_join_without_jit_so_the_time_limit_can_stop_it(backend_source, monkeypatch):
+    """Postgres does not act on statement_timeout while JIT loads LLVM and compiles a query. On a
+    CI runner whose disk had not read LLVM yet, the time-limit test's join with a 1 s limit was
+    stopped only after 5.4 s, and the test failed waiting for it."""
+    if backend_source[0] != "postgres":
+        pytest.skip("JIT compilation is Postgres's")
+    import psycopg
+
+    gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
+    with gateway.backend._lock:
+        try:
+            plan = [line for (line,) in gateway.backend._open().execute(f"EXPLAIN {JOIN_OF_FIVE}")]
+        finally:
+            gateway.backend._end_transaction()
+    gateway.backend.close()
+    assert not any(line.lstrip().startswith("JIT:") for line in plan)
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as plain:
+        if plain.execute("SELECT pg_jit_available()").fetchone()[0]:
+            # The same plan in a session with the server's settings is compiled, so the check
+            # above shows the gateway's own setting and not a server without JIT.
+            assert any(line.lstrip().startswith("JIT:") for (line,) in plain.execute(f"EXPLAIN {JOIN_OF_FIVE}"))
+
+
 def test_describe_tables_sample_stops_at_the_time_limit(tmp_path, monkeypatch):
     """A view whose first sample row needs the whole join, as a summary view over a big table can."""
     path = tmp_path / "shop.duckdb"

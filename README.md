@@ -1447,7 +1447,8 @@ proxy works the same way when it passes the `Host` header on.
 - A query that runs longer than `query_timeout` seconds (30 by default; `--query-timeout`
   on the command line) is stopped: DuckDB interrupts it, Postgres stops it with
   `statement_timeout`, and a BigQuery job carries it as its job timeout and is cancelled
-  if still running at the limit. The agent is told "The query ran longer than 30 s and was stopped. Add
+  if still running at the limit. Postgres runs pseudogate's queries with JIT compilation
+  off, because it does not stop a query while JIT compiles it. The agent is told "The query ran longer than 30 s and was stopped. Add
   filters, aggregate first or use a smaller LIMIT.", the audit line has reason `timeout`,
   and the next query runs, so one slow query no longer holds the DuckDB connection for
   everyone. `describe_table` samples, the value scan's samples and `serve-pg` queries stop
