@@ -10,6 +10,7 @@ functions, functions that read data by name, and tables outside the catalog.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 
 import sqlglot
@@ -583,14 +584,6 @@ def _refuse_typed_filters(tree: exp.Expression, token_column) -> None:
     The comparison could never match, because the column is a token by then. Refusing
     it tells the agent why and how to filter instead.
     """
-
-    def personal_column(side: exp.Expression) -> Column | None:
-        for column in side.find_all(exp.Column):
-            found = token_column(column)
-            if found:
-                return found
-        return None
-
     for node in tree.walk():
         if not isinstance(node, COMPARISONS):
             continue
@@ -603,7 +596,7 @@ def _refuse_typed_filters(tree: exp.Expression, token_column) -> None:
             sides.append(node.args.get("expression"))
         sides = [s for s in sides if isinstance(s, exp.Expression)]
         for i, side in enumerate(sides):
-            found = personal_column(side)
+            found = _compared_token(side, token_column)
             if not found:
                 continue
             if any(_is_typed_value(other) for j, other in enumerate(sides) if j != i):
@@ -615,6 +608,40 @@ def _refuse_typed_filters(tree: exp.Expression, token_column) -> None:
                     f"({name} = '{kind}_0123456789abcdef'), join on {name}, or count it with "
                     f"COUNT(DISTINCT {name}).",
                 )
+
+
+# Parts of a window or subquery that only choose which rows it reads, how they are grouped
+# and in what order. The value it returns never comes from them.
+_ROW_CHOOSING = (
+    (exp.Window, frozenset({"partition_by", "order", "spec"})),
+    (
+        (exp.Select, exp.SetOperation),
+        frozenset({"where", "group", "having", "qualify", "windows", "order", "limit", "offset"}),
+    ),
+    (exp.Join, frozenset({"on", "using", "match_condition"})),
+)
+
+
+def _compared_token(side: exp.Expression, token_column) -> Column | None:
+    """The token column whose value can reach this side of a comparison, if any.
+
+    A token in a window's PARTITION BY or ORDER BY, or in a subquery's WHERE, JOIN ... ON,
+    GROUP BY, HAVING, QUALIFY, ORDER BY or LIMIT, does not count: row_number() OVER
+    (PARTITION BY email) is a number, and a subquery returns its select list. A window
+    function's arguments and a subquery's select list and FROM still count, so
+    lag(email) OVER (...) and (SELECT email FROM ...) do.
+    """
+    queue = deque([side])
+    while queue:
+        node = queue.popleft()
+        if isinstance(node, exp.Column):
+            found = token_column(node)
+            if found:
+                return found
+            continue
+        skipped = next((keys for kinds, keys in _ROW_CHOOSING if isinstance(node, kinds)), frozenset())
+        queue.extend(child for child in node.iter_expressions() if child.arg_key not in skipped)
+    return None
 
 
 # Functions that take a token as readily as the value it stands for, so a token column

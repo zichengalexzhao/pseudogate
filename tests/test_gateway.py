@@ -188,6 +188,50 @@ def test_typed_value_inside_an_aggregate_is_refused(gateway):
         gateway.run_query("SELECT count(CASE WHEN email = 'a@b.com' THEN 1 END) FROM customers")
 
 
+def test_a_token_that_only_chooses_rows_in_a_window_or_subquery_is_not_a_typed_filter(gateway):
+    # Intent: partitioning a window by email, or filtering a subquery on it, compares the
+    # window's or subquery's number, not the token, so it runs. Each answer is checked against
+    # the same question asked by customer id, which has no token in it. The test fails if the
+    # check counts a token anywhere inside the compared side.
+    latest = table_rows(
+        gateway.run_query(
+            "SELECT c.id AS customer_id, o.id AS order_id FROM orders o JOIN customers c ON c.id = o.customer_id "
+            "QUALIFY row_number() OVER (PARTITION BY c.email ORDER BY o.ordered_on DESC, o.id DESC) = 1 ORDER BY 1"
+        )
+    )
+    latest_by_id = table_rows(
+        gateway.run_query(
+            "SELECT customer_id, id FROM orders "
+            "QUALIFY row_number() OVER (PARTITION BY customer_id ORDER BY ordered_on DESC, id DESC) = 1 ORDER BY 1"
+        )
+    )
+    busy = table_rows(
+        gateway.run_query(
+            "SELECT count(*) FROM customers c "
+            "WHERE (SELECT count(*) FROM orders o WHERE o.customer_id = c.id AND c.email IS NOT NULL) > 2"
+        )
+    )
+    busy_by_id = table_rows(
+        gateway.run_query("SELECT count(*) FROM (SELECT customer_id FROM orders GROUP BY customer_id HAVING count(*) > 2) t")
+    )
+    assert len(latest) > 1 and latest == latest_by_id
+    assert int(busy[0][0]) > 0 and busy == busy_by_id
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT c.id FROM customers c QUALIFY first_value(c.email) OVER (PARTITION BY c.city ORDER BY c.id) = 'a@b.com'",
+        "SELECT c.id FROM customers c WHERE (SELECT c2.email FROM customers c2 WHERE c2.id = c.id) = 'a@b.com'",
+        "SELECT c.id FROM customers c WHERE (SELECT count(*) FROM orders o WHERE o.customer_id = c.id AND c.email = 'a@b.com') > 2",
+    ],
+)
+def test_a_token_value_inside_a_window_or_subquery_is_still_a_typed_filter(gateway, sql):
+    with pytest.raises(GatewayError, match="email comes back as a token") as rejected:
+        gateway.run_query(sql)
+    assert rejected.value.reason == "typed-filter"
+
+
 @pytest.mark.parametrize(
     "sql",
     [

@@ -435,6 +435,8 @@ The agent can:
 - join on a personal column: `JOIN newsletter_signups n ON n.email = c.email`
 - count people: `COUNT(DISTINCT email)` is the real number
 - follow one person across queries: `WHERE email = 'EMAIL_46f07896c99f4c28'`
+- rank rows within each person, such as each customer's latest order:
+  `QUALIFY row_number() OVER (PARTITION BY email ORDER BY ordered_on DESC) = 1`
 
 pseudogate refuses, with a message saying what to do instead:
 
