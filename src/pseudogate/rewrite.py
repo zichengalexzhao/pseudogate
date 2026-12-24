@@ -56,7 +56,7 @@ DEFAULT_ALLOWED_FUNCTIONS = {
         "timeofday", "to_json", "to_jsonb", "transaction_timestamp", "trim_array", "trim_scale",
     }),
     "bigquery": frozenset({
-        "date_bucket", "datetime_bucket", "iferror", "iserror", "nulliferror", "timestamp_bucket",
+        "date_bucket", "datetime_bucket", "iferror", "timestamp_bucket",
     }),
 }
 

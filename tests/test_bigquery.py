@@ -135,10 +135,9 @@ def test_phi_mode_follows_bigquery_foreign_keys():
         "SELECT DATE_BUCKET(ordered_on, INTERVAL 7 DAY) AS week, COUNT(*) FROM orders GROUP BY week",
         "SELECT DATETIME_BUCKET(DATETIME(ordered_on), INTERVAL 1 DAY) FROM orders",
         "SELECT TIMESTAMP_BUCKET(TIMESTAMP(ordered_on), INTERVAL 1 HOUR) FROM orders",
-        "SELECT ISERROR(total / 0), NULLIFERROR(total / 0) FROM orders",
     ],
 )
-def test_time_bucket_and_error_functions_reach_the_dry_run(stand_in_gateway, sql):
+def test_time_bucket_functions_reach_the_dry_run(stand_in_gateway, sql):
     # From the SQL-errors work: BigQuery functions agents use in analytics that pseudogate refused as unknown,
     # though each reads only its arguments. The dry run is BigQuery's first look at the query.
     client = DryRunOnly(scanned=5 * GIGABYTE)
@@ -287,12 +286,13 @@ def test_live_misspelled_column_is_answered_with_the_table_and_its_columns(bigqu
     )
 
 
-def test_live_time_bucket_and_error_functions_run(bigquery_demo):
+def test_live_time_bucket_functions_run(bigquery_demo):
     # From the SQL-errors work: functions refused as unknown though each reads only its arguments. 2025-01-08
     # is a Wednesday; buckets of 7 days count from 1950-01-01, a Sunday, so its bucket starts 2025-01-05.
     gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
     rows = gateway.run_query(
-        "SELECT DATE_BUCKET(DATE '2025-01-08', INTERVAL 7 DAY), ISERROR(1 / 0), NULLIFERROR(1 / 0), "
-        "DATETIME_BUCKET(DATETIME '2025-01-08 10:30:00', INTERVAL 1 HOUR)"
+        "SELECT DATE_BUCKET(DATE '2025-01-08', INTERVAL 7 DAY), "
+        "DATETIME_BUCKET(DATETIME '2025-01-08 10:30:00', INTERVAL 1 HOUR), "
+        "TIMESTAMP_BUCKET(TIMESTAMP '2025-01-08 10:30:00 UTC', INTERVAL 1 HOUR)"
     )
-    assert table_rows(rows) == [["2025-01-05", "True", "NULL", "2025-01-08T10:00:00"]]
+    assert table_rows(rows) == [["2025-01-05", "2025-01-08T10:00:00", "2025-01-08T10:00:00+00:00"]]
