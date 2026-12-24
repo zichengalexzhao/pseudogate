@@ -370,6 +370,60 @@ def test_a_typed_email_in_the_select_list_does_not_come_back_as_its_column_token
         assert TOP_CUSTOMER["email"] not in str(refusal.value)
 
 
+# Source: a task fixing the demo refusing date_part('dow', ordered_on) and SELECT 'Mark' AS label
+# with reason typed-value, though value detection marks only support_notes.note.
+def test_a_date_part_name_runs_when_the_query_reads_no_cleaned_column(detected_gateway):
+    reply = detected_gateway.run_query("SELECT date_part('dow', ordered_on) AS d FROM orders")
+    assert table_rows(reply)
+
+
+def test_a_typed_label_runs_when_the_query_reads_no_cleaned_column(detected_gateway):
+    reply = detected_gateway.run_query("SELECT 'Mark' AS label FROM orders")
+    assert set(map(tuple, table_rows(reply))) == {("Mark",)}
+
+
+def test_a_typed_email_beside_a_cleaned_column_is_still_refused(detected_gateway):
+    with pytest.raises(GatewayError) as refusal:
+        detected_gateway.run_query(f"SELECT '{TOP_CUSTOMER['email']}' AS e, note FROM support_notes")
+    assert refusal.value.reason == "typed-value"
+
+
+def test_date_part_names_and_plain_format_strings_run_with_cleaning_on(cleaning_gateway):
+    # With cleaning on everywhere, a literal that only names a date part or format still runs.
+    for sql in (
+        "SELECT date_part('dow', ordered_on) FROM orders",
+        "SELECT date_trunc('month', ordered_on) FROM orders",
+    ):
+        assert table_rows(cleaning_gateway.run_query(sql)), sql
+    if cleaning_gateway.catalog.dialect == "duckdb":  # Postgres refuses strftime as a function
+        assert table_rows(cleaning_gateway.run_query("SELECT strftime(ordered_on, '%Y-%m') FROM orders"))
+
+
+def test_an_email_typed_as_a_format_string_is_still_refused(cleaning_gateway):
+    # strftime copies the text of its format that is not a format code into its result.
+    if cleaning_gateway.catalog.dialect != "duckdb":
+        pytest.skip("strftime is DuckDB's; Postgres refuses it as a function")
+    with pytest.raises(GatewayError) as refusal:
+        cleaning_gateway.run_query(f"SELECT strftime(DATE '2024-01-01', '{TOP_CUSTOMER['email']}') AS e")
+    assert refusal.value.reason == "typed-value"
+
+
+def test_an_error_quoting_a_typed_email_gives_no_details_when_no_cleaned_column_is_read(detected_gateway):
+    with pytest.raises(GatewayError) as failure:
+        detected_gateway.run_query(f"SELECT '{TOP_CUSTOMER['email']}' + 1 FROM orders")
+    assert TOP_CUSTOMER["email"] not in str(failure.value)
+    assert "EMAIL" not in str(failure.value)
+    assert "withheld" in str(failure.value)
+
+
+def test_an_error_on_a_date_part_query_keeps_its_hint(detected_gateway):
+    with pytest.raises(GatewayError) as failure:
+        detected_gateway.run_query("SELECT date_part('dow', ordred_on) FROM orders")
+    assert "withheld" not in str(failure.value)
+    # The database's own hint names the column it suggests; the cleaner may rewrite the typo.
+    assert "ordered_on" in str(failure.value)
+
+
 def test_plain_literals_and_filters_still_run_with_cleaning_on(cleaning_gateway):
     assert table_rows(cleaning_gateway.run_query("SELECT 'hello' AS greeting")) == [["hello"]]
     assert table_rows(cleaning_gateway.run_query("SELECT DATE '2024-01-01' AS d")) == [["2024-01-01"]]

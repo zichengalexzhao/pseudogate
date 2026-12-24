@@ -278,9 +278,9 @@ class Gateway:
             if cleaner is None and self.column_cleaner and query.text_columns != frozenset():
                 cleaner, only = self.column_cleaner, query.text_columns
             entry.query = query
-            self._refuse_typed_personal_data(
-                query, self.phi_cleaner if self.phi else cleaner or (self.column_cleaner if only != frozenset() else None)
-            )
+            # Typed values are checked only where the rows will be cleaned; a database error is
+            # cleaned in any case, and _clean_error withholds one that quotes a changed literal.
+            self._refuse_typed_personal_data(query, self.phi_cleaner if self.phi else cleaner)
             result = self.backend.execute(query, self.key, max_rows)
             if self.phi:
                 entry.kinds = token_kinds(result.rows)
@@ -325,7 +325,7 @@ class Gateway:
                         message = "(details withheld because pseudogate could not clean the free text in them)"
                 message = self.phi.fakes.swap_text(message)
             else:
-                message = self._clean_error(message, cleaner)
+                message = self._clean_error(message, cleaner, entry.query)
             raise GatewayError(
                 self._checked(f"The database rejected the query: {message}"), sqlstate=error.sqlstate
             ) from None
@@ -389,13 +389,17 @@ class Gateway:
             return "(note withheld because pseudogate could not clean it)"
         return text
 
-    def _clean_error(self, message: str, cleaner) -> str:
+    def _clean_error(self, message: str, cleaner, query=None) -> str:
         # A conversion error quotes the cell it failed on, so it is cleaned like a cell.
         # With the scoped cleaner it is always cleaned: the failing query may not have named the column.
         cleaner = cleaner or self.column_cleaner
         if not cleaner:
             return message
         try:
+            # A literal typed in the query that the cleaner would change must not come back as
+            # the token its column holds, so an error quoting one gives no details.
+            if query is not None and any(t in message and cleaner.clean_text(t) != t for t in query.all_text):
+                return "(details withheld because they quote text typed in the query that holds personal data)"
             return cleaner.clean_text(message)
         except Exception as error:
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
