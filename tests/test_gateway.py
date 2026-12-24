@@ -114,6 +114,18 @@ TOKEN_MATH = [
     ("SELECT octet_length(email) FROM customers", "octet_length"),  # Postgres only
     ("SELECT bit_length(email) FROM customers", "bit_length"),
     ("SELECT min(CASE WHEN id > 0 THEN email END) FROM customers", "MIN"),
+    # The same sort reached through a position into * or a name a CTE, subquery, column
+    # list or UNION gives the token, which the first review of this refusal found still ran.
+    ("SELECT * FROM customers ORDER BY 3", "ORDER BY"),
+    ("SELECT o.id, c.* FROM orders o JOIN customers c ON c.id = o.customer_id ORDER BY 4", "ORDER BY"),
+    ("WITH x AS (SELECT * FROM customers) SELECT * FROM x ORDER BY 3", "ORDER BY"),
+    ("WITH x AS (SELECT email AS e FROM customers) SELECT e FROM x ORDER BY e", "ORDER BY"),
+    ("WITH x(e) AS (SELECT email FROM customers) SELECT * FROM x ORDER BY 1", "ORDER BY"),
+    ("SELECT s.e FROM (SELECT id, email AS e FROM customers) s ORDER BY s.e", "ORDER BY"),
+    ("SELECT id AS k FROM orders UNION ALL SELECT email FROM customers ORDER BY k", "ORDER BY"),
+    ("WITH x AS (SELECT email AS e FROM customers) SELECT row_number() OVER (ORDER BY e) FROM x", "ORDER BY"),
+    ("WITH x AS (SELECT email AS e FROM customers) SELECT min(e) FROM x", "MIN"),
+    ("SELECT email FROM customers ORDER BY #1", "ORDER BY"),  # DuckDB only
 ]
 STILL_WORKS = "Group by it, count it, or filter on a token already seen."
 
@@ -122,6 +134,8 @@ STILL_WORKS = "Group by it, count it, or filter on a token already seen."
 def test_order_by_and_string_math_on_a_token_column_are_refused(gateway, backend_source, sql, operation):
     if "octet_length" in sql and backend_source[0] != "postgres":
         pytest.skip("octet_length is on the allow list only for Postgres")
+    if "#1" in sql and backend_source[0] != "duckdb":
+        pytest.skip("#1 is DuckDB's positional reference")
     with pytest.raises(GatewayError, match="email is a token") as rejected:
         gateway.run_query(sql)
     message = str(rejected.value)
@@ -165,6 +179,33 @@ def test_group_count_and_a_seen_token_still_run(gateway):
     assert len(conditional) == 1 and conditional[0][1] == "0" and conditional[0][0] not in ("", "None", "NULL", None)
     assert by_id == [["1"]]
     assert city == [[str(len(TOP["city"])), TOP["city"][:4]]]
+
+
+# Intent: following a sort through * and through renamed columns must not refuse a sort on
+# a column that is not a token. The test fails if any of these is refused.
+def test_a_sort_through_star_or_a_renamed_column_on_other_columns_still_runs(gateway):
+    star = table_rows(gateway.run_query("SELECT * FROM customers ORDER BY 1 LIMIT 1"))
+    renamed = table_rows(
+        gateway.run_query(
+            f"WITH x AS (SELECT id AS k, email AS e FROM customers WHERE id = {TOP['id']}) SELECT * FROM x ORDER BY 1"
+        )
+    )
+    # The output name e is a count here, not the token the CTE called e.
+    shadowed = table_rows(
+        gateway.run_query("WITH x AS (SELECT email AS e FROM customers) SELECT count(*) AS e FROM x ORDER BY e")
+    )
+    assert star[0][0] == "1"
+    assert renamed == [[str(TOP["id"]), TOP_EMAIL_TOKEN]]
+    assert shadowed == [[str(CUSTOMER_COUNT)]]
+
+
+# Intent: a position pseudogate cannot follow, here into * over a USING join, which merges
+# columns, is refused rather than guessed. The test fails if the query returns rows.
+def test_a_sort_position_that_cannot_be_followed_is_refused(gateway):
+    with pytest.raises(GatewayError, match="cannot tell which column it sorts on") as rejected:
+        gateway.run_query("SELECT * FROM customers JOIN newsletter_signups USING (email) ORDER BY 2")
+    assert rejected.value.reason == "token-math"
+    assert "Sort by a named column." in str(rejected.value)
 
 
 @pytest.mark.parametrize(

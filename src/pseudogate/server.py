@@ -156,9 +156,11 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
         "describe_table": "Show one table's columns (type, what each comes back as, description) and up to "
         f"{SAMPLE_ROWS} sample rows with personal columns already tokenized. " + DESCRIBE_TABLE_ROUTES,
         "run_query": f"{query} Personal columns come back as tokens; a filter comparing one with a typed value is "
-        "refused, so filter on a token from an earlier result. Text detected by values can only be selected, grouped, "
-        "counted and tested for NULL; read past its first 197 characters with substr(column, 198, 200) in the "
-        f"outermost select list. {STORED_TEXT} {REFUSALS} Table names, column names and token kinds come from schema.",
+        "refused, so filter on a token from an earlier result. ORDER BY, MIN, MAX, substr, length, left and right on a "
+        "token column are refused, since they would answer from the token, not the value; sort by another column. "
+        "Text detected by values can only be selected, grouped, counted and tested for NULL; read past its first 197 "
+        "characters with substr(column, 198, 200) in the outermost select list. "
+        f"{STORED_TEXT} {REFUSALS} Table names, column names and token kinds come from schema.",
     }
 
 

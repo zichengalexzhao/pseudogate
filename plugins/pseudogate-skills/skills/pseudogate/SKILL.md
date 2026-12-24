@@ -21,6 +21,10 @@ does not match comes back as stored.
 - A token is not reversible and not a placeholder to fill in. A filter that compares a
   token column with a typed value, such as `WHERE email = 'x@y.com'`, is refused. Filter
   on a token from an earlier result instead: `WHERE email = 'EMAIL_ede6d8b11ab23e6d'`.
+- A token sorts and measures as its own letters, not as the value. `ORDER BY`, `MIN`, `MAX`,
+  `substr`, `length`, `left`, `right` and the byte, bit and octet lengths on a token column
+  are refused, also through a position such as `ORDER BY 3` into `*` and through a name a
+  CTE or subquery gives the column. Sort by another column.
 - Columns that are not marked come back as they are.
 - Free-text cells can hold names, emails and phone numbers; with free-text cleaning on,
   those parts come back as the same kinds of tokens.

@@ -397,7 +397,7 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 520 tokens of tool definitions: 2,079 characters of tool names, parameter names and
+- About 560 tokens of tool definitions: 2,240 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
 - About 970 characters of server instructions.
 
@@ -505,8 +505,11 @@ pseudogate refuses, with a message saying what to do instead:
   (see Detection by values)
 - `ORDER BY`, `MIN`, `MAX`, `substr`, `length`, `left`, `right`, `byte_length`,
   `bit_length` and `octet_length` on a token column, which would
-  answer from the token rather than the value. Group, count, and a filter on a
-  token already seen still work
+  answer from the token rather than the value, also through a position into
+  `*`, such as `SELECT * FROM customers ORDER BY 3`, and through a name a CTE,
+  subquery or `UNION` gives the column. A sort position it cannot follow, such
+  as into `*` over a `USING` join, is refused when the query reads a token
+  column. Group, count, and a filter on a token already seen still work
 - anything but a single `SELECT`: writes, DDL, `SELECT INTO`, `FOR UPDATE`,
   `SET`, `COPY`, several statements
 - tables it does not serve, system catalogs and statistics views (the Postgres endpoint
@@ -1477,11 +1480,13 @@ container.
   read the project's jobs can read the pads. `pseudogate check` names this
   limit and does not change it.
 - `ORDER BY`, `MIN`, `MAX`, `substr`, `length`, `left`, `right`, `byte_length`,
-  `bit_length` and `octet_length` on a token column are refused.
+  `bit_length` and `octet_length` on a token column are refused, also through
+  a position into `*` and through a name a CTE, subquery or `UNION` gives it.
   They would answer from the token: a token sort, or the letters of the token,
   such as `EMAIL`. Group, count, and a filter on a token already seen still
   work. Other expressions still run on the token, including in `ORDER BY`:
-  `upper(email)` returns the uppercased token.
+  `upper(email)` returns the uppercased token, and so does a CTE column that
+  holds `upper(email)`.
 
 ## Privacy law
 
