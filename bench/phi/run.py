@@ -307,7 +307,10 @@ def _measure_phi(database: Path, datasets: list[Dataset], seed: int) -> dict[str
 
     config = database.with_name("phi.yaml")
     rows = sum(len(r) for d in datasets for r in d.tables.values())
-    config.write_text(f"detect: \"off\"\nmax_rows: {max(rows, 1)}\n", encoding="utf-8")
+    # bench_row is the bench's own row number, which PHI mode would withhold as a record number;
+    # the score matches each reply row to its stored row by it.
+    public = "".join(f"  - {table}.bench_row\n" for d in datasets for table in d.tables)
+    config.write_text(f"detect: \"off\"\nmax_rows: {max(rows, 1)}\npublic:\n{public}", encoding="utf-8")
     gateway = build_gateway(gateway_args(["--duckdb", str(database), "--config", str(config), "--phi"]))
     if gateway.phi_cleaner is None:
         gateway.backend.close()
