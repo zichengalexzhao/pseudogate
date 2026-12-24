@@ -101,6 +101,10 @@ class Catalog:
                 return found
         return None
 
+    def same_name(self, identifier: exp.Identifier, stored_name: str) -> bool:
+        """Whether a name written in SQL finds a schema or database name stored from the database."""
+        return normalize(identifier, self.dialect) == self._fold(stored_name)
+
     def find(self, display_name: str) -> Table | None:
         """Look a table up by the name list_tables shows, or by its bare name when unique."""
         for t in self.tables:

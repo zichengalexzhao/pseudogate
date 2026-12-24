@@ -1,13 +1,13 @@
 """BigQuery: the dry-run byte cap and tokens computed by BigQuery itself.
 
-Intent: a BigQuery query over the byte cap is
-refused before it runs, and so is a pseudogate reveal lookup, PHI mode reads BigQuery's keys, and (the plan's query time limit) a
-job that runs past query_timeout is answered at the limit, carries BigQuery's own job timeout
-and is cancelled. The stand-in tests show the order of jobs the gateway sends;
-the live tests run against a real BigQuery project and are skipped unless
-PSEUDOGATE_TEST_BIGQUERY_PROJECT names one (a free sandbox project is enough). Set
-PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an access token instead of Application
-Default Credentials.
+Intent: a BigQuery query over the byte cap is refused before it runs, and so is a pseudogate
+reveal lookup, PHI mode reads BigQuery's keys, (the plan's query time limit) a job that runs past
+query_timeout is answered at the limit, carries BigQuery's own job timeout and is cancelled, and
+reading every table through the subquery of its checked columns scans no more bytes than reading
+the table directly. The stand-in tests show the order of jobs the gateway sends; the live tests
+run against a real BigQuery project and are skipped unless PSEUDOGATE_TEST_BIGQUERY_PROJECT names
+one (a free sandbox project is enough). Set PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an
+access token instead of Application Default Credentials.
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ from pseudogate.gateway import Gateway, GatewayError
 from pseudogate.hints import ValueHints
 from pseudogate.labels import apply_labels, labels_from_config
 from pseudogate.reveal import look_up
+from pseudogate.rewrite import rewrite
 from pseudogate.tokens import BIGQUERY_PARAM_NAMES, TokenKey, token_sql
 
 BIGQUERY_PROJECT = os.environ.get("PSEUDOGATE_TEST_BIGQUERY_PROJECT")
@@ -395,10 +396,17 @@ def bigquery_demo(bigquery_client, tmp_path_factory):
             cursor = con.execute(f"SELECT * FROM {table}")
             names = [d[0] for d in cursor.description]
             rows = [{n: (v if isinstance(v, (int, str)) or v is None else str(v)) for n, v in zip(names, row)} for row in cursor.fetchall()]
-            config = bigquery.LoadJobConfig(schema=schema, write_disposition="WRITE_TRUNCATE")
-            bigquery_client.load_table_from_json(
-                rows, f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.{table}", job_config=config
-            ).result()
+            copies = [(table, None)]
+            if table == "orders":
+                # A copy split by order date, for partition pruning through the subquery.
+                copies.append(("orders_by_day", bigquery.TimePartitioning(field="ordered_on")))
+            for name, partitioning in copies:
+                config = bigquery.LoadJobConfig(
+                    schema=schema, write_disposition="WRITE_TRUNCATE", time_partitioning=partitioning
+                )
+                bigquery_client.load_table_from_json(
+                    rows, f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.{name}", job_config=config
+                ).result()
     return bigquery_client
 
 
@@ -569,3 +577,34 @@ def test_live_time_bucket_functions_run(bigquery_demo):
         "TIMESTAMP_BUCKET(TIMESTAMP '2025-01-08 10:30:00 UTC', INTERVAL 1 HOUR)"
     )
     assert table_rows(rows) == [["2025-01-05", "2025-01-08T10:00:00", "2025-01-08T10:00:00+00:00"]]
+
+
+def dry_run_bytes(client, sql: str, uses_key: bool) -> int:
+    from google.cloud import bigquery
+
+    pads = TokenKey(TEST_KEY.encode()).params() if uses_key else []
+    params = [bigquery.ScalarQueryParameter(n, "BYTES", v) for n, v in zip(BIGQUERY_PARAM_NAMES, pads)]
+    config = bigquery.QueryJobConfig(dry_run=True, use_query_cache=False, query_parameters=params)
+    return client.query(sql, job_config=config).total_bytes_processed
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM {orders}",
+        "SELECT count(*) FROM {orders}",
+        "SELECT * FROM {orders}",
+        "SELECT email FROM {customers}",
+        "SELECT c.city, count(*) FROM {customers} c JOIN {orders} o ON o.customer_id = c.id GROUP BY 1",
+        "SELECT count(*), sum(total) FROM {orders_by_day} WHERE ordered_on = '2025-04-28'",
+        "SELECT total FROM {orders} FOR SYSTEM_TIME AS OF CURRENT_TIMESTAMP()",
+    ],
+)
+def test_live_reading_through_the_checked_columns_scans_no_more_bytes(bigquery_demo, sql):
+    # BigQuery bills the columns and partitions a query reads; its planner must still leave out
+    # the ones the subquery lists but the query never uses.
+    gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
+    tables = ("orders", "customers", "orders_by_day")
+    sent = rewrite(sql.format(**{t: t for t in tables}), gateway.catalog, max_rows=gateway.max_rows)
+    direct = sql.format(**{t: f"`{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.{t}`" for t in tables})
+    assert dry_run_bytes(bigquery_demo, sent.sql, sent.uses_key) == dry_run_bytes(bigquery_demo, direct, False)

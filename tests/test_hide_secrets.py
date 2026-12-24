@@ -227,10 +227,11 @@ def test_a_table_of_only_secrets_refuses_an_unsupported_clause_without_calling_i
         con.execute("CREATE TABLE keys (api_key VARCHAR)")
     gateway = open_gateway(path, tmp_path, monkeypatch)
     try:
-        with pytest.raises(GatewayError, match="personal or hidden columns"):
-            gateway.run_query("SELECT * FROM keys WITH (NOLOCK)")
+        with pytest.raises(GatewayError, match="^WITH ORDINALITY is not supported on main.keys") as refused:
+            gateway.run_query("SELECT * FROM keys WITH ORDINALITY")
     finally:
         gateway.backend.close()
+    assert "personal" not in str(refused.value)
 
 
 def test_schema_marks_a_hidden_column(apps_db, tmp_path, monkeypatch):

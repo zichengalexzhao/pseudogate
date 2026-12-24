@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import difflib
 import logging
 import re
 import time
@@ -611,7 +612,8 @@ def without_quoted_sql(message: str) -> str:
 
 def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool) -> str | None:
     """The answer when the database reports a column that does not exist: which table lacks it,
-    that table's columns, and the database's own close matches.
+    that table's columns, and the database's own close matches, or when it names none, the
+    columns spelled most like the name.
 
     None when the facts are not certain, and the database's own words are passed on instead:
     the name is not one the client wrote, its qualifier names no catalog table (a CTE or a
@@ -644,7 +646,17 @@ def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool
     matches = _known_matches(missing.matches, tables, listed, query)
     if matches:
         answer += " The database's closest matches: " + ", ".join(matches) + "."
+    elif near := _near_names(name, [c.name for t in tables for c in listed[id(t)]]):
+        # DuckDB names no candidate for a column after the name of a subquery, as in o.totl, and
+        # every table is read through one.
+        answer += " The closest matches: " + ", ".join(near) + "."
     return answer
+
+
+def _near_names(name: str, columns: list[str]) -> list[str]:
+    """Up to three of the columns spelled most like the name, with difflib's own cut-off."""
+    by_folded = {ascii_lower(column): column for column in columns}
+    return [by_folded[n] for n in difflib.get_close_matches(ascii_lower(name), list(by_folded), n=3)]
 
 
 def _selectable(table: Table, phi: bool) -> list[Column]:

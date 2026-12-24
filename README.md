@@ -499,9 +499,15 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
 ## What the agent can and cannot do
 
 Every query is parsed with [sqlglot](https://github.com/tobymao/sqlglot). Each
-table with personal columns is replaced by a subquery that turns those columns
-into tokens, so everything above it (joins, functions, `SELECT *`, whole-row
-references, error messages) sees only tokens.
+table is replaced by a subquery that lists the columns pseudogate checked when it
+started and turns the personal ones into tokens, so everything above it (joins,
+functions, `SELECT *`, whole-row references, error messages) sees only tokens. A
+column the table gains later, such as one a migration adds, is not in that list: the
+agent cannot read it by name, through `*` or in a whole row until pseudogate restarts
+and checks it. Nor can it read columns the database adds to every table, such as
+DuckDB's `rowid`, Postgres's `ctid` or BigQuery's `_PARTITIONTIME`. Table clauses
+that choose rows or a version stay on the table inside the subquery: `TABLESAMPLE`,
+Postgres's `ONLY` and BigQuery's `FOR SYSTEM_TIME AS OF`.
 
 The agent can:
 
@@ -546,6 +552,10 @@ pseudogate refuses, with a message saying what to do instead:
   `getenv`, `current_setting`, `nextval` and the like); add more with `allow_functions`
 - query parameters (the Postgres endpoint puts a client's bound parameters into the
   query as typed values)
+- two different tables of one name read without aliases in one query, such as
+  `main.orders` and `archive.orders`, since each subquery is named after its table alone
+  (reason `table-alias`); give each an alias. `WITH ORDINALITY` on a table is refused too
+  (reason `table-clause`)
 
 When the database rejects a query because it hands a token column to a function, cast,
 arithmetic or comparison that needs the column's stored type, such as `year(birth_date)`
@@ -554,7 +564,8 @@ do with it instead, not the database's error.
 
 When the database reports a column that does not exist, such as `SELECT emial FROM
 customers`, pseudogate answers with the table that lacks it, that table's columns and the
-database's own close matches:
+database's own close matches. When the database names none, as DuckDB does for `o.totl`
+after an alias, pseudogate names the table's columns spelled most like it:
 
 ```text
 The database rejected the query. Column emial is not in main.customers. Its columns: id,
