@@ -9,7 +9,7 @@ a foreign key the catalog holds fails.
 from __future__ import annotations
 
 import pytest
-from conftest import TEST_KEY, open_gateway
+from conftest import CUSTOMER_COUNT, TEST_KEY, open_gateway
 
 from pseudogate.catalog import Catalog, Column, Table
 from pseudogate.gateway import Gateway
@@ -326,8 +326,9 @@ def test_a_hint_the_reply_cleaning_would_change_is_left_out(demo_duckdb, monkeyp
 
 
 
-# A query that runs for hours on DuckDB unless something stops it.
-ENDLESS_SUM = "SELECT sum(i) FROM range(10000000000000) t(i)"
+# Runs for several seconds on DuckDB unless something stops it, so a lost time limit fails the
+# test below instead of hanging it.
+LONG_SUM = "SELECT sum(i) FROM range(10000000000) t(i)"
 
 
 def test_a_hint_query_past_its_time_limit_stops_and_the_next_one_runs(demo_duckdb, monkeypatch):
@@ -342,7 +343,7 @@ def test_a_hint_query_past_its_time_limit_stops_and_the_next_one_runs(demo_duckd
     try:
         started = time.monotonic()
         with pytest.raises(DatabaseError, match="Interrupted"):
-            backend.hint_rows(ENDLESS_SUM, 1)
+            backend.hint_rows(LONG_SUM, 1)
         assert time.monotonic() - started < 3
         assert backend.hint_rows("SELECT 42", 1) == [(42,)]
     finally:
@@ -373,6 +374,54 @@ def test_closing_while_a_hint_query_runs_waits_for_it(demo_duckdb):
     backend.close()
     reader.join(10)
     assert found == [[(42,)]]
+
+
+def test_an_agent_query_does_not_wait_behind_a_hint_query(demo_duckdb):
+    """Decision on review: hint queries run on a connection of their own, so an agent's query
+    never waits behind one."""
+    import threading
+
+    from pseudogate.backends import DuckDBBackend
+    from pseudogate.rewrite import Rewritten
+
+    running, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def held(value):
+        running.set()
+        release.wait(10)
+        finished.set()
+        return value
+
+    backend = DuckDBBackend(str(demo_duckdb))
+    backend._con.create_function("held", held, ["INTEGER"], "INTEGER")
+    found = []
+    reader = threading.Thread(target=lambda: found.append(backend.hint_rows("SELECT held(42)", 1)))
+    reader.start()
+    try:
+        assert running.wait(10)
+        result = backend.execute(Rewritten("SELECT count(*) FROM customers", [], False), TokenKey(TEST_KEY.encode()), 5)
+        assert result.rows == [(CUSTOMER_COUNT,)]
+        assert not finished.is_set()  # answered while the hint query still ran
+    finally:
+        release.set()
+        reader.join(10)
+        backend.close()
+    assert found == [[(42,)]]
+
+
+def test_postgres_hint_queries_run_on_a_connection_of_their_own(postgres_demo):
+    """Decision on review: hint queries run on a connection of their own, so an agent's query
+    never waits behind one."""
+    from pseudogate.backends import PostgresBackend
+    from pseudogate.rewrite import Rewritten
+
+    backend = PostgresBackend(postgres_demo)
+    try:
+        [(hint_pid,)] = backend.hint_rows("SELECT pg_backend_pid()", 1)
+        agent = backend.execute(Rewritten("SELECT pg_backend_pid()", [], False), TokenKey(TEST_KEY.encode()), 5)
+        assert agent.rows != [(hint_pid,)]
+    finally:
+        backend.close()
 
 
 def test_a_postgres_hint_query_has_its_own_time_limit_and_agent_queries_keep_theirs(postgres_demo):

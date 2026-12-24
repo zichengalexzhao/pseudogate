@@ -138,6 +138,7 @@ class ValueHints:
                     self._ready[table.display_name] = found
                 count += len(found)
         finally:
+            self._backend.end_hints()
             self._done.set()
         logger.info("value hints read for %d columns", count)
 

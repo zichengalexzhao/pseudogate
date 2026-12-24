@@ -87,6 +87,7 @@ class Gateway:
         self.random_key = random_key  # PSEUDOGATE_TOKEN_KEY is unset: tokens last only until a restart
         self.phi_cleaner = phi_cleaner  # cleans text, JSON and msgpack in this process before the reply
         self.hints = hints  # value lists and date ranges for schema, read in the background (hints.ValueHints)
+        self._clean_hints: dict = {}  # each hint's _unchanged_by_cleaning verdict, kept for the run
 
     def list_tables(self) -> str:
         if self.phi:
@@ -438,33 +439,22 @@ class Gateway:
         for column in table.columns:
             hint = found.get(column.name)
             # Checked at each call as well as when read, so a hint shows only while its column comes back as stored.
-            if hint is not None and hint_shape(column, phi) == hint.kind and self._unchanged_by_cleaning(hint.parts):
+            if hint is not None and hint_shape(column, phi) == hint.kind and self._unchanged_by_cleaning(hint):
                 shown[column.name] = hint.text
         return shown
 
-    def _unchanged_by_cleaning(self, parts: tuple[str, ...]) -> bool:
-        """Whether the reply's cleaning leaves each value as it is.
+    def _unchanged_by_cleaning(self, hint) -> bool:
+        """Whether the reply's cleaning leaves each of the hint's values as it is.
 
         Each value is cleaned on its own, as a cell is; read together, one value can look like a
         name beside the next. A hint with a value that cleaning would change is left out whole:
-        its token or stand-in matches nothing in a filter, and the typed value is refused.
+        its token or stand-in matches nothing in a filter, and the typed value is refused. The
+        verdict is kept, as neither the hint nor the cleaner changes while the server runs.
         """
-        cleaner = self.phi_cleaner if self.phi else self.cleaner or self.column_cleaner
-        try:
-            for text in parts:
-                cleaned = text
-                if cleaner:
-                    if self.phi:
-                        self.phi.fakes.note_tokens([text])
-                    cleaned = cleaner.clean_text(cleaned)
-                if self.phi:
-                    cleaned = self.phi.fakes.swap_text(cleaned)
-                if cleaned != text:
-                    return False
-        except Exception as error:
-            logger.error("free-text cleaning failed error=%s", type(error).__name__)
-            return False
-        return True
+        verdict = self._clean_hints.get(hint)
+        if verdict is None:
+            verdict = self._clean_hints[hint] = all(self._note(value) == value for value in hint.parts)
+        return verdict
 
     def _clean_error(self, message: str, cleaner, query=None) -> str:
         # A conversion error quotes the cell it failed on, so it is cleaned like a cell.

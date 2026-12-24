@@ -125,11 +125,11 @@ BIGQUERY_TYPE_ERRORS = (
 # reply and is not retried after this many, so it ends within about twice this.
 CANCEL_SECONDS = 30.0
 
-# A schema hint query (hints.py) holds the DuckDB or Postgres connection, so an agent's query
-# waits behind it; it is stopped after this many seconds and that column gets no hint.
+# A schema hint query (hints.py) on DuckDB or Postgres is stopped after this many seconds, so
+# one large column cannot keep the database busy; that column gets no hint.
 HINT_SECONDS = 5
 # A schema hint query on BigQuery runs only when its dry run reads less than this, and no more
-# than max_bytes. BigQuery shares no connection, so its time limit is longer.
+# than max_bytes. A BigQuery job can take seconds just to start, so its time limit is longer.
 HINT_BYTES = 100_000_000
 BIGQUERY_HINT_SECONDS = 30
 
@@ -278,6 +278,7 @@ class DuckDBBackend:
             config={"enable_external_access": False, "lock_configuration": True},
         )
         self._lock = threading.Lock()
+        self._hint_lock = threading.Lock()  # held by a hint query; close() waits for it
 
     def load_catalog(self, schemas: list[str]) -> Catalog:
         with self._lock:
@@ -385,10 +386,14 @@ class DuckDBBackend:
                 raise DatabaseError(str(error)) from None
 
     def hint_rows(self, sql: str, rows: int) -> list[tuple]:
-        """Up to ``rows`` rows of a schema hint query, stopped after HINT_SECONDS."""
-        with self._lock:
-            # A cursor of its own, closed only once the timer is done: an interrupt that fires as
-            # the query ends then reaches no other query and no closed cursor.
+        """Up to ``rows`` rows of a schema hint query, stopped after HINT_SECONDS.
+
+        It runs on a cursor of its own, a separate DuckDB connection, without the lock agent
+        queries take, so an agent's query never waits behind it.
+        """
+        with self._hint_lock:
+            # The cursor is closed only once the timer is done: an interrupt that fires as the
+            # query ends then reaches no other query and no closed cursor.
             cursor = self._con.cursor()
             timer = threading.Timer(HINT_SECONDS, cursor.interrupt)
             timer.start()
@@ -401,10 +406,13 @@ class DuckDBBackend:
                 timer.join()
                 cursor.close()
 
+    def end_hints(self) -> None:
+        """Nothing to release: each hint query's cursor is closed when it ends."""
+
     def close(self) -> None:
-        # DuckDB refuses to close a connection while a background query, such as a schema
-        # hint, runs on it; the lock waits for that query, which HINT_SECONDS bounds.
-        with self._lock:
+        # DuckDB refuses to close a connection while one of its cursors runs a query, so this
+        # waits for a running hint query, which ends within HINT_SECONDS.
+        with self._hint_lock:
             self._con.close()
 
 
@@ -429,6 +437,8 @@ class PostgresBackend:
         self._conninfo = make_conninfo(dsn, options=options.strip())
         self._conn = self._connect()
         self._lock = threading.Lock()
+        self._hint_conn = None  # opened for schema hints and closed once they are read
+        self._hint_lock = threading.Lock()
 
     def _connect(self):
         conn = self._psycopg.connect(self._conninfo, autocommit=False)
@@ -645,18 +655,32 @@ class PostgresBackend:
         return min(100.0, 100.0 * rows * SAMPLE_PAGES_PER_ROW / pages) if pages else 100.0
 
     def hint_rows(self, sql: str, rows: int) -> list[tuple]:
-        """Up to ``rows`` rows of a schema hint query, stopped after HINT_SECONDS."""
-        with self._lock:
+        """Up to ``rows`` rows of a schema hint query, stopped after HINT_SECONDS.
+
+        It runs on a connection of its own, with the same settings, so an agent's query never
+        waits behind it; end_hints() closes that connection.
+        """
+        with self._hint_lock:
             try:
-                with self._open().cursor() as cursor:
-                    # SET LOCAL lasts until the rollback below, so agent queries keep the server's limit.
+                if self._hint_conn is None or self._hint_conn.closed:
+                    self._hint_conn = self._connect()
+                with self._hint_conn.cursor() as cursor:
+                    # SET LOCAL lasts until the rollback below, so the limit is this query's alone.
                     cursor.execute(f"SET LOCAL statement_timeout = {HINT_SECONDS * 1000}")
                     cursor.execute(sql)
                     return cursor.fetchmany(rows)
             except self._psycopg.Error as error:
                 raise DatabaseError(str(error).strip(), error.sqlstate) from None
             finally:
-                self._end_transaction()
+                if self._hint_conn is not None and not self._hint_conn.closed:
+                    self._hint_conn.rollback()
+
+    def end_hints(self) -> None:
+        """Close the hint connection, waiting for a hint query that runs on it."""
+        with self._hint_lock:
+            if self._hint_conn is not None:
+                self._hint_conn.close()
+                self._hint_conn = None
 
     def _end_transaction(self) -> None:
         # A lost connection is already closed; rolling it back would raise over the
@@ -665,9 +689,8 @@ class PostgresBackend:
             self._conn.rollback()
 
     def close(self) -> None:
-        # Waits for a background query, such as a schema hint, rather than closing under it.
-        with self._lock:
-            self._conn.close()
+        self.end_hints()
+        self._conn.close()
 
 
 @dataclass
@@ -915,6 +938,9 @@ class BigQueryBackend:
             return [tuple(row.values()) for row in job.result(max_results=rows, timeout=BIGQUERY_HINT_SECONDS)]
         except GoogleAPICallError as error:
             raise DatabaseError(getattr(error, "message", None) or str(error)) from None
+
+    def end_hints(self) -> None:
+        """Nothing to release: BigQuery jobs share no connection."""
 
     def close(self) -> None:
         self._client.close()
