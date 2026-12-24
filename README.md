@@ -458,8 +458,9 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   and `READ WRITE` is refused there too. `SET` takes only `application_name`,
   `client_encoding` (UTF8) and `extra_float_digits`; `SHOW` works. `COPY`, cursors,
   `LISTEN` and function calls are refused, and cancel requests are ignored: a query runs
-  to its end, or to Postgres's 30-second statement timeout. On DuckDB, a long query holds
-  up every other client's queries until it ends.
+  to its end, or to `query_timeout` (30 seconds by default), where it is stopped with
+  SQLSTATE `57014`. On DuckDB, a long query holds up every other client's queries until
+  it ends or is stopped.
 - Results past `max_rows` are cut, with a warning the client shows.
 - PHI mode: with `phi: safe_harbor` in the config, `--phi` or `--demo clinic`, each query
   gets PHI mode's changes, as with `run_query`, and the catalog copy follows them. Each
@@ -681,8 +682,9 @@ the unlabelled demo shop is ready in 1.5 seconds and fully checked in 1.8; a sec
 reads the saved file and is ready in 0.7. A scratch database of 200 tables with four
 text columns and 1,000 rows each is ready to serve in 0.9 seconds and fully checked in
 29; the second start takes 1.6. On Postgres, `ORDER BY random()` reads each whole table,
-so a very large table can hit the 30-second statement timeout and be skipped; label its
-columns, or list them under `public:`.
+and on DuckDB the spread sample does too, so a very large table or a view over a large join
+can hit `query_timeout` (30 seconds by default) and be skipped; label its columns, or list
+them under `public:`.
 
 ## Free text
 
@@ -1166,6 +1168,7 @@ personal:                    # column: token kind
   "*.email": EMAIL               # this column in any table
 dbt_manifest: target/manifest.json   # relative to this file
 max_rows: 100                # row cap per result
+query_timeout: 30            # seconds a query may run before it is stopped
 clean_free_text: true        # tokenize personal data and secrets inside text cells
 public: [customers.city]     # columns the name rules, secret names and strict mode leave readable
 detect: values               # off | names | values; values when Presidio is installed, else names
@@ -1203,8 +1206,8 @@ Command line options override the file:
 ```
 pseudogate [--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo [shop|clinic]]
         [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
-        [--max-rows N] [--max-bytes N] [--clean-free-text] [--phi] [--rescan] [--detected-file FILE]
-        [--audit-log FILE]
+        [--max-rows N] [--max-bytes N] [--query-timeout SECONDS] [--clean-free-text] [--phi]
+        [--rescan] [--detected-file FILE] [--audit-log FILE]
 pseudogate serve-http <same options> --issuer URL --public-url URL
         [--audience VALUE] [--scope NAME]... [--host ADDRESS] [--port N]
 pseudogate serve-pg <same options> [--host ADDRESS] [--port N]
@@ -1399,7 +1402,7 @@ proxy works the same way when it passes the `Host` header on.
 ## Read-only and limits
 
 - DuckDB opens the file read-only with external access off.
-- Postgres sessions run read-only with a 30-second statement timeout. Connect as
+- Postgres sessions run read-only. Connect as
   a role that can only `SELECT` the tables you serve. pseudogate refuses to serve as
   a superuser or a member of `pg_execute_server_program`, `pg_read_server_files` or
   `pg_write_server_files`, roles that can run programs or read files on the server.
@@ -1412,6 +1415,15 @@ proxy works the same way when it passes the `Host` header on.
 - BigQuery dry-runs each query first and refuses it before it runs when it would
   scan more than `max_bytes`; the real job also carries `maximum_bytes_billed`.
 - Results stop at `max_rows` rows, with a note that rows were cut.
+- A query that runs longer than `query_timeout` seconds (30 by default; `--query-timeout`
+  on the command line) is stopped: DuckDB interrupts it, Postgres stops it with
+  `statement_timeout`, and a BigQuery job carries it as its job timeout and is cancelled
+  if still running at the limit. The agent is told "The query ran longer than 30 s and was stopped. Add
+  filters, aggregate first or use a smaller LIMIT.", the audit line has reason `timeout`,
+  and the next query runs, so one slow query no longer holds the DuckDB connection for
+  everyone. `describe_table` samples, the value scan's samples and `serve-pg` queries stop
+  at the same limit; `serve-pg` answers with SQLSTATE `57014`, as Postgres does for a
+  statement timeout. The setting must be above 0 and at most 86400 (one day).
 - `serve-pg` listens on 127.0.0.1 unless `--host` says otherwise, and signs clients in
   with SCRAM-SHA-256; catalog queries read a copy of the catalog that holds only the
   served tables, and stop after 10 seconds or 10,000 rows.
@@ -1432,7 +1444,7 @@ with every parameter NULL and `LIMIT 0`. It is off unless set. A line holds:
 | `user` | over HTTP, who signed in: the token's `subject`, a `name` (the first of its `email`, `preferred_username`, `upn` or `name` claims) and the OAuth `client_id`; null over stdio and for a Postgres client |
 | `tool` | `run_query` or `describe_table`; for a Postgres client, `postgres` for a query, `postgres-catalog` for one answered from the catalog copy, and `postgres-session` for `BEGIN`, `SET`, `SHOW` and the like, and for a statement the endpoint refuses itself, such as several statements in one prepared statement |
 | `outcome` | `ok`; `refused` by pseudogate before the database; `error` from the database; or `withheld` when free-text cleaning failed |
-| `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter`; for a statement `serve-pg` refuses itself, why, such as `statements`, `setting`, `transaction`, `failed-transaction` or `function-call` |
+| `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter`; for a statement `serve-pg` refuses itself, why, such as `statements`, `setting`, `transaction`, `failed-transaction` or `function-call`; for `error`, `timeout` when the query ran past `query_timeout` and was stopped |
 | `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in |
 | `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
 | `tables` | the tables it read |

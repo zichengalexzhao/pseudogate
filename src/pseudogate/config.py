@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -10,9 +11,16 @@ import yaml
 from .detect import DETECT_MODES
 from .tokens import check_kind
 
-KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi"}
+KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 DEFAULT_MAX_ROWS = 100
+# Seconds: well under the minute after which MCP clients give up on a tool call and leave
+# the query running.
+DEFAULT_QUERY_TIMEOUT = 30.0
+# One day, under Postgres's largest statement_timeout (about 24 days) and the longest wait
+# the timer that stops DuckDB queries can hold; past those the limit would fail to connect
+# or never fire.
+MAX_QUERY_TIMEOUT = 86_400
 
 
 @dataclass
@@ -22,6 +30,7 @@ class Settings:
     dbt_manifest: Path | None = None
     max_rows: int = DEFAULT_MAX_ROWS
     max_bytes: int = 1_000_000_000
+    query_timeout: float = DEFAULT_QUERY_TIMEOUT
     allow_functions: frozenset[str] = frozenset()
     clean_free_text: bool = False
     public: list[str] = field(default_factory=list)
@@ -60,6 +69,7 @@ def load_settings(path: str | Path | None) -> Settings:
             dbt_manifest=(path.parent / manifest) if manifest else None,
             max_rows=positive_int(data.get("max_rows", DEFAULT_MAX_ROWS), "max_rows"),
             max_bytes=positive_int(data.get("max_bytes", 1_000_000_000), "max_bytes"),
+            query_timeout=query_seconds(data.get("query_timeout", DEFAULT_QUERY_TIMEOUT), "query_timeout"),
             allow_functions=frozenset(f.lower() for f in _strings(data.get("allow_functions"), "allow_functions")),
             clean_free_text=_flag(data.get("clean_free_text", False), "clean_free_text"),
             public=_strings(data.get("public"), "public"),
@@ -95,6 +105,17 @@ def positive_int(value, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{name} must be a positive whole number")
     return value
+
+
+def query_seconds(value, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not 0 < value <= MAX_QUERY_TIMEOUT
+    ):
+        raise ValueError(f"{name} must be a number of seconds above 0 and at most {MAX_QUERY_TIMEOUT}")
+    return float(value)
 
 
 def _flag(value, name: str) -> bool:

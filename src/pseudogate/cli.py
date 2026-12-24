@@ -19,7 +19,7 @@ from . import __version__, credentials, phi
 from .audit import AuditLog
 from .backends import DatabaseError
 from .check import HOW, Report, tables_text
-from .config import DEFAULT_MAX_ROWS, Settings, load_settings, positive_int
+from .config import DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, Settings, load_settings, positive_int, query_seconds
 from .detect import NO_PERSONAL_WARNING, detect_columns
 from .extras import MissingExtra, install_fix
 from .fakes import Fakes
@@ -86,6 +86,12 @@ def _add_source_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--schema", action="append", default=[], metavar="NAME", help="schema or dataset to serve; repeat for more")
     parser.add_argument("--max-rows", type=int, metavar="N", help=f"row cap per result (default {DEFAULT_MAX_ROWS})")
     parser.add_argument("--max-bytes", type=int, metavar="N", help="BigQuery bytes a query may scan (default 1000000000)")
+    parser.add_argument(
+        "--query-timeout",
+        type=float,
+        metavar="SECONDS",
+        help=f"stop a query that runs longer than this (default {DEFAULT_QUERY_TIMEOUT:g})",
+    )
 
 
 def _add_gateway_options(parser: argparse.ArgumentParser) -> None:
@@ -656,16 +662,18 @@ def _prepare(
         settings.max_rows = positive_int(args.max_rows, "--max-rows")
     if args.max_bytes is not None:
         settings.max_bytes = positive_int(args.max_bytes, "--max-bytes")
+    if args.query_timeout is not None:
+        settings.query_timeout = query_seconds(args.query_timeout, "--query-timeout")
     schemas = args.schema or settings.schemas
 
     if args.duckdb is not None:
         from .backends import DuckDBBackend
 
-        backend = DuckDBBackend(args.duckdb)
+        backend = DuckDBBackend(args.duckdb, timeout=settings.query_timeout)
     elif args.postgres is not None:
         from .backends import PostgresBackend
 
-        backend = PostgresBackend(args.postgres)
+        backend = PostgresBackend(args.postgres, timeout=settings.query_timeout)
         if serve:
             try:
                 backend.refuse_powerful_role()
@@ -682,6 +690,7 @@ def _prepare(
                 location=settings.bigquery_location,
                 max_bytes=settings.max_bytes,
                 policy_tag_kinds=settings.bigquery_policy_tags,
+                query_timeout=settings.query_timeout,
             )
         )
 

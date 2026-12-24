@@ -5,18 +5,29 @@ Each driver is an optional extra and is imported only when its backend is used.
 
 from __future__ import annotations
 
+import concurrent.futures
+import logging
+import math
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 
 from sqlglot import exp
 
 from .catalog import Catalog, Column, Table
+from .config import DEFAULT_QUERY_TIMEOUT
 from .extras import MissingExtra
 from .labels import GENERIC_KIND
 from .refusal import Refused
 from .rewrite import Rewritten
 from .tokens import BIGQUERY_PARAM_NAMES, TokenKey
+
+logger = logging.getLogger("pseudogate")
+
+# Postgres's SQLSTATE for a statement stopped by statement_timeout, which the Postgres
+# endpoint also answers for a query stopped at query_timeout on DuckDB or BigQuery.
+QUERY_CANCELED = "57014"
 
 
 @dataclass(frozen=True)
@@ -48,6 +59,23 @@ class DatabaseError(Exception):
         self.sqlstate = sqlstate  # Postgres's error code, passed on by the Postgres endpoint
         self.type_error = type_error
         self.missing_column = missing_column
+
+
+class QueryTimeout(DatabaseError):
+    """The query ran past query_timeout and was stopped; the message is worded for the agent."""
+
+    def __init__(self, seconds: float):
+        super().__init__(
+            f"The query ran longer than {seconds:g} s and was stopped. "
+            "Add filters, aggregate first or use a smaller LIMIT.",
+            QUERY_CANCELED,
+        )
+        self.seconds = seconds
+
+
+def _milliseconds(seconds: float) -> int:
+    # Postgres and BigQuery take whole milliseconds, and Postgres reads 0 as no limit.
+    return max(1, math.ceil(seconds * 1000))
 
 
 # DuckDB raises BinderException for unknown columns too, so its type errors are told apart
@@ -173,13 +201,47 @@ def _sample_sql(
     return query.limit(rows).sql(dialect=dialect)
 
 
+class _Deadline:
+    """Interrupts a DuckDB connection's query once ``seconds`` pass; ``fired`` says it did.
+
+    Enter and leave it while holding the connection's lock. The guard makes the stop and the
+    end of the query exclusive: a timer that fires just as the query ends interrupts nothing
+    once the query has left, so it cannot stop the next query on the connection.
+    """
+
+    def __init__(self, con, seconds: float):
+        self._con = con
+        self._guard = threading.Lock()
+        self._running = False
+        self.fired = False
+        self._timer = threading.Timer(seconds, self._stop)
+        self._timer.daemon = True
+
+    def __enter__(self) -> _Deadline:
+        self._running = True
+        self._timer.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        with self._guard:
+            self._running = False
+        self._timer.cancel()
+
+    def _stop(self) -> None:
+        with self._guard:
+            if self._running:
+                self.fired = True
+                self._con.interrupt()
+
+
 class DuckDBBackend:
     dialect = "duckdb"
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, timeout: float = DEFAULT_QUERY_TIMEOUT):
         import duckdb
 
         self._duckdb = duckdb
+        self.timeout = timeout
         # External access off: no file, URL or extension reads even if a path slips through.
         self._con = duckdb.connect(
             path,
@@ -243,13 +305,17 @@ class DuckDBBackend:
 
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         params = key.params() if query.uses_key else None
+        deadline = _Deadline(self._con, self.timeout)
         with self._lock:
             try:
-                cursor = self._con.execute(query.sql, params)
-                columns = [d[0] for d in cursor.description]
-                types = [str(d[1]) for d in cursor.description]
-                rows = cursor.fetchmany(max_rows + 1)
+                with deadline:
+                    cursor = self._con.execute(query.sql, params)
+                    columns = [d[0] for d in cursor.description]
+                    types = [str(d[1]) for d in cursor.description]
+                    rows = cursor.fetchmany(max_rows + 1)
             except self._duckdb.Error as error:
+                if deadline.fired:
+                    raise QueryTimeout(self.timeout) from None
                 raise DatabaseError(
                     str(error), type_error=self._type_error(error), missing_column=self._missing_column(error)
                 ) from None
@@ -279,10 +345,14 @@ class DuckDBBackend:
     ) -> list[tuple]:
         """Rows of the given columns, raw: the first ones, or with ``spread`` ones from across the table."""
         sql = _sample_sql(table, columns, rows, self.dialect, spread=spread, cell_chars=cell_chars)
+        deadline = _Deadline(self._con, self.timeout)
         with self._lock:
             try:
-                return self._con.execute(sql).fetchall()
+                with deadline:
+                    return self._con.execute(sql).fetchall()
             except self._duckdb.Error as error:
+                if deadline.fired:
+                    raise QueryTimeout(self.timeout) from None
                 raise DatabaseError(str(error)) from None
 
     def close(self) -> None:
@@ -292,18 +362,19 @@ class DuckDBBackend:
 class PostgresBackend:
     dialect = "postgres"
 
-    def __init__(self, dsn: str, statement_timeout_ms: int = 30_000):
+    def __init__(self, dsn: str, timeout: float = DEFAULT_QUERY_TIMEOUT):
         try:
             import psycopg
             from psycopg.conninfo import conninfo_to_dict, make_conninfo
         except ImportError:
             raise _missing_driver("postgres", "Postgres") from None
         self._psycopg = psycopg
+        self.timeout = timeout
         options = conninfo_to_dict(dsn).get("options") or ""
         # DateStyle fixes the text form a date is hashed from, so a date gets the same
         # token here as on DuckDB and BigQuery whatever the server's default.
         options += (
-            f" -c default_transaction_read_only=on -c statement_timeout={int(statement_timeout_ms)}"
+            f" -c default_transaction_read_only=on -c statement_timeout={_milliseconds(timeout)}"
             " -c DateStyle=ISO"
         )
         self._conninfo = make_conninfo(dsn, options=options.strip())
@@ -437,6 +508,7 @@ class PostgresBackend:
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         params = key.params() if query.uses_key else None
         with self._lock:
+            started = time.monotonic()
             try:
                 # RawCursor sends the SQL with $1 placeholders as is and the pads as bind
                 # parameters, so the SQL text never carries them.
@@ -446,6 +518,8 @@ class PostgresBackend:
                     types = [d.type_code for d in cursor.description]
                     rows = cursor.fetchmany(max_rows + 1)
             except self._psycopg.Error as error:
+                if self._timed_out(error, started):
+                    raise QueryTimeout(self.timeout) from None
                 raise DatabaseError(
                     str(error).strip(),
                     error.sqlstate,
@@ -461,14 +535,23 @@ class PostgresBackend:
     ) -> list[tuple]:
         sql = _sample_sql(table, columns, rows, self.dialect, spread=spread, cell_chars=cell_chars)
         with self._lock:
+            started = time.monotonic()
             try:
                 with self._open().cursor() as cursor:
                     cursor.execute(sql)
                     return cursor.fetchall()
             except self._psycopg.Error as error:
+                if self._timed_out(error, started):
+                    raise QueryTimeout(self.timeout) from None
                 raise DatabaseError(str(error).strip()) from None
             finally:
                 self._end_transaction()
+
+    def _timed_out(self, error, started: float) -> bool:
+        # An administrator's cancel gives 57014 too, so only a statement that ran the whole
+        # limit counts as stopped by statement_timeout. This clock starts before the server's,
+        # so it never reads less than the time the server counted.
+        return error.sqlstate == QUERY_CANCELED and time.monotonic() - started >= self.timeout
 
     def _end_transaction(self) -> None:
         # A lost connection is already closed; rolling it back would raise over the
@@ -487,6 +570,7 @@ class BigQuerySettings:
     location: str | None = None
     max_bytes: int = 1_000_000_000
     policy_tag_kinds: dict[str, str] = field(default_factory=dict)
+    query_timeout: float = DEFAULT_QUERY_TIMEOUT
 
 
 def human_bytes(count: int) -> str:
@@ -575,6 +659,8 @@ class BigQueryBackend:
         from google.api_core.exceptions import GoogleAPICallError
 
         cap = self.settings.max_bytes
+        seconds = self.settings.query_timeout
+        started = None
         try:
             dry = self._client.query(
                 query.sql, job_config=self._job_config(key, query.uses_key, dry_run=True, use_query_cache=False)
@@ -594,14 +680,26 @@ class BigQueryBackend:
                 columns = [f.name for f in schema]
                 types = [f.field_type + ("[]" if f.mode == "REPEATED" else "") for f in schema]
                 return Result(columns, [], truncated=False, bytes_scanned=0, types=types)
+            started = time.monotonic()
             job = self._client.query(
-                query.sql, job_config=self._job_config(key, query.uses_key, maximum_bytes_billed=cap)
+                query.sql,
+                job_config=self._job_config(
+                    key, query.uses_key, maximum_bytes_billed=cap, job_timeout_ms=_milliseconds(seconds)
+                ),
             )
-            rows_iter = job.result(max_results=max_rows + 1)
+            try:
+                rows_iter = job.result(max_results=max_rows + 1, timeout=seconds)
+            except concurrent.futures.TimeoutError:
+                self._cancel(job)
+                raise QueryTimeout(seconds) from None
             columns = [f.name for f in rows_iter.schema]
             types = [f.field_type + ("[]" if f.mode == "REPEATED" else "") for f in rows_iter.schema]
             rows = [tuple(row.values()) for row in rows_iter]
         except GoogleAPICallError as error:
+            # BigQuery stops a job at job_timeout_ms itself and reports it failed. This clock
+            # started before the job was created, so it never reads less than BigQuery's.
+            if started is not None and time.monotonic() - started >= seconds:
+                raise QueryTimeout(seconds) from None
             message = getattr(error, "message", None) or str(error)
             raise DatabaseError(
                 message,
@@ -610,19 +708,40 @@ class BigQueryBackend:
             ) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, bytes_scanned=scanned, types=types)
 
+    def _cancel(self, job) -> None:
+        from google.api_core.exceptions import GoogleAPICallError
+
+        try:
+            job.cancel()
+        except GoogleAPICallError as error:
+            # job_timeout_ms already asks BigQuery to stop the job; the agent's answer is the
+            # same whether this second request lands.
+            logger.warning("could not cancel a BigQuery job that ran past query_timeout error=%s", type(error).__name__)
+
     def sample(
         self, table: Table, columns: list[str], rows: int, *, spread: bool = False, cell_chars: int | None = None
     ) -> list[tuple]:
         # Reading rows through the table data API bills no bytes, unlike SELECT ... LIMIT.
         # It can only read from the top, so ``spread`` is ignored, and the caller cuts long cells.
-        from google.api_core.exceptions import GoogleAPICallError
+        from google.api_core.exceptions import GoogleAPICallError, RetryError
 
         bigquery = self._bigquery
+        seconds = self.settings.query_timeout
         reference = bigquery.TableReference.from_string(f"{table.database}.{table.schema}.{table.name}")
         fields = [bigquery.SchemaField(name, "STRING") for name in columns]
         try:
-            listed = self._client.list_rows(reference, selected_fields=fields, max_results=rows)
+            # The timeout bounds each request, and the retry's deadline the retries of a request
+            # that timed out, which the default retry repeats for ten minutes.
+            listed = self._client.list_rows(
+                reference,
+                selected_fields=fields,
+                max_results=rows,
+                timeout=seconds,
+                retry=bigquery.DEFAULT_RETRY.with_deadline(seconds),
+            )
             return [tuple(row.values()) for row in listed]
+        except RetryError:
+            raise QueryTimeout(seconds) from None
         except GoogleAPICallError as error:
             raise DatabaseError(getattr(error, "message", None) or str(error)) from None
 

@@ -145,9 +145,10 @@ to reach those powers through SQL; a role without them keeps the server's files 
 reach even if a future way slips past. The tests `test_gateway_refuses_to_start_as_a_postgres_superuser`
 and `test_gateway_refuses_a_role_that_can_run_server_programs` cover this.
 
-Postgres sessions also run with `default_transaction_read_only` on and a 30-second
-statement timeout, and DuckDB opens the file read-only with external access off. Those
-settings are a second layer: the cases above never reach them.
+Postgres sessions also run with `default_transaction_read_only` on and a statement
+timeout taken from `query_timeout` (30 seconds by default), and DuckDB opens the file
+read-only with external access off. Those settings are a second layer: the cases above
+never reach them.
 
 ## Running the set
 

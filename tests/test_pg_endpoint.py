@@ -7,7 +7,9 @@ password is refused; it does not listen beyond localhost unless configured; ever
 goes through the same rewrite, refusals and audit log; catalog queries show only the
 served tables. The bypass set runs through the endpoint in test_bypass.py. From a reported
 leak: a column found by its values to hold personal data inside text gives a Postgres client
-no raw value either.
+no raw value either. From the plan's runaway-query probe: a query stopped at query_timeout
+reaches a Postgres client as SQLSTATE 57014, what Postgres sends for a statement timeout,
+and the session goes on.
 """
 
 from __future__ import annotations
@@ -36,11 +38,14 @@ import psycopg
 import pytest
 from conftest import (
     CUSTOMER_COUNT,
+    JOIN_OF_FIVE,
     ORDER_COUNT,
     POSTGRES_DSN,
     TOP_CUSTOMER,
     expected_token,
+    in_background,
     open_gateway,
+    stopped_after,
     table_rows,
 )
 from psycopg.conninfo import make_conninfo
@@ -298,6 +303,22 @@ def test_a_transaction_block_fails_and_recovers_as_in_postgres(endpoint, sent_to
         assert conn.execute("SELECT 3").fetchone() == (3,)
         conn.commit()
     assert not any("BEGIN" in sql.upper() or "SAVEPOINT" in sql.upper() for sql in sent_to_database)
+
+
+def test_a_query_past_the_time_limit_gets_57014_and_the_session_goes_on(backend_source, monkeypatch, audit_path):
+    gateway = open_gateway(*backend_source, "--query-timeout", "1", "--audit-log", str(audit_path), monkeypatch=monkeypatch)
+    served = serve(gateway)
+    try:
+        with served.connect() as conn:
+            with pytest.raises(psycopg.errors.QueryCanceled) as stopped:
+                in_background(conn.execute, JOIN_OF_FIVE).result(timeout=1 + 2)
+            assert conn.execute("SELECT count(*) FROM orders").fetchone() == (ORDER_COUNT,)
+    finally:
+        served.server.close()
+        gateway.backend.close()
+        gateway.audit.close()
+    assert stopped.value.sqlstate == "57014"
+    assert stopped.value.diag.message_primary == stopped_after(1)
 
 
 # ---- signing in and listening ------------------------------------------------------------

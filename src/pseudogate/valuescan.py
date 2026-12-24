@@ -16,7 +16,7 @@ from pathlib import Path
 
 import yaml
 
-from .backends import DatabaseError
+from .backends import DatabaseError, QueryTimeout
 from .catalog import Catalog, Table, ascii_lower
 from .detect import NO_PERSONAL_WARNING, is_nested_type, is_text_type
 from .freetext import Detector
@@ -181,6 +181,14 @@ class ValueScan:
             name = table.display_name
             try:
                 self._check(table, columns, scanned, detected)
+            except QueryTimeout as stopped:
+                logger.warning(
+                    "could not read rows from %s within query_timeout (%g s), so its text columns were not checked by value",
+                    name,
+                    stopped.seconds,
+                )
+                unreadable.add(name)
+                self._finish(name)
             except DatabaseError:
                 # A view the database cannot read row by row; the error text may quote data, so it is left out.
                 logger.warning("could not read rows from %s, so its text columns were not checked by value", name)

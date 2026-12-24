@@ -9,16 +9,20 @@ again. The demo shop's and the scratch tables' people are made up.
 Intent (a reported leak, see test_free_text.py): SQL may not compute on a column found to hold
 personal data inside longer text, so a query that reaches it by a shape the column names do not
 show, such as a positional reference or a whole-row read, is refused.
+
+Intent (the plan's query time limit): the scan's sample obeys query_timeout too, so a table
+too slow to sample cannot hold the connection past the limit.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+import time
 
 import duckdb
 import pytest
-from conftest import DETECTED_FILE, TEST_KEY, expected_token, table_rows
+from conftest import DETECTED_FILE, ORDER_COUNT, TEST_KEY, expected_token, table_rows
 
 from pseudogate.backends import DuckDBBackend
 from pseudogate.cli import build_gateway, parse_args
@@ -381,7 +385,7 @@ def test_bigquery_reads_the_first_rows_through_list_rows_which_bills_no_bytes():
             return self._values
 
     class Client:
-        def list_rows(self, reference, selected_fields, max_results):
+        def list_rows(self, reference, selected_fields, max_results, **bounds):
             calls.append((str(reference), [f.name for f in selected_fields], max_results))
             return [Row("Ana Farah")]
 
@@ -392,6 +396,22 @@ def test_bigquery_reads_the_first_rows_through_list_rows_which_bills_no_bytes():
     table = Table("shop", "customers", [], database="p")
     assert backend.sample(table, ["who"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS) == [("Ana Farah",)]
     assert calls == [("p.shop.customers", ["who"], 20)]
+
+
+def test_bigquerys_row_read_is_bounded_by_the_time_limit():
+    from pseudogate.backends import BigQueryBackend, BigQuerySettings
+    from pseudogate.catalog import Table
+
+    bounds = []
+
+    class Client:
+        def list_rows(self, reference, selected_fields, max_results, timeout, retry):
+            bounds.append((timeout, retry.deadline))
+            return []
+
+    backend = BigQueryBackend(BigQuerySettings(project="p", query_timeout=7), client=Client())
+    backend.sample(Table("shop", "customers", [], database="p"), ["who"], SAMPLE_ROWS)
+    assert bounds == [(7, 7)]
 
 
 def test_a_table_whose_rows_cannot_be_read_is_saved_as_unreadable_and_skipped_next_start(shop, monkeypatch):
@@ -419,6 +439,24 @@ def test_a_table_whose_rows_cannot_be_read_is_saved_as_unreadable_and_skipped_ne
     second.scan.join()
     assert seen == []
     second.backend.close()
+
+
+def test_a_table_too_slow_to_sample_is_stopped_at_the_time_limit_and_served_on_names(shop, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="pseudogate")
+    with duckdb.connect(str(shop)) as con:
+        # A sample spread through the view reads every row, and it has 146 to the fifth power.
+        con.execute("CREATE VIEW order_mix AS SELECT a.status FROM orders a, orders b, orders c, orders d, orders e")
+    started = time.monotonic()
+    gateway = start(shop, monkeypatch, "--query-timeout", "1")
+    gateway.scan.join(timeout=1 + 5)
+    finished_at = time.monotonic() - started
+    assert "could not read rows from main.order_mix within query_timeout (1 s)" in caplog.text
+    assert read_saved(DETECTED_FILE[0]).unreadable == {"main.order_mix"}
+    assert gateway.scan.waiting() == frozenset()
+    assert finished_at < 1 + 5  # the limit, plus starting and checking the other five tables
+    assert first_row(gateway, "SELECT count(*) FROM orders") == [str(ORDER_COUNT)]
+    assert first_row(gateway, "SELECT status FROM order_mix LIMIT 1")[0] in {"delivered", "returned", "shipped"}
+    gateway.backend.close()
 
 
 def test_a_saved_detection_survives_its_table_being_marked_unreadable(shop, monkeypatch):

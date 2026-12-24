@@ -11,7 +11,7 @@ from dataclasses import replace
 
 from . import phi as phi_rules
 from .audit import AuditLog, Entry, token_kinds
-from .backends import DatabaseError, MissingColumn, Result, human_bytes
+from .backends import DatabaseError, MissingColumn, QueryTimeout, Result, human_bytes
 from .catalog import Catalog, Column, Table, ascii_lower
 from .config import DEFAULT_MAX_ROWS
 from .fakes import has_token
@@ -322,6 +322,10 @@ class Gateway:
             entry.outcome, entry.reason = "refused", refusal.reason
             logger.info("%s refused reason=%s", tool, refusal.reason)
             raise GatewayError(self._checked(refusal.message), refusal.reason) from None
+        except QueryTimeout as stopped:
+            entry.outcome, entry.reason = "error", "timeout"
+            logger.info("%s timeout seconds=%g", tool, stopped.seconds)
+            raise GatewayError(self._checked(str(stopped)), sqlstate=stopped.sqlstate) from None
         except DatabaseError as error:
             logger.info("%s database-error", tool)
             if error.type_error and entry.query is not None and entry.query.typed_tokens:

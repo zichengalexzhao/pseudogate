@@ -83,6 +83,11 @@ def test_unknown_config_key_names_the_known_keys(tmp_path):
         ("bigquery:\n  policy_tags:\n    projects/p/locations/us/taxonomies/1/policyTags/2: e-mail\n",
          "must be letters, digits and underscores"),
         ("max_rows: 0\n", "max_rows must be a positive whole number"),
+        ("query_timeout: 0\n", "query_timeout must be a number of seconds above 0"),
+        ("query_timeout: -5\n", "query_timeout must be a number of seconds above 0"),
+        ("query_timeout: '30'\n", "query_timeout must be a number of seconds above 0"),
+        ("query_timeout: true\n", "query_timeout must be a number of seconds above 0"),
+        ("query_timeout: .inf\n", "query_timeout must be a number of seconds above 0"),
     ],
 )
 def test_config_value_of_the_wrong_shape_says_how_to_fix_it(tmp_path, config, message):
@@ -96,6 +101,12 @@ def test_config_value_of_the_wrong_shape_says_how_to_fix_it(tmp_path, config, me
 def test_command_line_limit_must_be_positive(demo_duckdb, option):
     with pytest.raises(ValueError, match=f"{option} must be a positive whole number"):
         build_gateway(parse_args(["--duckdb", str(demo_duckdb), option, "0"]))
+
+
+@pytest.mark.parametrize("seconds", ["0", "-1"])
+def test_command_line_time_limit_must_be_above_zero(demo_duckdb, seconds):
+    with pytest.raises(ValueError, match="--query-timeout must be a number of seconds above 0"):
+        build_gateway(parse_args(["--duckdb", str(demo_duckdb), "--query-timeout", seconds]))
 
 
 def test_dbt_manifest_alone_labels_and_describes_the_demo(demo_tables):
