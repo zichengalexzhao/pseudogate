@@ -588,16 +588,6 @@ needs no extra install:
 A trailing `number`, `no`, `num` or `address` is ignored, so `email_address` is `EMAIL`.
 Columns of type boolean are skipped: `is_mobile` is a flag, not a phone number.
 
-A column named like a secret is not tokenized. A token of a secret is useless and still
-costs context. With the name rules on, the column is left out of every result, and a query
-that names it is refused: the refusal says the owner hid it. The names, also as the last
-words of a longer name such as `user_api_key`, are `password`, `password_hash`, `passwd`,
-`api_key`, `apikey`, `x_api_key`, `access_token`, `refresh_token`, `auth_token`,
-`id_token`, `webhook_secret`, `client_secret`, `secret`, `secret_key`, `private_key`,
-`access_key`, `secret_access_key`, `authorization` and `token`. `token_count` does not
-match, because `token` is not its last word. List the column under `public:` to serve it
-as stored. A personal label does not bring it back. `detect: off` turns these rules off with the others.
-
 - `list_tables` marks each such column "detected by name", and the startup log lists
   their names and kinds, never a value.
 - A name is a guess. List a column under `public:` to leave it readable; a column
@@ -614,6 +604,16 @@ as stored. A personal label does not bring it back. `detect: off` turns these ru
 public: [customers.city, "*.status"]
 strict: true
 ```
+
+A column named like a secret is not tokenized. A token of a secret is useless and still
+costs context. With the name rules on, the column is left out of every result, and a query
+that names it is refused: the refusal says the owner hid it. The names, also as the last
+words of a longer name such as `user_api_key`, are `password`, `password_hash`, `passwd`,
+`api_key`, `apikey`, `x_api_key`, `access_token`, `refresh_token`, `auth_token`,
+`id_token`, `webhook_secret`, `client_secret`, `secret`, `secret_key`, `private_key`,
+`access_key`, `secret_access_key`, `authorization` and `token`. `token_count` does not
+match, because `token` is not its last word. List the column under `public:` to serve it
+as stored. A column with an explicit label keeps that label. `detect: off` turns these rules off with the others.
 
 ## Detection by values
 
@@ -1279,6 +1279,7 @@ pseudogate check --demo
 ok      source: the demo shop of made-up people on DuckDB (from --demo)
 ok      tables: 4 served from main: main.customers, main.newsletter_signups, main.orders, main.support_notes
 warn    extras: columns are checked by name only, not by their values; checking values and cleaning free text need the presidio extra ...
+ok      raw: main.customers.id comes back as stored
 ok      token: main.customers.full_name becomes PERSON tokens, labelled in the config file
 ok      token: main.customers.email becomes EMAIL tokens, labelled in the config file
 ...
