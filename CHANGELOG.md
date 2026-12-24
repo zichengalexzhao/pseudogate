@@ -13,6 +13,10 @@ All notable changes to pseudogate are listed here. The format follows
 - Every `uvx` command in the README and `llms.txt` now passes `--python 3.12`. With uv's default Python below 3.11, plain `uvx pseudogate` silently ran 0.2.1 and printed no warning. The docs now say `uvx --python 3.12 pseudogate --version` shows which version runs.
 - The PyPI summary, the registry description, the site title and description, the plugin descriptions, the Gemini extension description and the opening of `llms.txt` now name this as a read-only SQL MCP server with PII masking for AI agents and LLMs on Postgres, BigQuery and DuckDB, with personal columns returned as stable tokens.
 
+### Fixed
+
+- In normal mode, a comparison that uses a token column only to choose rows inside a window or a subquery now runs. Examples are `QUALIFY row_number() OVER (PARTITION BY email ORDER BY ordered_on DESC) = 1` (each customer's latest order) and a scalar subquery whose own `WHERE` tests the token. They were refused with reason `typed-filter`, though the comparison is on the window's or subquery's number, not the token. A comparison with the token's own value, such as `first_value(email) OVER (...) = 'a@b.com'`, is still refused.
+
 ## [0.3.1] - 2026-12-22
 
 ### Fixed
