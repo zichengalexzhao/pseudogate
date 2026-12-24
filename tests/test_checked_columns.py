@@ -3,9 +3,10 @@
 Intent (the plan's "Checked columns" part): the catalog loads once at startup, and a column a
 migration adds later, such as customer_email on orders, came back raw through SELECT * or by
 name, never checked by a name rule or its values, until a restart. Now a column the catalog does
-not hold is unknown to the agent. Each table clause that ran on a table without personal columns
-keeps running, and one that cannot be kept is refused with its name. The data is the made-up
-demo shop and clinic.
+not hold is unknown to the agent until a catalog reload checks it (test_catalog_reload.py), and
+on DuckDB until a restart. Each table clause that ran on a table without personal columns keeps
+running, and one that cannot be kept is refused with its name. The data is the made-up demo shop
+and clinic.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from __future__ import annotations
 import duckdb
 import pytest
 import sqlglot
-from conftest import POSTGRES_DSN, TOP_CUSTOMER, open_gateway, table_rows
+from conftest import POSTGRES_DSN, TOP_CUSTOMER, expected_token, open_gateway, table_rows
 from sqlglot import exp
 
 from pseudogate.backends import DuckDBBackend
@@ -65,7 +66,9 @@ def test_a_duckdb_column_added_after_startup_does_not_come_back(tmp_path, monkey
     assert LATE_EMAIL not in str(star.rows) + whole + named
 
 
-def test_a_postgres_column_added_after_startup_does_not_come_back(postgres_demo, monkeypatch):
+def test_a_postgres_column_added_after_startup_comes_back_only_as_a_token_once_checked(postgres_demo, monkeypatch):
+    # The catalog refresh part (test_catalog_reload.py) reads the catalog again when a query
+    # names a column it lacks, so the column comes back named, and as its token.
     import psycopg
 
     gateway = open_gateway("postgres", postgres_demo, monkeypatch=monkeypatch)
@@ -76,7 +79,9 @@ def test_a_postgres_column_added_after_startup_does_not_come_back(postgres_demo,
             # keep their order for the tests that follow.
             owner.execute(ADD_LATE_COLUMN)
         try:
-            star, whole, named = read_late_column(gateway, "to_jsonb")
+            star = gateway.query("SELECT * FROM orders", "run_query")
+            whole = gateway.run_query("SELECT to_jsonb(o) FROM orders o WHERE id = 1000")
+            named = table_rows(gateway.run_query("SELECT customer_email FROM orders WHERE id = 1000"))
         finally:
             with psycopg.connect(POSTGRES_DSN, autocommit=True) as owner:
                 owner.execute("SET lock_timeout = '10s'")
@@ -85,11 +90,8 @@ def test_a_postgres_column_added_after_startup_does_not_come_back(postgres_demo,
         gateway.backend.close()
     assert star.columns == ORDER_COLUMNS
     assert "customer_email" not in whole
-    assert named.startswith(
-        "The database rejected the query. Column customer_email is not in public.orders. "
-        "Its columns: id, customer_id, ordered_on, total, status."
-    )
-    assert LATE_EMAIL not in str(star.rows) + whole + named
+    assert named == [[expected_token("EMAIL", LATE_EMAIL)]]
+    assert LATE_EMAIL not in str(star.rows) + whole
 
 
 def test_phi_mode_leaves_out_a_column_added_after_startup(tmp_path, monkeypatch):

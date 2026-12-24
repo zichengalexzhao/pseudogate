@@ -1,13 +1,17 @@
 """BigQuery: the dry-run byte cap and tokens computed by BigQuery itself.
 
 Intent: a BigQuery query over the byte cap is refused before it runs, and so is a pseudogate
-reveal lookup, PHI mode reads BigQuery's keys, (the plan's query time limit) a job that runs past
-query_timeout is answered at the limit, carries BigQuery's own job timeout and is cancelled, and
-reading every table through the subquery of its checked columns scans no more bytes than reading
-the table directly. The stand-in tests show the order of jobs the gateway sends; the live tests
-run against a real BigQuery project and are skipped unless PSEUDOGATE_TEST_BIGQUERY_PROJECT names
-one (a free sandbox project is enough). Set PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an
-access token instead of Application Default Credentials.
+reveal lookup, PHI mode reads BigQuery's keys, (the plan's query time limit) a job that runs
+past query_timeout is answered at the limit, carries BigQuery's own job timeout and is
+cancelled, and reading every table through the subquery of its checked columns scans no more
+bytes than reading the table directly, and (the plan's catalog refresh part) a catalog reload
+gives a column added after startup its policy tag's kind and a new table its keys, keeps
+unqualified names in the startup dataset, and reads the tables' descriptions several at a time,
+and (its review) the value check reads the last rows of a table too. The stand-in tests show
+the order of jobs the gateway sends; the live tests run against a real BigQuery project and are
+skipped unless PSEUDOGATE_TEST_BIGQUERY_PROJECT names one (a free sandbox project is enough).
+Set PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an access token instead of Application Default
+Credentials.
 """
 
 from __future__ import annotations
@@ -48,6 +52,7 @@ from pseudogate.fakes import Fakes
 from pseudogate.gateway import Gateway, GatewayError, missing_column_answer
 from pseudogate.hints import ValueHints
 from pseudogate.labels import apply_labels, labels_from_config
+from pseudogate.refresh import Refresh, Rules
 from pseudogate.reveal import look_up
 from pseudogate.rewrite import rewrite
 from pseudogate.tokens import BIGQUERY_PARAM_NAMES, TokenKey, token_sql
@@ -240,6 +245,144 @@ def test_phi_mode_follows_bigquery_foreign_keys():
         ("scans", "scan_ref"): (phi.FAKE, "KEY"),
         ("scans", "chart"): (phi.FAKE, "MRN"),
     }
+
+
+class Project(DryRunOnly):
+    """Stands in for the BigQuery client: lists a project's datasets and tables, real table objects
+    the test changes between catalog reads, and keeps the SQL of each dry run."""
+
+    def __init__(self, tables):
+        super().__init__(scanned=10, schema=[])
+        self.tables = {(table.dataset_id, table.table_id): table for table in tables}
+        self.sent = []
+
+    def list_datasets(self, project):
+        return [SimpleNamespace(dataset_id=dataset) for dataset in sorted({dataset for dataset, _ in self.tables})]
+
+    def list_tables(self, dataset):
+        return [SimpleNamespace(reference=t.reference) for t in self.tables.values() if f"{t.project}.{t.dataset_id}" == dataset]
+
+    def get_table(self, reference):
+        return self.tables[(reference.dataset_id, reference.table_id)]
+
+    def query(self, sql, job_config):
+        self.sent.append(sql)
+        return super().query(sql, job_config)
+
+
+def test_a_catalog_reload_reads_new_policy_tags_and_keeps_names_in_the_startup_dataset():
+    # From the review of the catalog refresh part: a reload took the first dataset the project
+    # lists as the place unqualified names are looked up, so on a project with no datasets set,
+    # a dataset made later whose name sorts first changed which table "orders" read.
+    from google.cloud import bigquery
+    from google.cloud.bigquery.table import PrimaryKey, TableConstraints
+
+    tag = "projects/p/locations/us/taxonomies/1/policyTags/2"
+    columns = [bigquery.SchemaField("id", "INT64"), bigquery.SchemaField("total", "NUMERIC")]
+    client = Project([bigquery.Table("demo-project.shop.orders", schema=columns)])
+    backend = BigQueryBackend(
+        BigQuerySettings(project="demo-project", max_bytes=GIGABYTE, policy_tag_kinds={tag: "EMAIL"}), client=client
+    )
+    gateway = Gateway(backend, backend.load_catalog([]), TokenKey(TEST_KEY.encode()))
+    gateway.refresh = Refresh(gateway, Rules(schemas=[], labels=[], public=[], detect="names", strict=False), 10)
+    tagged = bigquery.SchemaField("buyer", "STRING", policy_tags=bigquery.PolicyTagList(names=[tag]))
+    client.tables[("shop", "orders")] = bigquery.Table("demo-project.shop.orders", schema=[*columns, tagged])
+    copy = bigquery.Table("demo-project.a_ci.orders", schema=columns)
+    copy.table_constraints = TableConstraints(primary_key=PrimaryKey(columns=["id"]), foreign_keys=None)
+    client.tables[("a_ci", "orders")] = copy
+    changes = gateway.refresh.reload()
+    gateway.query("SELECT buyer FROM orders", "postgres", max_rows=0)
+    read = sqlglot.parse_one(client.sent[-1], read="bigquery")
+    assert (changes.added_tables, changes.added_columns) == (["a_ci.orders"], ["shop.orders.buyer"])
+    assert "shop.orders(id int64, total numeric, buyer string token:EMAIL)" in gateway.schema()
+    assert "a_ci.orders(id int64 pk, total numeric)" in gateway.schema()  # a new table's keys, as at startup
+    assert {(table.catalog, table.db, table.name) for table in read.find_all(sqlglot.exp.Table)} == {
+        ("demo-project", "shop", "orders")
+    }
+
+
+class Overlapping(Project):
+    """Stands in for the BigQuery client: each table read waits, up to a second, for another read
+    to be in flight, as slow API calls sent together overlap, and the most in flight is kept.
+    Tables named in ``broken`` fail to read."""
+
+    def __init__(self, tables, broken=()):
+        super().__init__(tables)
+        self.broken = set(broken)
+        self.in_flight = 0
+        self.most = 0
+        self.changed = threading.Condition()
+
+    def get_table(self, reference):
+        with self.changed:
+            self.in_flight += 1
+            self.most = max(self.most, self.in_flight)
+            self.changed.notify_all()
+            # Read one at a time, no second read ever comes, and each one goes on after a second's wait.
+            self.changed.wait_for(lambda: self.most > 1, timeout=1)
+            self.in_flight -= 1
+        if reference.table_id in self.broken:
+            from google.api_core.exceptions import NotFound
+
+            raise NotFound(f"Not found: Table {reference.project}:{reference.dataset_id}.{reference.table_id}")
+        return super().get_table(reference)
+
+
+def test_the_catalog_reads_bigquery_tables_several_at_a_time_in_the_listed_order():
+    # From the review of the catalog refresh part: BigQuery describes one table per API call, and
+    # a reload a query starts runs inside the agent's tool call, so reading hundreds of tables one
+    # after another came near the minute after which MCP clients give up. One failed read still
+    # fails the whole read, so a failed reload keeps the catalog it had.
+    from google.api_core.exceptions import NotFound
+    from google.cloud import bigquery
+
+    names = [("shop", "orders"), ("shop", "customers"), ("shop", "support_notes"), ("shop_archive", "orders")]
+    tables = [bigquery.Table(f"demo-project.{d}.{t}", schema=[bigquery.SchemaField("id", "INT64")]) for d, t in names]
+    settings = BigQuerySettings(project="demo-project", max_bytes=GIGABYTE)
+    client = Overlapping(tables)
+    catalog = BigQueryBackend(settings, client=client).load_catalog([])
+    with pytest.raises(NotFound):
+        BigQueryBackend(settings, client=Overlapping(tables, broken={"support_notes"})).load_catalog([])
+    assert client.most > 1
+    assert [(t.schema, t.name) for t in catalog.tables] == names
+    assert catalog.search_schemas == ["shop"]
+
+
+def test_a_bigquery_column_filled_only_on_its_last_rows_is_found_when_a_read_checks_it_again(
+    demo_duckdb, detector, tmp_path
+):
+    # From the review of the catalog refresh part: an application fills a column a migration added
+    # on the rows it adds next, which the table data API reads last, and the value check read only
+    # a table's first rows, so checking the column again at each catalog read never saw a value.
+    from google.cloud.bigquery.table import Row
+
+    from pseudogate.catalog import Column
+    from pseudogate.valuescan import ValueScan
+
+    with duckdb.connect(str(demo_duckdb), read_only=True) as con:
+        emails = [email for (email,) in con.execute("SELECT email FROM customers ORDER BY id LIMIT 10").fetchall()]
+    payees = [None] * 200  # the refunds made before the migration
+
+    class Page(list):
+        total_rows = 0
+
+    class Client:
+        def list_rows(self, reference, selected_fields, max_results, start_index=0, **bounds):
+            page = Page(Row((payee,), {"payee": 0}) for payee in payees[start_index : start_index + max_results])
+            page.total_rows = len(payees)
+            return page
+
+    backend = BigQueryBackend(BigQuerySettings(project="demo-project", max_bytes=GIGABYTE), client=Client())
+    refunds = Table("shop", "refunds", [Column("id", "INT64"), Column("payee", "STRING")], database="demo-project")
+    catalog = Catalog("bigquery", [refunds], search_schemas=["shop"], database="demo-project")
+    scan = ValueScan(backend, catalog, detector, [], tmp_path / "pseudogate.detected.yaml")
+    scan.start()
+    scan.join()
+    empty = refunds.columns[1].kind
+    payees.extend(emails)  # the refunds made since
+    scan.add([], unchanged=[refunds])
+    scan.join()
+    assert (empty, refunds.columns[1].kind) == (None, "EMAIL")
 
 
 def load_time_backend() -> BigQueryBackend:

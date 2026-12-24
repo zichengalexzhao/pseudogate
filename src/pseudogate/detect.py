@@ -1,16 +1,20 @@
 """Find personal columns by name, hide secret-named columns, and tokenize unlabelled text in strict mode.
 
-These run once at startup on columns that config, dbt meta and BigQuery policy tags left
-unlabelled. They read column names and types, never a value.
+These run at startup, and on each column a catalog reload finds new, on columns that config,
+dbt meta and BigQuery policy tags left unlabelled. They read column names and types, never a
+value.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable
 
 from .catalog import Table
 from .labels import Label
+
+logger = logging.getLogger("pseudogate")
 
 DETECT_MODES = ("off", "names", "values")
 STRICT_KIND = "TEXT"
@@ -135,3 +139,18 @@ def detect_columns(tables: list[Table], public: list[Label], mode: str, strict: 
                 column.kind, column.detected = kind, "name"
             elif strict and holds_text(column.type):
                 column.kind, column.detected = STRICT_KIND, "strict"
+
+
+def log_detected(tables: list[Table]) -> None:
+    """Column names and kinds only, never a value."""
+    for how, text in (
+        ("name", "detected by name"),
+        ("values", "detected by values"),
+        ("strict", "tokenized by strict mode"),
+    ):
+        found = [f"{t.display_name}.{c.name} ({c.kind or 'free text'})" for t in tables for c in t.columns if c.detected == how]
+        if found:
+            logger.info("%s: %s", text, ", ".join(found))
+    hidden = [f"{t.display_name}.{c.name}" for t in tables for c in t.columns if c.hidden]
+    if hidden:
+        logger.info("hidden by name: %s", ", ".join(hidden))

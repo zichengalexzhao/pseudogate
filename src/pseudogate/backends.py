@@ -113,6 +113,9 @@ BIGQUERY_MISSING_COLUMN = (
     re.compile(r"Unrecognized name: (?P<name>[^;\s]+)(?:; Did you mean (?P<match>[^?\s]+)\?)?"),
     re.compile(r"Name (?P<name>\S+) not found inside (?P<qualifier>\S+)"),
 )
+# An integer type as each database's catalog names it, such as integer, BIGINT, int unsigned or
+# UBIGINT: a sequence, identity or AUTO_INCREMENT key of one grows with each insert.
+INTEGER_TYPE = re.compile(r"^U?(TINY|SMALL|MEDIUM|BIG|HUGE)?INT(EGER|[0-9]+)?( UNSIGNED)?(\([0-9]+\))?$", re.IGNORECASE)
 # A Postgres spread sample reads this many pages per row asked: 100 pages, 800 kB, for 20
 # rows. Each page holds at least one row unless its rows were deleted, so it finds enough.
 SAMPLE_PAGES_PER_ROW = 5
@@ -139,6 +142,11 @@ HINT_SECONDS = 5
 # again never past query_timeout.
 HINT_BYTES = 100_000_000
 BIGQUERY_HINT_SECONDS = 30
+# BigQuery describes one table per API call, so the catalog read takes this many calls at once:
+# on a project with hundreds of tables, one after another would take tens of seconds, and a
+# reload a query starts runs inside the agent's tool call. Kept under the 10 connections the
+# client's HTTP session keeps open per host, so no call opens and drops one of its own.
+BIGQUERY_TABLE_READS = 8
 
 
 @dataclass
@@ -199,6 +207,17 @@ def _mark_keys(catalog: Catalog, keys) -> None:
             found.primary = True
 
 
+def _row_key(table: Table) -> str | None:
+    """The column of a table's one-column integer primary key, whose index gives its newest rows."""
+    keys = [c for c in table.columns if c.primary]
+    # Which column leads a key of several is not recorded, and ordering by one that does not
+    # lead its index sorts every row. A key of another type, such as a random UUID, does not
+    # grow with each insert, so the end of its index holds the same rows at every read.
+    if len(keys) == 1 and INTEGER_TYPE.match(keys[0].type.strip()):
+        return keys[0].name
+    return None
+
+
 def _sample_sql(
     table: Table,
     columns: list[str],
@@ -206,10 +225,13 @@ def _sample_sql(
     dialect: str,
     *,
     spread: bool = False,
+    newest: bool = False,
     cell_chars: int | None = None,
     percent: float | None = None,
 ) -> str:
-    """The first ``rows`` rows, or with ``spread`` rows picked across the whole table.
+    """The first ``rows`` rows, with ``spread`` rows picked across the whole table, or with
+    ``newest`` the last rows by a one-column integer primary key, the first ones in a table
+    without one.
 
     ``cell_chars`` cuts each cell in the database, so a huge text cell never reaches memory.
     On Postgres, ``percent`` picks the rows from that share of the table's pages
@@ -223,6 +245,14 @@ def _sample_sql(
     if percent is not None:
         ref.set("sample", exp.TableSample(method=exp.var("SYSTEM"), percent=exp.Literal.number(repr(percent))))
     query = query.from_(ref)
+    key = _row_key(table)
+    if newest and key:
+        # Read from the end of the primary key's index, however large the table is. A key holds
+        # no NULL, but each database reads its index backwards only in its own order for NULLs:
+        # sqlglot writes NULLS LAST for Postgres, whose DESC puts them first, unless told the
+        # order is NULLS FIRST, and Postgres then sorts every row instead.
+        ordered = exp.Ordered(this=exp.column(key, quoted=True), desc=True, nulls_first=dialect == "postgres")
+        return query.order_by(ordered).limit(rows).sql(dialect=dialect)
     if spread and dialect in ("postgres", "mysql"):
         # MySQL has no TABLESAMPLE, so its spread sample sorts by a random number, as a Postgres
         # view's does.
@@ -386,14 +416,16 @@ class DuckDBBackend:
         rows: int,
         *,
         spread: bool = False,
+        newest: bool = False,
         cell_chars: int | None = None,
         capped_query: bool = False,
     ) -> list[tuple]:
-        """Rows of the given columns, raw: the first ones, or with ``spread`` ones from across the table.
+        """Rows of the given columns, raw: the first ones, with ``spread`` ones from across the
+        table, or with ``newest`` the last ones by primary key.
 
         ``capped_query`` matters only on BigQuery: DuckDB reads a view's rows as a table's.
         """
-        sql = _sample_sql(table, columns, rows, self.dialect, spread=spread, cell_chars=cell_chars)
+        sql = _sample_sql(table, columns, rows, self.dialect, spread=spread, newest=newest, cell_chars=cell_chars)
         deadline = _Deadline(self._con, self.timeout)
         with self._lock:
             try:
@@ -614,30 +646,37 @@ class PostgresBackend:
         rows: int,
         *,
         spread: bool = False,
+        newest: bool = False,
         cell_chars: int | None = None,
         capped_query: bool = False,
     ) -> list[tuple]:
-        """Rows of the given columns, raw: the first ones, or with ``spread`` ones from across the table.
+        """Rows of the given columns, raw: the first ones, with ``spread`` ones from across the
+        table, or with ``newest`` the last ones by primary key.
 
         A spread sample of a table reads about SAMPLE_PAGES_PER_ROW pages per row asked, picked
         at random with TABLESAMPLE SYSTEM, and takes its rows at random from those pages. A
         view cannot take TABLESAMPLE, and pages of deleted rows can leave the sample short,
         so then every row is sorted by a random number instead, which reads the whole table.
-        ``capped_query`` matters only on BigQuery.
+        A newest sample never does: a table without a one-column integer primary key gives the
+        rows of its TABLESAMPLE pages, however few, and a view its first rows. ``capped_query``
+        matters only on BigQuery.
         """
+        keyed = newest and _row_key(table) is not None
         with self._lock:
             started = time.monotonic()
             try:
                 with self._open().cursor() as cursor:
-                    percent = self._sample_percent(cursor, table, rows) if spread else None
+                    percent = self._sample_percent(cursor, table, rows) if (spread or newest) and not keyed else None
                     if percent is not None:
                         cursor.execute(
                             _sample_sql(table, columns, rows, self.dialect, spread=True, cell_chars=cell_chars, percent=percent)
                         )
                         found = cursor.fetchall()
-                        if len(found) >= rows or percent >= 100:
+                        if newest or len(found) >= rows or percent >= 100:
                             return found
-                    cursor.execute(_sample_sql(table, columns, rows, self.dialect, spread=spread, cell_chars=cell_chars))
+                    cursor.execute(
+                        _sample_sql(table, columns, rows, self.dialect, spread=spread, newest=newest, cell_chars=cell_chars)
+                    )
                     return cursor.fetchall()
             except self._psycopg.Error as error:
                 if self._timed_out(error, started):
@@ -1051,11 +1090,14 @@ class MySQLBackend:
         rows: int,
         *,
         spread: bool = False,
+        newest: bool = False,
         cell_chars: int | None = None,
         capped_query: bool = False,
     ) -> list[tuple]:
-        """Rows of the given columns, raw; ``capped_query`` matters only on BigQuery."""
-        sql = _sample_sql(table, columns, rows, self.dialect, spread=spread, cell_chars=cell_chars)
+        """Rows of the given columns, raw: the first ones, with ``spread`` ones from across the
+        table, or with ``newest`` the last ones by primary key; ``capped_query`` matters only on
+        BigQuery."""
+        sql = _sample_sql(table, columns, rows, self.dialect, spread=spread, newest=newest, cell_chars=cell_chars)
         with self._lock:
             try:
                 cursor = self._begin()
@@ -1178,33 +1220,36 @@ class BigQueryBackend:
     def load_catalog(self, schemas: list[str]) -> Catalog:
         project = self.settings.project
         datasets = schemas or self.settings.datasets or [d.dataset_id for d in self._client.list_datasets(project)]
+        listed = [(dataset, item.reference) for dataset in datasets for item in self._client.list_tables(f"{project}.{dataset}")]
+        # map keeps the listed order, so a name resolves as it did read one table at a time, and
+        # raises the first failed call's error, so a reload that fails keeps the last catalog.
+        with concurrent.futures.ThreadPoolExecutor(BIGQUERY_TABLE_READS, thread_name_prefix="pseudogate-catalog") as pool:
+            described = list(pool.map(self._client.get_table, [reference for _, reference in listed]))
         tables = []
-        for dataset in datasets:
-            for item in self._client.list_tables(f"{project}.{dataset}"):
-                table = self._client.get_table(item.reference)
-                columns = []
-                for f in table.schema:
-                    kind = self._kind(f)
-                    columns.append(
-                        Column(
-                            name=f.name,
-                            type="ARRAY" if f.mode == "REPEATED" else f.field_type,
-                            kind=kind,
-                            description=f.description or "",
-                            labelled="policy_tag" if kind else "",
-                        )
-                    )
-                tables.append(
-                    Table(
-                        dataset,
-                        table.table_id,
-                        columns,
-                        table.description or "",
-                        database=project,
-                        pseudo_columns=_load_time_columns(table.time_partitioning),
+        for (dataset, _), table in zip(listed, described):
+            columns = []
+            for f in table.schema:
+                kind = self._kind(f)
+                columns.append(
+                    Column(
+                        name=f.name,
+                        type="ARRAY" if f.mode == "REPEATED" else f.field_type,
+                        kind=kind,
+                        description=f.description or "",
+                        labelled="policy_tag" if kind else "",
                     )
                 )
-                self._constraints[(dataset, table.table_id)] = getattr(table, "table_constraints", None)
+            tables.append(
+                Table(
+                    dataset,
+                    table.table_id,
+                    columns,
+                    table.description or "",
+                    database=project,
+                    pseudo_columns=_load_time_columns(table.time_partitioning),
+                )
+            )
+            self._constraints[(dataset, table.table_id)] = getattr(table, "table_constraints", None)
         return Catalog("bigquery", tables, search_schemas=datasets[:1], database=project)
 
     def load_keys(self, catalog: Catalog) -> None:
@@ -1342,12 +1387,16 @@ class BigQueryBackend:
         rows: int,
         *,
         spread: bool = False,
+        newest: bool = False,
         cell_chars: int | None = None,
         capped_query: bool = False,
     ) -> list[tuple]:
-        """The first rows of the given columns, read through the table data API, which bills no bytes,
-        unlike SELECT ... LIMIT. It can only read from the top, so ``spread`` is ignored, and the
-        caller cuts long cells.
+        """Rows of the given columns, read through the table data API, which bills no bytes,
+        unlike SELECT ... LIMIT. The caller cuts long cells.
+
+        The API reads in storage order from a row number, with no ORDER BY, so a spread or
+        newest sample reads half its rows from the top and half from the end, where rows added
+        later usually sit: a column a migration added gets its first values there.
 
         The API cannot read a view. With ``capped_query``, a table it cannot read is read with a
         query instead, as a schema hint is (hint_rows): only when its dry run reads under
@@ -1357,19 +1406,35 @@ class BigQueryBackend:
 
         bigquery = self._bigquery
         seconds = self.settings.query_timeout
+        deadline = time.monotonic() + seconds
         reference = bigquery.TableReference.from_string(f"{table.database}.{table.schema}.{table.name}")
         fields = [bigquery.SchemaField(name, "STRING") for name in columns]
-        try:
+        tail = rows // 2 if spread or newest else 0
+
+        def read(count: int, limit: float, **start):
             # The timeout bounds each request, and the retry's deadline the retries of a request
             # that timed out, which the default retry repeats for ten minutes.
-            listed = self._client.list_rows(
+            return self._client.list_rows(
                 reference,
                 selected_fields=fields,
-                max_results=rows,
-                timeout=seconds,
-                retry=bigquery.DEFAULT_RETRY.with_deadline(seconds),
+                max_results=count,
+                timeout=limit,
+                retry=bigquery.DEFAULT_RETRY.with_deadline(limit),
+                **start,
             )
-            return [tuple(row.values()) for row in listed]
+
+        try:
+            listed = read(rows - tail, seconds)
+            found = [tuple(row.values()) for row in listed]
+            total = listed.total_rows if tail else None  # known once the first page is read
+            start = max(total - tail, len(found)) if total is not None else None
+            if start is not None and start < total:
+                # Both reads together stay within query_timeout.
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise QueryTimeout(seconds)
+                found += [tuple(row.values()) for row in read(total - start, left, start_index=start)]
+            return found
         except RetryError:
             raise QueryTimeout(seconds) from None
         except GoogleAPICallError as error:

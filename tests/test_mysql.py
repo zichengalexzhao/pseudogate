@@ -2,14 +2,16 @@
 
 The server tests run when PSEUDOGATE_TEST_MYSQL_URL or PSEUDOGATE_TEST_MARIADB_URL names a
 throwaway database as root of its server; conftest.py says what its fixtures create and drop.
-One test sets the server's global sql_mode and puts it back, and two create and drop the tables
-pseudogate_badges and pseudogate_deaths. The refusal tests at the end need no mysql_server.
+One test sets the server's global sql_mode and puts it back, two create and drop the tables
+pseudogate_badges and pseudogate_deaths, and one adds a column email to orders and drops it.
+The refusal tests at the end need no mysql_server.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import secrets
 import time
 from dataclasses import replace
@@ -24,6 +26,7 @@ from pseudogate.demo import DEMO_CONFIG
 from pseudogate.detect import detect_columns
 from pseudogate.gateway import Gateway, GatewayError
 from pseudogate.labels import apply_labels, labels_from_config, read_dbt_manifest
+from pseudogate.refresh import Refresh, Rules
 from pseudogate.refusal import Refused
 from pseudogate.reveal import look_up
 from pseudogate.rewrite import Rewritten, rewrite
@@ -51,23 +54,28 @@ from conftest import (
 
 def mysql_gateway(url: str, *, secret: bytes = TEST_KEY.encode(), timeout: float | None = None) -> Gateway:
     """A gateway over the MySQL demo shop, built as serving it would: the user check, the demo's
-    labels and descriptions, name detection and keys."""
+    labels and descriptions, name detection, keys and the catalog reload, which tests call
+    instead of starting its timer."""
     settings = load_settings(DEMO_CONFIG)
     backend = MySQLBackend(url, timeout=timeout or settings.query_timeout)
+    public = labels_from_config({k: "PII" for k in settings.public}, "public")
     try:
         backend.refuse_powerful_role()
         catalog = backend.load_catalog(settings.schemas)
         docs = read_dbt_manifest(settings.dbt_manifest) if settings.dbt_manifest else None
         labels = labels_from_config(settings.personal) + (docs.labels if docs else [])
         apply_labels(catalog.tables, labels, docs)
-        detect_columns(
-            catalog.tables, labels_from_config({k: "PII" for k in settings.public}, "public"), "names", settings.strict
-        )
+        detect_columns(catalog.tables, public, "names", settings.strict)
         backend.load_keys(catalog)
     except BaseException:
         backend.close()
         raise
-    return Gateway(backend, catalog, TokenKey(secret), max_rows=settings.max_rows)
+    gateway = Gateway(backend, catalog, TokenKey(secret), max_rows=settings.max_rows)
+    rules = Rules(
+        settings.schemas, labels_from_config(settings.personal), public, "names", settings.strict, settings.dbt_manifest
+    )
+    gateway.refresh = Refresh(gateway, rules, settings.refresh_minutes)
+    return gateway
 
 
 @pytest.fixture
@@ -284,6 +292,50 @@ def test_a_misspelled_column_is_answered_with_the_tables_columns(mysql_server, g
         f"The database rejected the query. Column emial is not in {mysql_server.database}.customers. "
         "Its columns: id, full_name, email, phone, birth_date, city, signed_up_on. The closest matches: email."
     )
+
+
+def orders_line(gateway: Gateway, db: str) -> str:
+    return next(line for line in gateway.schema().splitlines() if line.startswith(f"{db}.orders("))
+
+
+def test_a_column_added_to_orders_after_startup_is_served_as_tokens_after_a_reload_and_leaves_once_dropped(
+    mysql_server, gateway, caplog
+):
+    """The catalog-refresh goal on MySQL and MariaDB: a column named email added to orders after
+    startup comes back as EMAIL tokens after a reload, and once dropped it leaves schema. The
+    reload reads information_schema again, as startup did."""
+    db = mysql_server.database
+    conn = mysql_server.admin()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("ALTER TABLE orders ADD COLUMN email VARCHAR(100) DEFAULT %s", [TOP_CUSTOMER["email"]])
+        try:
+            with caplog.at_level(logging.INFO, logger="pseudogate"):
+                added = gateway.refresh.reload()
+            rows = table_rows(gateway.run_query("SELECT id, email FROM orders WHERE id = 1000"))
+            with_email = orders_line(gateway, db)
+        finally:
+            with conn.cursor() as cursor:
+                cursor.execute("ALTER TABLE orders DROP COLUMN email")
+        dropped = gateway.refresh.reload()
+    finally:
+        conn.close()
+    assert (added.added_columns, dropped.dropped_columns) == ([f"{db}.orders.email"], [f"{db}.orders.email"])
+    assert rows == [["1000", expected_token("EMAIL", TOP_CUSTOMER["email"])]]
+    assert "email varchar token:EMAIL" in with_email
+    assert "email" not in orders_line(gateway, db)
+    assert f"catalog read again: added columns {db}.orders.email" in caplog.text
+    assert TOP_CUSTOMER["email"] not in caplog.text
+
+
+def test_a_newest_sample_reads_the_last_orders_by_primary_key(gateway):
+    """From the review of the catalog refresh part: a catalog read checks a column again while its
+    samples hold no text, on the newest rows by primary key, where a column a migration added gets
+    its first values; the spread sample sorts the whole table by RAND(), at every read."""
+    orders = next(table for table in gateway.catalog.tables if table.name == "orders")
+    rows = gateway.backend.sample(orders, ["id"], 5, newest=True)
+    last = 1000 + ORDER_COUNT - 1  # shop.mysql.sql numbers the orders from 1000
+    assert [number for (number,) in rows] == list(range(last, last - 5, -1))
 
 
 def test_a_syntax_error_never_quotes_the_sql_that_holds_the_pads(gateway):

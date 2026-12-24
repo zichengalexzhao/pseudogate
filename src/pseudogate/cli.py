@@ -20,7 +20,7 @@ from .audit import AuditLog
 from .backends import DatabaseError
 from .check import HOW, Report, tables_text
 from .config import DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, Settings, load_settings, positive_int, query_seconds
-from .detect import NO_PERSONAL_WARNING, detect_columns
+from .detect import NO_PERSONAL_WARNING, detect_columns, log_detected
 from .extras import MissingExtra, install_fix
 from .fakes import Fakes
 from .freetext import Cleaner, Detector
@@ -29,6 +29,7 @@ from .hints import ValueHints
 from .catalog import Catalog
 from .labels import apply_labels, labels_from_config, read_dbt_manifest
 from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, PgServer, open_tls
+from .refresh import Refresh, Rules
 from .source import (
     NO_DATABASE_LOG,
     SOURCE_ENV,
@@ -888,7 +889,7 @@ def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gate
             raise
     personal = sum(len(t.personal) for t in catalog.tables)
     scan_pending = bool(scan and scan.waiting())
-    _log_detected(catalog)
+    log_detected(catalog.tables)
     if not personal and not scan_pending:
         logger.warning(NO_PERSONAL_WARNING)
     logger.info(
@@ -913,7 +914,32 @@ def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gate
         random_key=generated,
         hints=hints,
     )
+    gateway.refresh = _refresh(gateway, args, settings)
     return gateway
+
+
+def _refresh(
+    gateway: Gateway, args: argparse.Namespace, settings: Settings, *, phi_clean_text: bool = False, phi_fix: str = phi.PHI_EXTRA
+):
+    """What reloads the gateway's catalog while the server runs, or None with refresh_minutes: 0.
+
+    DuckDB has none: no other process can change a file pseudogate holds open. Its rules are
+    the ones _prepare applied at startup.
+    """
+    if settings.refresh_minutes == 0 or gateway.backend.dialect == "duckdb":
+        return None
+    manifest = args.dbt_manifest or settings.dbt_manifest
+    rules = Rules(
+        schemas=args.schema or settings.schemas,
+        labels=labels_from_config(settings.personal),
+        public=_public_labels(settings),
+        detect=settings.detect or "names",
+        strict=settings.strict,
+        manifest=Path(manifest) if manifest else None,
+        phi_clean_text=phi_clean_text,
+        phi_fix=phi_fix,
+    )
+    return Refresh(gateway, rules, settings.refresh_minutes)
 
 
 def _open_audit(args: argparse.Namespace, settings: Settings) -> AuditLog | None:
@@ -977,7 +1003,7 @@ def _build_phi_gateway(
             audit.close()
         raise
     logger.info("serving %d tables in PHI mode from %s", len(catalog.tables), backend.dialect)
-    return Gateway(
+    gateway = Gateway(
         backend,
         catalog,
         key,
@@ -989,6 +1015,8 @@ def _build_phi_gateway(
         scan=scan,
         hints=hints,
     )
+    gateway.refresh = _refresh(gateway, args, settings, phi_clean_text=clean_text, phi_fix=fix)
+    return gateway
 
 
 def _cache_folder() -> Path:
@@ -1058,23 +1086,6 @@ def _reveal_detected_file(args: argparse.Namespace) -> Path:
     return cached if cached.exists() else here
 
 
-def _log_detected(catalog: Catalog) -> None:
-    """Column names and kinds only, never a value."""
-    for how, text in (
-        ("name", "detected by name"),
-        ("values", "detected by values"),
-        ("strict", "tokenized by strict mode"),
-    ):
-        found = [
-            f"{t.display_name}.{c.name} ({c.kind or 'free text'})" for t in catalog.tables for c in t.columns if c.detected == how
-        ]
-        if found:
-            logger.info("%s: %s", text, ", ".join(found))
-    hidden = [f"{t.display_name}.{c.name}" for t in catalog.tables for c in t.columns if c.hidden]
-    if hidden:
-        logger.info("hidden by name: %s", ", ".join(hidden))
-
-
 def endpoint_password(environ=os.environ) -> str:
     password = environ.get(PASSWORD_ENV, "")
     if len(password) < MIN_PASSWORD_CHARS:
@@ -1101,6 +1112,7 @@ def build_endpoint(args: argparse.Namespace) -> PgServer:
 
 def run_serve_pg(args: argparse.Namespace) -> None:
     server = build_endpoint(args)
+    _serving(server.gateway)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1246,7 +1258,16 @@ def _open_gateway(args: argparse.Namespace, source: Source) -> Gateway:
     return gateway
 
 
+def _serving(gateway: Gateway) -> Gateway:
+    """Start reloading the catalog, once the gateway is about to serve."""
+    if gateway.refresh is not None:
+        gateway.refresh.start()
+    return gateway
+
+
 def _close(gateway: Gateway) -> None:
+    if gateway.refresh is not None:
+        gateway.refresh.stop()
     if gateway.hints is not None:
         gateway.hints.stop()
     # Before the backend closes: the check the scan is running still reads from it.
@@ -1362,7 +1383,7 @@ def main(argv: list[str] | None = None) -> None:
         except (ValueError, RuntimeError, OSError, SignInError) as error:
             logger.error("%s", error)
             raise SystemExit(2) from None
-        gateway = _open_gateway(args, source)
+        gateway = _serving(_open_gateway(args, source))
         try:
             serve_http(gateway, checker, args.host, args.port, demo=args.demo)
         finally:
@@ -1382,6 +1403,8 @@ def main(argv: list[str] | None = None) -> None:
             logger.warning("%s", NO_DATABASE_LOG)
         else:
             gateway, failure = _try_gateway(args, source)
+            if gateway is not None:
+                _serving(gateway)
     from .server import build_server
 
     try:

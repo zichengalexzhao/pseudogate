@@ -1,8 +1,11 @@
 """PHI mode: a change drawn from the Safe Harbor list for the columns it classifies, made inside the database where it can be.
 
-With ``phi: safe_harbor`` (or ``--phi``) each column gets one change, decided once at startup
-from its type, its name and its labels, and written into the subquery that replaces each
-table in the agent's SQL (rewrite.py). Only changed values leave the database, except text,
+With ``phi: safe_harbor`` (or ``--phi``) each column gets one change, decided at startup or
+when a catalog reload finds the column new (refresh.py), from its type, its name and its
+labels, and written into the subquery that replaces each table in the agent's SQL (rewrite.py).
+The value scan's number check can change a number column once more, to key stand-ins, when it
+or a column of its name proves to be a record number, which after startup can happen to a
+column already served (valuescan.py). Only changed values leave the database, except text,
 JSON and binary columns, which no database can clean: this process reads them raw and cleans
 them before any reply (phitext.py), and SQL cannot compute on them meanwhile:
 
@@ -104,6 +107,10 @@ DATE_NUMBER = "a date stored as a number or text"
 DATE_INTERVAL = "an age or date stored as an interval, which can give away the date"
 TEXT = "text or JSON, which needs the phi extra"
 UNREAD_NUMBER = "a number in a table whose rows could not be read to check that it is not a record number"
+FEW_NUMBERS = (
+    "a number with too few values so far to check that it is not a record number; "
+    "a later catalog read checks it again"
+)
 # The stand-in kind of a number column found to hold record numbers, as a declared key gets.
 RECORD_NUMBER = "KEY"
 
@@ -114,6 +121,11 @@ NUMBER_SAMPLE_ROWS = 1000
 # A record number repeats only across one person's rows, while a code or a reading repeats
 # across people.
 NEAR_UNIQUE = 0.8
+# Values a catalog read needs in a number column's sample to judge it: 2 different values of 2
+# are as near-unique as record numbers, so a code filled on two new rows would pass for one.
+# With fewer, the column is withheld until a later read finds this many (withhold_few). The
+# startup scan judges a column on whatever values its sample holds.
+MIN_NUMBER_VALUES = 20
 # Last words of names of numbers that measure something: money, a length of stay, a count, a
 # dose or a reading. Such a column is served as stored, even when its values differ in nearly
 # every row, because an agent sums and averages it; startup warns about it instead.
@@ -350,13 +362,23 @@ def json_key_change(name: str) -> tuple[str, str | None] | None:
     return None
 
 
-def classify(tables: list[Table], public: list[Label], *, clean_text: bool = False, fix: str = PHI_EXTRA) -> None:
+def classify(
+    tables: list[Table],
+    public: list[Label],
+    *,
+    clean_text: bool = False,
+    fix: str = PHI_EXTRA,
+    served: Iterable[Table] = (),
+) -> None:
     """Give every column its PHI change.
 
     A labelled column keeps its kind, so stand-ins join where its tokens would; a label wins
     over ``public:``. A column listed under ``public:`` keeps its value. Columns joined by
     foreign keys share one kind, so a join between them still matches. With ``clean_text``,
     text, JSON and other binary columns pass through so this process can clean them.
+
+    ``served`` are tables already served when a catalog reload classifies new columns: a new
+    column joined to one of theirs takes its kind, and theirs never change.
     """
     for table in tables:
         for column in table.columns:
@@ -384,14 +406,16 @@ def classify(tables: list[Table], public: list[Label], *, clean_text: bool = Fal
                     column.why = PICTURE  # a photo stays removed: no checkpoint blob is named photo
                 else:
                     column.change, column.why = CLEAN, "bytes"
-    _share_key_kinds(tables)
+    _share_key_kinds(tables, list(served))
 
 
-def _share_key_kinds(tables: list[Table]) -> None:
+def _share_key_kinds(tables: list[Table], served: list[Table]) -> None:
     # A token's kind is part of it, so both sides of a join need one kind. Each group of
     # columns linked by foreign keys takes the kind of the column the links end at (the
-    # primary key), or of its first member by name when the links form a loop.
-    columns = {(ascii_lower(t.schema), ascii_lower(t.name), ascii_lower(c.name)): c for t in tables for c in t.columns}
+    # primary key), or of its first member by name when the links form a loop. A served
+    # column's stand-ins already reached the agent, so a group with one takes its kind.
+    fixed = {(ascii_lower(t.schema), ascii_lower(t.name), ascii_lower(c.name)): c for t in served for c in t.columns}
+    columns = {**fixed, **{(ascii_lower(t.schema), ascii_lower(t.name), ascii_lower(c.name)): c for t in tables for c in t.columns}}
     group: dict[tuple, tuple] = {name: name for name in columns}
 
     def root(name: tuple) -> tuple:
@@ -410,15 +434,25 @@ def _share_key_kinds(tables: list[Table]) -> None:
         if len(names) < 2:
             continue
         ends = sorted(n for n in names if not columns[n].references) or sorted(names)
-        kind = columns[ends[0]].kind
+        kind = columns[next((n for n in [*ends, *sorted(names)] if n in fixed), ends[0])].kind
         for name in names:
-            if columns[name].labelled not in LABELS:
+            if columns[name].labelled not in LABELS and name not in fixed:
                 columns[name].kind = kind
 
 
 def number_columns(table: Table) -> list[Column]:
     """The number columns of a classified table that PHI mode would serve as stored."""
     return [c for c in table.columns if c.change == VALUE and type_class(c.type) == "number"]
+
+
+def unjudged_numbers(table: Table) -> list[Column]:
+    """The number columns a check can still judge: those served as stored, and those a catalog
+    read withheld for too few values (withhold_few)."""
+    return [c for c in table.columns if _unjudged(c) and type_class(c.type) == "number"]
+
+
+def _unjudged(column: Column) -> bool:
+    return column.change == VALUE or (column.change == WITHHELD and column.why == FEW_NUMBERS)
 
 
 def judge_numbers(columns: list[Column], rows: list[tuple]) -> tuple[list[Column], list[Column]]:
@@ -455,11 +489,34 @@ def _whole(value) -> bool:
 
 
 def apply_record_number(column: Column, kind: str) -> bool:
-    """Give a number column served as stored the stand-ins of a record number; whether it did."""
-    if kind != RECORD_NUMBER or column.change != VALUE or type_class(column.type) != "number":
+    """Give a number column still to judge the stand-ins of a record number; whether it did."""
+    if kind != RECORD_NUMBER or not _unjudged(column) or type_class(column.type) != "number":
         return False
     column.change, column.why, column.kind = FAKE, "", RECORD_NUMBER
     return True
+
+
+def withhold_few(columns: list[Column], rows: list[tuple]) -> list[Column]:
+    """Withhold the columns whose sample holds 1 to MIN_NUMBER_VALUES - 1 values, all whole, and
+    not named like a measure, and return them; serve again as stored one withheld so before once
+    its sample holds MIN_NUMBER_VALUES values or a fraction.
+
+    ``rows`` is a sample of ``columns``, in their order. A column named like a measure or holding
+    a fraction is never a record number. A column with no value in the sample is left as it is:
+    a sparse column's few values can fall outside a busy table's newest rows, or the pages a
+    table without an integer key is sampled from, and serving it then would show them raw.
+    """
+    withheld = []
+    for index, column in enumerate(columns):
+        values = [row[index] for row in rows if row[index] is not None]
+        if not values:
+            continue
+        if len(values) < MIN_NUMBER_VALUES and not is_measure(column) and all(_whole(v) for v in values):
+            column.change, column.why = WITHHELD, FEW_NUMBERS
+            withheld.append(column)
+        elif column.change == WITHHELD and column.why == FEW_NUMBERS:
+            column.change, column.why = VALUE, ""
+    return withheld
 
 
 def withhold_unread(columns: list[Column]) -> None:
@@ -480,6 +537,13 @@ def shared_number_warning(column: str, source: str) -> str:
     return (
         f"{column} comes back as made-up key stand-ins, as {source} does: a number column of the same name is "
         "taken to hold the same record numbers. List it under public: if it holds no identifier"
+    )
+
+
+def few_warning(column: str) -> str:
+    return (
+        f"{column} is withheld: its sampled rows hold fewer than {MIN_NUMBER_VALUES} values, too few to check that "
+        "it is not a record number, so each catalog read checks it again; list it under public: to serve it"
     )
 
 

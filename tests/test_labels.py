@@ -89,6 +89,11 @@ def test_unknown_config_key_names_the_known_keys(tmp_path):
         ("query_timeout: true\n", "query_timeout must be a number of seconds above 0"),
         ("query_timeout: .inf\n", "query_timeout must be a number of seconds above 0"),
         ("query_timeout: 86401\n", "query_timeout must be a number of seconds above 0 and at most 86400"),
+        ("refresh_minutes: -1\n", "refresh_minutes must be a whole number of minutes from 0 to 1440; 0 turns it off"),
+        ("refresh_minutes: 1441\n", "refresh_minutes must be a whole number of minutes from 0 to 1440"),
+        ("refresh_minutes: 2.5\n", "refresh_minutes must be a whole number of minutes"),
+        ("refresh_minutes: true\n", "refresh_minutes must be a whole number of minutes"),
+        ("refresh_minutes: '10'\n", "refresh_minutes must be a whole number of minutes"),
     ],
 )
 def test_config_value_of_the_wrong_shape_says_how_to_fix_it(tmp_path, config, message):

@@ -67,6 +67,31 @@ class GatewayError(Exception):
         self.sqlstate = sqlstate
 
 
+class _ReadAgain(Exception):
+    """A reload changed the catalog the query was read against: run it again."""
+
+
+class _OnDemand:
+    """At most one reload for one tool call, when it names a table or column the catalog lacks."""
+
+    def __init__(self, gateway: Gateway):
+        self._gateway = gateway
+        self._used = False
+
+    def reloaded(self, catalog: Catalog) -> bool:
+        """Reload unless this call already did, and say whether the catalog is no longer ``catalog``.
+
+        The reload itself can be skipped, as one began less than a minute ago, while another
+        replaced the catalog since this call read it; either way the call is worth running again.
+        """
+        refresh = self._gateway.refresh
+        if refresh is None or self._used:
+            return False
+        self._used = True
+        refresh.on_demand()
+        return self._gateway.catalog is not catalog
+
+
 class Gateway:
     def __init__(
         self,
@@ -99,23 +124,27 @@ class Gateway:
         self.phi_cleaner = phi_cleaner  # cleans text, JSON and msgpack in this process before the reply
         self.hints = hints  # value lists and date ranges for schema, read in the background (hints.ValueHints)
         self._clean_hints: dict = {}  # each hint's _unchanged_by_cleaning verdict, kept for the run
+        # Reloads the catalog while the server runs (refresh.Refresh), or None when it never does.
+        # A reload replaces self.catalog whole, so each tool reads it once, before which tables wait.
+        self.refresh = None
 
     def list_tables(self) -> str:
+        catalog = self.catalog
         if self.phi:
-            return self._list_phi_tables()
+            return self._list_phi_tables(catalog)
         lines = [
-            f"Tables you can read ({DIALECT_NAMES[self.catalog.dialect]}). "
+            f"Tables you can read ({DIALECT_NAMES[catalog.dialect]}). "
             "Columns marked as tokens come back as stable tokens such as EMAIL_0123456789abcdef: "
             "the same value always gives the same token, so you can join, group and count on them."
             + (f" {RANDOM_KEY_NOTE}" if self.random_key else "")
             + (
                 f" {FREE_TEXT_USES}"
-                if any(column.clean_text for table in self.catalog.tables for column in table.columns)
+                if any(column.clean_text for table in catalog.tables for column in table.columns)
                 else ""
             )
         ]
         waiting = self.scan.waiting() if self.scan else frozenset()
-        for table in self.catalog.tables:
+        for table in catalog.tables:
             line = f"- {table.display_name} ({len(table.columns)} columns)"
             if table.personal:
                 line += "; tokens: " + ", ".join(_listed(column) for column in table.columns if column.kind)
@@ -134,29 +163,34 @@ class Gateway:
             if table.description:
                 line += f". {table.description}"
             lines.append(line)
-        logger.info("list_tables ok tables=%d", len(self.catalog.tables))
+        logger.info("list_tables ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
     def schema(self) -> str:
-        if not self.catalog.tables:
+        catalog = self.catalog
+        if not catalog.tables:
             return "No tables you can read."
         waiting = self.scan.waiting() if self.scan else frozenset()
-        lines = [
-            _schema_line(table, self, waiting, self._note, self._hints(table, waiting)) for table in self.catalog.tables
-        ]
-        logger.info("schema ok tables=%d", len(self.catalog.tables))
+        lines = [_schema_line(table, self, waiting, self._note, self._hints(table, waiting)) for table in catalog.tables]
+        logger.info("schema ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
     def describe_table(self, table: str, client: str | None = None, user: dict | None = None) -> str:
-        found = self.catalog.find(table)
+        catalog = self.catalog
+        found = catalog.find(table)
+        if found is None and _OnDemand(self).reloaded(catalog):
+            catalog = self.catalog
+            found = catalog.find(table)
         if found is None:
             logger.info("describe_table refused reason=unknown-table")
             raise GatewayError(f"Table {table} is not available. Call list_tables to see the tables you can read.")
-        ref = self.catalog.table_ref(found).sql(dialect=self.catalog.dialect)
+        ref = catalog.table_ref(found).sql(dialect=catalog.dialect)
         # The sample rows come first: their query waits for the table's value check, and the
         # columns are described with what that check found.
         entry = Entry("describe_table", f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}", client, user, phi=self.phi is not None)
         result = self._run(entry.sql, entry.tool, entry=entry)
+        # The table as the sample query read it: a reload while it waited can have changed its columns.
+        found = entry.query.tables[0] if entry.query is not None and entry.query.tables else found
         lines = [f"{found.display_name}" + (f": {found.description}" if found.description else "")]
         lines.append("| column | type | comes back as | description |")
         lines.append("| --- | --- | --- | --- |")
@@ -184,10 +218,10 @@ class Gateway:
         lines.append(_table(result))
         return self._checked("\n".join(lines))
 
-    def _list_phi_tables(self) -> str:
+    def _list_phi_tables(self, catalog: Catalog) -> str:
         cutoff = self.phi.cutoff()
         lines = [
-            f"Tables you can read ({DIALECT_NAMES[self.catalog.dialect]}). PHI mode is on: identifier columns "
+            f"Tables you can read ({DIALECT_NAMES[catalog.dialect]}). PHI mode is on: identifier columns "
             "hold made-up stand-ins drawn at random for this server run, such as names, phone numbers in "
             "555-0100 to 555-0199 and email addresses under example.com. They are not real people, companies, "
             "numbers or addresses: never act on them as real. The same real value gets the same stand-in all run, so "
@@ -214,7 +248,7 @@ class Gateway:
             (phi_rules.CLEAN, "cleaned in this process, the finder can miss some", lambda c: c.name),
         )
         waiting = self.scan.waiting() if self.scan else frozenset()
-        for table in self.catalog.tables:
+        for table in catalog.tables:
             line = f"- {table.display_name} ({len(table.columns)} columns)"
             for change, words, shown in groups:
                 found = [shown(c) for c in table.columns if c.change == change]
@@ -225,7 +259,7 @@ class Gateway:
             if table.description:
                 line += f". {table.description}"
             lines.append(line)
-        logger.info("list_tables ok tables=%d", len(self.catalog.tables))
+        logger.info("list_tables ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
     def run_query(self, sql: str, client: str | None = None, user: dict | None = None) -> str:
@@ -301,17 +335,33 @@ class Gateway:
             ) from None
 
     def _query(self, entry: Entry, max_rows: int) -> Result:
+        on_demand = _OnDemand(self)
+        while True:
+            try:
+                return self._query_once(entry, max_rows, on_demand)
+            except _ReadAgain:
+                continue
+
+    def _query_once(self, entry: Entry, max_rows: int, on_demand: _OnDemand) -> Result:
         sql, tool = entry.sql, entry.tool
         cleaner = self.cleaner
         try:
             waited = False
             while True:
-                # Read before rewriting: a table that finishes its check during the rewrite
-                # was rewritten without its detected columns and must still wait.
+                # The catalog, then which tables wait, then the rewrite: a reload queues a new
+                # table for its check before it replaces the catalog, so a table this catalog
+                # holds unchecked is among those read here. And a table that finishes its check
+                # during the rewrite was rewritten without its detected columns and must still wait.
+                catalog = self.catalog
                 waiting = self.scan.waiting() if self.scan else frozenset()
-                query = rewrite(
-                    sql, self.catalog, max_rows=self.max_rows, allow_functions=self.allow_functions, phi=self.phi
-                )
+                try:
+                    query = rewrite(
+                        sql, catalog, max_rows=self.max_rows, allow_functions=self.allow_functions, phi=self.phi
+                    )
+                except Refused as refusal:
+                    if refusal.reason == "unknown-table" and on_demand.reloaded(catalog):
+                        raise _ReadAgain from None
+                    raise
                 unchecked = [table for table in query.tables if table.display_name in waiting]
                 if not unchecked:
                     break
@@ -360,6 +410,10 @@ class Gateway:
             logger.info("%s timeout seconds=%g", tool, stopped.seconds)
             raise GatewayError(self._checked(str(stopped)), sqlstate=stopped.sqlstate) from None
         except DatabaseError as error:
+            # A column the query names that the catalog lacks may be new, and one only pseudogate
+            # wrote was dropped or renamed: either is read again at once, and the query run again.
+            if error.missing_column and on_demand.reloaded(catalog):
+                raise _ReadAgain from None
             logger.info("%s database-error", tool)
             if error.type_error and entry.query is not None and entry.query.typed_tokens:
                 # The database's own error would quote the rewritten SQL and suggest a cast,
@@ -368,7 +422,9 @@ class Gateway:
                     self._checked(token_type_error(entry.query.typed_tokens)), sqlstate=error.sqlstate
                 ) from None
             if error.missing_column and entry.query is not None:
-                answer = missing_column_answer(error.missing_column, entry.query, phi=self.phi is not None)
+                answer = missing_column_answer(
+                    error.missing_column, entry.query, phi=self.phi is not None, refresh=self.refresh is not None
+                )
                 if answer:
                     raise GatewayError(self._checked(answer), sqlstate=error.sqlstate) from None
             message = without_quoted_sql(str(error))
@@ -620,13 +676,14 @@ def without_quoted_sql(message: str) -> str:
     return "\n".join(line for line in lines if line.strip())
 
 
-def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool) -> str | None:
+def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool, refresh: bool = False) -> str | None:
     """The answer when the database reports a column that does not exist: which table lacks it,
     that table's columns, and the database's own close matches, or when it names none, the
     columns spelled most like the name.
 
     A name the client did not write is one pseudogate listed for a table, which the table has
-    lost since the catalog loaded (_changed_table_answer).
+    lost since the catalog loaded (_changed_table_answer). ``refresh`` says the catalog is read
+    again while the server runs.
 
     None when the facts are not certain, and the database's own words are passed on instead:
     its qualifier names no catalog table (a CTE or a subquery), or a table it could be in has a
@@ -637,7 +694,7 @@ def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool
     # The database reports a pseudo-column, such as _PARTITIONTIME, by the name the subquery gave it.
     name = next((p for p in LOAD_TIME_COLUMNS if pseudo_column_alias(p) == ascii_lower(name)), name)
     if ascii_lower(name) not in query.named_columns:
-        return _changed_table_answer(name, query, phi=phi)
+        return _changed_table_answer(name, query, phi=phi, refresh=refresh)
     if missing.qualifier:
         table = query.references.get(ascii_lower(missing.qualifier.strip("`").rsplit(".", 1)[-1]))
         tables = [table] if table is not None else []
@@ -667,10 +724,11 @@ def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool
     return answer
 
 
-def _changed_table_answer(name: str, query: Rewritten, *, phi: bool) -> str | None:
+def _changed_table_answer(name: str, query: Rewritten, *, phi: bool, refresh: bool) -> str | None:
     """The answer when the database lacks a column only pseudogate wrote: a table the query reads
-    dropped or renamed it after the catalog loaded, and every query on that table fails until a
-    restart checks it again. None when no table the query reads lists a column of that name."""
+    dropped or renamed it after the catalog loaded, and every query on that table fails until the
+    catalog is read again: by the reload a query like this starts, at most once a minute, or with
+    ``refresh`` off, by a restart. None when no table the query reads lists a column of that name."""
     folded = ascii_lower(name)
     found = [
         (table, column)
@@ -682,6 +740,12 @@ def _changed_table_answer(name: str, query: Rewritten, *, phi: bool) -> str | No
         return None
     names = [table.display_name for table, _ in found]
     where = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1]
+    if refresh:
+        return (
+            f"The database rejected the query. Column {found[0][1].name} of {where} is no longer in the database: "
+            "the table changed after pseudogate last read the catalog, and pseudogate reads only the columns it "
+            "checked. It reads the catalog again at most once a minute: run the query again in a minute."
+        )
     return (
         f"The database rejected the query. Column {found[0][1].name} of {where} is no longer in the database: "
         "the table changed after pseudogate started, and pseudogate reads only the columns it checked then. "
