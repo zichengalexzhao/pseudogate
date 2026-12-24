@@ -586,8 +586,8 @@ quote the SQL it ran: that SQL is the rewritten query, not the one the agent wro
 
 A token is the kind, an underscore, and the first 16 hex digits of
 HMAC-SHA256(key, value), where value is the column's text form in UTF-8. NULL stays
-NULL. The same value gives the same token on DuckDB, Postgres and BigQuery
-(dates in ISO form).
+NULL. The same value gives the same token on DuckDB, Postgres, BigQuery, MySQL and
+MariaDB (dates in ISO form).
 
 Set the key in `PSEUDOGATE_TOKEN_KEY` (at least 16 bytes):
 
@@ -599,8 +599,9 @@ claude mcp add pseudogate-tokens -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32
 Without it pseudogate makes a random key, so tokens change when the server restarts.
 It warns in its log, and since an agent does not see that log, the server's instructions
 and `list_tables` say so too. The key reaches the database only as two bind parameters (the
-HMAC inner and outer pads), never in query text, and pseudogate withholds any reply
-that would contain it.
+HMAC inner and outer pads), never in the SQL pseudogate writes, and pseudogate withholds any
+reply that would contain it. On MySQL and MariaDB the driver writes those parameters into the
+statement text it sends (see Known limits).
 
 Keep the database file outside the agent's project folder, where the agent could open it
 itself; pseudogate warns at startup when the folder it starts in holds it.
@@ -1528,6 +1529,13 @@ proxy works the same way when it passes the `Host` header on.
   a role that can only `SELECT` the tables you serve. pseudogate refuses to serve as
   a superuser or a member of `pg_execute_server_program`, `pg_read_server_files` or
   `pg_write_server_files`, roles that can run programs or read files on the server.
+- MySQL and MariaDB sessions run read-only, and each query runs in a `START TRANSACTION
+  READ ONLY` of its own that is rolled back after it. Connect as a user that can only
+  `SELECT` the tables you serve. pseudogate refuses to serve as `root` or as a user that
+  holds `FILE` or `SUPER`, itself or through a role, privileges that can read or write
+  files on the server or change its settings. On these servers the check also refuses
+  `LOAD_FILE`, `SLEEP`, `BENCHMARK`, user and system variables, `INTO OUTFILE`,
+  `HANDLER` and optimizer hints, and no comment of the query is sent on.
 - Every query is checked before it is sent: one statement, `SELECT` only, no write,
   `SET` or `COPY` inside it, only known pure functions, and only the tables pseudogate
   serves. [docs/read-only-bypass-tests.md](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/read-only-bypass-tests.md) lists the
@@ -1539,7 +1547,8 @@ proxy works the same way when it passes the `Host` header on.
 - Results stop at `max_rows` rows, with a note that rows were cut.
 - A query that runs longer than `query_timeout` seconds (30 by default; `--query-timeout`
   on the command line) is stopped: DuckDB interrupts it, Postgres stops it with
-  `statement_timeout`, and a BigQuery job carries it as its job timeout and is cancelled
+  `statement_timeout`, MySQL with `max_execution_time` and MariaDB with
+  `max_statement_time`, and a BigQuery job carries it as its job timeout and is cancelled
   if still running at the limit. Postgres runs pseudogate's queries with JIT compilation
   off, because it does not stop a query while JIT compiles it. The agent is told "The query ran longer than 30 s and was stopped. Add
   filters, aggregate first or use a smaller LIMIT.", the audit line has reason `timeout`,
@@ -1655,6 +1664,12 @@ container.
 - BigQuery keeps query parameters in the job's metadata, so principals who can
   read the project's jobs can read the pads. `pseudogate check` names this
   limit and does not change it.
+- On MySQL and MariaDB the driver, PyMySQL, writes the pads into the statement text it
+  sends. The process list (`SHOW PROCESSLIST`, which shows every session to a user with
+  `PROCESS`), the statement history in `performance_schema`, and the general and slow
+  query logs can show them. Grant `PROCESS` only to people who may hold the key, and keep
+  those logs off or readable only by them. A server error that quotes the SQL holding them
+  comes back without its details.
 - `ORDER BY`, `MIN`, `MAX`, `substr`, `length`, `left`, `right`, `byte_length`,
   `bit_length` and `octet_length` on a token column are refused, also through
   a position into `*` and through a name a CTE, subquery or `UNION` gives it.
@@ -1705,6 +1720,15 @@ those are installed, and skip those checks when not. Optional suites:
   it when they end. PHI mode's tests
   load the demo clinic into a `clinic` schema there and drop it when they end. CI
   runs them against a Postgres on the runner.
+- MySQL and MariaDB: set `PSEUDOGATE_TEST_MYSQL_URL` and `PSEUDOGATE_TEST_MARIADB_URL`
+  to a throwaway database as `root` of its server, such as
+  `mysql://root:password@127.0.0.1:3306/pseudogate_test`. The tests drop and recreate the
+  demo tables there from `src/pseudogate/demo/shop.mysql.sql`, a MySQL copy of the demo
+  shop, and create the users `pseudogate_reader`, `pseudogate_writer`, `pseudogate_files`,
+  `pseudogate_super` and `pseudogate_role_files` and the role `pseudogate_file_role`, with
+  a password made for the run, dropping them and ending their connections when they end.
+  One test sets the server's global `sql_mode` and puts it back, and one creates and drops
+  a table `pseudogate_badges`. CI runs them against MySQL 8.4 and MariaDB 10.6 services.
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
   works). The tests load the demo tables, and two copies of `orders` partitioned by
   `customer_id` ranges and by load day, into `PSEUDOGATE_TEST_BIGQUERY_DATASET`

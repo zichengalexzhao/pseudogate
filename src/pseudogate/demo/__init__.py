@@ -6,6 +6,7 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 SHOP_SQL = HERE / "shop.sql"
+SHOP_MYSQL_SQL = HERE / "shop.mysql.sql"  # the same shop for MySQL and MariaDB
 DEMO_CONFIG = HERE / "shop.yaml"
 CLINIC_SQL = HERE / "clinic.sql"
 CLINIC_CONFIG = HERE / "clinic.yaml"

@@ -17,14 +17,15 @@ from dataclasses import dataclass, field
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import ParseError
+from sqlglot.errors import ParseError, TokenError
+from sqlglot.tokens import TokenType
 
 from . import phi as phi_rules
 from .catalog import Catalog, Column, Table, ascii_lower, normalize
 from .refusal import Refused
 from .tokens import TOKEN_PATTERN, token_sql
 
-DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery"}
+DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery", "mysql": "MySQL"}
 
 # Functions sqlglot does not recognise arrive as Anonymous. Those can read files,
 # settings or other tables by name (query_to_xml, pg_read_file, getenv, query, ...),
@@ -60,6 +61,23 @@ DEFAULT_ALLOWED_FUNCTIONS = {
     "bigquery": frozenset({
         "date_bucket", "datetime_bucket", "timestamp_bucket",
     }),
+    # MySQL and MariaDB share this list; a name only one of them has is an error on the other.
+    # LOAD_FILE, SLEEP, BENCHMARK, the lock functions and the sequence functions stay out.
+    "mysql": frozenset({
+        "adddate", "addtime", "bin", "bin_to_uuid", "charset", "coercibility", "conv", "crc32",
+        "export_set", "field", "format_bytes", "format_pico_time", "from_days", "get_format",
+        "inet6_aton", "inet6_ntoa", "inet_aton", "inet_ntoa", "is_ipv4", "is_ipv4_compat",
+        "is_ipv4_mapped", "is_ipv6", "is_uuid", "json_array", "json_arrayagg", "json_compact",
+        "json_contains", "json_contains_path", "json_depth", "json_detailed", "json_equals",
+        "json_exists", "json_insert", "json_length", "json_loose", "json_merge", "json_merge_patch",
+        "json_merge_preserve", "json_normalize", "json_overlaps", "json_pretty", "json_query",
+        "json_quote", "json_replace", "json_schema_valid", "json_search", "json_storage_size",
+        "json_unquote", "json_valid", "make_set", "makedate", "microsecond", "natural_sort_key",
+        "now", "oct", "octet_length", "ord", "period_add", "period_diff", "quote", "sec_to_time",
+        "strcmp", "subdate", "subtime", "sysdate", "time_format", "time_to_sec", "timediff",
+        "to_seconds", "uncompress", "uncompressed_length", "unix_timestamp", "uuid_to_bin",
+        "weekday", "weight_string", "yearweek",
+    }),
 }
 
 # Recognised functions that read files or change state.
@@ -83,7 +101,9 @@ COMPARISONS = (
 
 # Table clauses that stay on the raw table inside the token subquery: they choose
 # which rows or which version are read, or how, never which values come out. sqlglot writes
-# no table hint, such as WITH (NOLOCK), in these dialects, so a kept hint is left out of the SQL sent.
+# no table hint, such as WITH (NOLOCK), for DuckDB, Postgres or BigQuery, so a kept hint is left
+# out of the SQL sent there. For MySQL it writes the hint, which the server runs when it is an
+# index hint, such as USE INDEX, and rejects as a syntax error otherwise.
 INNER_TABLE_ARGS = ("version", "system_time", "when", "only", "sample", "partition", "hints")
 # Table clauses that move outside, onto the token subquery.
 OUTER_TABLE_ARGS = ("alias", "pivots", "joins", "laterals")
@@ -91,6 +111,13 @@ OUTER_TABLE_ARGS = ("alias", "pivots", "joins", "laterals")
 # Postgres or BigQuery either: WITH ORDINALITY is for table functions.
 UNKEPT_CLAUSE_NAMES = {"ordinality": "WITH ORDINALITY"}
 
+
+READ_ONLY_MESSAGE = (
+    "pseudogate is read-only: only SELECT queries run. Writes, SELECT INTO, row locks and commands are refused."
+)
+# MySQL statements and clauses sqlglot cannot parse, which would otherwise be called invalid SQL.
+MYSQL_COMMAND_WORDS = frozenset({"HANDLER", "DO"})
+MYSQL_FILE_TARGETS = frozenset({"OUTFILE", "DUMPFILE"})
 
 # The endpoint for Postgres clients swaps these for hints that name its own commands.
 UNKNOWN_TABLE_HINT = "Call list_tables to see the tables you can read."
@@ -221,12 +248,12 @@ def rewrite(
 
     _cap_rows(tree, max_rows + 1)
     unique = list({id(t): t for _, t in sources}.values())
-    log_sql = tree.sql(dialect=dialect)
+    log_sql = _generate(tree, dialect)
     for literal, token in swaps:
         literal.set("this", token)
         literal.set("is_string", True)
     return Rewritten(
-        sql=tree.sql(dialect=dialect) if swaps else log_sql,
+        sql=_generate(tree, dialect) if swaps else log_sql,
         tables=unique,
         uses_key=uses_key,
         text_columns=text_columns,
@@ -240,6 +267,12 @@ def rewrite(
         references=references,
         named_columns=named_columns,
     )
+
+
+def _generate(tree: exp.Expression, dialect: str) -> str:
+    # MySQL runs the SQL inside a /*! ... */ comment, and MariaDB inside /*M! ... */, so no
+    # comment of the client's reaches them.
+    return tree.sql(dialect=dialect, comments=dialect != "mysql")
 
 
 def _references(sources: list[tuple[exp.Table, Table]]) -> dict[str, Table]:
@@ -484,6 +517,8 @@ def _parse_one(sql: str, catalog: Catalog) -> exp.Expression:
     try:
         statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
     except ParseError as error:
+        if dialect == "mysql" and _is_mysql_command(sql):
+            raise Refused("read-only", READ_ONLY_MESSAGE) from None
         detail = error.errors[0] if error.errors else {}
         where = f" (line {detail.get('line')}, column {detail.get('col')})" if detail else ""
         description = detail.get("description", "syntax error")
@@ -501,6 +536,21 @@ def _parse_one(sql: str, catalog: Catalog) -> exp.Expression:
     return tree
 
 
+def _is_mysql_command(sql: str) -> bool:
+    """Whether SQL sqlglot could not parse is a MySQL statement or clause that is no plain read:
+    HANDLER, DO, or SELECT ... INTO OUTFILE or DUMPFILE."""
+    try:
+        tokens = sqlglot.Dialect.get_or_raise("mysql").tokenize(sql)
+    except TokenError:
+        return False
+    if tokens and tokens[0].text.upper() in MYSQL_COMMAND_WORDS:
+        return True
+    return any(
+        first.token_type == TokenType.INTO and second.text.upper() in MYSQL_FILE_TARGETS
+        for first, second in zip(tokens, tokens[1:])
+    )
+
+
 def _check_nodes(tree: exp.Expression, catalog: Catalog, allowed: frozenset[str]) -> None:
     dialect = catalog.dialect
     for node in tree.walk():
@@ -508,14 +558,16 @@ def _check_nodes(tree: exp.Expression, catalog: Catalog, allowed: frozenset[str]
             words = _schema_statement(node, catalog)
             if words:
                 raise _schema_refusal(words)
-            raise Refused(
-                "read-only",
-                "pseudogate is read-only: only SELECT queries run. "
-                "Writes, SELECT INTO, row locks and commands are refused.",
-            )
+            raise Refused("read-only", READ_ONLY_MESSAGE)
         if isinstance(node, PARAMETER_NODES):
+            raise _parameter_refusal(node, dialect)
+        # Only the MySQL dialect keeps a hint: for the others sqlglot reads /*+ ... */ as a comment
+        # and writes it back as /* + ... */, which no server reads as a hint.
+        if dialect == "mysql" and isinstance(node, exp.Hint):
             raise Refused(
-                "parameter", "Query parameters are not accepted; write values into the SQL instead."
+                "hint",
+                "Optimizer hints (/*+ ... */) are not accepted: a hint can change a server setting for the "
+                "query, such as its time limit. Send the query without it.",
             )
         if isinstance(node, (exp.Anonymous, exp.AnonymousAggFunc)):
             name = node.name
@@ -534,6 +586,21 @@ def _check_nodes(tree: exp.Expression, catalog: Catalog, allowed: frozenset[str]
                 "table-function",
                 f"Table functions are not available through pseudogate; {TABLE_FUNCTION_HINT}",
             )
+
+
+def _parameter_refusal(node: exp.Expression, dialect: str) -> Refused:
+    # In MySQL @name is a user variable and @@name a system variable, not a parameter. A user
+    # variable carries a value from one statement to the next, and a system variable reads a
+    # server setting.
+    if dialect == "mysql" and isinstance(node, exp.SessionParameter):
+        return Refused("variable", f"System variables such as @@{node.name} are not available through pseudogate.")
+    if dialect == "mysql" and isinstance(node, exp.Parameter):
+        return Refused(
+            "variable",
+            f"User variables such as @{node.name} are not available through pseudogate; "
+            "write values into the SQL instead.",
+        )
+    return Refused("parameter", "Query parameters are not accepted; write values into the SQL instead.")
 
 
 def _schema_statement(node: exp.Expression, catalog: Catalog) -> str | None:
