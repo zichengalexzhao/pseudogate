@@ -152,6 +152,29 @@ def test_check_env_finds_each_place_mysql_reads_a_password_from(shell, folder, c
     assert "server-side-only" not in "\n".join(out)
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"SPRING_DATASOURCE_URL=jdbc:mysql://db.internal:3306/shop?user=pseudogate_reader&password={PLANTED_PASSWORD}",
+        f"DATABASE_URL=mysql2://pseudogate_reader:{PLANTED_PASSWORD}@db.internal:3306/shop",
+        f"DATABASE_URL=trilogy://pseudogate_reader:{PLANTED_PASSWORD}@db.internal:3306/shop",
+    ],
+    ids=["connector-j", "rails-mysql2", "rails-trilogy"],
+)
+def test_check_env_finds_a_mysql_password_in_jdbc_and_rails_urls(shell, folder, capsys, line):
+    """Review of the MySQL setup work: a password in Connector/J's query string, or in a URL for Rails'
+    mysql2 or trilogy adapter, is found as in a mysql:// URL."""
+    (folder / ".env").write_text(line + "\n", encoding="utf-8")
+    code, out = check_env(capsys, "--mysql", MYSQL_GATEWAY_URL, "--folder", str(folder))
+    variable = line.partition("=")[0]
+    assert (code, out[0]) == (
+        1,
+        f"FOUND .env line 1 ({variable}): a password for user pseudogate_reader on db.internal:3306, the user "
+        "pseudogate signs in as.",
+    )
+    assert PLANTED_PASSWORD not in "\n".join(out)
+
+
 def test_check_env_names_the_places_it_read_for_mysql(shell, folder, capsys):
     code, out = check_env(capsys, "--mysql", MYSQL_GATEWAY_URL, "--folder", str(folder))
     assert code == 0

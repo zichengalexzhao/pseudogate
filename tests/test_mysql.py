@@ -2,8 +2,8 @@
 
 The server tests run when PSEUDOGATE_TEST_MYSQL_URL or PSEUDOGATE_TEST_MARIADB_URL names a
 throwaway database as root of its server; conftest.py says what its fixtures create and drop.
-One test sets the server's global sql_mode and puts it back, and one creates and drops a table
-pseudogate_badges. The refusal tests at the end need no mysql_server.
+One test sets the server's global sql_mode and puts it back, and two create and drop the tables
+pseudogate_badges and pseudogate_deaths. The refusal tests at the end need no mysql_server.
 """
 
 from __future__ import annotations
@@ -457,6 +457,20 @@ def test_a_hint_query_past_its_limit_is_stopped_while_an_agent_query_answers(mys
     assert agent.rows == [(ORDER_COUNT,)]
     assert isinstance(stopped, DatabaseError)
     assert stopped_at < 1 + 2
+
+
+def test_a_mysql_session_uses_tls_when_the_server_offers_it(mysql_shop):
+    """Review of the MySQL setup work: the mysql extra needs a PyMySQL that uses TLS when the server
+    offers it, as MySQL 8.4 does, so queries and the pads in their statement text are not sent in
+    plain text. (MariaDB 10.6 offers no TLS until it is given a certificate.)"""
+    backend = MySQLBackend(mysql_shop.url(MYSQL_READER))
+    try:
+        result = backend.execute(Rewritten("SHOW SESSION STATUS LIKE 'Ssl_cipher'", [], False), TokenKey(TEST_KEY.encode()), 5)
+    finally:
+        backend.close()
+    [(name, cipher)] = result.rows
+    assert name == "Ssl_cipher"
+    assert cipher != ""
 
 
 def test_phi_mode_groups_a_year_column_as_a_date_column(mysql_server, monkeypatch):

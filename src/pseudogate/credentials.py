@@ -77,8 +77,9 @@ _CONNINFO_PAIR = re.compile(r"(\w+)\s*=\s*('(?:[^'\\]|\\.)*'|\S+)")
 _DOTENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*(.*?)\s*$")
 DEFAULT_MYSQL_PORT = 3306
 # The spellings of a MySQL or MariaDB URL that programs read, such as SQLAlchemy's
-# mysql+pymysql:// and JDBC's jdbc:mysql://. pseudogate itself starts from mysql:// or mariadb://.
-_MYSQL_URL = re.compile(r"^(?:jdbc:)?(?P<scheme>mysql|mariadb)(?:\+\w+)?://", re.IGNORECASE)
+# mysql+pymysql://, JDBC's jdbc:mysql:// and Rails' mysql2:// and trilogy://. pseudogate itself
+# starts from mysql:// or mariadb://.
+_MYSQL_URL = re.compile(r"^(?:jdbc:)?(?P<scheme>mysql2?|mariadb|trilogy)(?:\+\w+)?://", re.IGNORECASE)
 # The option file the mysql and mariadb clients read in the home folder, and the login path file
 # mysql_config_editor writes there. The latter's passwords are scrambled with a key kept in the
 # same file, so whoever reads the file can read them.
@@ -127,9 +128,11 @@ class MySQLUser:
 def parse_mysql_url(text: str) -> dict | None:
     """A MySQL or MariaDB URL's parts, or None for other text.
 
-    The parts are scheme (mysql or mariadb), host, port, user, password (None when the URL has
-    none), database (None when it names none) and the names of its options. A ValueError names
-    the part that is wrong and never quotes the URL, which can hold a password.
+    The parts are scheme (such as mysql or mariadb), host, port, user, password (None when the
+    URL has none), database (None when it names none) and the names of its options. The user and
+    password come from the options, where Connector/J writes them (?user=...&password=...), when
+    the part before the host lacks them. A ValueError names the part that is wrong and never
+    quotes the URL, which can hold a password.
     """
     text = text.strip()
     found = _MYSQL_URL.match(text)
@@ -145,14 +148,15 @@ def parse_mysql_url(text: str) -> dict | None:
             "the MySQL URL could not be read: its port is not a number from 0 to 65535, or a character in "
             "the password, such as / ? # or @, is not percent-encoded"
         ) from None
+    options = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
     return {
         "scheme": found["scheme"].lower(),
         "host": parts.hostname or "localhost",
         "port": port or DEFAULT_MYSQL_PORT,
-        "user": unquote(parts.username or ""),
-        "password": None if parts.password is None else unquote(parts.password),
+        "user": unquote(parts.username or "") or options.get("user", ""),
+        "password": options.get("password") if parts.password is None else unquote(parts.password),
         "database": unquote(parts.path.lstrip("/")) or None,
-        "options": sorted(urllib.parse.parse_qs(parts.query, keep_blank_values=True)),
+        "options": sorted(options),
     }
 
 

@@ -130,9 +130,9 @@ BIGQUERY_TYPE_ERRORS = (
 # reply and is not retried after this many, so it ends within about twice this.
 CANCEL_SECONDS = 30.0
 
-# A schema hint query (hints.py) on DuckDB or Postgres is stopped after this many seconds, or
-# at query_timeout when that is shorter, so one large column cannot keep the database busy;
-# that column gets no hint.
+# A schema hint query (hints.py) on DuckDB, Postgres, MySQL or MariaDB is stopped after this many
+# seconds, or at query_timeout when that is shorter, so one large column cannot keep the database
+# busy; that column gets no hint.
 HINT_SECONDS = 5
 # A schema hint query on BigQuery runs only when its dry run reads less than this, and no more
 # than max_bytes. A BigQuery job can take seconds just to start, so its time limit is longer,
