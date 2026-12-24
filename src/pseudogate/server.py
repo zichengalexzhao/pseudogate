@@ -20,6 +20,7 @@ from pydantic import Field
 from . import __version__
 from .config import DEFAULT_MAX_ROWS
 from .gateway import SAMPLE_ROWS, Gateway, GatewayError
+from .hints import MAX_VALUES
 from .oauth import TokenChecker, caller
 from .phi import STAND_IN_RULE
 from .rewrite import DIALECT_NAMES
@@ -133,8 +134,9 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
         return {
             "schema": "Return every table you can read in one reply: its name, any table note, and each column's "
             "name, type, token kind, what PHI mode does to it (a stand-in of that kind, a year, a birth year, an age, "
-            "a 3-digit ZIP, removed, withheld or cleaned), primary key and foreign key. No sample values. "
-            + SCHEMA_ROUTES,
+            "a 3-digit ZIP, removed, withheld or cleaned), primary key and foreign key. A column served unchanged "
+            f"may add values:a|b|c (up to {MAX_VALUES} short values) or range:first..last (dates and times). "
+            "No sample rows. " + SCHEMA_ROUTES,
             "list_tables": "List every table you can read, one line each: its name, column count, description, "
             "and which columns PHI mode changes and how, such as made-up stand-ins, years or 3-digit ZIP codes. "
             + LIST_TABLES_ROUTES,
@@ -150,8 +152,9 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
         }
     return {
         "schema": "Return every table you can read in one reply: its name, any table note, and each column's "
-        "name, type, token kind, primary key and foreign key. No sample values. A column marked tokens-inside has "
-        "personal data in the text replaced by tokens. " + SCHEMA_ROUTES,
+        "name, type, token kind, primary key and foreign key. A column that comes back as stored may add "
+        f"values:a|b|c (up to {MAX_VALUES} short values) or range:first..last (dates and times). No sample rows. "
+        "A column marked tokens-inside has personal data in the text replaced by tokens. " + SCHEMA_ROUTES,
         "list_tables": "List every table you can read, one line each: its name, column count, description, and "
         "which columns come back as tokens, and which the owner hid. " + LIST_TABLES_ROUTES,
         "describe_table": "Show one table's columns (type, what each comes back as, description) and up to "

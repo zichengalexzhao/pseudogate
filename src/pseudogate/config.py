@@ -11,7 +11,7 @@ import yaml
 from .detect import DETECT_MODES
 from .tokens import check_kind
 
-KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout"}
+KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 DEFAULT_MAX_ROWS = 100
 # Seconds: well under the minute after which MCP clients give up on a tool call and leave
@@ -38,6 +38,7 @@ class Settings:
     strict: bool = False
     audit_log: Path | None = None  # off unless set
     phi: bool = False  # PHI mode (phi.py): `phi: safe_harbor`
+    value_hints: bool = True  # schema's value lists and date ranges (hints.py)
     bigquery_datasets: list[str] = field(default_factory=list)
     bigquery_location: str | None = None
     bigquery_policy_tags: dict[str, str] = field(default_factory=dict)
@@ -77,6 +78,7 @@ def load_settings(path: str | Path | None) -> Settings:
             strict=_flag(data.get("strict", False), "strict"),
             audit_log=(path.parent / audit_log) if audit_log else None,
             phi=_phi(data.get("phi")),
+            value_hints=_flag(data.get("value_hints", True), "value_hints"),
             bigquery_datasets=_strings(bigquery.get("datasets"), "bigquery.datasets"),
             bigquery_location=bigquery.get("location"),
             bigquery_policy_tags={str(k): check_kind(v) for k, v in policy_tags.items()},

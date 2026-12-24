@@ -765,3 +765,50 @@ def test_a_text_cell_over_80_characters_carries_the_line_and_one_of_80_does_not(
     gateway.scan.join()
     assert STORED_TEXT_LINE in gateway.run_query("SELECT long FROM remarks")
     assert STORED_TEXT_LINE not in gateway.run_query("SELECT short FROM remarks")
+
+
+def test_a_short_free_text_column_gets_no_value_hint_and_hints_are_never_saved(tmp_path, monkeypatch):
+    """Intent (the approved plan for value hints): schema's value hints never show a column cleaned
+    as free text, they are read in the value scan's thread when it runs, recomputed at each start
+    and not saved in the detection file. The instructions are short and few; carrier, beside them,
+    gets its values. They hold personal data, so the reply's cleaning would also drop their list."""
+    path = tmp_path / "shop.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute(SHOP_SQL.read_text(encoding="utf-8"))
+        con.execute("CREATE TABLE deliveries (id INTEGER, carrier VARCHAR, instruction VARCHAR)")
+        con.executemany(
+            "INSERT INTO deliveries VALUES (?, ?, ?)",
+            [
+                (1, "post", "Ring Ana Farah after 5pm"),
+                (2, "courier", "Text kenji.bauer@example.com first"),
+                (3, "post", "Leave it with the neighbour"),
+                (4, "courier", "Call +1-202-555-0102 on arrival"),
+                (5, "post", "Gift wrap, no invoice inside"),
+                (6, "post", "Leave it with the neighbour"),
+            ],
+        )
+    threads = set()
+    read = DuckDBBackend.hint_rows
+
+    def watched(self, sql, rows):
+        threads.add(threading.current_thread().name)
+        return read(self, sql, rows)
+
+    monkeypatch.setattr(DuckDBBackend, "hint_rows", watched)
+    first = start(path, monkeypatch)
+    first.scan.join()
+    deliveries = next(line for line in first.schema().splitlines() if line.startswith("main.deliveries("))
+    assert "instruction varchar tokens-inside" in deliveries
+    assert deliveries.endswith("instruction varchar tokens-inside)")
+    assert "carrier varchar values:courier|post, " in deliveries
+    assert threads == {"pseudogate-value-scan"}
+    saved = DETECTED_FILE[0].read_text(encoding="utf-8")
+    assert "courier" not in saved and "values:" not in saved
+    first.backend.close()
+
+    threads.clear()
+    second = start(path, monkeypatch)  # the scan's answers are saved, so no scan thread runs
+    assert second.hints.join(10)
+    assert "carrier varchar values:courier|post, " in second.schema()
+    assert threads == {"pseudogate-value-hints"}
+    second.backend.close()

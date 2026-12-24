@@ -25,7 +25,9 @@ from conftest import (
     CUSTOMER_COUNT,
     JOIN_OF_FIVE,
     ORDER_COUNT,
+    ORDER_DATES,
     SIGNUPS_FROM_CUSTOMERS,
+    STATUS_VALUES,
     TEST_KEY,
     TOP_CUSTOMER,
     expected_token,
@@ -33,12 +35,13 @@ from conftest import (
     table_rows,
 )
 
-from pseudogate import phi
+from pseudogate import backends, phi
 from pseudogate.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend
 from pseudogate.catalog import Catalog, Table
 from pseudogate.config import load_settings
 from pseudogate.demo import DEMO_CONFIG
 from pseudogate.gateway import Gateway, GatewayError
+from pseudogate.hints import ValueHints
 from pseudogate.labels import apply_labels, labels_from_config
 from pseudogate.tokens import BIGQUERY_PARAM_NAMES, TokenKey, token_sql
 
@@ -283,6 +286,59 @@ def test_asking_for_the_columns_only_stops_at_the_dry_run(stand_in_gateway):
     assert [job.dry_run for job in client.jobs] == [True]
 
 
+class Billed:
+    """Stands in for the BigQuery client: its dry run reports ``scanned`` bytes, and a query that
+    runs returns the statuses of the demo shop's orders."""
+
+    def __init__(self, scanned: int):
+        self.scanned = scanned
+        self.jobs = []
+
+    def query(self, sql, job_config):
+        from google.cloud.bigquery.table import Row
+
+        self.jobs.append(job_config)
+        if job_config.dry_run:
+            return SimpleNamespace(total_bytes_processed=self.scanned)
+        rows = [Row((status,), {"status": 0}) for status in ("shipped", "delivered", "returned")]
+        return SimpleNamespace(result=lambda max_results, timeout: rows[:max_results])
+
+
+HINT_SQL = "SELECT DISTINCT SUBSTRING(status, 1, 41) FROM `demo-project`.shop.orders WHERE NOT status IS NULL LIMIT 13"
+
+
+@pytest.mark.parametrize(
+    ("scanned", "max_bytes", "billed"),
+    [
+        (99_999_999, GIGABYTE, 100_000_000),  # under 100 MB: runs, billed at most 100 MB
+        (100_000_000, GIGABYTE, None),  # 100 MB: not run
+        (50_000_000, 50_000_000, 50_000_000),  # at max_bytes: runs, billed at most max_bytes
+        (50_000_001, 50_000_000, None),  # over max_bytes: not run
+    ],
+)
+def test_a_hint_runs_only_when_its_dry_run_reads_under_100_mb_and_within_max_bytes(scanned, max_bytes, billed):
+    """Intent: on BigQuery a schema hint is computed only when its dry run is under 100 MB and
+    within max_bytes."""
+    client = Billed(scanned)
+    backend = BigQueryBackend(BigQuerySettings(project="demo-project", datasets=["shop"], max_bytes=max_bytes), client=client)
+    rows = backend.hint_rows(HINT_SQL, 13)
+    if billed is None:
+        assert rows is None
+        assert [job.dry_run for job in client.jobs] == [True]
+    else:
+        assert rows == [("shipped",), ("delivered",), ("returned",)]
+        assert [bool(job.dry_run) for job in client.jobs] == [True, False]
+        assert client.jobs[1].maximum_bytes_billed == billed
+
+
+def test_a_hint_job_stops_at_query_timeout_when_that_is_shorter():
+    """Intent: query_timeout stops every query pseudogate sends, a hint query included."""
+    client = Billed(scanned=10)
+    settings = BigQuerySettings(project="demo-project", datasets=["shop"], query_timeout=10)
+    BigQueryBackend(settings, client=client).hint_rows(HINT_SQL, 13)
+    assert client.jobs[1].job_timeout_ms == "10000"
+
+
 @pytest.fixture(scope="module")
 def bigquery_client():
     if not BIGQUERY_PROJECT:
@@ -406,6 +462,30 @@ def test_live_job_past_the_time_limit_is_stopped_and_the_next_query_answers(bigq
     assert job.error_result["reason"] in {"stopped", "timeout"}
     assert job._properties["configuration"]["jobTimeoutMs"] == "2000"
     assert table_rows(gateway.run_query("SELECT count(*) FROM orders")) == [[str(ORDER_COUNT)]]
+
+
+def live_orders_line(client, max_bytes: int) -> str:
+    """schema's line for orders once the hints are read."""
+    gateway = live_gateway(client, max_bytes)
+    gateway.hints = ValueHints(gateway.backend, gateway.catalog)
+    gateway.hints.run()
+    return next(line for line in gateway.schema().splitlines() if ".orders(" in line)
+
+
+def test_live_hints_are_read_only_under_100_mb_and_within_max_bytes(bigquery_demo, monkeypatch):
+    """Intent: on BigQuery a schema hint is computed only when its dry run is under 100 MB and
+    within max_bytes. Each demo column's dry run reads a few kilobytes, so a limit of 100 bytes
+    holds the hints back."""
+    shown = live_orders_line(bigquery_demo, max_bytes=GIGABYTE)
+    over_max_bytes = live_orders_line(bigquery_demo, max_bytes=100)
+    monkeypatch.setattr(backends, "HINT_BYTES", 100)
+    over_hint_bytes = live_orders_line(bigquery_demo, max_bytes=GIGABYTE)
+
+    # The sandbox tables carry no column notes, so each hint ends its column's part.
+    assert f"ordered_on date {ORDER_DATES}," in shown, shown
+    assert f"status string {STATUS_VALUES})" in shown, shown
+    for held_back in (over_max_bytes, over_hint_bytes):
+        assert "values:" not in held_back and "range:" not in held_back, held_back
 
 
 def test_live_null_records_and_json_stay_null(bigquery_client):

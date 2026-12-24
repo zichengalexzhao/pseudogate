@@ -82,6 +82,11 @@ def wait_until_running(backend, timeout: float = 10.0) -> None:
         time.sleep(0.01)
 
 
+# schema's value hints for orders, typed from src/pseudogate/demo/shop.sql
+STATUS_VALUES = "values:delivered|returned|shipped"
+ORDER_DATES = "range:2023-02-09..2025-11-07"
+
+
 def expected_token(kind: str, value: str, key: str = TEST_KEY) -> str:
     """The token worked out with Python's own HMAC, independent of the SQL under test."""
     digest = hmac.new(key.encode(), value.encode(), hashlib.sha256).hexdigest()
@@ -191,6 +196,8 @@ def open_gateway(backend: str, source: str, *extra: str, monkeypatch, key: str =
     gateway = build_gateway(parse_args(args))
     if gateway.scan:
         gateway.scan.join()  # the value scan runs in the background; most tests want it finished
+    if gateway.hints:
+        gateway.hints.join()  # and so do schema's value hints
     return gateway
 
 

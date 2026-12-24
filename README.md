@@ -387,7 +387,7 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 
 | Tool | What it does |
 | --- | --- |
-| `schema` | Every table in one reply: names, column names and types, token kinds, primary keys, foreign keys, any table note and each column's note cut at 120 characters. No sample values. The server instructions tell the agent to start here |
+| `schema` | Every table in one reply: names, column names and types, token kinds, primary keys, foreign keys, any table note and each column's note cut at 120 characters. A column that comes back as stored also shows its few short values or a date's first and last (see below). No sample rows. The server instructions tell the agent to start here |
 | `list_tables` | Tables the agent can read, their descriptions, which columns come back as tokens, and which the owner hid (in PHI mode, what each column becomes) |
 | `describe_table` | Columns, types, descriptions and three sample rows, already tokenized |
 | `run_query` | One read-only `SELECT`, returned as a short table, cut at the row cap with a note |
@@ -395,11 +395,28 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 Each has a title and is marked read-only (`readOnlyHint`) and closed-world
 (`openWorldHint: false`, it reaches only your database) for the client.
 
+In `schema`, a text column with 12 or fewer distinct values, each at most 40 characters,
+lists them, as in `status varchar values:delivered|returned|shipped`, and a date or
+timestamp column shows its first and last, as in `ordered_on date range:2023-02-09..2025-11-07`.
+So an agent filters on `'shipped'`, not `'Shipped'`, and sees where the data ends before it
+asks for the last 30 days. These show only for a column that comes back as stored: never
+for a token column, a column the owner hid or a column cleaned as free text, and in PHI
+mode only for a column it serves unchanged. A list whose values the reply's cleaning would
+change is left out.
+pseudogate reads them after startup in the background, one query per column in the
+database, stopped after 5 seconds on DuckDB and Postgres and never later than
+`query_timeout`. They run on a connection of their own, so the agent's queries do not wait
+behind them; on Postgres that is one more connection while they are read. On BigQuery a
+column's query runs only when its dry run reads under 100 MB and no more than `max_bytes`,
+and it is billed like any query. A table shows none until all of its are read. They are
+read again at each start and never saved. `value_hints: false` in the config file turns
+them off, and `serve-pg`, which has no `schema` tool, does not read them.
+
 What the client loads before the first call, measured on a Postgres server with a token key
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 566 tokens of tool definitions: 2,265 characters of tool names, parameter names and
+- About 596 tokens of tool definitions: 2,383 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
 - About 1040 characters of server instructions.
 
@@ -1188,6 +1205,7 @@ audit_log: pseudogate-audit.jsonl    # one JSON line per query, relative to this
 phi: off                     # safe_harbor: PHI mode, see PHI mode
 max_bytes: 1000000000        # BigQuery: bytes one query may scan
 allow_functions: [jaro_similarity]   # extra functions sqlglot does not know
+value_hints: true            # false: schema shows no value lists or date ranges
 bigquery:
   datasets: [shop]
   location: US
@@ -1446,7 +1464,9 @@ one JSON line to that file for each query: each `run_query`, the sample query of
 each `describe_table`, and each statement a Postgres client sends to `serve-pg`. When a
 Postgres client asks for a prepared statement's columns before binding its parameters,
 pseudogate writes one more line, for the query it sends to learn them: the statement
-with every parameter NULL and `LIMIT 0`. It is off unless set. A line holds:
+with every parameter NULL and `LIMIT 0`. The queries pseudogate sends on its own after
+startup, to detect personal data by values and to read `schema`'s value lists and date
+ranges, get no line. It is off unless set. A line holds:
 
 | Field | What it holds |
 | --- | --- |
