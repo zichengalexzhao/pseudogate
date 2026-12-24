@@ -650,8 +650,8 @@ def test_readme_size_facts_match_what_the_server_sends():
     assert abs(stated_instructions - len(instructions("postgres"))) <= 10
 
 
-# The README and the site show one demo-shop run with this fixed key: the VEIL-180 first-screen
-# before and after. The tokens are typed from that run, so a change to token making fails here.
+# The README and the site show one demo-shop run with this fixed key as their before and after.
+# The tokens are typed from that run, so a change to token making fails here.
 FIRST_SCREEN_KEY = "sample-key-for-the-readme-0123"
 FIRST_SCREEN_QUESTION = (
     "SELECT full_name, email, city, COUNT(*) AS orders FROM customers c "
@@ -671,7 +671,7 @@ FIRST_SCREEN_RAW_ROWS = [
 
 
 def test_first_screen_tables_are_one_demo_run_with_the_fixed_key(monkeypatch, tmp_path):
-    from conftest import DETECTED_FILE  # noqa: F401 - set by an autouse fixture
+    from conftest import expected_token, table_rows
     from pseudogate.cli import build_gateway, parse_args
 
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", FIRST_SCREEN_KEY)
@@ -679,13 +679,16 @@ def test_first_screen_tables_are_one_demo_run_with_the_fixed_key(monkeypatch, tm
     if gateway.scan:
         gateway.scan.join()
     reply = gateway.run_query(FIRST_SCREEN_QUESTION)
-    rows = [
-        tuple(cell.strip() for cell in line.strip("|").split("|"))
-        for line in reply.splitlines()[2:5]
-    ]
+    rows = [tuple(row) for row in table_rows(reply)]
     assert rows == FIRST_SCREEN_TOKEN_ROWS
-    # The raw column of each row is the same city and count, in the same order.
-    assert [row[2:] for row in FIRST_SCREEN_RAW_ROWS] == [row[2:] for row in rows]
+    # Each before row's name and email give, under the key, the tokens of the same row after;
+    # its city and count are the ones the agent receives unchanged.
+    for (name, email, *rest), (person, mail, *received) in zip(FIRST_SCREEN_RAW_ROWS, rows):
+        assert (person, mail) == (
+            expected_token("PERSON", name, FIRST_SCREEN_KEY),
+            expected_token("EMAIL", email, FIRST_SCREEN_KEY),
+        )
+        assert rest == received
 
     for page in (readme(), (SITE / "index.html").read_text(encoding="utf-8")):
         for row in FIRST_SCREEN_TOKEN_ROWS + FIRST_SCREEN_RAW_ROWS:

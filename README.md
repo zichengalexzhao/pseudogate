@@ -434,7 +434,7 @@ The agent can:
 
 - join on a personal column: `JOIN newsletter_signups n ON n.email = c.email`
 - count people: `COUNT(DISTINCT email)` is the real number
-- follow one person across queries: `WHERE email = 'EMAIL_ede6d8b11ab23e6d'`
+- follow one person across queries: `WHERE email = 'EMAIL_46f07896c99f4c28'`
 
 pseudogate refuses, with a message saying what to do instead:
 
@@ -773,7 +773,7 @@ names each column's change, never a value.
 ### Made-up stand-ins
 
 An identifier comes back as a realistic made-up value of its kind instead of a token, so an
-agent reads `Marylynn Still` and `434-555-0196` rather than `PERSON_afd1c68414659734`:
+agent reads `Marylynn Still` and `434-555-0196` rather than `PERSON_eceb0ea326370c7e`:
 
 | full_name | mrn | phone | birth_date | age | zip | visits |
 | --- | --- | --- | --- | --- | --- | --- |
