@@ -399,7 +399,7 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 560 tokens of tool definitions: 2,240 characters of tool names, parameter names and
+- About 566 tokens of tool definitions: 2,265 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
 - About 1040 characters of server instructions.
 
