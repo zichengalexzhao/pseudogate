@@ -1418,6 +1418,38 @@ def test_a_described_statement_whose_columns_changed_gets_0a000(reloading_endpoi
     assert counted[b"D"][6:].decode() == str(ORDER_COUNT)  # after the row's column count and the value's length
 
 
+def test_a_described_statement_whose_column_types_follow_its_parameters_runs(endpoint):
+    """From the review of the 0A000 check: a Describe binds every parameter as NULL, and Execute
+    binds the typed values, so a column whose type follows a parameter is typed differently by
+    the two with nothing changed in the catalog. Such a statement, as Npgsql prepares and pgjdbc
+    sends with a typed parameter, kept getting 0A000, also when prepared again."""
+    client = RawClient(endpoint.server.host, endpoint.server.port)
+    sql = b"SELECT $1 AS n, total * $2 AS doubled FROM orders WHERE id = 1000"
+    try:
+        client.startup("agent")
+        client.scram("agent", endpoint.password)
+        client.until(b"Z")
+        client.send(b"P", b"typed\x00" + sql + b"\x00" + struct.pack("!hii", 2, 23, 701))  # int4, float8
+        client.send(b"D", b"Styped\x00")
+        client.send(b"S")
+        client.until(b"Z")
+        values = b"".join(struct.pack("!i", len(value)) + value for value in (b"7", b"2"))
+        client.send(b"B", b"\x00typed\x00" + struct.pack("!hh", 0, 2) + values + struct.pack("!h", 0))
+        client.send(b"E", b"\x00" + struct.pack("!i", 0))
+        client.send(b"S")
+        executed = client.until(b"Z")
+    finally:
+        client.close()
+    assert [kind for kind, _ in executed] == [b"2", b"D", b"C", b"Z"], executed
+    row, at = [], 2  # after the row's column count
+    for _ in range(struct.unpack("!h", executed[1][1][:2])[0]):
+        size = struct.unpack("!i", executed[1][1][at:at + 4])[0]
+        row.append(executed[1][1][at + 4:at + 4 + size].decode())
+        at += 4 + size
+    assert row[0] == "7"
+    assert float(row[1]) == pytest.approx(316.42)  # order 1000's total, 158.21 in shop.sql, times 2
+
+
 @needs_psql
 def test_a_phi_mode_reload_keeps_a_removed_column_out_of_the_catalog(postgres_clinic, monkeypatch):
     gateway = open_phi_clinic(postgres_clinic, monkeypatch)
