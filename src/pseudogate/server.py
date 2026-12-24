@@ -77,11 +77,11 @@ PHI_RULES = (
     'You can tell the user: "Through pseudogate in PHI mode I see stand-ins for identifiers it finds, and it can miss others."'
 )
 PHI_USAGE = """\
-Identifier columns (names, record numbers, phones, emails, addresses on the web, device and
-vehicle numbers, keys) hold stand-ins drawn at random for this server run: realistic names,
-phones in 555-0100 to 555-0199, emails under example.com. The same real value gets the
-same stand-in all run, so you can join, group by, count (COUNT(DISTINCT mrn) is the
-real number) and compare with = or IN to a stand-in you were shown. Nothing else runs
+Identifier columns (names, employers, record numbers, phones, emails, addresses on the web,
+device and vehicle numbers, keys) hold stand-ins drawn at random for this server run:
+realistic names, phones in 555-0100 to 555-0199, emails under example.com. The same real
+value gets the same stand-in all run, so you can join, group by, count (COUNT(DISTINCT mrn)
+is the real number) and compare with = or IN to a stand-in you were shown. Nothing else runs
 on those columns. Dates come back as years, with a year 90 or more years back as one group,
 ZIP codes as 3 digits, and place and picture columns are removed. Text and JSON are cleaned
 in this process by a finder that can miss identifiers when the phi extra is installed, and

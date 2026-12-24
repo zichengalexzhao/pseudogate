@@ -25,11 +25,13 @@ KINDS: dict[str, str] = {
     "R": "Other unique numbers and codes",
 }
 
-# The mapping the baseline of 2026-12-21 was measured with. Labels left out, such as
-# state, gender, occupation, company_name, cvv or password, are not Safe Harbor
-# identifiers of the person, or not the kind of number the rule lists.
+# The mapping the baselines were measured with. company_name counts as a name: the rule lists
+# the identifiers of the individual's employers, and HHS's guidance names employers' names among
+# those to remove. A label cannot tell an employer from another company, so every company name
+# counts. Labels left out, such as state, gender, occupation, cvv or password, are not Safe
+# Harbor identifiers of the person, or not the kind of number the rule lists.
 NEMOTRON_LABELS: dict[str, str] = {
-    "first_name": "A", "last_name": "A",
+    "first_name": "A", "last_name": "A", "company_name": "A",
     "street_address": "B", "city": "B", "county": "B", "postcode": "B", "coordinate": "B",
     "date_of_birth": "C", "date": "C", "date_time": "C", "age": "C",
     "phone_number": "D",

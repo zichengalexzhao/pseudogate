@@ -8,7 +8,7 @@ as the work does. It holds no dates and makes no promise about when something sh
 1. **Safe by design.** Every case in the read-only bypass set is refused, and the leak
    tests (no raw personal value or token key in a reply, a log line or query text) pass
    on `main`. PHI mode leaves no more identifiers raw in text than its bench ceiling:
-   47 of 5,960 on the synthetic health records, 7 of them years it keeps as Safe Harbor
+   48 of 6,143 on the synthetic health records, 7 of them years it keeps as Safe Harbor
    allows, and none on the made-up traces.
 2. **Works first try.** From the start of the README to the first tokens takes at most
    5 minutes, and the daily agent install succeeds.

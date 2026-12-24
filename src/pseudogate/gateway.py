@@ -189,8 +189,8 @@ class Gateway:
         lines = [
             f"Tables you can read ({DIALECT_NAMES[self.catalog.dialect]}). PHI mode is on: identifier columns "
             "hold made-up stand-ins drawn at random for this server run, such as names, phone numbers in "
-            "555-0100 to 555-0199 and email addresses under example.com. They are not real people, numbers or "
-            "addresses: never act on them as real. The same real value gets the same stand-in all run, so "
+            "555-0100 to 555-0199 and email addresses under example.com. They are not real people, companies, "
+            "numbers or addresses: never act on them as real. The same real value gets the same stand-in all run, so "
             "you can join, group and count on them, and compare them with = or IN to stand-ins you were shown. "
             "Dates come back as years, with a year 90 or more years back as one group, ZIP codes as 3 digits, "
             "and some columns are removed or withheld. "

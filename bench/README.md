@@ -57,7 +57,7 @@ as one identifier, so a name labeled twice counts twice. The labels map to kinds
 
 | Kind | Nemotron-PII labels |
 | --- | --- |
-| A. Names | `first_name`, `last_name` |
+| A. Names | `first_name`, `last_name`, `company_name` |
 | B. Places smaller than a state | `street_address`, `city`, `county`, `postcode`, `coordinate` |
 | C. Dates (not year) and ages over 89 | `date_of_birth`, `date`, `date_time`, and `age` when it is over 89 |
 | D. Phone numbers | `phone_number` |
@@ -76,8 +76,10 @@ as one identifier, so a name labeled twice counts twice. The labels map to kinds
 | Q. Full-face photos and comparable images | none |
 | R. Other unique numbers and codes | `national_id`, `tax_id`, `employee_id`, `customer_id`, `unique_id`, `user_name` |
 
-Other labels, such as `state`, `gender`, `occupation`, `company_name`, `cvv` and
-`password`, are not counted.
+`company_name` counts as a name because the rule lists the identifiers of a person's
+employers, and HHS's guidance names employers' names among those to remove. A label cannot
+tell an employer from another company, so every company name counts. Other labels, such as
+`state`, `gender`, `occupation`, `cvv` and `password`, are not counted.
 
 ### Made-up agent traces
 
@@ -130,7 +132,7 @@ The systems are:
 
 - `none`: no cleaning. Every identifier the oracle can find is left raw, which shows the oracle
   finds them. Two Nemotron-PII labels spell a name differently from the text (`Mckeown` for
-  `McKeown`), so no reply can hold them, and `none` leaves 5,958 of the 5,960 raw.
+  `McKeown`), so no reply can hold them, and `none` leaves 6,141 of the 6,143 raw.
 - `pseudogate`: pseudogate's free-text cleaning as it ships.
 - `presidio-all`: a reference that runs Presidio with every recognizer pseudogate loads, keeps
   every entity at score 0.35 or more, walks JSON as pseudogate does, and replaces each span
@@ -147,11 +149,12 @@ leaves more raw than that, or when the set differs from the baseline's.
 `bench/phi/phi-ceiling.json` does the same for the `phi` system: no more raw than its counts
 on the Nemotron-PII records, and none on the made-up traces.
 
-The `phi` system leaves 47 of 5,960 identifiers raw on the Nemotron-PII records and 0 of 6,002
-on the made-up traces. Of the 47, 7 are `date` labels that are years alone, which PHI mode
+The `phi` system leaves 48 of 6,143 identifiers raw on the Nemotron-PII records and 0 of 6,002
+on the made-up traces. Of the 48, 7 are `date` labels that are years alone, which PHI mode
 keeps as Safe Harbor allows and the bench counts as raw; 35 are labels that are not
 identifiers in the text, such as `Date of Service`, `Dr.`, `[Insert Date]` and six blank
-strings; 5 are identifiers the finder missed: two surnames, `New York` and two place names.
+strings; 6 are identifiers the finder missed: two surnames, `New York`, two place names and
+one of the 183 company names.
 
 The `phi-bench` workflow runs the bench against the baseline, and the `phi` system against its
 ceiling, on pull requests that change the finder code (`src/pseudogate/freetext.py`,

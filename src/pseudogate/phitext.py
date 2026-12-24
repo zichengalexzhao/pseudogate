@@ -59,6 +59,7 @@ LANGCHAIN_EXT = 5
 _LABEL_KIND = {
     "first_name": "FIRST_NAME",
     "last_name": "LAST_NAME",
+    "company_name": "COMPANY",  # an employer's name; the model cannot tell an employer from another company
     "email": "EMAIL",
     "phone_number": "PHONE",
     "fax_number": "FAX",

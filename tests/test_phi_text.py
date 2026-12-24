@@ -227,6 +227,21 @@ def test_a_first_and_last_name_together_take_the_full_name_columns_fake():
     assert text == f"Seen {shared.for_token(KEY.token('PERSON', 'Zebadiah Quux'))} today"
 
 
+# The ask to clean employer names in text: the model's company_name label takes the stand-in an
+# employer column gives the same name. "Vexholt Cooperage" is a made-up employer of the demo clinic.
+def test_a_company_name_the_model_finds_takes_the_employer_columns_stand_in():
+    text = "Works night shifts at Vexholt Cooperage"
+
+    class Pipe:
+        def __call__(self, pieces, batch_size=16):
+            # What the pinned model returned for this note: the name, with the space before it.
+            return [[{"entity_group": "company_name", "start": 21, "end": 39}] for _ in pieces]
+
+    shared = fakes()
+    cleaned = Cleaner(shared, PhiFinder(pipe=Pipe(), recognizers=[])).clean_text(text)
+    assert cleaned == f"Works night shifts at {shared.for_token(KEY.token('COMPANY', 'Vexholt Cooperage'))}"
+
+
 def test_a_fake_is_not_computed_from_the_value():
     first = Fakes(KEY, random.Random(1)).for_value("PERSON", "Zebadiah Quux")
     second = Fakes(KEY, random.Random(1)).for_value("PERSON", "Completely Different Name")
@@ -296,6 +311,17 @@ def test_json_keys_go_through_the_finder_and_rules_and_no_entry_is_lost():
         "2019": "first visit",
         "2019 (2)": "second visit",
         "status": "plain",
+    }
+
+
+# The ask to clean employer names in text: a JSON field named employer gets the employer column's
+# stand-in for its whole value, even when the model misses the name.
+def test_an_employer_key_takes_the_employer_columns_stand_in():
+    shared = fakes()
+    cleaned = Cleaner(shared, Marks()).clean_text(json.dumps({"employer": "Vexholt Cooperage", "allergies": "latex"}))
+    assert json.loads(cleaned) == {
+        "employer": shared.for_token(KEY.token("COMPANY", "Vexholt Cooperage")),
+        "allergies": "latex",
     }
 
 
@@ -464,6 +490,7 @@ def test_a_phone_the_code_rule_misses_is_still_found():
     ("change", "kind", "becomes"),
     [
         (CLEAN, "MRN", FAKE),
+        (CLEAN, "COMPANY", FAKE),  # a column of employer names, as the ask to treat them as identifiers says
         (CLEAN, "ADDRESS", REMOVED),
         (CLEAN, "DATE", CLEAN),
         (REMOVED, "MRN", REMOVED),
