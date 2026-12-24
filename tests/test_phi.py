@@ -836,6 +836,8 @@ def test_a_number_column_of_a_record_numbers_name_gets_its_stand_ins(tmp_path, m
 
 
 def test_a_record_number_listed_public_comes_back(tmp_path, monkeypatch, caplog):
+    # Listed after a first start saved it as a record number, as an owner fixing a false hit does.
+    open_records(tmp_path, monkeypatch).backend.close()
     gateway = open_records(tmp_path, monkeypatch, "public:\n  - patients.chart\n")
     patients = charts(gateway, "SELECT chart FROM patients")
     visits = charts(gateway, "SELECT chart FROM visits")
