@@ -9,7 +9,7 @@ a foreign key the catalog holds fails.
 from __future__ import annotations
 
 import pytest
-from conftest import CUSTOMER_COUNT, TEST_KEY, open_gateway
+from conftest import CUSTOMER_COUNT, ORDER_DATES, STATUS_VALUES, TEST_KEY, open_gateway
 
 from pseudogate.catalog import Catalog, Column, Table
 from pseudogate.gateway import Gateway
@@ -130,8 +130,6 @@ def test_a_column_note_goes_through_the_free_text_cleaner():
 # the last 30 days" returned 0 because the data ends 2025-11-07. schema shows a short text
 # column's values and a date column's range, only for columns that come back as stored.
 # The values and dates are typed from src/pseudogate/demo/shop.sql and clinic.sql.
-STATUS_VALUES = "values:delivered|returned|shipped"
-ORDER_DATES = "range:2023-02-09..2025-11-07"
 CITY_VALUES = "values:Brookside|Fairview|Hillcrest|Lakeview|Milltown|Oakdale|Riverton|Springfield"
 NOTE_COMMENT = "Free text a support agent wrote about the shopper."  # shop.sql's comment on support_notes.note
 

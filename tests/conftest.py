@@ -82,6 +82,11 @@ def wait_until_running(backend, timeout: float = 10.0) -> None:
         time.sleep(0.01)
 
 
+# schema's value hints for orders, typed from src/pseudogate/demo/shop.sql
+STATUS_VALUES = "values:delivered|returned|shipped"
+ORDER_DATES = "range:2023-02-09..2025-11-07"
+
+
 def expected_token(kind: str, value: str, key: str = TEST_KEY) -> str:
     """The token worked out with Python's own HMAC, independent of the SQL under test."""
     digest = hmac.new(key.encode(), value.encode(), hashlib.sha256).hexdigest()

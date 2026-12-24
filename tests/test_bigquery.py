@@ -25,7 +25,9 @@ from conftest import (
     CUSTOMER_COUNT,
     JOIN_OF_FIVE,
     ORDER_COUNT,
+    ORDER_DATES,
     SIGNUPS_FROM_CUSTOMERS,
+    STATUS_VALUES,
     TEST_KEY,
     TOP_CUSTOMER,
     expected_token,
@@ -33,12 +35,13 @@ from conftest import (
     table_rows,
 )
 
-from pseudogate import phi
+from pseudogate import backends, phi
 from pseudogate.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend
 from pseudogate.catalog import Catalog, Table
 from pseudogate.config import load_settings
 from pseudogate.demo import DEMO_CONFIG
 from pseudogate.gateway import Gateway, GatewayError
+from pseudogate.hints import ValueHints
 from pseudogate.labels import apply_labels, labels_from_config
 from pseudogate.tokens import BIGQUERY_PARAM_NAMES, TokenKey, token_sql
 
@@ -451,6 +454,29 @@ def test_live_job_past_the_time_limit_is_stopped_and_the_next_query_answers(bigq
     assert job.error_result["reason"] in {"stopped", "timeout"}
     assert job._properties["configuration"]["jobTimeoutMs"] == "2000"
     assert table_rows(gateway.run_query("SELECT count(*) FROM orders")) == [[str(ORDER_COUNT)]]
+
+
+def live_orders_line(client, max_bytes: int) -> str:
+    """schema's line for orders once the hints are read."""
+    gateway = live_gateway(client, max_bytes)
+    gateway.hints = ValueHints(gateway.backend, gateway.catalog)
+    gateway.hints.run()
+    return next(line for line in gateway.schema().splitlines() if ".orders(" in line)
+
+
+def test_live_hints_are_read_only_under_100_mb_and_within_max_bytes(bigquery_demo, monkeypatch):
+    """Intent: on BigQuery a schema hint is computed only when its dry run is under 100 MB and
+    within max_bytes. Each demo column's dry run reads a few kilobytes, so a limit of 100 bytes
+    holds the hints back."""
+    shown = live_orders_line(bigquery_demo, max_bytes=GIGABYTE)
+    over_max_bytes = live_orders_line(bigquery_demo, max_bytes=100)
+    monkeypatch.setattr(backends, "HINT_BYTES", 100)
+    over_hint_bytes = live_orders_line(bigquery_demo, max_bytes=GIGABYTE)
+
+    assert f"status string {STATUS_VALUES} " in shown, shown
+    assert f"ordered_on date {ORDER_DATES} " in shown, shown
+    for held_back in (over_max_bytes, over_hint_bytes):
+        assert "values:" not in held_back and "range:" not in held_back, held_back
 
 
 def test_live_null_records_and_json_stay_null(bigquery_client):
