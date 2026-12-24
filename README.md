@@ -956,7 +956,7 @@ person, company or identifier:
 | Kind | Stand-in |
 | --- | --- |
 | names | a first name and a surname from the 1990 Census name frequency lists |
-| employer and company names | a surname from the same lists, a trade such as `Supply` and an ending such as `Co.` |
+| employer and company names | a surname from the same lists, a word that names no line of work, such as `Holdings`, and an ending such as `Co.` |
 | phone and fax | an area code, then 555-0100 to 555-0199, the range kept for fiction |
 | email | `first.last` and a number at `example.com` ([RFC 2606](https://www.rfc-editor.org/rfc/rfc2606)) |
 | URL | a path on a host under `example.com` |
@@ -1043,6 +1043,10 @@ for initials, such as `initials` or `middle_initial`, is a name stand-in. Initia
 name, such as `signed_by`, and a three-letter name missing from the Census lists come back as
 written unless you label the column. Strings are sent to the model in batches.
 
+The model cannot tell an employer from another company, so a company name it finds in text or
+JSON, such as a hospital, clinic, insurer or pharmacy, also comes back as a company stand-in.
+`public:` keeps a whole column as written, so it cannot keep only the company names in a note.
+
 The server loads the model before it answers its MCP client: about 2 seconds on a laptop once
 the model is on disk. The first start also downloads it, about 580 MB, which can take longer
 than a client waits for a server to start. Run `pseudogate check --phi` with the same flags
@@ -1066,7 +1070,7 @@ mode:
 
 | Identifier | In a column | In text and JSON | Removed by free-text cleaning → by PHI mode |
 | --- | --- | --- | --- |
-| Names, employer names | stand-in | model | 82% → 99.5% |
+| Names, company names | stand-in | model | 82% → 99.5% |
 | Places smaller than a state | street, city and county removed; ZIP to 3 digits | model | 49% → 99% |
 | Dates other than the year, ages over 89 | year; a year 90 or more years back grouped; age over 89 grouped | model; a year 90 or more years back grouped | 1% → 97% |
 | Phone | stand-in | pattern, model | 99.5% → 100% |
