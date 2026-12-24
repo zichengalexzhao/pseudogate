@@ -278,9 +278,8 @@ class Gateway:
             if cleaner is None and self.column_cleaner and query.text_columns != frozenset():
                 cleaner, only = self.column_cleaner, query.text_columns
             entry.query = query
-            self._refuse_typed_personal_data(
-                query, self.phi_cleaner if self.phi else cleaner or (self.column_cleaner if only != frozenset() else None)
-            )
+            # Only a reply that will be cleaned can turn a typed value into a column's token.
+            self._refuse_typed_personal_data(query, self.phi_cleaner if self.phi else cleaner)
             result = self.backend.execute(query, self.key, max_rows)
             if self.phi:
                 entry.kinds = token_kinds(result.rows)

@@ -25,6 +25,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Fixed
 
+- A text value typed in the select list, such as `SELECT 'Mark' AS label FROM orders`, and a date part or format string, such as `date_part('dow', ordered_on)` or `strftime(ordered_on, '%Y-%m')`, are no longer refused with reason `typed-value` when the reply holds no cleaned text. The check now runs only when the reply will be cleaned: free-text cleaning on for every column, PHI mode, or a query that reads a column found by value detection. A typed email beside that column, such as `SELECT 'kenji.bauer@example.com' AS e, note FROM support_notes`, is still refused.
 - In normal mode, a comparison that uses a token column only to choose rows inside a window or a subquery now runs. Examples are `QUALIFY row_number() OVER (PARTITION BY email ORDER BY ordered_on DESC) = 1` (each customer's latest order) and a scalar subquery whose own `WHERE` tests the token. They were refused with reason `typed-filter`, though the comparison is on the window's or subquery's number, not the token. A comparison with the token's own value, such as `first_value(email) OVER (...) = 'a@b.com'`, is still refused.
 
 ## [0.3.1] - 2026-12-22

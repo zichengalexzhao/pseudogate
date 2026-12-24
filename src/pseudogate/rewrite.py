@@ -198,10 +198,31 @@ def _typed_text(tree: exp.Expression) -> tuple[str, ...]:
         if _in_join_condition(node):
             continue
         parent = node.parent
+        if _names_a_date_part_or_format(parent):
+            continue
         if isinstance(parent, exp.Cast) and not parent.to.is_type(*exp.DataType.TEXT_TYPES):
             continue  # DATE '2024-01-01' is read as a date, not returned as text
         found.setdefault(str(node.this))
     return tuple(found)
+
+
+# Functions whose result is a date, a number or text built from a format, not the literal
+# itself. Some dialects parse them to typed nodes and some leave them anonymous.
+_DATE_FORMAT_NODES = (exp.TimeToStr, exp.StrToTime, exp.StrToDate, exp.DateTrunc, exp.TimestampTrunc, exp.Extract)
+_DATE_FORMAT_FUNCTIONS = frozenset(
+    {
+        "date_part", "datepart", "date_trunc", "datetime_trunc", "timestamp_trunc", "time_trunc", "extract",
+        "strftime", "strptime", "to_char", "to_date", "to_timestamp", "format_date", "format_datetime",
+        "format_time", "format_timestamp", "parse_date", "parse_datetime", "parse_time", "parse_timestamp",
+    }
+)  # fmt: skip
+
+
+def _names_a_date_part_or_format(parent: exp.Expression | None) -> bool:
+    """Whether a text literal is an argument of a function that returns no part of that text."""
+    if isinstance(parent, _DATE_FORMAT_NODES):
+        return True
+    return isinstance(parent, exp.Anonymous) and str(parent.this).lower() in _DATE_FORMAT_FUNCTIONS
 
 
 def _in_join_condition(node: exp.Expression) -> bool:
