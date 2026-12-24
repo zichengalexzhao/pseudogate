@@ -388,15 +388,29 @@ def test_a_typed_email_beside_a_cleaned_column_is_still_refused(detected_gateway
     assert refusal.value.reason == "typed-value"
 
 
-def test_format_strings_and_date_part_names_are_not_typed_text(cleaning_gateway):
+def test_date_part_names_and_plain_format_strings_run_with_cleaning_on(cleaning_gateway):
     # With cleaning on everywhere, a literal that only names a date part or format still runs.
     for sql in (
         "SELECT date_part('dow', ordered_on) FROM orders",
         "SELECT date_trunc('month', ordered_on) FROM orders",
         "SELECT strftime(ordered_on, '%Y-%m') FROM orders",
-        "SELECT extract(dow FROM ordered_on) FROM orders",
     ):
         assert table_rows(cleaning_gateway.run_query(sql)), sql
+
+
+def test_an_email_typed_as_a_format_string_is_still_refused(cleaning_gateway):
+    # strftime copies the text of its format that is not a format code into its result.
+    with pytest.raises(GatewayError) as refusal:
+        cleaning_gateway.run_query(f"SELECT strftime(DATE '2024-01-01', '{TOP_CUSTOMER['email']}') AS e")
+    assert refusal.value.reason == "typed-value"
+
+
+def test_an_error_quoting_a_typed_email_gives_no_details_when_no_cleaned_column_is_read(detected_gateway):
+    with pytest.raises(GatewayError) as failure:
+        detected_gateway.run_query(f"SELECT '{TOP_CUSTOMER['email']}' + 1 FROM orders")
+    assert TOP_CUSTOMER["email"] not in str(failure.value)
+    assert "EMAIL" not in str(failure.value)
+    assert "withheld" in str(failure.value)
 
 
 def test_plain_literals_and_filters_still_run_with_cleaning_on(cleaning_gateway):

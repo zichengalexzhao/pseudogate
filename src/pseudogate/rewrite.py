@@ -99,6 +99,8 @@ class Rewritten:
     # The text literals the client typed outside any filter. They can come back in a result,
     # where a cleaner would give a personal value in one the token or stand-in a column has.
     typed_text: tuple[str, ...] = ()
+    # Every text literal of the query, filters included. A database error can quote one.
+    all_text: tuple[str, ...] = ()
 
 
 def rewrite(
@@ -126,6 +128,7 @@ def rewrite(
         sources.append((node, table))
 
     typed_text = _typed_text(tree)
+    all_text = tuple(dict.fromkeys(str(n.this) for n in tree.find_all(exp.Literal) if n.is_string and str(n.this).strip()))
     swaps: list[tuple[exp.Literal, str]] = []
     typed_tokens: list[Column] = []
     settled_outputs = None
@@ -180,6 +183,7 @@ def rewrite(
         settled_outputs=settled_outputs,
         text_pieces=text_pieces,
         typed_text=typed_text,
+        all_text=all_text,
     )
 
 
@@ -198,7 +202,7 @@ def _typed_text(tree: exp.Expression) -> tuple[str, ...]:
         if _in_join_condition(node):
             continue
         parent = node.parent
-        if _names_a_date_part_or_format(parent):
+        if _is_date_part_unit(node):
             continue
         if isinstance(parent, exp.Cast) and not parent.to.is_type(*exp.DataType.TEXT_TYPES):
             continue  # DATE '2024-01-01' is read as a date, not returned as text
@@ -206,23 +210,28 @@ def _typed_text(tree: exp.Expression) -> tuple[str, ...]:
     return tuple(found)
 
 
-# Functions whose result is a date, a number or text built from a format, not the literal
-# itself. Some dialects parse them to typed nodes and some leave them anonymous.
-_DATE_FORMAT_NODES = (exp.TimeToStr, exp.StrToTime, exp.StrToDate, exp.DateTrunc, exp.TimestampTrunc, exp.Extract)
-_DATE_FORMAT_FUNCTIONS = frozenset(
+# A date part or unit word names no person. Format and parse functions are not skipped:
+# strftime and to_char copy any text that is not a format code into their result.
+_DATE_PART_NODES = (exp.DateTrunc, exp.TimestampTrunc, exp.Extract)
+_DATE_PART_FUNCTIONS = frozenset(
+    {"date_part", "datepart", "date_trunc", "datetime_trunc", "timestamp_trunc", "time_trunc", "extract"}
+)
+_DATE_PART_UNITS = frozenset(
     {
-        "date_part", "datepart", "date_trunc", "datetime_trunc", "timestamp_trunc", "time_trunc", "extract",
-        "strftime", "strptime", "to_char", "to_date", "to_timestamp", "format_date", "format_datetime",
-        "format_time", "format_timestamp", "parse_date", "parse_datetime", "parse_time", "parse_timestamp",
+        "year", "quarter", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond",
+        "dow", "doy", "dayofweek", "dayofyear", "dayofmonth", "isodow", "isoyear", "epoch", "decade",
+        "century", "millennium", "weekday", "yearweek", "isoweek", "julian", "timezone", "date", "time",
     }
 )  # fmt: skip
 
 
-def _names_a_date_part_or_format(parent: exp.Expression | None) -> bool:
-    """Whether a text literal is an argument of a function that returns no part of that text."""
-    if isinstance(parent, _DATE_FORMAT_NODES):
-        return True
-    return isinstance(parent, exp.Anonymous) and str(parent.this).lower() in _DATE_FORMAT_FUNCTIONS
+def _is_date_part_unit(literal: exp.Literal) -> bool:
+    """Whether a text literal is the unit word of a date function, such as 'dow' in date_part('dow', d)."""
+    parent = literal.parent
+    named = isinstance(parent, _DATE_PART_NODES) or (
+        isinstance(parent, exp.Anonymous) and str(parent.this).lower() in _DATE_PART_FUNCTIONS
+    )
+    return named and str(literal.this).strip().lower() in _DATE_PART_UNITS
 
 
 def _in_join_condition(node: exp.Expression) -> bool:
