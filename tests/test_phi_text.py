@@ -41,7 +41,7 @@ from pseudogate.gateway import PERSONAL_MARK, GatewayError
 from pseudogate.phi import birth_cutoff, CLEAN, FAKE, REMOVED, ZIP3
 from pseudogate.phitext import WINDOW_CHARS, WINDOW_STEP, Cleaner, PhiFinder, Span, unpack_msgpack
 from pseudogate.tokens import TokenKey
-from pseudogate.valuescan import read_saved
+from pseudogate.valuescan import ValueScan, read_saved
 
 ROOT = Path(__file__).resolve().parent.parent
 KEY = TokenKey(TEST_KEY.encode())
@@ -534,6 +534,42 @@ def test_value_detection_marks_a_text_column(tmp_path, monkeypatch):
     # The code rule marks each value whole as an ID, so the column becomes an ID column.
     assert "made-up ID stand-in" in listed
     assert not any(value in text for value in ("84729103", "10293847", "56473829", "91827364"))
+
+
+def test_a_start_that_fails_on_its_audit_log_saves_nothing_and_the_next_start_checks_by_value(tmp_path, monkeypatch):
+    # Intent (a reported bug): a start that fails after the value scan could begin leaves no
+    # table saved as unreadable, so the next start checks it by value.
+    db = tmp_path / "ids.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE records (body VARCHAR)")
+        con.executemany("INSERT INTO records VALUES (?)", [("84729103",), ("10293847",), ("56473829",), ("91827364",)])
+    config = tmp_path / "pseudogate.yaml"
+    detected = tmp_path / "detected.yaml"
+    started = []
+    start_scan = ValueScan.start
+
+    def watch(self, then=None):
+        started.append(self)
+        start_scan(self, then)
+
+    monkeypatch.setattr(ValueScan, "start", watch)
+    config.write_text('detect: "values"\naudit_log: missing-folder/audit.jsonl\n')
+    with pytest.raises(OSError, match="audit_log: could not open"):
+        _phi_gateway(db, config, Marks(), detected, monkeypatch)
+    for scan in started:
+        scan.join()  # a scan the failed start began has saved its file once it ends
+    assert not detected.exists()
+
+    config.write_text('detect: "values"\naudit_log: audit.jsonl\n')
+    gateway = _phi_gateway(db, config, Marks(), detected, monkeypatch)
+    try:
+        gateway.scan.join()
+        listed = gateway.describe_table("records")
+    finally:
+        gateway.backend.close()
+    assert "made-up ID stand-in" in listed
+    assert read_saved(detected).unreadable == frozenset()
+    assert "main.records" in read_saved(detected).scanned
 
 
 def test_value_detection_reads_a_column_without_its_base64_media(tmp_path, monkeypatch):

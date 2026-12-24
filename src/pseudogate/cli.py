@@ -792,6 +792,15 @@ def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gate
         column_cleaner = Cleaner(key, detector)
         if wanted:
             cleaner = column_cleaner
+    _warn_about_credentials(args)
+    # Every step that can stop the start runs before the scan starts. Closing the backend under
+    # a running scan fails each table's sample, and the scan saves those tables as unreadable,
+    # so later starts would serve them on name rules alone until --rescan.
+    try:
+        audit = _open_audit(args, settings)
+    except OSError:
+        backend.close()
+        raise
     if detector is not None and settings.detect != "off" and settings.detect != "names":
         saved = _detected_path(args)
         try:
@@ -800,8 +809,9 @@ def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gate
             scan.start(then=hints.run if hints else None)
         except (ValueError, OSError):
             backend.close()
+            if audit is not None:
+                audit.close()
             raise
-    _warn_about_credentials(args)
     personal = sum(len(t.personal) for t in catalog.tables)
     scan_pending = bool(scan and scan.waiting())
     _log_detected(catalog)
@@ -814,11 +824,6 @@ def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gate
         backend.dialect,
         ", cleaning free text" if cleaner else "",
     )
-    try:
-        audit = _open_audit(args, settings)
-    except OSError:
-        backend.close()
-        raise
     if hints is not None and scan is None:
         hints.start()
     gateway = Gateway(
@@ -873,6 +878,10 @@ def _build_phi_gateway(
     cleaner = phitext.Cleaner(fakes, finder, cutoff=mode.cutoff) if finder else None
     scan = None
     hints = ValueHints(backend, catalog, phi=True) if value_hints else None
+    _warn_about_credentials(args)
+    # Before the scan starts: build_gateway closes the backend on any error this function raises,
+    # and a scan still running would then save every table it had left as unreadable.
+    audit = _open_audit(args, settings)
     if finder is not None and settings.detect not in ("off", "names"):
         try:
             scan = ValueScan(
@@ -887,10 +896,10 @@ def _build_phi_gateway(
             scan.start(then=hints.run if hints else None)
         except (ValueError, OSError):
             backend.close()
+            if audit is not None:
+                audit.close()
             raise
-    _warn_about_credentials(args)
     logger.info("serving %d tables in PHI mode from %s", len(catalog.tables), backend.dialect)
-    audit = _open_audit(args, settings)
     if hints is not None and scan is None:
         hints.start()
     return Gateway(
