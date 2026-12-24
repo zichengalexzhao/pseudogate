@@ -24,6 +24,10 @@ Intent (a reported crash): a server whose MCP client closes the session while th
 still running exits cleanly, without "libblis: Aborting." or an abort signal. Closing stops the
 scan, waits for the check running then, and saves the tables already checked, so the next start
 checks only the rest.
+
+Intent (a reported bug): a start that fails after the value scan could begin, such as on an
+audit_log path that cannot be opened, leaves no table saved as unreadable, so the next start
+checks every table by value and cleans what it finds.
 """
 
 from __future__ import annotations
@@ -45,7 +49,7 @@ from pseudogate.backends import DuckDBBackend
 from pseudogate.cli import _close, build_gateway, parse_args
 from pseudogate.demo import SHOP_SQL
 from pseudogate.gateway import GatewayError
-from pseudogate.valuescan import CELL_CHARS, FREE_TEXT, SAMPLE_ROWS, read_saved
+from pseudogate.valuescan import CELL_CHARS, FREE_TEXT, SAMPLE_ROWS, ValueScan, read_saved
 
 WAIT = "Still checking this table for personal data"
 
@@ -266,6 +270,31 @@ def test_closing_the_server_waits_for_the_check_running_and_saves_the_tables_che
     assert sampled == ["customers", "newsletter_signups", "orders", "support_notes"]
     assert first_row(second, "SELECT who FROM contacts LIMIT 1")[0].startswith("PERSON_")
     _close(second)
+
+
+def test_a_start_that_fails_on_its_audit_log_saves_nothing_and_the_next_start_checks_every_table(shop, tmp_path, monkeypatch):
+    started = []
+    start_scan = ValueScan.start
+
+    def watch(self, then=None):
+        started.append(self)
+        start_scan(self, then)
+
+    monkeypatch.setattr(ValueScan, "start", watch)
+    with pytest.raises(OSError, match="audit_log: could not open"):
+        start(shop, monkeypatch, "--audit-log", str(tmp_path / "missing-folder" / "audit.jsonl"))
+    for scan in started:
+        scan.join()  # a scan the failed start began has saved its file once it ends
+    assert not DETECTED_FILE[0].exists()
+
+    gateway = start(shop, monkeypatch, "--audit-log", str(tmp_path / "audit.jsonl"))
+    gateway.scan.join()
+    note = first_row(gateway, "SELECT note FROM support_notes WHERE id = 1")[0]
+    _close(gateway)
+    assert note.startswith(f"{expected_token('PERSON', 'Kenji Bauer')} called from {expected_token('PHONE', '+1-202-555-0106')}")
+    saved = read_saved(DETECTED_FILE[0])
+    assert saved.unreadable == frozenset()
+    assert set(saved.scanned) == {"main.contacts", "main.customers", "main.newsletter_signups", "main.orders", "main.support_notes"}
 
 
 # Run as the server: each column's check spends half a second in BLIS matrix multiplies, the
