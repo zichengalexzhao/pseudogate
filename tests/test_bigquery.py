@@ -104,6 +104,40 @@ class StillRunning(DryRunOnly):
         self.job_ended.set()
 
 
+class FinishesInTime(DryRunOnly):
+    """Stands in for the BigQuery client: dry runs pass, and each job counts the demo orders in
+    0.2 s, as BigQuery names an unnamed count."""
+
+    def __init__(self):
+        super().__init__(scanned=10)
+        self.cancelled = []
+
+    def query(self, sql, job_config):
+        if job_config.dry_run:
+            return super().query(sql, job_config)
+        self.jobs.append(job_config)
+
+        class Job:
+            job_id, project, location = "count_job", "demo-project", "US"
+
+            def result(self, **options):
+                from google.cloud.bigquery import SchemaField
+                from google.cloud.bigquery.table import Row
+
+                class Rows(list):
+                    schema = [SchemaField("f0_", "INTEGER")]
+
+                # A job takes time: one already done when the wait starts would hide a deadline
+                # that has already passed.
+                time.sleep(0.2)
+                return Rows([Row((ORDER_COUNT,), {"f0_": 0})])
+
+        return Job()
+
+    def cancel_job(self, job_id, **options):
+        self.cancelled.append(job_id)
+
+
 @pytest.fixture
 def stand_in_gateway(demo_duckdb):
     def build(client, **settings):
@@ -211,15 +245,23 @@ def test_a_job_past_the_time_limit_is_answered_at_the_limit_and_then_cancelled(s
     started = time.monotonic()
     with pytest.raises(GatewayError) as stopped:
         stand_in_gateway(client, query_timeout=1).run_query(JOIN_OF_FIVE)
+    elapsed = time.monotonic() - started
     # A live run answered over two seconds late: the wait for the job's rows lasted until
     # BigQuery ended the job, and the cancel request's round trip came before the answer.
-    assert time.monotonic() - started < 1 + 0.5
+    assert 1 <= elapsed < 1 + 0.5
     client.answer_cancel.set()
     assert str(stopped.value) == stopped_after(1)
     # The client library keeps the setting as the API's int64 string.
     assert [job.job_timeout_ms for job in client.jobs if not job.dry_run] == ["1000"]
     assert client.job_ended.wait(5)
     assert client.cancelled == ["stop_job"]
+
+
+def test_a_job_that_finishes_within_the_limit_returns_its_rows_and_is_not_cancelled(stand_in_gateway):
+    client = FinishesInTime()
+    reply = stand_in_gateway(client, query_timeout=1).run_query("SELECT count(*) FROM orders")
+    assert table_rows(reply) == [[str(ORDER_COUNT)]]
+    assert client.cancelled == []
 
 
 def test_dry_run_that_is_not_a_select_is_refused(stand_in_gateway):
