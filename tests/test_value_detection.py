@@ -370,23 +370,32 @@ def test_a_query_that_reaches_the_detected_column_by_a_shape_no_name_shows_is_re
 def test_a_scan_that_fails_closes_only_its_table_and_says_only_the_error_class(shop, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="pseudogate")
     sample = DuckDBBackend.sample
-    checking = threading.Event()
+    query_waits = threading.Event()
+
+    class Watch(logging.Handler):
+        def emit(self, record):
+            if record.getMessage().startswith("a query waits"):
+                query_waits.set()
 
     def broken_for_notes(self, table, columns, rows, **options):
         if table.name == "support_notes":
+            query_waits.wait(10)  # the check fails while the query waits for it
             raise KeyError("Kenji Bauer")
-        checking.set()
         return sample(self, table, columns, rows, **options)
 
     monkeypatch.setattr(DuckDBBackend, "sample", broken_for_notes)
-    # Only contacts and support_notes are left to check, so no other check ends while the query waits.
-    gateway = start(shop, monkeypatch, config="public: [customers.city, newsletter_signups.source, orders.status]\n")
-    gateway.scan.wait = 20
-    checking.wait(5)  # contacts, first by name, is being checked
-    began = time.monotonic()
-    with pytest.raises(GatewayError, match="could not be checked for personal data"):
-        gateway.run_query("SELECT note FROM support_notes")
-    assert time.monotonic() - began < 10  # refused when the check failed, not when the wait ran out
+    watch = Watch()
+    logging.getLogger("pseudogate").addHandler(watch)
+    try:
+        # Only contacts and support_notes are left to check, so no other check ends while the query waits.
+        gateway = start(shop, monkeypatch, config="public: [customers.city, newsletter_signups.source, orders.status]\n")
+        gateway.scan.wait = 20
+        began = time.monotonic()
+        with pytest.raises(GatewayError, match="could not be checked for personal data"):
+            gateway.run_query("SELECT note FROM support_notes")
+        assert time.monotonic() - began < 10  # refused when the check failed, not when the wait ran out
+    finally:
+        logging.getLogger("pseudogate").removeHandler(watch)
     gateway.scan.join()
     with pytest.raises(GatewayError, match="could not be checked for personal data"):
         gateway.run_query("SELECT note FROM support_notes")

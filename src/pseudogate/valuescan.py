@@ -174,8 +174,10 @@ class ValueScan:
                 key=lambda item: wanted.index(item[0].display_name),
             )
             if front:
-                logger.info("value scan: checking %s next for a query", ", ".join(table.display_name for table, _ in front))
                 self._todo = front + [item for item in self._todo if item[0].display_name not in wanted]
+            unchecked = [name for name in wanted if name in self._pending]
+            if unchecked:
+                logger.info("a query waits up to %g seconds for the value check of %s", self.wait, ", ".join(unchecked))
             while self._pending.intersection(wanted):
                 left = deadline - time.monotonic()
                 if left <= 0:
