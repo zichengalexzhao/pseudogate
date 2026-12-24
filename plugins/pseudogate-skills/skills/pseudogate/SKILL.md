@@ -25,7 +25,7 @@ does not match comes back as stored.
   `substr`, `length`, `left`, `right` and the byte, bit and octet lengths on a token column
   are refused, also through a position such as `ORDER BY 3` into `*` and through a name a
   CTE or subquery gives the column. Sort by another column.
-- Columns that are not marked come back as they are.
+- Columns that are not marked come back as they are, except a column named like a secret, such as `api_key` or `password_hash`. The owner hid it: it is left out of results, and a query that names it is refused. List it under `public:` to serve it as stored.
 - Free-text cells can hold names, emails and phone numbers; with free-text cleaning on,
   those parts come back as the same kinds of tokens.
 - A text column marked "detected by values" is cleaned after the query runs, so SQL can
@@ -34,9 +34,9 @@ does not match comes back as stored.
 
 ## What the tools do
 
-- `schema` returns every table's columns, types, token kinds, primary keys, foreign keys and table notes in one reply, with no sample rows. Call it first.
-- `list_tables` lists the tables served and marks the columns that become tokens.
-- `describe_table` lists one table's columns, which become tokens, and sample rows.
+- `schema` returns every table's columns, types, token kinds, primary keys, foreign keys and table notes in one reply, marks a column the owner hid as `hidden`, and has no sample rows. Call it first.
+- `list_tables` lists the tables served and marks the columns that become tokens, and names columns the owner hid.
+- `describe_table` lists one table's columns, which become tokens, which the owner hid, and sample rows. A hidden column shows no value.
 - `run_query` runs a single `SELECT`. Any other statement, a second statement, a file
   read or a write is refused, and a reply is cut at the row, time and byte limits it
   states.

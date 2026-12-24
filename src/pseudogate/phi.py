@@ -38,7 +38,8 @@ from pathlib import Path
 from sqlglot import exp
 
 from .catalog import Column, Table, ascii_lower
-from .detect import is_boolean_type, name_words
+from .detect import ends_with as _ends_with
+from .detect import is_boolean_type, is_secret_name, name_words
 from .extras import install_fix
 from .fakes import Fakes
 from .labels import Label
@@ -185,14 +186,6 @@ def type_class(type_name: str) -> str:
     )
 
 
-def _ends_with(words: list[str], terms: Iterable[str]) -> bool:
-    for term in terms:
-        parts = term.split("_")
-        if words[-len(parts):] == parts:
-            return True
-    return False
-
-
 def identifier_kind(name: str) -> str | None:
     """The stand-in kind an identifier's column name implies, or None."""
     words = name_words(name)
@@ -313,11 +306,17 @@ def classify(tables: list[Table], public: list[Label], *, clean_text: bool = Fal
     """
     for table in tables:
         for column in table.columns:
-            column.change, column.why = "", ""
+            column.change, column.why, column.hidden = "", "", ""
+            listed_public = any(label.matches(table, column.name) for label in public)
+            secret = not is_boolean_type(column.type) and is_secret_name(column.name)
             if column.labelled in LABELS and column.kind:
                 column.change, column.why, column.kind = _change_for_label(column)
-            elif any(label.matches(table, column.name) for label in public):
+            elif listed_public:
                 column.labelled, column.change, column.kind = "public", PUBLIC, None
+            elif secret:
+                # Same list as normal mode: left out, not a stand-in. A token of a secret is useless.
+                column.hidden = "name"
+                column.change, column.why, column.kind = REMOVED, "the owner hid this column", None
             else:
                 column.change, column.why, column.kind = _change_for_name(column)
                 column.detected = "name" if column.change == FAKE else ""
@@ -660,11 +659,14 @@ def _star_in_place(star: exp.Star) -> bool:
     return isinstance(parent, (exp.Select, exp.Count))
 
 
-def _refuse_hidden(tree: exp.Expression, sources: list) -> None:
-    """Name the reason when the SQL reads a removed or withheld column.
+def first_named_column(
+    tree: exp.Expression, sources: list, is_hidden: Callable[[Column], bool]
+) -> Column | None:
+    """The first column the SQL names that ``is_hidden`` picks, or None.
 
     Such columns are left out of the subquery, so the database would refuse the query anyway;
-    this says why.
+    a caller uses this to say why. A name another table or an alias also provides is not taken
+    for the hidden one unless it is qualified.
     """
     by_reference: dict[tuple[str, str], Column] = {}
     by_name: dict[str, Column] = {}
@@ -672,13 +674,13 @@ def _refuse_hidden(tree: exp.Expression, sources: list) -> None:
     for node, table in sources:
         for column in table.columns:
             name = ascii_lower(column.name)
-            if column.change in HIDDEN:
+            if is_hidden(column):
                 by_reference[(ascii_lower(node.alias_or_name), name)] = column
                 by_name.setdefault(name, column)
             else:
                 visible.add(name)
     if not by_name:
-        return
+        return None
     visible |= {ascii_lower(alias.alias) for alias in tree.find_all(exp.Alias)}
     used = [(ascii_lower(c.table), ascii_lower(c.name)) for c in tree.find_all(exp.Column) if not isinstance(c.this, exp.Star)]
     for join in tree.find_all(exp.Join):
@@ -686,10 +688,18 @@ def _refuse_hidden(tree: exp.Expression, sources: list) -> None:
     for qualifier, name in used:
         column = by_reference.get((qualifier, name)) if qualifier else None if name in visible else by_name.get(name)
         if column is not None:
-            raise Refused(
-                "phi-hidden-column",
-                f"{column.name} is {describe(column, 0).replace(':', ' in PHI mode:', 1)}. {HIDDEN_COLUMN_HINT}",
-            )
+            return column
+    return None
+
+
+def _refuse_hidden(tree: exp.Expression, sources: list) -> None:
+    """Name the reason when the SQL reads a removed or withheld column."""
+    column = first_named_column(tree, sources, lambda c: c.change in HIDDEN)
+    if column is not None:
+        raise Refused(
+            "phi-hidden-column",
+            f"{column.name} is {describe(column, 0).replace(':', ' in PHI mode:', 1)}. {HIDDEN_COLUMN_HINT}",
+        )
 
 
 def _identifier_names(tree: exp.Expression, names: dict[str, set[str]], rules: TextRules) -> dict[str, set[str]]:

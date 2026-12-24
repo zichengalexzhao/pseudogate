@@ -1259,3 +1259,33 @@ class RawClient:
         signature = hmac.new(hashlib.sha256(client_key).digest(), message, hashlib.sha256).digest()
         proof = base64.b64encode(bytes(a ^ b for a, b in zip(client_key, signature))).decode()
         self.send(b"p", f"{final_bare},p={proof}".encode())
+
+
+def test_a_secret_named_column_is_left_out_of_the_catalog_and_refused_through_the_endpoint(
+    tmp_path, monkeypatch, backend_source
+):
+    """Intent: a column named like api_key is hidden on the Postgres endpoint too (README, Unlabelled columns)."""
+    if backend_source[0] != "duckdb":
+        pytest.skip("a scratch DuckDB file holds the made-up table")
+    with duckdb.connect(str(tmp_path / "apps.duckdb")) as con:
+        con.execute("CREATE TABLE apps (id INTEGER, status VARCHAR, api_key VARCHAR)")
+        con.execute("INSERT INTO apps VALUES (1, 'open', 'pg-demo-key-7f3a')")
+    gateway = open_gateway("duckdb", str(tmp_path / "apps.duckdb"), monkeypatch=monkeypatch)
+    served = serve(gateway)
+    sent_to_database = watch_database(gateway, monkeypatch)
+    try:
+        with served.connect() as conn:
+            columns = [name for name, _ in listed_columns(conn, "apps")]
+            named = [r[0] for r in conn.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'apps' ORDER BY ordinal_position"
+            ).fetchall()]
+            (count,) = conn.execute("SELECT relnatts FROM pg_class WHERE relname = 'apps'").fetchone()
+            with pytest.raises(psycopg.errors.InsufficientPrivilege, match="owner hid"):
+                conn.execute("SELECT api_key FROM apps")
+            assert conn.execute("SELECT * FROM apps").fetchall() == [(1, "open")]
+    finally:
+        served.server.close()
+        gateway.backend.close()
+    assert columns == named == ["id", "status"]
+    assert count == 2
+    assert not any("SELECT api_key" in sql for sql in sent_to_database)

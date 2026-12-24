@@ -1,9 +1,9 @@
-"""Rewrite an agent's SQL so personal columns can only be read as tokens.
+"""Rewrite an agent's SQL so personal columns can only be read as tokens, and secret-named columns are left out.
 
-Every reference to a table with personal columns is replaced by a subquery over that
-table which already returns tokens in those columns. Whatever the agent's SQL does
-next (joins, filters, functions, whole-row references, error messages), it only ever
-sees tokens, because the raw values are hidden below the subquery. The other checks
+Every reference to a table with personal or hidden columns is replaced by a subquery over that
+table which already returns tokens in the personal columns and omits the hidden ones. Whatever
+the agent's SQL does next (joins, filters, functions, whole-row references, error messages), it
+only ever sees tokens, because the raw values are hidden below the subquery. The other checks
 here keep the agent away from paths around that subquery: other statements, table
 functions, functions that read data by name, and tables outside the catalog.
 """
@@ -172,6 +172,9 @@ def rewrite(
     typed_tokens: list[Column] = []
     settled_outputs = None
     text_pieces = None
+    # Before PHI's own hidden-column check: a secret name is hidden in both modes, and the
+    # database's missing-column error would not say the owner hid it.
+    _refuse_owner_hidden(tree, sources)
     if phi:
         swaps, pieces = phi_rules.check_query(tree, sources, phi.fakes)
         text_pieces = phi_rules.cut_pieces(tree, pieces)
@@ -194,14 +197,15 @@ def rewrite(
 
     uses_key = False
     for node, table in sources:
+        hidden = any(c.hidden for c in table.columns)
         if phi and any(c.change not in (phi_rules.VALUE, phi_rules.PUBLIC) for c in table.columns):
             _unqualify_columns(tree, node)
             node.replace(_token_subquery(node, table, catalog, phi.cutoff()))
             uses_key = uses_key or any(c.change == phi_rules.FAKE for c in table.columns)
-        elif table.personal and not phi:
+        elif not phi and (table.personal or hidden):
             _unqualify_columns(tree, node)
             node.replace(_token_subquery(node, table, catalog))
-            uses_key = True
+            uses_key = uses_key or bool(table.personal)
         else:
             ref = catalog.table_ref(table)
             for key, value in node.args.items():
@@ -297,7 +301,7 @@ def _in_join_condition(node: exp.Expression) -> bool:
 
 
 def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]]:
-    """The catalog columns a query reads, for the audit log.
+    """The catalog columns a query reads, for the audit log. A hidden column is never one: its value is not served.
 
     A column counts when the query names it or a field of it, as in ``intake.name``, and every
     column of a table counts when the query reads the table whole: ``*``, ``t.*``,
@@ -332,7 +336,7 @@ def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) 
     chosen: dict[int, set[str]] = {}
     for node, table in sources:
         reference = ascii_lower(node.alias_or_name)
-        names = {ascii_lower(c.name) for c in table.columns}
+        names = {ascii_lower(c.name) for c in table.columns if not c.hidden}  # a hidden column is never read
         picked = chosen.setdefault(id(table), set())
         row_read = any(q == "" and n == reference and n not in names for q, n in named)
         if whole & {"", reference} or row_read:
@@ -649,6 +653,21 @@ def _unqualify_columns(tree: exp.Expression, node: exp.Table) -> None:
             column.set("catalog", None)
 
 
+def _refuse_owner_hidden(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> None:
+    """Refuse a query that names a column the owner hid.
+
+    This says the owner hid it, where the database would only report a missing column. The
+    message holds the column name, never a value.
+    """
+    column = phi_rules.first_named_column(tree, sources, lambda c: bool(c.hidden))
+    if column is not None:
+        raise Refused(
+            "hidden-column",
+            f"{column.name} is hidden. The owner hid this column, so it is left out of results and a query "
+            "cannot name it. Call describe_table to see what each column comes back as.",
+        )
+
+
 def _token_subquery(node: exp.Table, table: Table, catalog: Catalog, birth_cutoff: int | None = None) -> exp.Subquery:
     """The subquery that stands in for a table: tokens for personal columns, or with
     ``birth_cutoff`` set, every column's PHI mode change (phi.py)."""
@@ -662,7 +681,7 @@ def _token_subquery(node: exp.Table, table: Table, catalog: Catalog, birth_cutof
         raise Refused(
             "table-clause",
             f"That table clause is not supported on {table.display_name}, "
-            + ("which PHI mode changes." if birth_cutoff is not None else "which has personal columns."),
+            + ("which PHI mode changes." if birth_cutoff is not None else "which has personal or hidden columns."),
         )
     inner = catalog.table_ref(table)
     for key in INNER_TABLE_ARGS:
@@ -670,6 +689,8 @@ def _token_subquery(node: exp.Table, table: Table, catalog: Catalog, birth_cutof
             inner.set(key, node.args[key])
     projection = []
     for column in table.columns:
+        if column.hidden:
+            continue
         ref = exp.column(column.name, quoted=True)
         if birth_cutoff is not None and column.change != phi_rules.FAKE:
             changed = phi_rules.column_sql(column, ref, birth_cutoff)

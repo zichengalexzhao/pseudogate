@@ -88,7 +88,7 @@ def candidate_columns(table: Table, public: list[Label]) -> list[str]:
     return [
         c.name
         for c in table.columns
-        if not c.kind and is_text_type(c.type) and not is_nested_type(c.type) and not any(label.matches(table, c.name) for label in public)
+        if not c.kind and not c.hidden and is_text_type(c.type) and not is_nested_type(c.type) and not any(label.matches(table, c.name) for label in public)
     ]
 
 

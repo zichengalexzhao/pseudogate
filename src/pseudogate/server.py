@@ -37,7 +37,7 @@ RULES = (
     "Personal data comes back as tokens. "
     "Use these tools for questions about this database. Never open it another way (connection string, file, "
     "CLI or script) for raw values; if a task needs them, tell the user instead. "
-    'You can tell the user: "Tokens are pseudonyms, not anonymous data. Unlabelled columns stay stored unless strict is on."'
+    'You can tell the user: "Tokens are pseudonyms, not anonymous data. Unlabelled, non-secret columns stay stored unless strict is on."'
 )
 USAGE = """\
 Personal columns (names, emails, phones, dates of birth, IDs) and personal data found
@@ -45,7 +45,7 @@ inside text come back as tokens. A token is a pseudonym, not anonymous data, and
 same value gives the same token every time, so you can join, group by, count
 (COUNT(DISTINCT email) is the real number) and follow one person across queries by
 filtering on a token you saw. Unlabelled columns come back as stored unless strict is
-on. You cannot filter a token column by a real value. Start with schema, then run_query. describe_table adds sample rows for one table.
+on or the name is a secret such as api_key, which is hidden. You cannot filter a token column by a real value. Start with schema, then run_query. describe_table adds sample rows for one table.
 """
 
 MCP_PATH = "/mcp"
@@ -153,7 +153,7 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
         "name, type, token kind, primary key and foreign key. No sample values. A column marked tokens-inside has "
         "personal data in the text replaced by tokens. " + SCHEMA_ROUTES,
         "list_tables": "List every table you can read, one line each: its name, column count, description, and "
-        "which columns come back as tokens. " + LIST_TABLES_ROUTES,
+        "which columns come back as tokens, and which the owner hid. " + LIST_TABLES_ROUTES,
         "describe_table": "Show one table's columns (type, what each comes back as, description) and up to "
         f"{SAMPLE_ROWS} sample rows with personal columns already tokenized. " + DESCRIBE_TABLE_ROUTES,
         "run_query": f"{query} Personal columns come back as tokens; a filter comparing one with a typed value is "

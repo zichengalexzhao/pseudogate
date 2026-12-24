@@ -103,6 +103,9 @@ class Gateway:
             line = f"- {table.display_name} ({len(table.columns)} columns)"
             if table.personal:
                 line += "; tokens: " + ", ".join(_listed(column) for column in table.columns if column.kind)
+            hidden = [c.name for c in table.columns if c.hidden]
+            if hidden:
+                line += "; hidden by the owner: " + ", ".join(hidden)
             cleaned = [c.name for c in table.columns if c.clean_text]
             if cleaned:
                 line += "; personal data inside text is replaced by tokens in: " + ", ".join(
@@ -137,7 +140,12 @@ class Gateway:
             if self.phi:
                 shown = phi_rules.describe(column, cutoff)
             else:
-                shown = f"token {column.kind}_..." if column.kind else "text, personal data replaced" if column.clean_text else "value"
+                shown = (
+                    "hidden by the owner" if column.hidden
+                    else f"token {column.kind}_..." if column.kind
+                    else "text, personal data replaced" if column.clean_text
+                    else "value"
+                )
             lines.append(f"| {column.name} | {column.type} | {shown} | {_cell(self._note(column.description))} |")
         ref = self.catalog.table_ref(found).sql(dialect=self.catalog.dialect)
         entry = Entry("describe_table", f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}", client, user, phi=self.phi is not None)
@@ -146,6 +154,8 @@ class Gateway:
             heading = "Sample rows (PHI mode changes applied; made-up stand-ins are not real values):"
         else:
             heading = "Sample rows (personal columns already tokenized):"
+            if any(c.hidden for c in found.columns):
+                heading = "Sample rows (personal columns already tokenized; columns the owner hid are left out):"
         lines += ["", heading]
         if entry.stored_text:
             lines.append(STORED_TEXT_NOTE)
@@ -484,6 +494,8 @@ def _schema_column(column: Column, gateway: Gateway, note=lambda text: text) -> 
         mark = _PHI_MARK.get(column.change, "")
         if mark:
             parts.append(mark)
+    elif column.hidden:
+        parts.append("hidden")  # marked, so the agent does not select it and learn that only from a refusal
     elif column.clean_text and not column.kind:
         parts.append("tokens-inside")
     shown = _schema_note(note(column.description))

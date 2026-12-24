@@ -59,7 +59,8 @@ to pseudogate, never to the database, and pseudogate decides what reaches it: on
 read-only query at a time, with personal columns returned as stable tokens. The
 database computes each token with a keyed hash, so raw names, emails and phone
 numbers of columns tokenized in the database never leave it. Unlabelled columns
-come back as stored unless strict is on, which tokenizes unlabelled text columns.
+come back as stored unless strict is on, which tokenizes unlabelled text columns, or
+unless their name is a secret such as `api_key`, which pseudogate hides.
 Value detection, free-text cleaning and PHI mode's cleaning of text read raw values
 inside this process. The agent can still join, group and count on the tokens.
 It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
@@ -276,7 +277,8 @@ Ask your agent "Which customers ordered most?" and it answers with tokens.
 ### Your own database: what is tokenized with no config
 
 With no config at all, pseudogate tokenizes every column its name rules match, such as
-`email`, `phone`, `full_name` or `birth_date`, and it prints a line for each one at startup
+`email`, `phone`, `full_name` or `birth_date`, and it leaves out a column named like a
+secret, such as `api_key` or `password_hash`. It prints a line for each one at startup
 (see [Unlabelled columns](#unlabelled-columns)). Columns it does not match come back as
 they are. To label more, ask for suggestions and keep the lines you agree with:
 
@@ -386,7 +388,7 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 | Tool | What it does |
 | --- | --- |
 | `schema` | Every table in one reply: names, column names and types, token kinds, primary keys, foreign keys, any table note and each column's note cut at 120 characters. No sample values. The server instructions tell the agent to start here |
-| `list_tables` | Tables the agent can read, their descriptions, and which columns come back as tokens (in PHI mode, what each column becomes) |
+| `list_tables` | Tables the agent can read, their descriptions, which columns come back as tokens, and which the owner hid (in PHI mode, what each column becomes) |
 | `describe_table` | Columns, types, descriptions and three sample rows, already tokenized |
 | `run_query` | One read-only `SELECT`, returned as a short table, cut at the row cap with a note |
 
@@ -397,9 +399,9 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 560 tokens of tool definitions: 2,240 characters of tool names, parameter names and
+- About 566 tokens of tool definitions: 2,265 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
-- About 970 characters of server instructions.
+- About 1040 characters of server instructions.
 
 A test recomputes these from the server and fails when this list drifts from them.
 
@@ -596,11 +598,22 @@ Columns of type boolean are skipped: `is_mobile` is a flag, not a phone number.
   `detect: values` (the default when Presidio is installed) adds the value checks below.
 - `strict: true` goes further: every unlabelled column that can hold text (text, JSON,
   array, struct, map and user-defined types) becomes a `TEXT` token until you list it under `public:`. It is off by default.
+  A secret-named column is hidden instead of tokenized.
 
 ```yaml
 public: [customers.city, "*.status"]
 strict: true
 ```
+
+A column named like a secret is not tokenized. A token of a secret is useless and still
+costs context. With the name rules on, the column is left out of every result, and a query
+that names it is refused: the refusal says the owner hid it. The names, also as the last
+words of a longer name such as `user_api_key`, are `password`, `password_hash`, `passwd`,
+`api_key`, `apikey`, `x_api_key`, `access_token`, `refresh_token`, `auth_token`,
+`id_token`, `webhook_secret`, `client_secret`, `secret`, `secret_key`, `private_key`,
+`access_key`, `secret_access_key`, `authorization` and `token`. `token_count` does not
+match, because `token` is not its last word. List the column under `public:` to serve it
+as stored. A column with an explicit label keeps that label. `detect: off` turns these rules off with the others.
 
 ## Detection by values
 
@@ -1154,7 +1167,7 @@ personal:                    # column: token kind
 dbt_manifest: target/manifest.json   # relative to this file
 max_rows: 100                # row cap per result
 clean_free_text: true        # tokenize personal data and secrets inside text cells
-public: [customers.city]     # columns the name rules and strict mode leave readable
+public: [customers.city]     # columns the name rules, secret names and strict mode leave readable
 detect: values               # off | names | values; values when Presidio is installed, else names
 strict: false                # true: unlabelled text, JSON and array columns become TEXT tokens
 audit_log: pseudogate-audit.jsonl    # one JSON line per query, relative to this file; off when unset
@@ -1249,12 +1262,14 @@ The same goes for a database the server cannot open (see [Checking a setup](#che
 
 `pseudogate check` takes the server's options and environment and says what the server
 would serve, without starting it: the database, the tables, each column that becomes a
-token and how it was labelled or detected, whether the key is set, a missing extra or spaCy
+token and how it was labelled or detected, each column a secret name rule hid, each column
+that still comes back as stored, whether the key is set, a missing extra or spaCy
 model, and credentials an agent could find (see [Credential check](#credential-check)). It
 also warns when a client settings file or a `.env` file in the agent's folder sets
 `PSEUDOGATE_TOKEN_KEY`, and, for Postgres or BigQuery, names
 the limit on where the HMAC pads can be recorded. It does not move the key or change
-logging. It prints no value from the database and no secret.
+logging. It prints no value from the database and no secret. A `raw` line names a column that
+comes back as stored. A `hidden` line names a column the owner hid.
 
 ```sh
 pseudogate check --demo
@@ -1264,6 +1279,7 @@ pseudogate check --demo
 ok      source: the demo shop of made-up people on DuckDB (from --demo)
 ok      tables: 4 served from main: main.customers, main.newsletter_signups, main.orders, main.support_notes
 warn    extras: columns are checked by name only, not by their values; checking values and cleaning free text need the presidio extra ...
+ok      raw: main.customers.id comes back as stored
 ok      token: main.customers.full_name becomes PERSON tokens, labelled in the config file
 ok      token: main.customers.email becomes EMAIL tokens, labelled in the config file
 ...
@@ -1474,7 +1490,8 @@ container.
   unlabeled view over a personal table returns raw values. A `*.column` entry
   covers a column name everywhere.
 - Columns you do not label come back as they are, apart from columns whose names match
-  a rule (a guess that misses `contact` or `c1`), plain text columns whose sampled values look
+  a personal rule (a guess that misses `contact` or `c1`), a column named like a secret
+  (left out, not tokenized), plain text columns whose sampled values look
   like names, emails or phones when Presidio is installed (a guess from 20 rows that can miss
   or hit wrongly, see Detection by values), every unlabelled column that can hold text when
   `strict: true`, and the personal data and secrets that free-text cleaning finds in

@@ -697,8 +697,8 @@ def served_column_oid(dialect: str, column: Column) -> int:
 
 
 def _served_columns(table: Table) -> list[Column]:
-    """The columns a query can read: in PHI mode, removed and withheld columns are left out."""
-    return [c for c in table.columns if c.change not in phi_rules.HIDDEN]
+    """The columns a query can read: hidden, removed and withheld columns are left out."""
+    return [c for c in table.columns if not c.hidden and c.change not in phi_rules.HIDDEN]
 
 
 def _pg_type_oid(dialect: str, column_type: str) -> int:

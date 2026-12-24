@@ -421,13 +421,19 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
         _check_scan(report, args, settings, backend, catalog, detector)
     for table in catalog.tables:
         for column in table.columns:
+            name = f"{table.display_name}.{column.name}"
             how = column.labelled or column.detected
-            if column.kind:
-                report.add("ok", "token", f"{table.display_name}.{column.name} becomes {column.kind} tokens, {HOW.get(how, how)}",
-                           column=f"{table.display_name}.{column.name}", kind=column.kind, how=how)
+            if column.hidden:
+                report.add("ok", "hidden", f"{name} is hidden by its name; the owner hid it",
+                           column=name, how=column.hidden)
+            elif column.kind:
+                report.add("ok", "token", f"{name} becomes {column.kind} tokens, {HOW.get(how, how)}",
+                           column=name, kind=column.kind, how=how)
             elif column.clean_text:
-                report.add("ok", "text", f"{table.display_name}.{column.name}: personal data inside the text becomes tokens, {HOW['values']}",
-                           column=f"{table.display_name}.{column.name}", how=how)
+                report.add("ok", "text", f"{name}: personal data inside the text becomes tokens, {HOW['values']}",
+                           column=name, how=how)
+            else:
+                report.add("ok", "raw", f"{name} comes back as stored", column=name)
     if wanted and detector is not None:
         report.add("ok", "text", "personal data inside every text cell becomes tokens (free-text cleaning is on)")
     if not any(c.kind or c.clean_text for t in catalog.tables for c in t.columns):
@@ -902,6 +908,9 @@ def _log_detected(catalog: Catalog) -> None:
         ]
         if found:
             logger.info("%s: %s", text, ", ".join(found))
+    hidden = [f"{t.display_name}.{c.name}" for t in catalog.tables for c in t.columns if c.hidden]
+    if hidden:
+        logger.info("hidden by name: %s", ", ".join(hidden))
 
 
 def endpoint_password(environ=os.environ) -> str:
