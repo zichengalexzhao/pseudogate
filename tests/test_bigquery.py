@@ -424,6 +424,24 @@ def test_live_query_over_the_byte_cap_never_becomes_a_job(bigquery_demo):
     assert query_jobs_holding(bigquery_demo, marker) == []
 
 
+def test_live_reveal_finds_the_value_and_a_lookup_over_the_byte_cap_never_becomes_a_job(bigquery_demo):
+    # Intent: the plan's token lookup, pseudogate reveal: BigQuery computes each value's token from
+    # the key's pads and returns the value, and a lookup over max_bytes is refused at its dry run.
+    gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
+    found = look_up(gateway.backend, gateway.catalog, gateway.key, expected_token("EMAIL", TOP_CUSTOMER["email"]))
+    assert (found.values, found.where) == ([TOP_CUSTOMER["email"]], f"{BIGQUERY_DATASET}.customers.email")
+
+    nobody = expected_token("EMAIL", f"nobody-{uuid.uuid4().hex[:12]}@example.invalid")
+    capped = live_gateway(bigquery_demo, max_bytes=100)
+    refused = look_up(capped.backend, capped.catalog, capped.key, nobody)
+    assert [why.split(": Refused before running: ")[0] for why in refused.unsearched] == [
+        f"{BIGQUERY_DATASET}.customers.email was not searched",
+        f"{BIGQUERY_DATASET}.newsletter_signups.email was not searched",
+    ]
+    assert all("over the limit of 100 bytes" in why for why in refused.unsearched)
+    assert query_jobs_holding(bigquery_demo, nobody) == []
+
+
 def test_live_tokens_match_duckdb_and_postgres(bigquery_demo):
     marker = f"n_orders_{uuid.uuid4().hex[:12]}"
     gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
