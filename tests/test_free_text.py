@@ -413,6 +413,13 @@ def test_an_error_quoting_a_typed_email_gives_no_details_when_no_cleaned_column_
     assert "withheld" in str(failure.value)
 
 
+def test_an_error_on_a_date_part_query_keeps_its_hint(detected_gateway):
+    with pytest.raises(GatewayError) as failure:
+        detected_gateway.run_query("SELECT date_part('dow', ordred_on) FROM orders")
+    assert "withheld" not in str(failure.value)
+    assert "ordred_on" in str(failure.value)
+
+
 def test_plain_literals_and_filters_still_run_with_cleaning_on(cleaning_gateway):
     assert table_rows(cleaning_gateway.run_query("SELECT 'hello' AS greeting")) == [["hello"]]
     assert table_rows(cleaning_gateway.run_query("SELECT DATE '2024-01-01' AS d")) == [["2024-01-01"]]

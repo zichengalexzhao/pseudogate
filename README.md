@@ -499,7 +499,7 @@ pseudogate refuses, with a message saying what to do instead:
   PHI mode is on, such as `SELECT 'a@b.com'`, since the answer would be the token or
   stand-in the same value has in a column (reason `typed-value`). A date part word such as
   `date_part('dow', ordered_on)` is not counted, and a query whose reply has no cleaned text is
-  not checked. A database error that quotes such a value gives no details
+  not checked. Outside PHI mode, a database error that quotes such a value gives no details
 - anything but selecting, grouping, counting and testing for `NULL` on a text column
   found to hold personal data inside text, such as a function, a filter or a sort on it
   (see Detection by values)

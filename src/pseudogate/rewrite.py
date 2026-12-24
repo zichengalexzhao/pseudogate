@@ -128,7 +128,14 @@ def rewrite(
         sources.append((node, table))
 
     typed_text = _typed_text(tree)
-    all_text = tuple(dict.fromkeys(str(n.this) for n in tree.find_all(exp.Literal) if n.is_string and str(n.this).strip()))
+    # A date-part word names no person, and leaving it out keeps an error's hint about it.
+    all_text = tuple(
+        dict.fromkeys(
+            str(n.this)
+            for n in tree.find_all(exp.Literal)
+            if n.is_string and str(n.this).strip() and not _is_date_part_unit(n)
+        )
+    )
     swaps: list[tuple[exp.Literal, str]] = []
     typed_tokens: list[Column] = []
     settled_outputs = None
