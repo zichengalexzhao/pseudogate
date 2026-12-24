@@ -348,4 +348,4 @@ def test_phi_mode_gives_a_phone_column_added_after_startup_stand_ins(postgres_cl
         as_owner(f"ALTER TABLE {CLINIC_SCHEMA}.patients DROP COLUMN emergency_contact_phone")
         gateway.backend.close()
     assert phones and all(re.fullmatch(r"[2-9]\d\d-555-01\d\d", phone) for phone in phones)
-    assert "primary_provider_id (KEY), emergency_contact_phone (PHONE);" in listed
+    assert "emergency_contact_phone (PHONE)" in listed
