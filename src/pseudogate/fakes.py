@@ -73,8 +73,9 @@ def _phone(rng: random.Random, wide: int) -> str:
 
 
 def _ssn(rng: random.Random, wide: int) -> str:
-    # Area numbers 900 to 999 are never given out as Social Security numbers.
-    return f"{rng.randint(900, 999)}-{rng.randint(1, 99):02d}-{rng.randint(1, 9999):04d}"
+    # The SSA never assigns area 000 or 666, and every ITIN begins with 9 (IRS Publication 1915),
+    # so these match no one's tax number. Areas 900 to 999 are never SSNs but are ITINs.
+    return f"{rng.choice(('000', '666'))}-{rng.randint(1, 99):02d}-{rng.randint(1, 9999):04d}"
 
 
 def _email(rng: random.Random, wide: int) -> str:

@@ -894,11 +894,14 @@ legal advice. Use it under a business associate agreement or an expert's review.
 PHI mode gives many columns one change drawn from the HIPAA Safe Harbor list
 ([45 CFR 164.514(b)(2)](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-E/section-164.514)).
 It does not apply that method in full. A number whose name matches no rule stays
-as stored. It can miss identifiers.
+as stored, unless its sampled values are whole numbers nearly all different, as record
+numbers are, and its name does not mark a measure: then it comes back as made-up stand-ins
+until you list it under `public:`. It can miss identifiers, record numbers among them.
 A column's change is made inside the database, so its raw value never leaves it, except for
 text, JSON and binary columns: with the phi extra, pseudogate reads those raw and cleans them
 in its own process before any reply. Without it, text and JSON are withheld with the command
-that installs it, and binary columns are removed. It is off unless you turn it on:
+that installs it, and binary columns are removed. The check of number columns below also
+reads a sample of raw numbers into memory, then drops it. It is off unless you turn it on:
 
 ```yaml
 # pseudogate.yaml
@@ -925,7 +928,8 @@ pseudogate logs the limit once at every start in PHI mode.
 | other binary types, when the phi extra is installed | LangGraph msgpack decoded and cleaned, other bytes removed |
 | binary types without the phi extra | removed |
 | other text, JSON and arrays, without the phi extra; dates kept as numbers or text; ages or dates kept as intervals | withheld |
-| numbers and booleans with other names | unchanged |
+| other numbers not named like a measure, whose sampled values are whole and at least 4 in 5 different, as record numbers are, and number columns of the same name | a made-up key stand-in until listed under `public:`, with a startup warning |
+| other numbers and booleans, and measures such as charges and lengths of stay | unchanged; a measure whose sampled values differ in nearly every row gets a startup warning |
 | a column listed under `public:` | unchanged, with a startup warning |
 
 Health names join the name rules in PHI mode: `mrn`, `member_id`, `subscriber_id`,
@@ -942,6 +946,47 @@ of `SELECT *`, and naming one is refused with the reason. `list_tables` and
 for each column it lists, which leaves out removed and withheld columns. The startup log
 names each column's change, never a value.
 
+A number column that no rule names and that is not a key can still hold a record number,
+such as a chart number. PHI mode checks such columns in the value scan, in the background
+after startup, as in [Detection by values](#detection-by-values), whether or not value
+detection is on or the phi extra is installed. A query or `describe_table` on a table waits
+up to 15 seconds for its check, and for the check of any other table with an unchecked number
+column of a name it shares. The check reads up to 1,000 rows of each table that has such
+columns, spread across the table, counts how many of each column's values are different, and
+drops the rows; a table too slow to sample across is checked from its first rows. On BigQuery
+it reads a table's first rows through the table data API, which bills no bytes. That API
+cannot read a view, so a view is read with a `SELECT ... LIMIT 1000` query, billed for what
+it reads, only when its dry run reads under 100 MB and no more than `max_bytes`.
+
+A column whose values are whole numbers and at least 4 in 5 different comes back as made-up
+key stand-ins, as a key does, until you list it under `public:`. A number column of the same
+name in any other table gets the same stand-ins: a chart number repeats in a visits table,
+where its values are not nearly all different. Equal values get equal stand-ins, so the
+tables still join, group and count on it. Listing the found column under `public:` serves the
+columns of its name as stored too. A table's declared primary key of one number column, which
+comes back as key stand-ins as every key does, gives them to number columns of its name the
+same way, from the start; a part of a key of several columns does not. A code different in
+each row that names no one, such as a lookup table's department code or a row number, also
+comes back as stand-ins; list it under `public:` to serve it.
+
+A column named like a measure, such as `charge`, `amount`, `total`, `length_of_stay_days`,
+`count`, `dose` or `score`, or one with a fraction in its sample, is served as stored, since
+an agent sums and averages measures; when its values differ in nearly every row, the startup
+log and `pseudogate check` warn that one value can single out one person. A table whose rows
+cannot be read, such as a BigQuery view over those byte limits, has its number columns not
+named like a measure withheld until `--rescan`. The decisions are saved in
+`pseudogate.detected.yaml`, measures under `measures`, so a later start reads no rows for
+these columns and logs the same warnings.
+
+The check misses a record number that repeats across one person's rows in every table that
+holds it, under a name no column found elsewhere has, unless the table is large enough that
+few of the 1,000 rows read share a person. Below about 2,500 rows for each extra row a person
+has, such as 10,000 rows when each person has 5 or 100,000 when each has 50, its values fall
+under the 4-in-5 line and it stays as stored. On BigQuery, which reads the first rows, a table
+of any size that stores each person's rows together is missed the same way. A copy under
+another name, such as `patient_chart` beside `chart`, stays as stored, and so does a copy of a
+column withheld because its table could not be read.
+
 ### Made-up stand-ins
 
 An identifier comes back as a realistic made-up value of its kind instead of a token, so an
@@ -953,9 +998,9 @@ agent reads `Marylynn Still` and `434-555-0196` rather than `PERSON_eceb0ea32637
 | Lan Steen | 31113308 | 273-555-0163 | 1937 | 89 | 000 | 1 |
 | Alexandra Fullerton | 82311225 | 731-555-0150 | 1965 | 61 | 100 | 1 |
 
-Some stand-ins use a range set aside so they reach no one. Names and company names come
-from Census lists, and record numbers are random in a real shape, so those can match a real
-person, company or identifier:
+Phone, fax, email, URL, IP address and SSN stand-ins come from ranges set aside, so they
+reach no one. Names and company names come from Census lists, and record numbers are random
+in a real shape, so those can match a real person, company or identifier:
 
 | Kind | Stand-in |
 | --- | --- |
@@ -965,7 +1010,7 @@ person, company or identifier:
 | email | `first.last` and a number at `example.com` ([RFC 2606](https://www.rfc-editor.org/rfc/rfc2606)) |
 | URL | a path on a host under `example.com` |
 | IP address | the documentation blocks of [RFC 5737](https://www.rfc-editor.org/rfc/rfc5737), then [RFC 3849](https://www.rfc-editor.org/rfc/rfc3849) for IPv6 |
-| SSN | area numbers 900 to 999, which are never issued |
+| SSN | area number 000 or 666, which the [Social Security Administration never assigns](https://www.ssa.gov/employer/randomization.html); every ITIN begins with 9 ([IRS Publication 1915](https://www.irs.gov/pub/irs-pdf/p1915.pdf)) |
 | medical record, plan, account, license, vehicle, plate, device and other IDs, keys | random letters and digits in the usual shape of that kind |
 
 How they work:
@@ -1061,7 +1106,10 @@ uvx install PyTorch built for CUDA, several GB more; for the CPU build, run
 
 Stand-ins look like real values, so an agent cannot tell from real ones an identifier the
 finder missed, and that miss is hard to spot. A year 90 or more years back comes back grouped. Other years, 3-digit ZIP codes, sex,
-clinical values and unmatched numbers come back as stored. It is not a promise that none is missed.
+clinical values and numbers no rule names come back as stored, except a whole-number column
+not named like a measure whose values differ in nearly every row, such as a record number, a
+code or a row number, and number columns of its name, which come back as made-up stand-ins.
+It is not a promise that none is missed.
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
 Nemotron-PII and on 200 made-up agent traces. PHI mode left 48 of 6,143 identifiers raw on the
@@ -1754,7 +1802,8 @@ those are installed, and skip those checks when not. Optional suites:
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
   works). The tests load the demo tables, and two copies of `orders` partitioned by
   `customer_id` ranges and by load day, into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
-  (default `pseudogate_demo`), and leave the dataset in place for the next run. They use
+  (default `pseudogate_demo`), create a view `order_tickets` over `orders` there, and leave
+  the dataset in place for the next run. They use
   Application Default Credentials, or an access token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
 
 The PHI accuracy bench measures, for each of the 18 Safe Harbor identifier kinds, how many

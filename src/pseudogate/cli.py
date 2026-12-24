@@ -509,12 +509,22 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
         report.add("warn", "token", NO_PERSONAL_WARNING)
 
 
-def _check_scan(report: Report, args, settings: Settings, backend, catalog: Catalog, detector, on_kind=None) -> None:
+def _check_scan(
+    report: Report, args, settings: Settings, backend, catalog: Catalog, detector, on_kind=None, numbers: bool = False
+) -> None:
     """Run value detection as at startup, reading the saved file but never writing it."""
     saved = _detected_path(args)
     try:
         scan = ValueScan(
-            backend, catalog, detector, _public_labels(settings), saved, rescan=args.rescan, save=False, on_kind=on_kind
+            backend,
+            catalog,
+            detector,
+            _public_labels(settings),
+            saved,
+            rescan=args.rescan,
+            save=False,
+            on_kind=on_kind,
+            numbers=numbers,
         )
     except (ValueError, OSError) as error:
         report.add("problem", "detected", str(error), path=str(saved))
@@ -524,7 +534,12 @@ def _check_scan(report: Report, args, settings: Settings, backend, catalog: Cata
     for name in sorted(scan.waiting()):
         report.add("warn", "tables", f"{name} could not be checked for personal data, so the server closes it", table=name)
     for name in sorted(scan.unreadable):
-        report.add("warn", "tables", f"{name}'s rows could not be read, so it is served on column names alone", table=name)
+        if numbers:
+            report.add("warn", "phi", phi.unread_warning(name), table=name)
+        else:
+            report.add("warn", "tables", f"{name}'s rows could not be read, so it is served on column names alone", table=name)
+    for name in scan.measures:
+        report.add("warn", "phi", phi.measure_warning(name), column=name)
 
 
 def _check_phi_extra(report: Report, args) -> bool:
@@ -551,6 +566,7 @@ def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catal
     report.add("ok", "phi", phi.NOTICE_CLEAN if clean_text else phi.notice(_phi_fix(args)))
     backend.load_keys(catalog)
     phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text, fix=_phi_fix(args))
+    detector = None
     if clean_text:
         # Loaded as at startup, where a model that cannot load stops the server.
         from . import phitext
@@ -561,7 +577,8 @@ def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catal
             report.add("problem", "extras", str(error), missing="phi")
         else:
             if settings.detect not in ("off", "names"):
-                _check_scan(report, args, settings, backend, catalog, phitext.AsDetector(finder), phitext.apply_detected)
+                detector = phitext.AsDetector(finder)
+    _check_scan(report, args, settings, backend, catalog, detector, _apply_phi_detected, numbers=True)
     cutoff = phi.birth_cutoff()
     for table in catalog.tables:
         for column in table.columns:
@@ -572,8 +589,21 @@ def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catal
             elif column.change != phi.VALUE:
                 how = column.labelled or column.detected
                 by = f", {HOW.get(how, how)}" if column.change == phi.FAKE and how else ""
-                report.add("ok", "phi", f"{name}: {phi.describe(column, cutoff)}{by}",
+                # A record number is a guess from sampled values, which the owner may need to correct.
+                record = column.kind == phi.RECORD_NUMBER and how == "values" and phi.type_class(column.type) == "number"
+                fix = "; list it under public: if it holds no identifier" if record else ""
+                status = "warn" if record or column.why == phi.UNREAD_NUMBER else "ok"
+                report.add(status, "phi", f"{name}: {phi.describe(column, cutoff)}{by}{fix}",
                            column=name, change=column.change, kind=column.kind, how=how)
+
+
+def _apply_phi_detected(column, kind: str) -> None:
+    """What the value scan found, as PHI mode applies it: a record number's stand-ins for a number
+    column, and phitext.apply_detected for a cleaned text column."""
+    from . import phitext
+
+    if not phi.apply_record_number(column, kind):
+        phitext.apply_detected(column, kind)
 
 
 def _check_value_extras(report: Report, args: argparse.Namespace, settings: Settings | None, wanted: bool):
@@ -918,32 +948,32 @@ def _build_phi_gateway(
     mode = phi.Mode(fakes, fix=fix)
     finder = phitext.load_finder() if clean_text else None
     cleaner = phitext.Cleaner(fakes, finder, cutoff=mode.cutoff) if finder else None
-    scan = None
     hints = ValueHints(backend, catalog, phi=True) if value_hints else None
     _warn_about_credentials(args)
     # Before the scan starts: build_gateway closes the backend on any error this function raises,
     # and a scan still running would then save every table it had left as unreadable.
     audit = _open_audit(args, settings)
-    if finder is not None and settings.detect not in ("off", "names"):
-        try:
-            scan = ValueScan(
-                backend,
-                catalog,
-                phitext.AsDetector(finder),
-                _public_labels(settings),
-                _detected_path(args),
-                rescan=args.rescan,
-                on_kind=phitext.apply_detected,
-            )
-            scan.start(then=hints.run if hints else None)
-        except (ValueError, OSError):
-            backend.close()
-            if audit is not None:
-                audit.close()
-            raise
+    # The scan always runs in PHI mode, for the number columns no rule names; it checks text
+    # columns by value only with the phi extra's finder.
+    detector = phitext.AsDetector(finder) if finder is not None and settings.detect not in ("off", "names") else None
+    try:
+        scan = ValueScan(
+            backend,
+            catalog,
+            detector,
+            _public_labels(settings),
+            _detected_path(args),
+            rescan=args.rescan,
+            on_kind=_apply_phi_detected,
+            numbers=True,
+        )
+        scan.start(then=hints.run if hints else None)
+    except (ValueError, OSError):
+        backend.close()
+        if audit is not None:
+            audit.close()
+        raise
     logger.info("serving %d tables in PHI mode from %s", len(catalog.tables), backend.dialect)
-    if hints is not None and scan is None:
-        hints.start()
     return Gateway(
         backend,
         catalog,

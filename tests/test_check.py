@@ -199,6 +199,9 @@ def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_k
         ["ok", "phi: main.visits.diagnosis_notes: withheld: text or JSON, which needs the phi extra: start pseudogate "
          "with uvx --python 3.12 --from 'pseudogate[phi]' pseudogate, or pip install 'pseudogate[phi]'"],
         ["warn", "phi: main.patients.state is listed under public:, so its values reach the agent unchanged; make sure it holds no PHI"],
+        # Seven visits, seven different charges: a measure is served, with a warning.
+        ["warn", "phi: main.visits.charge is a measure served as stored, and its sampled values differ in nearly every row, "
+         "so one value can single out one person"],
     ):
         assert expected in lines
     assert not [line for line in lines if line[1].startswith("token: ")]
@@ -207,7 +210,47 @@ def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_k
     ]
     # Typed from src/pseudogate/demo/clinic.sql: a source value of each identifier column.
     shown = "\n".join(out + as_json)
-    assert [v for v in ("Zephyrine Quillfeather", "CLN-48213", "666-01-4821", "(503) 555-0142", "zephyrine.q@example.org", "1931-05-09", "97405") if v in shown] == []
+    assert [v for v in ("Zephyrine Quillfeather", "CLN-48213", "666-00-4821", "(503) 555-0142", "zephyrine.q@example.org", "1931-05-09", "97405") if v in shown] == []
+
+
+def test_phi_mode_names_a_record_number_given_stand_ins_and_how_to_serve_it(capsys, tmp_path):
+    # Intent: a number column no rule names, whose values differ in every row, comes back as key
+    # stand-ins in PHI mode, as does a number column of its name, until it is listed public; check
+    # says so as the server would. Made-up numbers.
+    db = tmp_path / "charts.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE patients (chart INTEGER, ward INTEGER); CREATE TABLE visits (chart INTEGER)")
+        con.executemany("INSERT INTO patients VALUES (?, ?)", [(7781204, 1), (7781205, 2), (7781311, 1), (7781420, 2)])
+        con.executemany("INSERT INTO visits VALUES (?)", [(7781204,), (7781204,), (7781205,)])
+    code, out = check(capsys, "--duckdb", str(db), "--phi")
+    lines = [line.split(None, 1) for line in out[:-1]]
+    assert code == 0
+    for table in ("patients", "visits"):
+        assert ["warn", f"phi: main.{table}.chart: made-up KEY stand-in, not the real value, detected by its values; "
+                "list it under public: if it holds no identifier"] in lines
+    assert not [line for line in lines if "main.patients.ward" in line[1]]
+    assert [n for n in ("7781204", "7781205", "7781311", "7781420") if n in "\n".join(out)] == []
+
+
+def test_phi_mode_names_a_table_whose_numbers_could_not_be_read(capsys, tmp_path):
+    # Intent: a table whose rows cannot be read has its number columns not named like a measure
+    # withheld, and check names it and how to serve them. Made-up numbers.
+    db = tmp_path / "intake.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute(
+            "CREATE TABLE intake_raw (chart VARCHAR, charge VARCHAR);"
+            "INSERT INTO intake_raw VALUES ('7781204', '180.00'), ('n/a', '95.00');"
+            "CREATE VIEW intake AS SELECT CAST(chart AS INTEGER) AS chart, CAST(charge AS DECIMAL(10, 2)) AS charge FROM intake_raw"
+        )
+    code, out = check(capsys, "--duckdb", str(db), "--phi")
+    lines = [line.split(None, 1) for line in out[:-1]]
+    assert code == 0
+    assert ["warn", "phi: main.intake's rows could not be read, so its number columns not named like a measure are "
+            "withheld; list one under public: to serve it, or start with --rescan to read the table again"] in lines
+    assert ["warn", "phi: main.intake.chart: withheld: a number in a table whose rows could not be read to check that it "
+            "is not a record number"] in lines
+    assert not [line for line in lines if "main.intake.charge" in line[1]]
+    assert [v for v in ("7781204", "n/a") if v in "\n".join(out)] == []
 
 
 @pytest.fixture

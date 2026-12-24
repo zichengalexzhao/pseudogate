@@ -50,6 +50,7 @@ from pseudogate.labels import apply_labels, labels_from_config
 from pseudogate.reveal import look_up
 from pseudogate.rewrite import rewrite
 from pseudogate.tokens import BIGQUERY_PARAM_NAMES, TokenKey, token_sql
+from pseudogate.valuescan import ValueScan
 
 BIGQUERY_PROJECT = os.environ.get("PSEUDOGATE_TEST_BIGQUERY_PROJECT")
 BIGQUERY_DATASET = os.environ.get("PSEUDOGATE_TEST_BIGQUERY_DATASET", "pseudogate_demo")
@@ -623,6 +624,38 @@ def test_live_hints_are_read_only_under_100_mb_and_within_max_bytes(bigquery_dem
     assert f"status string {STATUS_VALUES})" in shown, shown
     for held_back in (over_max_bytes, over_hint_bytes):
         assert "values:" not in held_back and "range:" not in held_back, held_back
+
+
+def live_phi_numbers(client, max_bytes: int, saved) -> dict[str, tuple[str, str | None, str]]:
+    """What PHI mode's number check makes of each column of the order_tickets view."""
+    backend = BigQueryBackend(
+        BigQuerySettings(project=BIGQUERY_PROJECT, datasets=[BIGQUERY_DATASET], location="US", max_bytes=max_bytes),
+        client=client,
+    )
+    catalog = backend.load_catalog([])
+    phi.classify(catalog.tables, [])
+    scan = ValueScan(backend, catalog, None, [], saved, numbers=True)
+    scan.start()
+    scan.join()
+    view = next(t for t in catalog.tables if t.name == "order_tickets")
+    return {c.name: (c.change, c.kind, c.why) for c in view.columns}
+
+
+def test_live_phi_mode_reads_a_views_numbers_with_a_query_only_under_the_byte_limits(bigquery_demo, tmp_path):
+    """Intent: the review's choice for BigQuery views in PHI mode. The table data API cannot read a
+    view, so the number check reads a view's sample with a query whose dry run reads under 100 MB
+    and within max_bytes, and withholds a view's numbers not named like a measure when it may not."""
+    from google.cloud import bigquery
+
+    view = bigquery.Table(f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.order_tickets")
+    view.view_query = f"SELECT id AS ticket, total FROM `{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.orders`"
+    bigquery_demo.create_table(view, exists_ok=True)
+    read = live_phi_numbers(bigquery_demo, GIGABYTE, tmp_path / "read.yaml")
+    refused = live_phi_numbers(bigquery_demo, 100, tmp_path / "refused.yaml")
+    # Order ids differ in every row; total is named like a measure, so it is served either way.
+    assert read["ticket"] == (phi.FAKE, phi.RECORD_NUMBER, "")
+    assert refused["ticket"] == (phi.WITHHELD, None, phi.UNREAD_NUMBER)
+    assert read["total"] == refused["total"] == (phi.VALUE, None, "")
 
 
 def test_live_null_records_and_json_stay_null(bigquery_client):

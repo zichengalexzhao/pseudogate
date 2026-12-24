@@ -13,6 +13,10 @@ them before any reply (phitext.py), and SQL cannot compute on them meanwhile:
 - ZIP codes keep their first 3 digits where that area held more than 20,000 people in the
   2020 Census, else become 000;
 - street, city, county, coordinates, geography and image columns are removed;
+- a number column no rule names becomes made-up key stand-ins when a sample of its values is
+  whole numbers nearly all different, as record numbers are, unless its name or fractions mark
+  a measure, and so does every number column of the same name as it or as a declared primary
+  key of one number column (the value scan, valuescan.py, checks this in the background);
 - text, JSON and other binary columns are cleaned in this process when the phi extra is
   installed, and withheld otherwise.
 
@@ -32,6 +36,7 @@ import logging
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
 
@@ -98,6 +103,30 @@ TIME_OF_DAY = "a time of day, which is part of a date"
 DATE_NUMBER = "a date stored as a number or text"
 DATE_INTERVAL = "an age or date stored as an interval, which can give away the date"
 TEXT = "text or JSON, which needs the phi extra"
+UNREAD_NUMBER = "a number in a table whose rows could not be read to check that it is not a record number"
+# The stand-in kind of a number column found to hold record numbers, as a declared key gets.
+RECORD_NUMBER = "KEY"
+
+# Rows sampled from a table to tell a record number from other numbers. They are spread across
+# the table: its first rows, as stored, can be one person's rows and repeat one record number.
+NUMBER_SAMPLE_ROWS = 1000
+# A number column is near-unique when at least this share of its sampled values are different.
+# A record number repeats only across one person's rows, while a code or a reading repeats
+# across people.
+NEAR_UNIQUE = 0.8
+# Last words of names of numbers that measure something: money, a length of stay, a count, a
+# dose or a reading. Such a column is served as stored, even when its values differ in nearly
+# every row, because an agent sums and averages it; startup warns about it instead.
+MEASURE_TERMS = (
+    "amount", "amt", "charge", "charges", "cost", "costs", "price", "fee", "fees", "paid", "payment",
+    "payments", "balance", "total", "billed", "allowed", "copay", "deductible", "revenue", "income",
+    "salary", "wage", "wages", "cents", "dollars", "usd",
+    "los", "length_of_stay", "stay", "days", "hours", "minutes", "mins", "seconds", "secs", "duration",
+    "count", "cnt", "qty", "quantity", "units", "visits", "admissions", "readmissions",
+    "dose", "dosage", "mg", "ml", "weight", "height", "bmi", "temp", "temperature", "pulse", "rate",
+    "bp", "systolic", "diastolic", "glucose", "score", "pct", "percent", "percentage", "ratio", "kg",
+    "lbs", "cm",
+)
 
 # Where a refusal of a removed or withheld column points; the Postgres endpoint swaps it for its own.
 HIDDEN_COLUMN_HINT = "Call describe_table to see what each column comes back as."
@@ -385,6 +414,84 @@ def _share_key_kinds(tables: list[Table]) -> None:
         for name in names:
             if columns[name].labelled not in LABELS:
                 columns[name].kind = kind
+
+
+def number_columns(table: Table) -> list[Column]:
+    """The number columns of a classified table that PHI mode would serve as stored."""
+    return [c for c in table.columns if c.change == VALUE and type_class(c.type) == "number"]
+
+
+def judge_numbers(columns: list[Column], rows: list[tuple]) -> tuple[list[Column], list[Column]]:
+    """The record numbers among ``columns``, and the measures whose values differ in nearly every row.
+
+    ``rows`` is a sample of ``columns``, in their order. A column whose sample is whole numbers
+    at least NEAR_UNIQUE different holds record numbers, unless its name marks a measure. One
+    with a fraction in its sample is a measure, whatever its name. A column with no value in
+    the sample shows nothing. No column is changed.
+    """
+    records, measures = [], []
+    for index, column in enumerate(columns):
+        values = [row[index] for row in rows if row[index] is not None]
+        if not values or len(set(values)) < NEAR_UNIQUE * len(values):
+            continue
+        if is_measure(column) or not all(_whole(value) for value in values):
+            measures.append(column)
+        else:
+            records.append(column)
+    return records, measures
+
+
+def is_measure(column: Column) -> bool:
+    return _ends_with(name_words(column.name), MEASURE_TERMS)
+
+
+def _whole(value) -> bool:
+    """Whether a sampled number has no fraction. BigQuery's table data API gives numbers as text."""
+    try:
+        number = Decimal(value.strip() if isinstance(value, str) else value)
+    except (InvalidOperation, TypeError, ValueError):
+        return False
+    return number.is_finite() and number == number.to_integral_value()
+
+
+def apply_record_number(column: Column, kind: str) -> bool:
+    """Give a number column served as stored the stand-ins of a record number; whether it did."""
+    if kind != RECORD_NUMBER or column.change != VALUE or type_class(column.type) != "number":
+        return False
+    column.change, column.why, column.kind = FAKE, "", RECORD_NUMBER
+    return True
+
+
+def withhold_unread(columns: list[Column]) -> None:
+    """Withhold the columns not named like a measure, from a table whose rows could not be read."""
+    for column in columns:
+        if not is_measure(column):
+            column.change, column.why = WITHHELD, UNREAD_NUMBER
+
+
+def record_number_warning(column: str) -> str:
+    return (
+        f"{column} comes back as made-up key stand-ins: its sampled values are whole numbers nearly all different, "
+        "as a record number's are. List it under public: if it holds no identifier"
+    )
+
+
+def shared_number_warning(column: str, source: str) -> str:
+    return (
+        f"{column} comes back as made-up key stand-ins, as {source} does: a number column of the same name is "
+        "taken to hold the same record numbers. List it under public: if it holds no identifier"
+    )
+
+
+def unread_warning(table: str) -> str:
+    return (
+        f"{table}'s rows could not be read, so its number columns not named like a measure are withheld; "
+        "list one under public: to serve it, or start with --rescan to read the table again"
+    )
+
+
+def measure_warning(column: str) -> str:
+    return f"{column} is a measure served as stored, and its sampled values differ in nearly every row, so one value can single out one person"
 
 
 def log_changes(tables: list[Table]) -> None:

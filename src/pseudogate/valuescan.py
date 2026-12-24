@@ -6,6 +6,13 @@ are logged or saved. Nothing is served from a table before its check: a query th
 an unchecked table moves it to the front of the scan and waits for its check, up to
 QUERY_WAIT seconds, and is refused after that. A table whose rows cannot be read is never
 checked: it is served on name rules alone until --rescan.
+
+In PHI mode the scan also reads the number columns no rule names and tells record numbers
+from measures (phi.judge_numbers). A record number becomes key stand-ins, and so does every
+number column of the same name, so a table waits for the check of each other table that has
+an unchecked number column of a name it shares. A table's declared primary key of one number
+column, which already comes back as key stand-ins, shares them the same way at start. A table whose rows cannot be read has those
+number columns withheld until --rescan, unless they are named like a measure.
 """
 
 from __future__ import annotations
@@ -22,6 +29,7 @@ import yaml
 
 from .backends import DatabaseError, QueryTimeout
 from .catalog import Catalog, Table, ascii_lower
+from . import phi
 from .detect import NO_PERSONAL_WARNING, is_nested_type, is_text_type
 from .freetext import Detector
 from .labels import Label
@@ -42,8 +50,9 @@ _HEADER = (
     "# Written by pseudogate: what it detected by sampling values. It holds table and column\n"
     "# names and kinds only, never a value. These are guesses. To fix a false hit, list the\n"
     "# column under `public:` in pseudogate.yaml; to fix a miss, label it. Tables under\n"
-    "# `unreadable` could not be read and are skipped. Delete this file or start with --rescan\n"
-    "# to check again.\n"
+    "# `unreadable` could not be read and are skipped. In PHI mode, columns under `measures`\n"
+    "# are numbers served as stored whose values differ in nearly every row. Delete this file\n"
+    "# or start with --rescan to check again.\n"
 )
 
 
@@ -52,6 +61,7 @@ class Saved:
     scanned: dict[str, frozenset[str]]  # table -> columns already checked
     detected: dict[tuple[str, str], str]  # (table, column) -> token kind or FREE_TEXT
     unreadable: frozenset[str] = frozenset()  # tables whose rows could not be read; skipped until --rescan
+    measures: frozenset[tuple[str, str]] = frozenset()  # (table, column) of PHI mode's near-unique measures
 
 
 def read_saved(path: Path) -> Saved:
@@ -65,9 +75,10 @@ def read_saved(path: Path) -> Saved:
                 check_kind(kind)
             detected[(str(entry["table"]), str(entry["column"]))] = kind
         unreadable = frozenset(str(t) for t in data.get("unreadable") or [])
+        measures = frozenset((str(entry["table"]), str(entry["column"])) for entry in data.get("measures") or [])
     except (OSError, yaml.YAMLError, AttributeError, KeyError, TypeError, ValueError):
         raise ValueError(f"{path} could not be read; delete it or start with --rescan to check the values again") from None
-    return Saved(scanned, detected, unreadable)
+    return Saved(scanned, detected, unreadable, measures)
 
 
 def write_saved(path: Path, saved: Saved) -> None:
@@ -79,6 +90,8 @@ def write_saved(path: Path, saved: Saved) -> None:
     }
     if saved.unreadable:
         data["unreadable"] = sorted(saved.unreadable)
+    if saved.measures:
+        data["measures"] = [{"table": t, "column": c} for t, c in sorted(saved.measures)]
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(_HEADER + yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     os.replace(temporary, path)
@@ -110,6 +123,7 @@ class ValueScan:
         rows: int = SAMPLE_ROWS,
         save: bool = True,
         on_kind=None,
+        numbers: bool = False,
     ):
         self._backend = backend
         self._catalog = catalog
@@ -119,6 +133,9 @@ class ValueScan:
         self._rows = rows
         self._save = save  # False for `pseudogate check`, which must leave the saved file as the server wrote it
         self._on_kind = on_kind
+        # PHI mode, after phi.classify: also check the number columns no rule names. Text columns
+        # are checked only with a detector.
+        self._numbers = numbers
         self.wait = QUERY_WAIT
         self._lock = threading.Lock()
         self._ended = threading.Condition(self._lock)  # notified when a table's check ends
@@ -127,32 +144,56 @@ class ValueScan:
         self._stopped = threading.Event()
         self._saved = Saved({}, {}) if rescan or not path.exists() else read_saved(path)
         self.unreadable: frozenset[str] = self._saved.unreadable  # tables served on name rules alone
+        # What this run decided, the saved decisions included; written once the scan ends.
+        self._scanned = dict(self._saved.scanned)
+        self._detected = dict(self._saved.detected)
+        self._measures = set(self._saved.measures)
         self._thread: threading.Thread | None = None
-        self._todo: list[tuple[Table, list[str]]] = []  # tables not started yet, in the order they are checked
+        self._todo: list[tuple[Table, list[str], list[str]]] = []  # tables not started yet, with text and number columns, in check order
+        self._waits: dict[str, set[str]] = {}  # table -> tables whose check it waits for, itself among them until checked
         self._current: str | None = None  # the table being checked now
         self._started = 0.0  # when its check began, by time.monotonic()
         self._checks = 0  # checks ended so far,
         self._spent = 0.0  # and the seconds they took
 
-    def apply_saved(self) -> list[tuple[Table, list[str]]]:
-        """Apply the saved decisions and return the tables and columns still to check.
+    @property
+    def measures(self) -> list[str]:
+        """PHI mode's measures whose sampled values differ in nearly every row, as table.column."""
+        return [f"{t}.{c}" for t, c in sorted(self._measures)]
+
+    def apply_saved(self) -> list[tuple[Table, list[str], list[str]]]:
+        """Apply the saved decisions and return the tables, text columns and number columns still to check.
 
         ``pseudogate reveal`` calls it alone, with no detector: it reads what the server saved
         and samples nothing.
         """
         todo = []
         for table in self._catalog.tables:
-            columns = candidate_columns(table, self._public)
-            done = self._saved.scanned.get(table.display_name, frozenset())
-            for name in columns:
-                kind = self._saved.detected.get((table.display_name, name))
-                if name in done and kind:
-                    self._apply(table, name, kind)
-            fresh = [name for name in columns if name not in done]
+            name = table.display_name
+            text = candidate_columns(table, self._public) if self._detector is not None or not self._numbers else []
+            numbers = [c.name for c in phi.number_columns(table)] if self._numbers else []
+            done = self._saved.scanned.get(name, frozenset())
+            for column in text + numbers:
+                kind = self._saved.detected.get((name, column))
+                if column in done and kind:
+                    self._apply(table, column, kind)
+                    if column in numbers:
+                        logger.warning("PHI mode: %s", phi.record_number_warning(f"{name}.{column}"))
+            for column in numbers:
+                if (name, column) in self._saved.measures:
+                    logger.warning("PHI mode: %s", phi.measure_warning(f"{name}.{column}"))
+            fresh_text = [c for c in text if c not in done]
+            fresh_numbers = [c for c in numbers if c not in done]
             # A table whose rows could not be read before is not sampled again until --rescan, so its
             # answer stays the same; what was saved for it earlier still applies.
-            if fresh and table.display_name not in self._saved.unreadable:
-                todo.append((table, fresh))
+            if name in self._saved.unreadable:
+                if fresh_numbers:
+                    phi.withhold_unread([c for c in table.columns if c.name in fresh_numbers])
+                    logger.warning("PHI mode: %s", phi.unread_warning(name))
+            elif fresh_text or fresh_numbers:
+                todo.append((table, fresh_text, fresh_numbers))
+        if self._numbers:
+            self._share()
         return todo
 
     def start(self, then=None) -> None:
@@ -162,7 +203,8 @@ class ValueScan:
         none needs checking; join() waits for it either way.
         """
         self._todo = self.apply_saved()
-        self._pending.update(table.display_name for table, _ in self._todo)
+        self._waits = self._waits_for(self._todo)
+        self._pending.update(self._waits)
         if self._todo:
             logger.info("checking values in %d tables; queries that touch them wait until they are checked", len(self._todo))
             self._thread = threading.Thread(target=self._run, args=(then,), name="pseudogate-value-scan", daemon=True)
@@ -173,13 +215,26 @@ class ValueScan:
                 self._thread = threading.Thread(target=then, name="pseudogate-value-hints", daemon=True)
                 self._thread.start()
 
+    def _waits_for(self, todo: list[tuple[Table, list[str], list[str]]]) -> dict[str, set[str]]:
+        # A record number a check finds reaches every number column of its name (_share), so a
+        # table that serves a number column waits for each check that could change it.
+        fresh = {table.display_name: {ascii_lower(c) for c in numbers} for table, _, numbers in todo}
+        waits = {table.display_name: {table.display_name} for table, _, _ in todo}
+        for table in self._catalog.tables:
+            names = {ascii_lower(c.name) for c in phi.number_columns(table)} if self._numbers else set()
+            others = {other for other, found in fresh.items() if other != table.display_name and found & names}
+            if others:
+                waits.setdefault(table.display_name, set()).update(others)
+        return waits
+
     def waiting(self) -> frozenset[str]:
         """Tables whose columns have not been checked, which queries may not touch."""
         with self._lock:
             return frozenset(self._pending | self._failed)
 
     def wait_for(self, tables: list[Table]) -> None:
-        """Move these tables to the front of the scan and wait until each one's check ends.
+        """Move these tables, and the tables whose check they wait for, to the front of the scan,
+        and wait until each one's check ends.
 
         Returns after ``wait`` seconds even if a check is still running. A check already
         running is never stopped, so the wait can include the end of another table's check.
@@ -187,12 +242,14 @@ class ValueScan:
         wanted = [table.display_name for table in tables]
         deadline = time.monotonic() + self.wait
         with self._lock:
+            needed = set(wanted).union(*(self._waits.get(name, set()) for name in wanted))
+            first = {name: index for index, name in enumerate(wanted)}
             front = sorted(
-                (item for item in self._todo if item[0].display_name in wanted),
-                key=lambda item: wanted.index(item[0].display_name),
+                (item for item in self._todo if item[0].display_name in needed),
+                key=lambda item: first.get(item[0].display_name, len(wanted)),
             )
             if front:
-                self._todo = front + [item for item in self._todo if item[0].display_name not in wanted]
+                self._todo = front + [item for item in self._todo if item[0].display_name not in needed]
             unchecked = [name for name in wanted if name in self._pending]
             if unchecked:
                 logger.info("a query waits up to %g seconds for the value check of %s", self.wait, ", ".join(unchecked))
@@ -210,12 +267,15 @@ class ValueScan:
                     f"{name} could not be checked for personal data, so it is closed. "
                     "Ask the person running pseudogate to look at its log."
                 )
-            left = len(self._pending)
+            left = len(self._todo) + (1 if self._current else 0)
+            ahead = next((i for i, (t, *_) in enumerate(self._todo) if t.display_name == name), None)
             if name == self._current:
                 place = "being checked now"
-            else:
-                ahead = next((i for i, (t, _) in enumerate(self._todo) if t.display_name == name), 0)
+            elif ahead is not None:
                 place = "next in line" if ahead == 0 else f"behind {_count(ahead, 'other table')}"
+            else:
+                others = ", ".join(sorted(self._waits.get(name, set()) - {name}))
+                place = f"waiting for the check of {others}, which has a number column of a name it shares"
             running = time.monotonic() - self._started if self._current else 0.0
             each = self._spent / self._checks if self._checks else 0.0
             # A query is refused only after waiting, so the check now running is often slower than
@@ -280,25 +340,32 @@ class ValueScan:
                 then()
 
     def _scan_all(self) -> None:
-        scanned = dict(self._saved.scanned)
-        detected = dict(self._saved.detected)
         unreadable = set(self._saved.unreadable)
         while (item := self._next()) is not None:
-            table, columns = item
+            table, text, numbers = item
             name = table.display_name
             failed = False
+            unchecked = "columns" if numbers else "text columns"
             try:
-                self._check(table, columns, scanned, detected)
+                # Numbers first: on BigQuery they can be read where text cannot (capped_query).
+                if numbers:
+                    self._check_numbers(table, numbers)
+                    unchecked = "text columns"
+                # A close during the number check ends the table here: its text sample is a
+                # query of its own, which could hold the close up to query_timeout.
+                if text and not self._stopped.is_set():
+                    self._check_text(table, text)
             except QueryTimeout as stopped:
                 logger.warning(
-                    "could not read rows from %s within query_timeout (%g s), so its text columns were not checked by value",
+                    "could not read rows from %s within query_timeout (%g s), so its %s were not checked by value",
                     name,
                     stopped.seconds,
+                    unchecked,
                 )
                 unreadable.add(name)
             except DatabaseError:
                 # A view the database cannot read row by row; the error text may quote data, so it is left out.
-                logger.warning("could not read rows from %s, so its text columns were not checked by value", name)
+                logger.warning("could not read rows from %s, so its %s were not checked by value", name, unchecked)
                 unreadable.add(name)
             except Exception as error:
                 # Only this table stays closed; say only the error's class, its message may quote a value.
@@ -308,17 +375,20 @@ class ValueScan:
         self.unreadable = frozenset(unreadable)
         if self._save:
             try:
-                write_saved(self._path, Saved(scanned, detected, frozenset(unreadable)))
+                write_saved(
+                    self._path, Saved(self._scanned, self._detected, frozenset(unreadable), frozenset(self._measures))
+                )
             except OSError as error:
                 logger.warning("could not save %s: %s", self._path.name, type(error).__name__)
         if self._stopped.is_set():
             logger.info("value scan stopped as the server closes; tables it did not check are checked on the next start")
             return
         logger.info("value scan finished")
-        if not any(c.kind or c.clean_text for t in self._catalog.tables for c in t.columns):
+        # PHI mode changes columns by their names and types whatever this scan finds.
+        if not self._numbers and not any(c.kind or c.clean_text for t in self._catalog.tables for c in t.columns):
             logger.warning(NO_PERSONAL_WARNING)
 
-    def _next(self) -> tuple[Table, list[str]] | None:
+    def _next(self) -> tuple[Table, list[str], list[str]] | None:
         with self._lock:
             if not self._todo:
                 return None
@@ -326,35 +396,102 @@ class ValueScan:
             self._current, self._started = item[0].display_name, time.monotonic()
             return item
 
-    def _check(self, table: Table, columns: list[str], scanned: dict, detected: dict) -> None:
-        name = table.display_name
+    def _sample(self, table: Table, columns: list[str], rows: int, **options) -> list[tuple]:
         try:
-            rows = self._backend.sample(table, columns, self._rows, spread=True, cell_chars=CELL_CHARS)
+            return self._backend.sample(table, columns, rows, spread=True, **options)
         except QueryTimeout:
             # Rows spread across a table are picked from all of it, while the first rows of a
             # large table, or of a view over a join, often read at once. Checking those beats
             # serving the table on name rules alone. BigQuery reads first rows both times.
-            logger.info("value scan table=%s ran past query_timeout picking rows, so its first rows are checked", name)
-            rows = self._backend.sample(table, columns, self._rows, cell_chars=CELL_CHARS)
+            logger.info(
+                "value scan table=%s ran past query_timeout picking rows, so its first rows are checked", table.display_name
+            )
+            return self._backend.sample(table, columns, rows, **options)
+
+    def _check_text(self, table: Table, columns: list[str]) -> None:
+        name = table.display_name
+        rows = self._sample(table, columns, self._rows, cell_chars=CELL_CHARS)
         for index, column in enumerate(columns):
             if self._stopped.is_set():
-                return  # not added to scanned, so the next start checks the whole table again
+                return  # its text columns are not added to scanned, so the next start checks them again
             values = [r[index][:CELL_CHARS] for r in rows if isinstance(r[index], str) and r[index].strip()]
             found = classify_values(self._detector, values) if values else None
             if found:
                 kind = found[0] or FREE_TEXT
-                detected[(name, column)] = kind
+                self._detected[(name, column)] = kind
                 self._apply(table, column, kind)
                 logger.info("detected by values: %s.%s (%s)", name, column, kind)
         if rows:
             # A table with no rows shows nothing, so it is checked again on the next start.
-            scanned[name] = frozenset(scanned.get(name, frozenset()) | set(columns))
+            self._scanned[name] = frozenset(self._scanned.get(name, frozenset()) | set(columns))
         logger.info("value scan table=%s sampled=%d", name, len(rows))
+
+    def _check_numbers(self, table: Table, names: list[str]) -> None:
+        name = table.display_name
+        # A column another table's record number reached (_share) is no longer served as stored.
+        columns = [c for c in phi.number_columns(table) if c.name in names]
+        if not columns:
+            return
+        wanted = [c.name for c in columns]
+        try:
+            rows = self._sample(table, wanted, phi.NUMBER_SAMPLE_ROWS, capped_query=True)
+        except DatabaseError:
+            phi.withhold_unread(columns)
+            logger.warning("PHI mode: %s", phi.unread_warning(name))
+            raise
+        records, measures = phi.judge_numbers(columns, rows)
+        for column in records:
+            self._detected[(name, column.name)] = phi.RECORD_NUMBER
+            self._apply(table, column.name, phi.RECORD_NUMBER)
+            logger.warning("PHI mode: %s", phi.record_number_warning(f"{name}.{column.name}"))
+        for column in measures:
+            self._measures.add((name, column.name))
+            logger.warning("PHI mode: %s", phi.measure_warning(f"{name}.{column.name}"))
+        if rows:
+            self._scanned[name] = frozenset(self._scanned.get(name, frozenset()) | set(wanted))
+        logger.info("value scan table=%s number columns sampled=%d", name, len(rows))
+        self._share()
+
+    def _share(self) -> None:
+        """Give every number column served as stored the stand-ins of a record number of its name.
+
+        A record number usually sits in one table with a row per person and repeats in others,
+        such as a visits table, where it falls under phi.NEAR_UNIQUE and would come back raw.
+        Stand-ins of one kind join, so the tables still join on it. Only the column found by
+        its values is saved as detected; the others are found again from it at each start, so
+        listing it under public: serves them as stored too.
+
+        A declared primary key of one number column already comes back as key stand-ins
+        (phi.classify), so it is a source too, known before any check. A part of a key of
+        several columns, such as a line number, is no record number of its own and is not.
+        """
+        found: dict[str, str] = {}
+        for table in self._catalog.tables:
+            key = [c for c in table.columns if c.primary]
+            for column in table.columns:
+                judged = self._detected.get((table.display_name, column.name)) == phi.RECORD_NUMBER
+                declared = key == [column] and column.kind == phi.RECORD_NUMBER
+                if (judged or declared) and column.change == phi.FAKE and phi.type_class(column.type) == "number":
+                    found.setdefault(ascii_lower(column.name), f"{table.display_name}.{column.name}")
+        if not found:
+            return
+        for table in self._catalog.tables:
+            for column in phi.number_columns(table):
+                source = found.get(ascii_lower(column.name))
+                if source is None:
+                    continue
+                name = table.display_name
+                self._scanned[name] = frozenset(self._scanned.get(name, frozenset()) | {column.name})
+                self._apply(table, column.name, phi.RECORD_NUMBER)
+                logger.warning("PHI mode: %s", phi.shared_number_warning(f"{name}.{column.name}", source))
 
     def _finish(self, name: str, failed: bool) -> None:
         # Called only after the check applied what it found, so a query let through sees it.
         with self._lock:
-            self._pending.discard(name)
+            for table, waits in self._waits.items():
+                waits.discard(name)
+                if not waits:
+                    self._pending.discard(table)
             if failed:
                 self._failed.add(name)
             self._current = None

@@ -19,6 +19,7 @@ import logging
 import random
 import re
 import sys
+import threading
 from urllib.parse import urlparse
 
 import duckdb
@@ -26,12 +27,14 @@ import pytest
 from conftest import CLINIC_SCHEMA, DETECTED_FILE, TEST_KEY, table_rows
 
 from pseudogate import phi
+from pseudogate.backends import DatabaseError, DuckDBBackend
 from pseudogate.catalog import Column, Table
-from pseudogate.cli import build_gateway, parse_args
+from pseudogate.cli import _close, build_gateway, parse_args
 from pseudogate.demo import CLINIC_CONFIG
 from pseudogate.fakes import Fakes, names
 from pseudogate.gateway import GatewayError
 from pseudogate.tokens import TokenKey
+from pseudogate.valuescan import ValueScan, read_saved
 
 # The clock for these tests: birth years 1936 and earlier are 90 or more years back.
 TODAY = datetime.date(2026, 12, 21)
@@ -76,7 +79,7 @@ SMALL_ZIP_AREAS_2020 = {
 LOOSE_TOKEN = re.compile(r"[A-Z][A-Z0-9_]*_[0-9a-fA-F]{16}")
 
 
-def open_clinic(backend: str, source: str, *extra: str, monkeypatch, config=CLINIC_CONFIG, finder=None):
+def open_clinic(backend: str, source: str, *extra: str, monkeypatch, config=CLINIC_CONFIG, finder=None, join=True):
     """A gateway on the demo clinic, without the phi extra unless ``finder`` stands in for its model."""
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
     monkeypatch.setattr("pseudogate.phitext.available", lambda: finder is not None)
@@ -86,11 +89,12 @@ def open_clinic(backend: str, source: str, *extra: str, monkeypatch, config=CLIN
         args += ["--config", str(config)]
     if backend == "postgres":
         args += ["--schema", CLINIC_SCHEMA]
-    if finder is not None:
-        args += ["--detected-file", str(DETECTED_FILE[0])]  # the value scan saves what it found
+    args += ["--detected-file", str(DETECTED_FILE[0])]  # the value scan saves what it found
     gateway = build_gateway(parse_args(args))
     if gateway.phi:
         gateway.phi.today = lambda: TODAY
+    if gateway.scan and join:
+        gateway.scan.join()  # the value scan runs in the background; most tests want it finished
     return gateway
 
 
@@ -369,7 +373,8 @@ SHAPES = {
     "phone": re.compile(r"[2-9]\d\d-555-01\d\d"),  # the range kept for fiction
     "fax": re.compile(r"[2-9]\d\d-555-01\d\d"),
     "email": re.compile(r"[a-z]+\.[a-z]+\d+@example\.com"),  # RFC 2606
-    "ssn": re.compile(r"9\d\d-\d\d-\d{4}"),  # area numbers 900 to 999 are never issued
+    # Areas 000 and 666 are never assigned as SSNs; group 00 and serial 0000 are not drawn.
+    "ssn": re.compile(r"(000|666)-(0[1-9]|[1-9]\d)-(?!0000)\d{4}"),
 }
 DOCUMENTATION_NETWORKS = [ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")]
 
@@ -525,6 +530,20 @@ def test_value_equal_to_an_earlier_stand_in_gets_its_own():
     assert fakes.late_matches == 1
 
 
+# IRS Publication 1915: an ITIN "is a nine-digit number beginning with the number 9, has a range
+# of numbers from 50 to 65, 70 to 88, 90 to 92 and 94 to 99 for the fourth and fifth digits".
+ITIN = re.compile(r"9\d\d-(5\d|6[0-5]|7\d|8[0-8]|9[0-2]|9[4-9])-\d{4}")
+
+
+def test_a_stand_in_ssn_is_never_itin_shaped():
+    # The ask: draw SSN stand-ins from areas 000 or 666, which no ITIN uses. Areas 900 to 999,
+    # drawn before, gave an ITIN's shape about 44 times in 100.
+    fakes = Fakes(TokenKey(TEST_KEY.encode()))
+    drawn = [fakes.for_value("SSN", f"666-00-{serial:04d}") for serial in range(1, 5001)]
+    assert len(set(drawn)) == 5000
+    assert [ssn for ssn in drawn if ITIN.fullmatch(ssn) or ssn.startswith("9")] == []
+
+
 def test_many_values_never_share_a_stand_in():
     # RFC 5737 holds 762 IPv4 hosts; past them stand-ins move to the IPv6 documentation block.
     fakes = Fakes(TokenKey(TEST_KEY.encode()), rng=random.Random(3))
@@ -571,8 +590,8 @@ def test_anything_but_equality_grouping_and_counting_on_an_identifier_is_refused
 
 def test_refusal_does_not_repeat_a_value_the_agent_typed(duckdb_clinic):
     with pytest.raises(GatewayError) as refused:
-        duckdb_clinic.run_query("SELECT * FROM patients WHERE ssn = '666-01-4821'")
-    assert "666-01-4821" not in str(refused.value)
+        duckdb_clinic.run_query("SELECT * FROM patients WHERE ssn = '666-00-4821'")
+    assert "666-00-4821" not in str(refused.value)
 
 
 ALLOWED = [
@@ -714,7 +733,7 @@ def test_audit_log_keeps_stand_ins_and_marks_phi_mode(clinic_duckdb, clinic_valu
 def test_clean_free_text_is_not_used_in_phi_mode(clinic_duckdb, monkeypatch, caplog):
     gateway = open_clinic("duckdb", str(clinic_duckdb), "--clean-free-text", monkeypatch=monkeypatch)
     gateway.backend.close()
-    assert gateway.cleaner is None and gateway.column_cleaner is None and gateway.scan is None
+    assert gateway.cleaner is None and gateway.column_cleaner is None
     assert "clean_free_text has nothing to clean" in caplog.text
 
 
@@ -731,6 +750,353 @@ def test_foreign_key_takes_the_kind_it_points_to(tmp_path, monkeypatch):
     rows = table_rows(gateway.run_query("SELECT c.opened, COUNT(*) FROM charts c JOIN scans s ON s.scan_ref = c.mrn GROUP BY c.opened"))
     gateway.backend.close()
     assert rows == [["2020", "2"]]
+
+
+# --- numbers no rule names ------------------------------------------------------------------
+#
+# The ask: in PHI mode a number column whose name matches no rule came back raw, as a made-up
+# chart number did. When its values are unique or near-unique per row it no longer comes back
+# raw until it is listed public; charges, lengths of stay and other measures come back as
+# stored, with a startup warning. The review's choices settled how: such a column gets keyed
+# stand-ins, as a declared key does, and so does every number column of its name; the check
+# runs in the background value scan and is saved; a BigQuery view is read with a capped query.
+# Every value below is made up.
+
+CHART_NUMBERS = [7781204, 7781205, 7781311, 7781420, 7781533, 7781647]
+# One row per visit, so a chart number repeats and this column alone is not near-unique.
+VISIT_CHARTS = [7781204, 7781204, 7781205, 7781311, 7781311]
+
+
+def open_records(tmp_path, monkeypatch, config: str | None = None, join: bool = True):
+    path = tmp_path / "records.duckdb"
+    if not path.exists():
+        with duckdb.connect(str(path)) as con:
+            con.execute(
+                "CREATE TABLE patients (chart INTEGER, ward INTEGER, hba1c DOUBLE);"
+                "CREATE TABLE visits (chart INTEGER, charge DECIMAL(10, 2), billed_charge DECIMAL(10, 2), length_of_stay_days INTEGER);"
+            )
+            con.executemany(
+                "INSERT INTO patients VALUES (?, ?, ?)",
+                [(chart, 1 + i % 2, 5.4 + i / 10) for i, chart in enumerate(CHART_NUMBERS)],
+            )
+            con.executemany(
+                "INSERT INTO visits VALUES (?, ?, ?, ?)",
+                [
+                    (chart, *rest)
+                    for chart, rest in zip(
+                        VISIT_CHARTS,
+                        [(180.00, 1840.00, 3), (180.00, 5120.50, 6), (95.00, 210.00, 0), (95.00, 2675.25, 2), (180.00, 1460.00, 9)],
+                    )
+                ],
+            )
+    settings = None
+    if config is not None:
+        settings = tmp_path / "pseudogate.yaml"
+        settings.write_text(config, encoding="utf-8")
+    return open_clinic("duckdb", str(path), "--phi", monkeypatch=monkeypatch, config=settings, join=join)
+
+
+def charts(gateway, sql: str) -> list[str]:
+    return [row[0] for row in table_rows(gateway.run_query(sql))]
+
+
+def is_key_stand_in(value: str) -> bool:
+    return re.fullmatch(r"\d{7}", value) is not None and int(value) not in CHART_NUMBERS
+
+
+# The check runs whatever detect says, and without the phi extra, which these tests leave out.
+@pytest.mark.parametrize("config", [None, "detect: off\n", "detect: names\n"])
+def test_a_unique_whole_number_no_rule_names_comes_back_as_key_stand_ins(config, tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="pseudogate")
+    gateway = open_records(tmp_path, monkeypatch, config)
+    served = charts(gateway, "SELECT chart FROM patients")
+    described = gateway.describe_table("patients")
+    gateway.backend.close()
+    assert len(set(served)) == len(CHART_NUMBERS) and all(is_key_stand_in(c) for c in served)
+    assert "| chart | INTEGER | made-up KEY stand-in, not the real value |" in described
+    assert "main.patients.chart comes back as made-up key stand-ins" in caplog.text
+    assert "List it under public: if it holds no identifier" in caplog.text
+    assert [n for n in CHART_NUMBERS if str(n) in described + caplog.text] == []
+
+
+def test_a_number_column_of_a_record_numbers_name_gets_its_stand_ins(tmp_path, monkeypatch, caplog):
+    gateway = open_records(tmp_path, monkeypatch)
+    visits = charts(gateway, "SELECT chart FROM visits")
+    patients = set(charts(gateway, "SELECT chart FROM patients"))
+    by_ward = table_rows(
+        gateway.run_query(
+            "SELECT p.ward, COUNT(*) FROM visits v JOIN patients p ON v.chart = p.chart GROUP BY p.ward ORDER BY p.ward"
+        )
+    )
+    gateway.backend.close()
+    assert set(visits) <= patients and len(set(visits)) == len(set(VISIT_CHARTS))
+    # Visits of 7781204 and 7781311 are in ward 1, the one of 7781205 in ward 2.
+    assert by_ward == [["1", "4"], ["2", "1"]]
+    assert "main.visits.chart comes back as made-up key stand-ins, as main.patients.chart does" in caplog.text
+
+
+def test_a_number_column_named_as_a_declared_primary_key_gets_its_stand_ins(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "keyed.duckdb"
+    wards = {chart: 1 + i % 2 for i, chart in enumerate(CHART_NUMBERS)}
+    with duckdb.connect(str(path)) as con:
+        # No foreign key ties visits to patients. beds has a key of two columns, whose parts are
+        # no record numbers of their own.
+        con.execute(
+            "CREATE TABLE patients (chart INTEGER PRIMARY KEY, ward INTEGER);"
+            "CREATE TABLE visits (chart INTEGER, ward INTEGER);"
+            "CREATE TABLE beds (ward INTEGER, bed INTEGER, PRIMARY KEY (ward, bed));"
+        )
+        con.executemany("INSERT INTO patients VALUES (?, ?)", list(wards.items()))
+        con.executemany("INSERT INTO visits VALUES (?, ?)", [(chart, wards[chart]) for chart in VISIT_CHARTS])
+        con.executemany("INSERT INTO beds VALUES (?, ?)", [(1, 1), (1, 2), (2, 1)])
+    gateway = open_clinic("duckdb", str(path), "--phi", monkeypatch=monkeypatch, config=None)
+    visits = table_rows(gateway.run_query("SELECT chart, ward FROM visits"))
+    patients = set(charts(gateway, "SELECT chart FROM patients"))
+    by_ward = table_rows(
+        gateway.run_query(
+            "SELECT p.ward, COUNT(*) FROM visits v JOIN patients p ON v.chart = p.chart GROUP BY p.ward ORDER BY p.ward"
+        )
+    )
+    gateway.backend.close()
+    assert {chart for chart, _ in visits} <= patients and len(patients) == len(CHART_NUMBERS)
+    # Visits of 7781204 and 7781311 are in ward 1, the one of 7781205 in ward 2.
+    assert by_ward == [["1", "4"], ["2", "1"]]
+    assert sorted(ward for _, ward in visits) == ["1", "1", "1", "1", "2"]
+    assert "main.visits.chart comes back as made-up key stand-ins, as main.patients.chart does" in caplog.text
+    assert "main.visits.ward comes back" not in caplog.text
+
+
+def test_a_record_number_listed_public_comes_back(tmp_path, monkeypatch, caplog):
+    # Listed after a first start saved it as a record number, as an owner fixing a false hit does.
+    open_records(tmp_path, monkeypatch).backend.close()
+    gateway = open_records(tmp_path, monkeypatch, "public:\n  - patients.chart\n")
+    patients = charts(gateway, "SELECT chart FROM patients")
+    visits = charts(gateway, "SELECT chart FROM visits")
+    gateway.backend.close()
+    assert sorted(int(c) for c in patients) == CHART_NUMBERS
+    # Its name no longer gives the column of the same name in visits stand-ins either.
+    assert sorted(int(c) for c in visits) == sorted(VISIT_CHARTS)
+    assert "main.patients.chart is listed under public:" in caplog.text
+
+
+def test_a_repeated_charge_comes_back_as_stored(tmp_path, monkeypatch, caplog):
+    gateway = open_records(tmp_path, monkeypatch)
+    rows = table_rows(gateway.run_query("SELECT charge FROM visits"))
+    gateway.backend.close()
+    assert sorted(row[0] for row in rows) == ["180.00", "180.00", "180.00", "95.00", "95.00"]
+    assert "main.visits.charge " not in caplog.text
+
+
+def test_a_unique_measure_comes_back_with_a_startup_warning(tmp_path, monkeypatch, caplog):
+    gateway = open_records(tmp_path, monkeypatch)
+    rows = table_rows(gateway.run_query("SELECT billed_charge, length_of_stay_days FROM visits"))
+    readings = table_rows(gateway.run_query("SELECT hba1c FROM patients"))
+    gateway.backend.close()
+    warned = sorted(r.getMessage().split(" ")[2] for r in caplog.records if "is a measure served as stored" in r.getMessage())
+    assert sorted(row[1] for row in rows) == ["0", "2", "3", "6", "9"]
+    assert "5120.50" in [row[0] for row in rows]
+    assert len(readings) == len(CHART_NUMBERS)
+    # A charge and a length of stay by their names, a reading by its fractions.
+    assert warned == ["main.patients.hba1c", "main.visits.billed_charge", "main.visits.length_of_stay_days"]
+    assert [v for v in ("1840", "5120.5", "2675.25") if v in caplog.text] == []
+
+
+def test_a_second_start_uses_the_saved_number_check_and_reads_no_rows(tmp_path, monkeypatch, caplog):
+    open_records(tmp_path, monkeypatch).backend.close()
+    caplog.clear()
+
+    def no_rows(*args, **options):
+        raise AssertionError("a saved number check reads no rows")
+
+    monkeypatch.setattr(DuckDBBackend, "sample", no_rows)
+    gateway = open_records(tmp_path, monkeypatch)
+    patients = set(charts(gateway, "SELECT chart FROM patients"))
+    visits = set(charts(gateway, "SELECT chart FROM visits"))
+    gateway.backend.close()
+    assert len(patients) == len(CHART_NUMBERS) and all(is_key_stand_in(c) for c in patients) and visits <= patients
+    assert "main.patients.chart comes back as made-up key stand-ins" in caplog.text
+    assert "main.visits.chart comes back as made-up key stand-ins, as main.patients.chart does" in caplog.text
+    assert "main.visits.billed_charge is a measure served as stored" in caplog.text
+
+
+def test_startup_does_not_wait_for_the_number_check(tmp_path, monkeypatch):
+    release = threading.Event()
+    sample = DuckDBBackend.sample
+
+    def held(self, *args, **options):
+        assert release.wait(30)
+        return sample(self, *args, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", held)
+    gateway = open_records(tmp_path, monkeypatch, join=False)
+    waiting = gateway.scan.waiting()
+    release.set()
+    served = charts(gateway, "SELECT chart FROM patients")
+    gateway.scan.join()
+    gateway.backend.close()
+    assert waiting == {"main.patients", "main.visits"}
+    assert len(set(served)) == len(CHART_NUMBERS) and all(is_key_stand_in(c) for c in served)
+
+
+# Closing the server stops the value scan after the check it is running, so a client's close
+# ends the server at once. A table's numbers are checked before its text, from a sample of
+# their own.
+def test_closing_during_a_tables_number_check_reads_none_of_its_text(tmp_path, monkeypatch):
+    path = tmp_path / "intake.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE intake (chart INTEGER, reason VARCHAR)")
+        con.executemany("INSERT INTO intake VALUES (?, ?)", [(chart, "follow-up") for chart in CHART_NUMBERS])
+    release = threading.Event()
+    read = []
+    sample, join = DuckDBBackend.sample, ValueScan.join
+
+    def held(self, table, columns, rows, **options):
+        read.append(columns)
+        assert release.wait(10)
+        return sample(self, table, columns, rows, **options)
+
+    def release_then_join(self, timeout=None):
+        # stop() marks the scan stopped before it waits for the scan's thread.
+        release.set()
+        join(self, timeout)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", held)
+    monkeypatch.setattr(ValueScan, "join", release_then_join)
+    gateway = open_clinic("duckdb", str(path), "--phi", monkeypatch=monkeypatch, config=None, finder=Misses(), join=False)
+    _close(gateway)
+    assert read == [["chart"]]
+    assert read_saved(DETECTED_FILE[0]).scanned == {"main.intake": frozenset({"chart"})}  # reason waits for the next start
+
+
+def test_a_table_whose_rows_cannot_be_read_withholds_its_numbers_not_named_like_a_measure(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "intake.duckdb"
+    with duckdb.connect(str(path)) as con:
+        # A row read with chart fails on the chart number 'n/a', so no sample can be read; a query
+        # that leaves chart out still reads.
+        con.execute(
+            "CREATE TABLE intake_raw (chart VARCHAR, charge VARCHAR);"
+            "INSERT INTO intake_raw VALUES ('7781204', '180.00'), ('n/a', '95.00');"
+            "CREATE VIEW intake AS SELECT CAST(chart AS INTEGER) AS chart, CAST(charge AS DECIMAL(10, 2)) AS charge FROM intake_raw"
+        )
+    replies = []
+    for start in ("first", "saved"):
+        gateway = open_clinic("duckdb", str(path), "--phi", monkeypatch=monkeypatch, config=None)
+        with pytest.raises(GatewayError) as refused:
+            gateway.run_query("SELECT chart FROM intake")
+        replies.append((str(refused.value), table_rows(gateway.run_query("SELECT charge FROM intake ORDER BY charge"))))
+        gateway.backend.close()
+        if start == "first":
+            assert read_saved(DETECTED_FILE[0]).unreadable == {"main.intake"}
+            monkeypatch.setattr(DuckDBBackend, "sample", lambda *a, **k: pytest.fail("an unreadable table is not read again"))
+    for refusal, charges in replies:
+        assert f"chart is withheld in PHI mode: {phi.UNREAD_NUMBER}" in refusal
+        assert charges == [["95.00"], ["180.00"]]
+    assert caplog.text.count("main.intake's rows could not be read, so its number columns not named like a measure are withheld") == 2
+    assert [v for v in ("7781204", "n/a") if v in caplog.text + replies[0][0]] == []
+
+
+def test_a_view_too_slow_to_sample_across_has_its_numbers_checked_from_its_first_rows(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="pseudogate")
+    path = tmp_path / "mix.duckdb"
+    with duckdb.connect(str(path)) as con:
+        # Picking rows across the view reads all 10^12 of its rows, while its first rows read at
+        # once; no two rows have the same number.
+        con.execute(
+            "CREATE TABLE pad AS SELECT range AS n FROM range(1000);"
+            "CREATE VIEW chart_mix AS SELECT a.n * 1000000000 + b.n * 1000000 + c.n * 1000 + d.n AS chart"
+            " FROM pad a, pad b, pad c, pad d"
+        )
+    gateway = open_clinic("duckdb", str(path), "--phi", "--query-timeout", "1", monkeypatch=monkeypatch, config=None)
+    described = gateway.describe_table("chart_mix")
+    gateway.backend.close()
+    assert "value scan table=main.chart_mix ran past query_timeout picking rows" in caplog.text
+    assert read_saved(DETECTED_FILE[0]).unreadable == frozenset()
+    assert "| chart | BIGINT | made-up KEY stand-in, not the real value |" in described
+
+
+def test_a_view_read_only_with_a_capped_query_has_its_numbers_checked(tmp_path, monkeypatch):
+    sample = DuckDBBackend.sample
+
+    def like_bigquery(self, table, columns, rows, *, capped_query=False, **options):
+        # BigQuery's table data API cannot read a view's rows; a query capped in bytes can.
+        if table.name == "patient_view" and not capped_query:
+            raise DatabaseError("Cannot list a table of type VIEW.")
+        return sample(self, table, columns, rows, **options)
+
+    open_records(tmp_path, monkeypatch).backend.close()
+    with duckdb.connect(str(tmp_path / "records.duckdb")) as con:
+        con.execute("CREATE VIEW patient_view AS SELECT chart * 1 AS chart_ref, ward FROM patients")
+    monkeypatch.setattr(DuckDBBackend, "sample", like_bigquery)
+    gateway = open_records(tmp_path, monkeypatch)
+    served = charts(gateway, "SELECT chart_ref FROM patient_view")
+    gateway.backend.close()
+    assert len(set(served)) == len(CHART_NUMBERS) and all(is_key_stand_in(c) for c in served)
+
+
+def test_numbers_read_as_text_are_judged_as_numbers():
+    # BigQuery's table data API, which the value scan reads tables through, gives numbers as text.
+    chart, level, ward = Column("chart", "INT64"), Column("fasting_level", "NUMERIC"), Column("ward", "INT64")
+    rows = [(str(n), f"{5.4 + i / 10:.1f}", str(1 + i % 2)) for i, n in enumerate(CHART_NUMBERS)]
+    assert phi.judge_numbers([chart, level, ward], rows) == ([chart], [level])
+
+
+def bigquery_view(dry_run_bytes: int, queries: list, max_bytes: int = 50_000_000):
+    """A BigQuery backend on a stand-in client that cannot list a view's rows, as the table data API cannot."""
+    from google.api_core.exceptions import BadRequest
+
+    from pseudogate.backends import BigQueryBackend, BigQuerySettings
+
+    class Row:
+        def __init__(self, *values):
+            self._values = values
+
+        def values(self):
+            return self._values
+
+    class Job:
+        total_bytes_processed = dry_run_bytes
+
+        def result(self, max_results, timeout):
+            return [Row(n) for n in CHART_NUMBERS][:max_results]
+
+    class Client:
+        def list_rows(self, *args, **options):
+            raise BadRequest("Cannot list a table of type VIEW.")
+
+        def query(self, sql, job_config):
+            queries.append((sql, job_config))
+            return Job()
+
+    return BigQueryBackend(BigQuerySettings(project="p", max_bytes=max_bytes), client=Client())
+
+
+VIEW = Table("clinic", "patient_view", [], database="p")
+VIEW_SQL = "SELECT `chart` FROM `p`.`clinic`.`patient_view` LIMIT 1000"
+
+
+def test_bigquery_reads_a_views_numbers_with_a_query_capped_at_the_lower_byte_limit():
+    queries = []
+    rows = bigquery_view(5_000, queries).sample(VIEW, ["chart"], 1000, spread=True, capped_query=True)
+    assert rows == [(n,) for n in CHART_NUMBERS]
+    assert [sql for sql, _ in queries] == [VIEW_SQL, VIEW_SQL]
+    assert queries[0][1].dry_run
+    # The schema hints' 100 MB limit and max_bytes, whichever is lower.
+    assert queries[1][1].maximum_bytes_billed == 50_000_000
+
+
+@pytest.mark.parametrize("dry_run_bytes", [100_000_000, 60_000_000])
+def test_bigquery_does_not_query_a_view_that_would_read_past_a_byte_limit(dry_run_bytes):
+    queries = []
+    with pytest.raises(DatabaseError, match="would read more than the cap on billed bytes"):
+        bigquery_view(dry_run_bytes, queries).sample(VIEW, ["chart"], 1000, capped_query=True)
+    assert [sql for sql, config in queries if not config.dry_run] == []
+
+
+def test_bigquery_never_queries_a_view_for_text():
+    queries = []
+    with pytest.raises(DatabaseError, match="Cannot list a table of type VIEW"):
+        bigquery_view(5_000, queries).sample(VIEW, ["note"], 20)
+    assert queries == []
 
 
 # --- the leak scan ---------------------------------------------------------------------------
@@ -764,7 +1130,7 @@ def leak_scan_replies(gateway) -> list[str]:
     for sql in (
         f"SELECT mrn FROM patients WHERE mrn = '{mrn}' AND no_such_column = 1",
         "SELECT upper(full_name) FROM patients",
-        "SELECT * FROM patients WHERE ssn = '666-01-4821'",
+        "SELECT * FROM patients WHERE ssn = '666-00-4821'",
         "SELECT notes, intake FROM patients",
         "SELECT to_json(p) FROM patients p",
     ):
