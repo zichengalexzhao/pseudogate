@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import secrets
 import threading
 import time
 import uuid
@@ -381,6 +382,52 @@ def test_asking_for_the_columns_only_stops_at_the_dry_run(stand_in_gateway):
     result = stand_in_gateway(client).query("SELECT id, city FROM customers", "postgres", max_rows=0)
     assert (result.columns, result.types, result.rows) == (["id", "city"], ["INTEGER", "STRING"], [])
     assert [job.dry_run for job in client.jobs] == [True]
+
+
+class CountsOrders(DryRunOnly):
+    """Stands in for the BigQuery client: records the SQL of each job, and each job that runs
+    counts customer 7's orders, as BigQuery names an unnamed count."""
+
+    def __init__(self):
+        super().__init__(scanned=10)
+        self.sql = []
+
+    def query(self, sql, job_config):
+        from google.cloud.bigquery import SchemaField
+        from google.cloud.bigquery.table import Row
+
+        self.sql.append(sql)
+        if job_config.dry_run:
+            return super().query(sql, job_config)
+
+        class Rows(list):
+            schema = [SchemaField("f0_", "INTEGER")]
+
+        return SimpleNamespace(result=lambda **options: Rows([Row((TOP_CUSTOMER["orders"],), {"f0_": 0})]))
+
+
+def test_a_postgres_clients_bound_parameter_reaches_bigquery_as_a_value(stand_in_gateway):
+    """From trying serve-pg over MySQL: sqlglot's BigQuery dialect, like its MySQL one, reads $1 as
+    a column name, so a client's bound parameter never became a value."""
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+
+    from pseudogate.pgwire import PgServer
+
+    client = CountsOrders()
+    gateway = stand_in_gateway(client)
+    password = secrets.token_urlsafe(24)
+    server = PgServer(gateway, password=password, port=0)
+    server.start()
+    try:
+        info = make_conninfo(host=server.host, port=server.port, user="agent", password=password, connect_timeout=5)
+        with psycopg.connect(info, autocommit=True) as conn:
+            count = conn.execute("SELECT count(*) FROM orders WHERE customer_id = %s", [TOP_CUSTOMER["id"]]).fetchone()
+    finally:
+        server.close()
+    typed = rewrite("SELECT count(*) FROM orders WHERE customer_id = 7", gateway.catalog, max_rows=gateway.max_rows).sql
+    assert count == (TOP_CUSTOMER["orders"],)
+    assert client.sql == [typed, typed]  # the dry run, then the query
 
 
 class Billed:

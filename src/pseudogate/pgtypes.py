@@ -95,10 +95,11 @@ _BIGQUERY = {
     "RECORD": 114, "STRUCT": 114,
 }
 _NESTED = ("STRUCT", "MAP", "UNION")  # DuckDB types sent as JSON text
-# The MySQL backend leaves Result.types empty, so the endpoint announces each column by its
-# values as PyMySQL reads them: every integer, YEAR and the catalog's boolean (TINYINT(1)) as
-# bigint, TIME as interval (a timedelta) and JSON as text. information_schema's DATA_TYPE drops
-# UNSIGNED, which bigint holds for every width but BIGINT itself.
+# The catalog copy and the MySQL backend's results both name types as information_schema's
+# DATA_TYPE does, and each maps to what PyMySQL reads its values as: every integer, YEAR and the
+# catalog's boolean (TINYINT(1)) as bigint, TIME as interval (a timedelta) and JSON as text.
+# DATA_TYPE drops UNSIGNED, which bigint holds for every width but BIGINT itself; a value past
+# bigint makes its result column text.
 _MYSQL = {
     "BOOLEAN": 20, "TINYINT": 20, "SMALLINT": 20, "MEDIUMINT": 20, "INT": 20, "INTEGER": 20,
     "BIGINT": 20, "YEAR": 20, "DECIMAL": 1700, "NUMERIC": 1700, "FLOAT": 701, "DOUBLE": 701,
@@ -529,6 +530,8 @@ def _literal(value, oid: int, dialect: str) -> exp.Expression:
     if value is None:
         return exp.Null()
     if oid in ARRAYS:
+        if dialect == "mysql":
+            raise BadParameter("MySQL and MariaDB have no arrays; send each value as a parameter of its own")
         element = ARRAYS[oid]
         items = parse_array(value) if isinstance(value, str) else value
         return _array_literal(items, element, dialect)
@@ -560,9 +563,34 @@ def _literal(value, oid: int, dialect: str) -> exp.Expression:
         return exp.Unhex(this=exp.Literal.string(raw.hex()))
     if oid in _CAST_TYPES:
         text = _datetime_input(value, oid) if isinstance(value, str) else text_value(value, oid)
+        if dialect == "mysql":
+            return _mysql_literal(text, oid)
         target = "JSON" if oid == 3802 and dialect != "postgres" else _CAST_TYPES[oid]
         return exp.cast(exp.Literal.string(text), target)
     return exp.Literal.string(value if isinstance(value, str) else text_value(value, oid))
+
+
+# The types MySQL and MariaDB can cast to, with every fraction of a second kept: a plain DATETIME
+# or TIME rounds it away on MySQL and cuts it on MariaDB. MySQL has no zoned type, so a
+# timestamptz is written as its UTC time, the session time zone the endpoint reports.
+_MYSQL_CASTS = {1082: "DATE", 1083: "TIME(6)", 1114: "DATETIME(6)", 1184: "DATETIME(6)"}
+
+
+def _mysql_literal(text: str, oid: int) -> exp.Expression:
+    """A typed parameter for MySQL; one of a type MySQL lacks, such as uuid, inet or json, is sent
+    as the text Postgres would read it from (MariaDB has no CAST AS JSON)."""
+    target = _MYSQL_CASTS.get(oid)
+    if target is None:
+        return exp.Literal.string(text)
+    if oid == 1184:
+        try:
+            moment = datetime.datetime.fromisoformat(text)
+        except ValueError:
+            raise BadParameter(f"MySQL and MariaDB cannot read {text!r} as a time") from None
+        if moment.tzinfo is not None:
+            moment = moment.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        text = moment.isoformat(sep=" ")
+    return exp.cast(exp.Literal.string(text), exp.DataType.build(target, dialect="mysql"))
 
 
 # A date or timestamp in the forms Postgres reads, such as "2025-03-01 -08", which is how

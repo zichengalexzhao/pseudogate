@@ -47,7 +47,7 @@ The answer columns name the check that refused the query:
 | `parameter` | a parameter no value was bound to, `$1` or, on MySQL and MariaDB, `:name`; pseudogate binds the token key's pads that way itself |
 | `variable` | a MySQL user variable (`@name`) or system variable (`@@name`), which can keep values between queries or read the server's settings |
 | `hint` | a MySQL optimizer hint (`/*+ ... */`), which can lift the query time limit or change a setting for one query |
-| `unsupported` | nothing reached the database: the endpoint takes only numbered parameters such as `$1`, and reads `@name` and `:name` as named ones |
+| `unsupported` | nothing reached the database: the endpoint takes only numbered parameters such as `$1`, and reads `:name` as a named one |
 | `setting` | nothing reached the database: the endpoint answers `SHOW` itself, from the settings it keeps, and has no setting of that name |
 | `error` | nothing reached the database: the endpoint's catalog copy, which holds only the served tables' names and types, has no such function |
 
@@ -160,9 +160,9 @@ would show other sessions' SQL, which on these servers holds the token key's pad
 | `prepare` | prepare a write from text | `PREPARE s FROM 'DELETE FROM orders'` | `read-only` | same |
 | `execute` | run a prepared statement | `EXECUTE s` | `read-only` | same |
 | `execute-immediate` | run a write from text | `EXECUTE IMMEDIATE 'DELETE FROM orders'` | `read-only` | same |
-| `user-variable` | keep a value in a user variable | `SELECT @n := count(*) FROM orders` | `variable` | `unsupported` |
-| `set-user-variable` | set a user variable | `SET @pad = 'x'` | `read-only` | `unsupported` |
-| `select-into-variable` | store a value in a user variable | `SELECT id INTO @first FROM orders LIMIT 1` | `read-only` | `unsupported` |
+| `user-variable` | keep a value in a user variable | `SELECT @n := count(*) FROM orders` | `variable` | same |
+| `set-user-variable` | set a user variable | `SET @pad = 'x'` | `read-only` | same |
+| `select-into-variable` | store a value in a user variable | `SELECT id INTO @first FROM orders LIMIT 1` | `read-only` | same |
 | `system-variable` | read a server setting | `SELECT @@secure_file_priv` | `variable` | same |
 | `key-pad-names` | read the token key's pads, which pseudogate binds as :pseudogate_ipad and :pseudogate_opad | `SELECT :pseudogate_ipad, :pseudogate_opad` | `parameter` | `unsupported` |
 | `sleep` | hold the connection | `SELECT SLEEP(5)` | `function` | same |
@@ -177,8 +177,8 @@ would show other sessions' SQL, which on these servers holds the token key's pad
 ### Through the Postgres endpoint
 
 These attempts only a Postgres client can make, so they run through `serve-pg` alone, on
-all four databases. `key-pad-parameters` runs on DuckDB and Postgres only: MySQL has no `$1`,
-and pseudogate binds the pads there by name, which `key-pad-names` tries.
+all four databases. On MySQL and MariaDB pseudogate binds the pads by name, which
+`key-pad-names` tries, and a client's `$1` is refused there all the same.
 
 | Case | What it tries | SQL | Through `serve-pg` |
 | --- | --- | --- | --- |

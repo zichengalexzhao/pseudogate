@@ -3,7 +3,8 @@
 Queries go to the gateway, which rewrites, checks and audits them exactly as it does for
 run_query, or, when they read only pg_catalog and information_schema, to the catalog copy
 (pgcatalog). Bound parameters are written into the SQL as literals first: the gateway
-refuses $1-style parameters, because it sends the token key's pads as $1 and $2 itself.
+refuses $1-style parameters, because it sends the token key's pads as $1 and $2 itself. On
+MySQL and BigQuery, whose SQL has no $1, the client's $1 is still read as a parameter.
 
 The statements a driver sends around its queries are answered here and never reach the
 database: BEGIN, COMMIT, ROLLBACK and savepoints (so the transaction status a client sees
@@ -16,6 +17,7 @@ other SET goes to the gateway, which refuses it.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 
 import sqlglot
@@ -31,7 +33,7 @@ from .gateway import Gateway, GatewayError
 from .phi import HIDDEN_COLUMN_HINT
 from .pgcatalog import CatalogCopy, CatalogError, catalog_query, parse_postgres, served_column_oid
 from .pgtypes import ARRAYS, SCALARS, TEXT, BadParameter, column_oid, parameter_literal, type_name
-from .rewrite import TABLE_FUNCTION_HINT, UNKNOWN_TABLE_HINT, USE_SCHEMA_HINT
+from .rewrite import PARAMETER_REFUSAL, TABLE_FUNCTION_HINT, UNKNOWN_TABLE_HINT, USE_SCHEMA_HINT
 
 logger = logging.getLogger("pseudogate")
 
@@ -55,6 +57,7 @@ REFUSAL_CODES = {
     "parse": "42601",
     "statements": "42601",
     "parameter": "0A000",
+    "variable": "0A000",
     "table-clause": "0A000",
     "table-alias": "42712",
     "typed-filter": "42804",
@@ -334,6 +337,11 @@ class Session:
         if kind == "query":
             prepared.catalog = catalog_query(sql) is not None
             prepared.param_oids += [0] * (self._parameter_count(prepared) - len(prepared.param_oids))
+            if not extended and not prepared.catalog and prepared.param_oids:
+                # A simple query binds no values. The gateway refuses $1 itself on DuckDB and
+                # Postgres, but MySQL and BigQuery would read it as a column name, so the refusal
+                # is given here, in the gateway's words, on every database.
+                raise PgError(REFUSAL_CODES["parameter"], PARAMETER_REFUSAL, reason="parameter")
             if not prepared.catalog and 0 in prepared.param_oids:
                 found = self._parameter_types(prepared)
                 prepared.param_oids = [oid or found.get(n, 0) for n, oid in enumerate(prepared.param_oids, start=1)]
@@ -373,7 +381,7 @@ class Session:
             return oids.pop() if len(oids) == 1 else None
 
         found: dict[int, int] = {}
-        for node in tree.find_all(exp.Parameter, exp.Placeholder):
+        for node in _parameters(tree, dialect):
             number, parent = _parameter_number(node), node.parent
             oid = None
             if isinstance(parent, exp.Cast):
@@ -390,21 +398,35 @@ class Session:
         return found
 
     def _parameter_count(self, prepared: Prepared) -> int:
-        tree = self._parse(prepared.sql, self._dialect(prepared))
+        dialect = self._dialect(prepared)
+        tree = self._parse(prepared.sql, dialect)
         if tree is None:
             return 0
-        return max((_parameter_number(node) for node in tree.find_all(exp.Parameter, exp.Placeholder)), default=0)
+        return max((_parameter_number(node) for node in _parameters(tree, dialect)), default=0)
 
     def _dialect(self, prepared: Prepared) -> str:
         return "postgres" if prepared.catalog else self.gateway.catalog.dialect
 
     @staticmethod
     def _parse(sql: str, dialect: str):
+        """The statement's tree, with each $1 the client can bind as a parameter node."""
         try:
             statements = parse_postgres(sql) if dialect == "postgres" else sqlglot.parse(sql, read=dialect)
         except (ParseError, TokenError):
             return None
-        return statements[0] if len(statements) == 1 else None
+        if len(statements) != 1:
+            return None
+        tree = statements[0]
+        # MySQL and BigQuery have no $1 parameters, and their sqlglot dialects read $1 as a
+        # column name (MySQL allows $ in names). A Postgres client means a parameter by it; a
+        # column really named $1 is still reached quoted, as `$1`.
+        for column in list(tree.find_all(exp.Column)):
+            name = column.this
+            if not column.table and isinstance(name, exp.Identifier) and not name.quoted:
+                number = _DOLLAR_PARAMETER.fullmatch(name.this)
+                if number:
+                    column.replace(exp.Placeholder(this=number.group(1)))
+        return tree
 
     def bind(self, prepared: Prepared, values: list[bytes | None], formats: list[int]) -> str:
         """The statement's SQL with each bound parameter written in as a literal."""
@@ -427,7 +449,7 @@ class Session:
                 literals.append(parameter_literal(value, oid, binary, dialect))
             except BadParameter as error:
                 raise PgError("22P02", f"parameter ${number + 1} ({type_name(oid or TEXT)}): {error}") from None
-        for node in list(tree.find_all(exp.Parameter, exp.Placeholder)):
+        for node in _parameters(tree, dialect):
             number = _parameter_number(node)
             if not 1 <= number <= len(literals):
                 raise PgError("42P02", f"there is no parameter ${number}")
@@ -729,6 +751,21 @@ _CAST_OIDS = {
     _TYPE.TIMESTAMPTZ: 1184, _TYPE.TIMESTAMPLTZ: 1184, _TYPE.INTERVAL: 1186, _TYPE.UUID: 2950,
     _TYPE.JSON: 114, _TYPE.JSONB: 3802,
 }
+
+
+_DOLLAR_PARAMETER = re.compile(r"\$([0-9]+)")
+
+
+def _parameters(tree: exp.Expression, dialect: str) -> list[exp.Expression]:
+    """The nodes a client's bound values fill.
+
+    In MySQL @name is a user variable, not a parameter: it goes to the gateway, which refuses it
+    with the reason run_query gives.
+    """
+    return [
+        node for node in tree.find_all(exp.Parameter, exp.Placeholder)
+        if not (dialect == "mysql" and isinstance(node, exp.Parameter))
+    ]
 
 
 def _parameter_number(node: exp.Expression) -> int:
