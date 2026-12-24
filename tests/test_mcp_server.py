@@ -168,6 +168,23 @@ def test_without_a_token_key_the_agent_is_told_tokens_change_on_restart(tmp_path
     assert "PSEUDOGATE_TOKEN_KEY" not in keyed.instructions + text_of(keyed.results[0])
 
 
+def test_with_a_fixed_key_the_agent_is_told_the_user_can_reveal_a_token(tmp_path):
+    # Intent, from the plan's token lookup part: the person can see a token's value with
+    # pseudogate reveal in their own terminal, so the agent gives them the command. Reveal
+    # refuses without the key and in PHI mode, so there the fact is left out.
+    errlog = tmp_path / "server.log"
+    keyed = connect(errlog, ["--demo"], [])
+    unkeyed = connect(errlog, ["--demo"], [], env={})
+    clinic = connect(errlog, ["--demo", "clinic"], [])
+    fact = (
+        "The user can see the value behind a token by running pseudogate reveal TOKEN in their own terminal, "
+        "with this server's settings; when they ask who a token is, give them that command. It refuses to run "
+        "without a terminal, as in your shell tool."
+    )
+    assert fact in keyed.instructions
+    assert "pseudogate reveal" not in unkeyed.instructions + clinic.instructions
+
+
 def test_clinic_in_phi_mode_tells_the_agent_stand_ins_are_not_real(tmp_path):
     # Intent: in PHI mode the agent is told which columns hold made-up stand-ins, so it does
     # not act on them as real, and neither the client nor the server log sees a source value.

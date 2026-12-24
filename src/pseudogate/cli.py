@@ -31,7 +31,7 @@ from .labels import apply_labels, labels_from_config, read_dbt_manifest
 from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, PgServer, open_tls
 from .source import NO_DATABASE_LOG, SOURCE_ENV, SOURCE_FORMS, SOURCE_OPTIONS, Source, describe, explain, from_args, hide_secrets, postgres_target
 from .suggest import DEFAULT_SAMPLE_ROWS, render, suggest
-from .tokens import KEY_ENV, TokenKey
+from .tokens import KEY_ENV, TOKEN_PATTERN, TokenKey
 from .valuescan import SAVED_FILE, ValueScan
 
 logger = logging.getLogger("pseudogate")
@@ -150,7 +150,8 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
             "`pseudogate serve-http --help` to serve it over HTTP with sign-in, "
             "`pseudogate serve-pg --help` to serve the same queries to Postgres clients, "
             "`pseudogate suggest --help` for the label suggestion command, "
-            "`pseudogate flow --help` for the dbt check "
+            "`pseudogate flow --help` for the dbt check, "
+            "`pseudogate reveal --help` to see the value behind a token in your own terminal "
             "and `pseudogate check-env --help` for the credential check.",
         )
     _add_gateway_options(parser)
@@ -247,6 +248,31 @@ def parse_flow_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--sarif", metavar="FILE", help="write the findings as SARIF 2.1.0")
     parser.add_argument("--comment", metavar="FILE", help="write the findings as a pull request comment in markdown")
     return parser.parse_args(argv)
+
+
+def parse_reveal_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="pseudogate reveal",
+        usage="pseudogate reveal TOKEN [TOKEN ...] [the server's options]",
+        description="Print the value behind each token, for a person in their own terminal. Give it the server's "
+        f"database option, config and {KEY_ENV}. For each token it searches the columns of the token's kind, "
+        "with each value's token computed in the database, and prints TOKEN = value (schema.table.column), or that "
+        "no column holds it. It refuses unless its input and output are a terminal, so an agent's shell tool cannot "
+        f"run it, and it refuses in PHI mode and when {KEY_ENV} is not set. It keeps max_bytes and query_timeout, "
+        "and writes one audit line per lookup with the token, never the value. Options that change only what the "
+        "server serves, such as --rescan, have no effect. Exit code 0 means every token was found, 1 that one was "
+        "not, 2 a refusal or an error.",
+    )
+    parser.add_argument("tokens", nargs="+", metavar="TOKEN", help="a token such as EMAIL_0123456789abcdef")
+    _add_gateway_options(parser)
+    # --demo takes an optional demo name, so argparse would read a token written right after it
+    # as that name and stop with "invalid choice".
+    normalized = []
+    for i, arg in enumerate(argv):
+        normalized.append(arg)
+        if arg == "--demo" and i + 1 < len(argv) and TOKEN_PATTERN.match(argv[i + 1]):
+            normalized.append("shop")
+    return parser.parse_intermixed_args(normalized)
 
 
 def parse_check_env_args(argv: list[str]) -> argparse.Namespace:
@@ -901,12 +927,22 @@ def _default_detected_file(args: argparse.Namespace) -> Path:
     """The current folder's file, else a per-database file in the user's cache folder.
 
     Claude Desktop on macOS starts servers in /, which cannot be written, so the file would
-    never be saved and every start would scan again. The cache name is a hash of the source,
-    so a DSN's password never appears in a path.
+    never be saved and every start would scan again.
     """
     here = Path.cwd() / SAVED_FILE
     if here.exists() or os.access(here.parent, os.W_OK):
         return here
+    cached = _cached_detected_file(args)
+    try:
+        cached.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return here
+    return cached
+
+
+def _cached_detected_file(args: argparse.Namespace) -> Path:
+    """The database's file in the user's cache folder. Its name is a hash of the source, so a
+    DSN's password never appears in a path."""
     if args.duckdb is not None:
         source = str(Path(args.duckdb).resolve())
     elif args.postgres is not None:
@@ -915,12 +951,23 @@ def _default_detected_file(args: argparse.Namespace) -> Path:
         source = args.postgres or f"postgres:{target.user}@{target.server}/{target.dbname}"
     else:
         source = f"bigquery:{args.bigquery}"
-    folder = _cache_folder()
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-    except OSError:
+    return _cache_folder() / f"{hashlib.sha256(source.encode()).hexdigest()[:16]}.detected.yaml"
+
+
+def _reveal_detected_file(args: argparse.Namespace) -> Path:
+    """Where the server saved the columns it found by values.
+
+    Without --detected-file or --config, a person runs reveal in their own folder, while a
+    server started in an unwritable folder, as Claude Desktop starts it in /, saved to the cache
+    folder; so reveal reads the cache folder's file when its own folder has none.
+    """
+    if args.detected_file or args.demo or args.config:
+        return _detected_path(args)
+    here = Path.cwd() / SAVED_FILE
+    if here.exists():
         return here
-    return folder / f"{hashlib.sha256(source.encode()).hexdigest()[:16]}.detected.yaml"
+    cached = _cached_detected_file(args)
+    return cached if cached.exists() else here
 
 
 def _log_detected(catalog: Catalog) -> None:
@@ -993,6 +1040,68 @@ def run_suggest(args: argparse.Namespace) -> str:
         return render(suggestions, skipped, rows, values_checked=detector is not None)
     finally:
         backend.close()
+
+
+def _is_terminal(stream) -> bool:
+    try:
+        return stream is not None and stream.isatty()
+    except ValueError:  # a closed stream
+        return False
+
+
+def run_reveal(args: argparse.Namespace, environ, stdin, stdout) -> int:
+    """Print the value behind each token and return the exit code: 0 when every token was found,
+    1 when one was not, 2 for a refusal or an error, which one logged line explains."""
+    from . import reveal
+    from .demo import DEMO_CONFIGS
+
+    # Checked first, so a run without a terminal reads no key and opens no database.
+    if not (_is_terminal(stdin) and _is_terminal(stdout)):
+        logger.error("%s", reveal.NO_TERMINAL)
+        return 2
+    try:
+        tokens = reveal.check_tokens(args.tokens)
+        source = apply_source(args, environ)
+        if source is None:
+            raise ValueError(f"no database is set: pass {SOURCE_OPTIONS}, or set {SOURCE_ENV}")
+        # Decided before the database opens. A demo's own config is the one _prepare loads.
+        config = args.config or (str(DEMO_CONFIGS[args.demo]) if args.demo else None)
+        if _phi_mode(args, load_settings(config)):
+            raise ValueError(reveal.PHI_MODE)
+        key, generated = TokenKey.from_env(environ)
+        if generated:
+            raise ValueError(reveal.KEY_UNSET)
+    except (ValueError, OSError) as error:
+        logger.error("%s", error)
+        return 2
+    try:
+        settings, backend, catalog = _prepare(args)
+    except Exception as error:
+        message = startup_failure(error, source, args)
+        if message is None:
+            raise
+        logger.error("%s", message)
+        return 2
+    audit = None
+    try:
+        if settings.detect not in ("off", "names"):
+            # The columns the server found by values, as it saved them; reveal samples nothing.
+            ValueScan(backend, catalog, None, _public_labels(settings), _reveal_detected_file(args), save=False).apply_saved()
+        audit = _open_audit(args, settings)
+        missing = False
+        for token in tokens:
+            found = reveal.look_up(backend, catalog, key, token, audit)
+            missing = missing or not found.values
+            for line in reveal.lines(found):
+                print(line, file=stdout, flush=True)
+        return int(missing)
+    except (ValueError, OSError, reveal.AuditFailed) as error:
+        logger.error("%s", error)
+        return 2
+    finally:
+        backend.close()
+        if audit is not None:
+            audit.close()
 
 
 def prepare_sign_in(args: argparse.Namespace):
@@ -1112,6 +1221,8 @@ def main(argv: list[str] | None = None) -> None:
             logger.error("%s", message)
             raise SystemExit(2) from None
         return
+    if argv and argv[0] == "reveal":
+        raise SystemExit(run_reveal(parse_reveal_args(argv[1:]), os.environ, sys.stdin, sys.stdout))
     if argv and argv[0] == "check-env":
         try:
             report, code = run_check_env(parse_check_env_args(argv[1:]))

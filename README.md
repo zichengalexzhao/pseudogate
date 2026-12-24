@@ -84,7 +84,7 @@ Every way to connect, each with an install form and the one setting that names t
 
 - **When to use it.** Your user wants answers from a Postgres, BigQuery or DuckDB database, and names, emails or phone numbers must not reach the model. You send one read-only `SELECT` at a time; personal columns come back as tokens you can still join, group and count on.
 - **A masked, SELECT-only database role** fits when the database itself should enforce the masking for every client. To combine both, connect pseudogate as that role: the role limits what the database returns, and pseudogate limits what you can send.
-- **Tokens are made in the database** by a keyed hash (`PSEUDOGATE_TOKEN_KEY`). Raw values of tokenized columns never reach the agent. Columns tokenized by name or label never leave the database; value detection and free-text cleaning, with the presidio extra, and PHI mode's cleaning of text, JSON and binary columns, with the phi extra, read raw values inside pseudogate's own process.
+- **Tokens are made in the database** by a keyed hash (`PSEUDOGATE_TOKEN_KEY`). Raw values of tokenized columns never reach the agent. Columns tokenized by name or label never leave the database; value detection and free-text cleaning, with the presidio extra, and PHI mode's cleaning of text, JSON and binary columns, with the phi extra, read raw values inside pseudogate's own process. `pseudogate reveal` reads the value behind a token and prints it to a person in their own terminal.
 - **Read-only is tested:** [35 bypass cases](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/read-only-bypass-tests.md), each refused before the database is called.
 - **Install** (the made-up demo shop; the table above has the other databases):
 
@@ -418,7 +418,7 @@ set (a token is counted as 4 characters):
 - 4 tools, all read-only.
 - About 596 tokens of tool definitions: 2,383 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
-- About 1040 characters of server instructions.
+- About 1283 characters of server instructions.
 
 A test recomputes these from the server and fails when this list drifts from them.
 
@@ -1244,6 +1244,7 @@ pseudogate serve-http <same options> --issuer URL --public-url URL
 pseudogate serve-pg <same options> [--host ADDRESS] [--port N]
         [--tls-cert FILE --tls-key FILE]
 pseudogate check <same options as the server> [--json]
+pseudogate reveal TOKEN [TOKEN ...] <same options as the server>
 pseudogate install --client claude-code|codex|gemini
         (--demo | --duckdb PATH | --postgres DSN) [--name NAME] [--config FILE]
 pseudogate suggest <same source options> [--rows N]
@@ -1345,6 +1346,54 @@ unreachable host, a missing DuckDB file, missing Google credentials, an unreadab
 it cannot read, such as an unknown option, still stops it with a usage message.
 `serve-http`, `serve-pg` and `suggest` print the line and exit with 2, since a person runs
 them and reads it.
+
+## Seeing the value behind a token
+
+An agent's answer names people by token. `pseudogate reveal` shows you, the person who
+asked, the value behind each token, in your own terminal. Give it the tokens, then the
+server's database option and config, with `PSEUDOGATE_TOKEN_KEY` set to the server's key in
+that terminal. With the README's sample key on the demo shop:
+
+```sh
+PSEUDOGATE_TOKEN_KEY=sample-key-for-the-readme-0123 pseudogate reveal EMAIL_46f07896c99f4c28 PERSON_eceb0ea326370c7e --demo
+```
+
+```
+EMAIL_46f07896c99f4c28 = kenji.bauer@example.com (main.customers.email)
+PERSON_eceb0ea326370c7e = Kenji Bauer (main.customers.full_name)
+```
+
+For a real key, read it into the terminal without echo or history, such as with
+`read -rs PSEUDOGATE_TOKEN_KEY && export PSEUDOGATE_TOKEN_KEY`.
+
+- For each token it searches the columns served as the token's kind: labelled, matched by
+  name, or found by values as the server saved them in `pseudogate.detected.yaml`. Run it in
+  the folder the server starts in, or give it the server's `--config` or `--detected-file`;
+  otherwise, when the current folder has no saved file, it reads the one the server saved in
+  the user cache folder. It goes in table order and stops at the first column that holds the
+  token. The database computes each value's token as a query does, with the key's pads as
+  bind parameters, and returns at most two distinct values; two would mean two values share
+  the token. It prints `TOKEN = value (schema.table.column)`, or that no column holds it. A
+  token free-text cleaning made from text inside a cell is not found, since no column holds
+  that text whole.
+- It runs only when its input and output are a terminal, and otherwise tells you to run it
+  yourself in a terminal. An agent's shell tool has no terminal, so the agent cannot run it.
+  This is no boundary against someone who holds the key and the database password: they can
+  read raw values anyway.
+- It refuses in PHI mode, whose key and stand-ins last for one server run, and when
+  `PSEUDOGATE_TOKEN_KEY` is not set, since a server without it draws a new key at each start.
+- Each lookup keeps `query_timeout` and, on BigQuery, `max_bytes`. A column it could not
+  search is named with the reason.
+- With an audit log set, each column it searches writes one line with tool `reveal` and the
+  token, never the value, and so does a token of a kind no column is served as (see
+  [Audit log](#audit-log)).
+- Options that change only what the server serves, such as `--rescan`, have no effect. It
+  exits with 0 when every token was found, 1 when one was not, and 2 on a refusal or an error.
+
+The server's instructions tell the agent that you can run it, so the agent gives you the
+command rather than looking for the value. Over `serve-http`, where people sign in from a
+client that has no terminal holding the key, they say instead that whoever runs the server
+can look the value up, so the agent tells the person to ask them.
 
 ## Serving over HTTP
 
@@ -1464,7 +1513,9 @@ proxy works the same way when it passes the `Host` header on.
 
 Set `audit_log` in the config file, or pass `--audit-log FILE`, and pseudogate appends
 one JSON line to that file for each query: each `run_query`, the sample query of
-each `describe_table`, and each statement a Postgres client sends to `serve-pg`. When a
+each `describe_table`, each statement a Postgres client sends to `serve-pg`, and each
+column `pseudogate reveal` searches for a token (see
+[Seeing the value behind a token](#seeing-the-value-behind-a-token)). When a
 Postgres client asks for a prepared statement's columns before binding its parameters,
 pseudogate writes one more line, for the query it sends to learn them: the statement
 with every parameter NULL and `LIMIT 0`. The queries pseudogate sends on its own after
@@ -1476,15 +1527,16 @@ ranges, get no line. It is off unless set. A line holds:
 | `time` | when the query arrived, in UTC |
 | `client` | the name the MCP client gave when it connected, such as `claude-code`; for a Postgres client, its `application_name`, else its user name |
 | `user` | over HTTP, who signed in: the token's `subject`, a `name` (the first of its `email`, `preferred_username`, `upn` or `name` claims) and the OAuth `client_id`; null over stdio and for a Postgres client |
-| `tool` | `run_query` or `describe_table`; for a Postgres client, `postgres` for a query, `postgres-catalog` for one answered from the catalog copy, and `postgres-session` for `BEGIN`, `SET`, `SHOW` and the like, and for a statement the endpoint refuses itself, such as several statements in one prepared statement |
+| `tool` | `run_query` or `describe_table`; `reveal` for a `pseudogate reveal` lookup; for a Postgres client, `postgres` for a query, `postgres-catalog` for one answered from the catalog copy, and `postgres-session` for `BEGIN`, `SET`, `SHOW` and the like, and for a statement the endpoint refuses itself, such as several statements in one prepared statement |
 | `outcome` | `ok`; `refused` by pseudogate before the database; `error` from the database; or `withheld` when free-text cleaning failed |
 | `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter`; for a statement `serve-pg` refuses itself, why, such as `statements`, `setting`, `transaction`, `failed-transaction` or `function-call`; for `error`, `timeout` when the query ran past `query_timeout` and was stopped |
-| `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in |
+| `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in; null for `reveal` |
+| `token` | for `reveal`, the token looked up; absent otherwise |
 | `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |
 | `token_kinds` | the token kinds in the result, such as `EMAIL`; in PHI mode, the kinds of its stand-ins |
-| `rows`, `truncated` | how many rows the agent received, and whether they were cut at the row cap |
+| `rows`, `truncated` | how many rows the agent received, and whether they were cut at the row cap; for `reveal`, how many values matched the token |
 | `ms` | how long it took |
 | `phi` | `safe_harbor` when PHI mode is on; absent otherwise |
 

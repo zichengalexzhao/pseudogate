@@ -60,6 +60,13 @@ Changes must keep these, or say why they change them in the pull request:
   and `substr` is cut from the cleaned text, so no filter, sort or function reads raw text.
   Outside PHI mode, a text column that value detection finds to hold personal data inside
   text is also read raw and cleaned in pseudogate's process, under the same SQL limits.
+  The one way a personal value comes back raw is `pseudogate reveal`, which shows a person
+  the value behind a token in their own terminal. It refuses unless its input and output are
+  a terminal, which keeps an agent's shell tool from running it; it refuses in PHI mode and
+  without `PSEUDOGATE_TOKEN_KEY`; the database finds the value by computing tokens with the
+  pads as bind parameters; and its audit lines hold the token, never the value. The terminal
+  check is no boundary against someone who holds the key and the database password, who can
+  read raw values anyway.
 - The token key never appears in a query, a reply or a log line.
 - PHI mode is never described as compliant, certified or guaranteed, not even to deny
   it. Say what it does and that it can miss PHI. The same words are never used in a

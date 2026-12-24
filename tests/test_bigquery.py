@@ -1,7 +1,7 @@
 """BigQuery: the dry-run byte cap and tokens computed by BigQuery itself.
 
 Intent: a BigQuery query over the byte cap is
-refused before it runs, PHI mode reads BigQuery's keys, and (the plan's query time limit) a
+refused before it runs, and so is a pseudogate reveal lookup, PHI mode reads BigQuery's keys, and (the plan's query time limit) a
 job that runs past query_timeout is answered at the limit, carries BigQuery's own job timeout
 and is cancelled. The stand-in tests show the order of jobs the gateway sends;
 the live tests run against a real BigQuery project and are skipped unless
@@ -12,6 +12,7 @@ Default Credentials.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -36,6 +37,7 @@ from conftest import (
 )
 
 from pseudogate import backends, phi
+from pseudogate.audit import AuditLog
 from pseudogate.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend
 from pseudogate.catalog import Catalog, Table
 from pseudogate.config import load_settings
@@ -43,6 +45,7 @@ from pseudogate.demo import DEMO_CONFIG
 from pseudogate.gateway import Gateway, GatewayError
 from pseudogate.hints import ValueHints
 from pseudogate.labels import apply_labels, labels_from_config
+from pseudogate.reveal import look_up
 from pseudogate.tokens import BIGQUERY_PARAM_NAMES, TokenKey, token_sql
 
 BIGQUERY_PROJECT = os.environ.get("PSEUDOGATE_TEST_BIGQUERY_PROJECT")
@@ -163,6 +166,24 @@ def test_query_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway):
     with pytest.raises(GatewayError, match="Refused before running: this query would scan 5.0 GB, over the limit of 1.0 GB"):
         stand_in_gateway(client).run_query("SELECT * FROM orders")
     assert [job.dry_run for job in client.jobs] == [True]
+
+
+def test_reveal_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway, tmp_path):
+    # Intent: the plan's token lookup, pseudogate reveal, keeps max_bytes as every query does.
+    client = DryRunOnly(scanned=5 * GIGABYTE)
+    gateway = stand_in_gateway(client)
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    found = look_up(gateway.backend, gateway.catalog, gateway.key, expected_token("EMAIL", TOP_CUSTOMER["email"]), audit)
+    audit.close()
+    assert found.values == []
+    assert [why.split(": Refused before running: ")[0] for why in found.unsearched] == [
+        "shop.customers.email was not searched",
+        "shop.newsletter_signups.email was not searched",
+    ]
+    assert all("this query would scan 5.0 GB, over the limit of 1.0 GB" in why for why in found.unsearched)
+    assert [job.dry_run for job in client.jobs] == [True, True]
+    lines = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(line["tool"], line["outcome"], line["reason"]) for line in lines] == [("reveal", "refused", "byte-cap")] * 2
 
 
 class Listing:
@@ -401,6 +422,24 @@ def test_live_query_over_the_byte_cap_never_becomes_a_job(bigquery_demo):
     with pytest.raises(GatewayError, match=r"Refused before running: this query would scan .* over the limit of 100 bytes"):
         gateway.run_query(f"SELECT *, 1 AS {marker} FROM customers")
     assert query_jobs_holding(bigquery_demo, marker) == []
+
+
+def test_live_reveal_finds_the_value_and_a_lookup_over_the_byte_cap_never_becomes_a_job(bigquery_demo):
+    # Intent: the plan's token lookup, pseudogate reveal: BigQuery computes each value's token from
+    # the key's pads and returns the value, and a lookup over max_bytes is refused at its dry run.
+    gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
+    found = look_up(gateway.backend, gateway.catalog, gateway.key, expected_token("EMAIL", TOP_CUSTOMER["email"]))
+    assert (found.values, found.where) == ([TOP_CUSTOMER["email"]], f"{BIGQUERY_DATASET}.customers.email")
+
+    nobody = expected_token("EMAIL", f"nobody-{uuid.uuid4().hex[:12]}@example.invalid")
+    capped = live_gateway(bigquery_demo, max_bytes=100)
+    refused = look_up(capped.backend, capped.catalog, capped.key, nobody)
+    assert [why.split(": Refused before running: ")[0] for why in refused.unsearched] == [
+        f"{BIGQUERY_DATASET}.customers.email was not searched",
+        f"{BIGQUERY_DATASET}.newsletter_signups.email was not searched",
+    ]
+    assert all("over the limit of 100 bytes" in why for why in refused.unsearched)
+    assert query_jobs_holding(bigquery_demo, nobody) == []
 
 
 def test_live_tokens_match_duckdb_and_postgres(bigquery_demo):

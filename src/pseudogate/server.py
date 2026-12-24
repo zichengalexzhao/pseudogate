@@ -49,6 +49,19 @@ filtering on a token you saw. Unlabelled columns come back as stored unless stri
 on or the name is a secret such as api_key, which is hidden. You cannot filter a token column by a real value. Start with schema, then run_query. describe_table adds sample rows for one table.
 """
 
+# Only where reveal works: a database is served, outside PHI mode, with a key that was not drawn at random.
+REVEAL_NOTE = (
+    "The user can see the value behind a token by running pseudogate reveal TOKEN in their own terminal, "
+    "with this server's settings; when they ask who a token is, give them that command. It refuses to run "
+    "without a terminal, as in your shell tool."
+)
+# People who sign in over HTTP have no terminal holding the server's key and database login, and
+# claude.ai has no terminal at all, so there the agent points them to whoever runs the server.
+REVEAL_NOTE_OVER_HTTP = (
+    "Whoever runs this server can see the value behind a token by running pseudogate reveal TOKEN in their "
+    "own terminal, with its settings; when the user asks who a token is, tell them to ask that person."
+)
+
 MCP_PATH = "/mcp"
 TITLES = {
     "schema": "Show the schema",
@@ -176,12 +189,19 @@ def _read_only(tool: str) -> ToolAnnotations:
 
 
 def instructions(
-    dialect: str | None, *, demo: str | None = None, phi: bool = False, failed: bool = False, random_key: bool = False
+    dialect: str | None,
+    *,
+    demo: str | None = None,
+    phi: bool = False,
+    failed: bool = False,
+    random_key: bool = False,
+    http: bool = False,
 ) -> str:
     """The server instructions for a database of this dialect, a demo (shop or clinic), or no database (None).
 
     ``failed`` means a database is set but could not be served; it takes the place of the others.
-    ``random_key`` says PSEUDOGATE_TOKEN_KEY is unset, so tokens last only until a restart.
+    ``random_key`` says PSEUDOGATE_TOKEN_KEY is unset, so tokens last only until a restart, and
+    pseudogate reveal cannot look them up. ``http`` says people sign in over HTTP (serve-http).
     """
     # "in PHI mode" is not repeated here: the stand-in rule and the line the user can be told already
     # say it, and the first 512 characters also have to name schema.
@@ -206,6 +226,8 @@ def instructions(
     if random_key and not phi:
         # PHI mode's usage text already says its stand-ins are drawn for this server run.
         text += f"\n{RANDOM_KEY_NOTE}\n"
+    elif dialect and not phi:
+        text += f"{REVEAL_NOTE_OVER_HTTP if http else REVEAL_NOTE}\n"
     return text
 
 
@@ -241,6 +263,7 @@ def build_server(
             phi=phi,
             failed=failure is not None,
             random_key=random_key,
+            http=checker is not None,
         ),
         version=__version__,
         website_url=WEBSITE,

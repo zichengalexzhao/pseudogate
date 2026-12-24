@@ -111,6 +111,27 @@ def _cast(value: exp.Expression, to: str, dialect: str) -> exp.Expression:
     return exp.Cast(this=value, to=exp.DataType.build(to, dialect=dialect))
 
 
+def _bigquery_json(bigquery_type: str) -> bool:
+    upper_type = bigquery_type.upper()
+    return upper_type in ("RECORD", "STRUCT", "JSON") or upper_type.startswith(("ARRAY", "STRUCT"))
+
+
+def hashed_text_sql(value: exp.Expression, dialect: str, bigquery_type: str = "") -> exp.Expression:
+    """SQL for the text a token is computed from: the value's text form, or on BigQuery its
+    bytes or JSON text. ``pseudogate reveal`` shows it as the value behind a token."""
+    if dialect == "duckdb":
+        return _cast(value, "VARCHAR", dialect)
+    if dialect == "postgres":
+        return _cast(value, "TEXT", dialect)
+    if dialect == "bigquery":
+        if bigquery_type.upper() == "BYTES":
+            return value
+        if _bigquery_json(bigquery_type):
+            return _fn("TO_JSON_STRING", value)
+        return _cast(value, "STRING", dialect)
+    raise ValueError(f"unsupported dialect {dialect!r}")
+
+
 def token_sql(value: exp.Expression, kind: str, dialect: str, bigquery_type: str = "") -> exp.Expression:
     """SQL that turns ``value`` into its token inside the database."""
     kind = check_kind(kind)
@@ -118,29 +139,28 @@ def token_sql(value: exp.Expression, kind: str, dialect: str, bigquery_type: str
     prefix = exp.Literal.string(f"{kind}_")
     digits = exp.Literal.number(TOKEN_HEX_DIGITS)
     if dialect == "duckdb":
-        message = _fn("encode", _cast(value, "VARCHAR", dialect))
+        message = _fn("encode", hashed_text_sql(value, dialect))
         inner = _fn("unhex", _fn("sha256", exp.DPipe(this=ipad, expression=message)))
         hexdigest = _fn("sha256", exp.DPipe(this=opad, expression=inner))
         return exp.DPipe(this=prefix, expression=_fn("substr", hexdigest, exp.Literal.number(1), digits))
     if dialect == "postgres":
-        message = _fn("convert_to", _cast(value, "TEXT", dialect), exp.Literal.string("UTF8"))
+        message = _fn("convert_to", hashed_text_sql(value, dialect), exp.Literal.string("UTF8"))
         inner = _fn("sha256", exp.DPipe(this=_cast(ipad, "BYTEA", dialect), expression=message))
         outer = _fn("sha256", exp.DPipe(this=_cast(opad, "BYTEA", dialect), expression=inner))
         hexdigest = _fn("encode", outer, exp.Literal.string("hex"))
         return exp.DPipe(this=prefix, expression=_fn("substr", hexdigest, exp.Literal.number(1), digits))
     if dialect == "bigquery":
-        upper_type = bigquery_type.upper()
-        if upper_type == "BYTES":
+        if bigquery_type.upper() == "BYTES":
             message = value
-        elif upper_type in ("RECORD", "STRUCT", "JSON") or upper_type.startswith(("ARRAY", "STRUCT")):
+        elif _bigquery_json(bigquery_type):
             # TO_JSON_STRING(NULL) is the text 'null', which would hash a NULL into a token.
             message = exp.If(
                 this=exp.Is(this=value.copy(), expression=exp.Null()),
                 true=exp.Null(),
-                false=_cast(_fn("TO_JSON_STRING", value), "BYTES", dialect),
+                false=_cast(hashed_text_sql(value, dialect, bigquery_type), "BYTES", dialect),
             )
         else:
-            message = _cast(_cast(value, "STRING", dialect), "BYTES", dialect)
+            message = _cast(hashed_text_sql(value, dialect, bigquery_type), "BYTES", dialect)
         inner = _fn("SHA256", _fn("CONCAT", ipad, message))
         hexdigest = _fn("TO_HEX", _fn("SHA256", _fn("CONCAT", opad, inner)))
         return _fn("CONCAT", prefix, _fn("SUBSTR", hexdigest, exp.Literal.number(1), digits))

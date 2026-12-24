@@ -102,7 +102,7 @@ class ValueScan:
         self,
         backend,
         catalog: Catalog,
-        detector: Detector,
+        detector: Detector | None,
         public: list[Label],
         path: Path,
         *,
@@ -133,12 +133,13 @@ class ValueScan:
         self._checks = 0  # checks ended so far,
         self._spent = 0.0  # and the seconds they took
 
-    def start(self, then=None) -> None:
-        """Apply the saved decisions, then check the other tables in a background thread.
+    def apply_saved(self) -> list[tuple[Table, list[str]]]:
+        """Apply the saved decisions and return the tables and columns still to check.
 
-        ``then`` runs in that thread once every table is checked, or in a thread of its own when
-        none needs checking; join() waits for it either way.
+        ``pseudogate reveal`` calls it alone, with no detector: it reads what the server saved
+        and samples nothing.
         """
+        todo = []
         for table in self._catalog.tables:
             columns = candidate_columns(table, self._public)
             done = self._saved.scanned.get(table.display_name, frozenset())
@@ -150,8 +151,17 @@ class ValueScan:
             # A table whose rows could not be read before is not sampled again until --rescan, so its
             # answer stays the same; what was saved for it earlier still applies.
             if fresh and table.display_name not in self._saved.unreadable:
-                self._todo.append((table, fresh))
-                self._pending.add(table.display_name)
+                todo.append((table, fresh))
+        return todo
+
+    def start(self, then=None) -> None:
+        """Apply the saved decisions, then check the other tables in a background thread.
+
+        ``then`` runs in that thread once every table is checked, or in a thread of its own when
+        none needs checking; join() waits for it either way.
+        """
+        self._todo = self.apply_saved()
+        self._pending.update(table.display_name for table, _ in self._todo)
         if self._todo:
             logger.info("checking values in %d tables; queries that touch them wait until they are checked", len(self._todo))
             self._thread = threading.Thread(target=self._run, args=(then,), name="pseudogate-value-scan", daemon=True)
