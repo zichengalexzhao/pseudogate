@@ -4,13 +4,14 @@ served once it is checked, and one the database dropped leaves the catalog.
 A reload runs every refresh_minutes, and at once, at most once a minute, when a query names a
 table or column the catalog lacks or reads a column its table lost. It reads every table and
 column as startup did. A table whose columns are unchanged keeps the very objects startup made,
-and so does each column a changed table keeps, so what a served column comes back as never
-changes while the server runs. Each new column goes through what startup applied: the labels
-in pseudogate.yaml, dbt meta (the manifest is read again when it changed), BigQuery policy
-tags, the name rules, strict mode, keys and, in PHI mode, its classes. Then the value check
-runs on it in the background, and its table waits for that check before it is served, as at
-startup. The new catalog replaces the old one only after all of that is set, so no query reads
-a new column unchecked.
+and so does each column a changed table keeps, so what a served column comes back as changes
+only when the value check finds a text column personal whose earlier samples held no text: each
+reload checks such a column again. Each new column goes through what startup applied: the
+labels in pseudogate.yaml, dbt meta (the manifest is read again when it changed), BigQuery
+policy tags, the name rules, strict mode, keys and, in PHI mode, its classes. Then the value
+check runs on it in the background, and its table waits for that check before it is served, as
+at startup. The new catalog replaces the old one only after all of that is set, so no query
+reads a new column unchecked.
 
 DuckDB is not reloaded: no other process can change a file pseudogate holds open. The log
 names tables and columns, never a value.
@@ -140,6 +141,7 @@ class Refresh:
         changes = Changes()
         tables: list[Table] = []  # the new catalog's tables
         changed: list[Table] = []  # its new and changed tables
+        unchanged: list[Table] = []  # the tables it keeps as they were
         new_parts: list[Table] = []  # each new table, and each changed one with only its new columns
         kept_parts: list[Table] = []  # each table with only the columns it keeps from the catalog
         dropped_columns: list[tuple[str, str]] = []
@@ -159,6 +161,7 @@ class Refresh:
             dropped = [c for c in old.columns if (c.name, c.type) not in now]
             if not added and not dropped:
                 tables.append(old)
+                unchanged.append(old)
                 kept_parts.append(old)
                 continue
             merged = Table(
@@ -178,14 +181,16 @@ class Refresh:
             changes.dropped_columns += [f"{merged.display_name}.{c.name}" for c in dropped]
             dropped_columns += [(merged.display_name, c.name) for c in dropped]
         changes.dropped_tables = [t.display_name for t in before.values()]
-        if not changes:
-            return changes
         if new_parts:
             self._check_new(new_parts, kept_parts, current)
         # Queued for their value check before the catalog serves them: a query reads the catalog
-        # before it reads which tables wait, so it never takes a new table as checked.
+        # before it reads which tables wait, so it never takes a new table as checked. Each
+        # reload, whether or not the catalog changed, also queues each unchanged table with a
+        # text column no sample has shown text in, so a column added empty is checked once filled.
         if gateway.scan is not None:
-            gateway.scan.add(changed, changes.dropped_tables, dropped_columns)
+            gateway.scan.add(changed, changes.dropped_tables, dropped_columns, unchanged)
+        if not changes:
+            return changes
         if gateway.hints is not None:
             gateway.hints.forget(changes.dropped_tables)
             gateway.hints.add(changed, gateway.scan)

@@ -1,5 +1,5 @@
 """Find personal columns by their values, in the background: at startup, and for each table a
-catalog reload finds new or changed.
+catalog reload finds new or changed or with a text column no sample has shown text in yet.
 
 For each table, a sample of rows is read into memory, checked with the rule
 ``pseudogate suggest`` uses, and dropped. Only table names, column names and token kinds
@@ -185,7 +185,7 @@ class ValueScan:
         todo = []
         for table in tables:
             name = table.display_name
-            text = candidate_columns(table, self._public) if self._detector is not None or not self._numbers else []
+            text = self._text_columns(table)
             numbers = [c.name for c in phi.number_columns(table)] if self._numbers else []
             done = self._scanned.get(name, frozenset())
             for column in text + numbers:
@@ -197,7 +197,7 @@ class ValueScan:
             for column in numbers:
                 if (name, column) in self._measures:
                     logger.warning("PHI mode: %s", phi.measure_warning(f"{name}.{column}"))
-            fresh_text = [c for c in text if c not in done]
+            fresh_text = self._unchecked(table)
             fresh_numbers = [c for c in numbers if c not in done]
             # A table whose rows could not be read before is not sampled again until --rescan, so its
             # answer stays the same; what was saved for it earlier still applies.
@@ -210,6 +210,15 @@ class ValueScan:
         if self._numbers:
             self._share()
         return todo
+
+    def _text_columns(self, table: Table) -> list[str]:
+        # PHI mode checks text columns by value only with a detector.
+        return candidate_columns(table, self._public) if self._detector is not None or not self._numbers else []
+
+    def _unchecked(self, table: Table) -> list[str]:
+        """The candidate text columns no sample has shown text in yet."""
+        done = self._scanned.get(table.display_name, frozenset())
+        return [name for name in self._text_columns(table) if name not in done]
 
     def start(self, then=None) -> None:
         """Apply the saved decisions, then check the other tables in a background thread.
@@ -263,13 +272,16 @@ class ValueScan:
         tables: list[Table],
         dropped_tables: Iterable[str] = (),
         dropped_columns: Iterable[tuple[str, str]] = (),
+        unchanged: Iterable[Table] = (),
     ) -> None:
         """Queue the tables a catalog reload found new or changed, before they are served.
 
         What is known of their columns applies first, as at startup; a table with columns left
         to check waits for its check, which runs in the background like the startup scan.
         What was known of a table or (table, column) the database no longer has is forgotten,
-        so one made again later is checked again.
+        so one made again later is checked again. Of the ``unchanged`` tables, each with a
+        column no sample has shown text in is checked again on that column, and waits for it:
+        a column a migration added is often empty when first checked and filled later.
         """
         start = False
         with self._lock:
@@ -287,7 +299,16 @@ class ValueScan:
                 self._measures.discard((name, column))
             for table in tables:
                 self._forget(table.display_name)
-            for table, text, numbers in self._plan(tables):
+            todo = self._plan(tables)
+            for table in unchanged:
+                name = table.display_name
+                # A table already waiting is checked on every column it lacks; a failed one
+                # stays closed and an unreadable one is skipped, as at startup.
+                if name in self._queued or name in self._failed or name in self._unreadable:
+                    continue
+                if columns := self._unchecked(table):
+                    todo.append((table, columns, []))
+            for table, text, numbers in todo:
                 name = table.display_name
                 self._todo.append((table, text, numbers))
                 self._waits.setdefault(name, set()).add(name)
@@ -519,21 +540,26 @@ class ValueScan:
     def _check_text(self, table: Table, columns: list[str]) -> None:
         name = table.display_name
         rows = self._sample(table, columns, self._rows, cell_chars=CELL_CHARS)
+        shown = []  # columns whose sampled rows held text
         for index, column in enumerate(columns):
             if self._stopped.is_set():
                 return  # its text columns are not added to scanned, so the next start checks them again
             values = [r[index][:CELL_CHARS] for r in rows if isinstance(r[index], str) and r[index].strip()]
-            found = classify_values(self._detector, values) if values else None
+            if not values:
+                continue
+            shown.append(column)
+            found = classify_values(self._detector, values)
             if found:
                 kind = found[0] or FREE_TEXT
                 with self._lock:
                     self._detected[(name, column)] = kind
                 self._apply(table, column, kind)
                 logger.info("detected by values: %s.%s (%s)", name, column, kind)
-        if rows:
-            # A table with no rows shows nothing, so it is checked again on the next start.
+        if shown:
+            # A column with no text in its sample shows nothing, as in an empty table or a column
+            # a migration just added, so it is checked again at the next reload and start.
             with self._lock:
-                self._scanned[name] = frozenset(self._scanned.get(name, frozenset()) | set(columns))
+                self._scanned[name] = frozenset(self._scanned.get(name, frozenset()) | set(shown))
         logger.info("value scan table=%s sampled=%d", name, len(rows))
 
     def _check_numbers(self, table: Table, names: list[str]) -> None:

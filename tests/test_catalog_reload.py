@@ -128,6 +128,32 @@ def test_a_new_table_is_served_only_after_its_value_check(postgres_demo, monkeyp
     assert "payee" in described and TOP_CUSTOMER["full_name"] not in described
 
 
+def test_a_column_added_empty_is_checked_again_at_the_next_reload_once_filled(postgres_demo, monkeypatch, detector):
+    """From the review of this part: a column a migration adds is usually empty when the reload
+    first checks it, so only a column whose sample held text counts as checked, and each reload
+    checks the others again. The table is the test's own, so filling it rewrites no demo rows."""
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    as_owner("CREATE TABLE refunds AS SELECT id, customer_id, total AS amount FROM orders", GRANT.format("refunds"))
+    try:
+        gateway = open_gateway("postgres", postgres_demo, monkeypatch=monkeypatch)
+        try:
+            as_owner("ALTER TABLE refunds ADD COLUMN payee VARCHAR")
+            gateway.refresh.reload()
+            gateway.scan.join()
+            as_owner("UPDATE refunds r SET payee = c.full_name FROM customers c WHERE c.id = r.customer_id")
+            filled = gateway.refresh.reload()
+            gateway.scan.join()
+            payees = table_rows(gateway.run_query(f"SELECT DISTINCT payee FROM refunds WHERE customer_id = {TOP_CUSTOMER['id']}"))
+            listed = gateway.list_tables()
+        finally:
+            gateway.backend.close()
+    finally:
+        as_owner("DROP TABLE refunds")
+    assert not filled  # filling the column changed no table or column the catalog lists
+    assert payees == [[expected_token("PERSON", TOP_CUSTOMER["full_name"])]]
+    assert "payee (PERSON, detected by values)" in listed
+
+
 def test_a_new_table_gets_the_config_labels_the_changed_dbt_manifest_and_strict_mode(postgres_demo, monkeypatch, tmp_path):
     manifest = json.loads((DEMO_CONFIG.parent / "manifest.json").read_text(encoding="utf-8"))
     manifest_path = tmp_path / "manifest.json"
