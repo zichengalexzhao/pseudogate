@@ -13,9 +13,10 @@ logs one line.
 Intent (asked once PHI mode's number check and same-name stand-in sharing landed): a table or
 column picked up after startup gets that number check and that sharing too.
 
-Intent (the choice on review finding F14): a catalog read withholds a number column whose
-sample holds fewer than 20 values, too few to tell a record number from a code, and judges it
-once a later read finds 20; the startup scan judges whatever its sample holds.
+Intent (asked after a code filled on two rows passed for a record number): a catalog read
+withholds a number column whose sample holds fewer than 20 values, too few to tell a record
+number from a code, and judges it once a later read finds 20, keeping it withheld while a read
+samples none of its values; the startup scan judges whatever its sample holds.
 
 DuckDB files cannot change while pseudogate holds them, so these tests run on Postgres, and they
 call the reload instead of waiting for it. The data is the made-up demo shop and clinic.
@@ -45,6 +46,7 @@ from conftest import (
 
 from pseudogate import phi
 from pseudogate.backends import PostgresBackend
+from pseudogate.catalog import Column
 from pseudogate.cli import build_gateway, parse_args
 from pseudogate.demo import CLINIC_CONFIG, DEMO_CONFIG
 from pseudogate.gateway import GatewayError
@@ -534,3 +536,13 @@ def test_phi_mode_withholds_a_number_column_filled_after_startup_until_a_read_fi
         assert caplog.text.count(f"{requests}.{column} is withheld: its sampled rows hold fewer than 20 values") == 1
     assert f"{requests}.chart comes back as made-up key stand-ins" in caplog.text
     assert f"{requests}.triage_level comes back as made-up key stand-ins" not in caplog.text
+
+
+def test_a_number_column_withheld_for_few_values_stays_withheld_while_a_read_samples_none_of_them():
+    """A busy table's newest rows, or the pages a table without an integer key is sampled from,
+    can miss a sparse column's few values; a read that samples none of them keeps the column
+    withheld instead of serving those values as stored."""
+    chart, level = Column("chart", "INTEGER"), Column("triage_level", "INTEGER")
+    phi.withhold_few([chart, level], [(CHARTS[0], TRIAGE[0]), (CHARTS[1], TRIAGE[1])])
+    phi.withhold_few([chart, level], [(None, None)] * phi.NUMBER_SAMPLE_ROWS)
+    assert [(c.change, c.why) for c in (chart, level)] == [(phi.WITHHELD, phi.FEW_NUMBERS)] * 2

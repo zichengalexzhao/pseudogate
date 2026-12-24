@@ -498,15 +498,20 @@ def apply_record_number(column: Column, kind: str) -> bool:
 
 def withhold_few(columns: list[Column], rows: list[tuple]) -> list[Column]:
     """Withhold the columns whose sample holds 1 to MIN_NUMBER_VALUES - 1 values, all whole, and
-    not named like a measure, and return them; serve again as stored those withheld so before.
+    not named like a measure, and return them; serve again as stored one withheld so before once
+    its sample holds MIN_NUMBER_VALUES values or a fraction.
 
-    ``rows`` is a sample of ``columns``, in their order. A column with no value holds nothing to
-    withhold, and one named like a measure or holding a fraction is never a record number.
+    ``rows`` is a sample of ``columns``, in their order. A column named like a measure or holding
+    a fraction is never a record number. A column with no value in the sample is left as it is:
+    a sparse column's few values can fall outside a busy table's newest rows, or the pages a
+    table without an integer key is sampled from, and serving it then would show them raw.
     """
     withheld = []
     for index, column in enumerate(columns):
         values = [row[index] for row in rows if row[index] is not None]
-        if 0 < len(values) < MIN_NUMBER_VALUES and not is_measure(column) and all(_whole(v) for v in values):
+        if not values:
+            continue
+        if len(values) < MIN_NUMBER_VALUES and not is_measure(column) and all(_whole(v) for v in values):
             column.change, column.why = WITHHELD, FEW_NUMBERS
             withheld.append(column)
         elif column.change == WITHHELD and column.why == FEW_NUMBERS:
