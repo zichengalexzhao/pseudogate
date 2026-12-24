@@ -12,17 +12,25 @@ show, such as a positional reference or a whole-row read, is refused.
 
 Intent (the plan's query time limit): the scan's sample obeys query_timeout too, so a table
 too slow to sample cannot hold the connection past the limit.
+
+Intent (the approved plan's part "check on demand"): a run_query or describe_table naming a
+table not yet checked moves it to the front of the scan and waits up to 15 seconds for its
+check, and only then is refused, saying how many tables are left and roughly how long. Nothing
+is served before its check, and a table whose check fails stays closed. On Postgres a table is
+sampled with TABLESAMPLE SYSTEM, and a view, or a sample that comes back short, by sorting every
+row by a random number.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 
 import duckdb
 import pytest
-from conftest import DETECTED_FILE, ORDER_COUNT, TEST_KEY, expected_token, stopped_after, table_rows
+from conftest import DETECTED_FILE, ORDER_COUNT, POSTGRES_DSN, READER_ROLE, TEST_KEY, TOP_CUSTOMER, expected_token, stopped_after, table_rows
 
 from pseudogate.backends import DuckDBBackend
 from pseudogate.cli import build_gateway, parse_args
@@ -30,7 +38,7 @@ from pseudogate.demo import SHOP_SQL
 from pseudogate.gateway import GatewayError
 from pseudogate.valuescan import CELL_CHARS, FREE_TEXT, SAMPLE_ROWS, read_saved
 
-WAIT = "Still checking this table, try again shortly"
+WAIT = "Still checking this table for personal data"
 
 
 @pytest.fixture(autouse=True)
@@ -88,29 +96,79 @@ def test_a_column_is_found_by_its_values_when_its_name_says_nothing(shop, monkey
     assert "who (PERSON, detected by values)" in gateway.list_tables()
 
 
-def test_a_query_during_the_scan_is_refused_then_runs_when_the_table_is_checked(shop, monkeypatch):
-    release = threading.Event()
+def test_a_query_whose_table_is_not_checked_within_the_wait_is_refused_with_the_tables_left(shop, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
     sample = DuckDBBackend.sample
 
-    def slow(self, table, columns, rows, **options):
+    def held(self, table, columns, rows, **options):
+        entered.set()
         release.wait(10)
         return sample(self, table, columns, rows, **options)
 
-    monkeypatch.setattr(DuckDBBackend, "sample", slow)
+    monkeypatch.setattr(DuckDBBackend, "sample", held)
     gateway = start(shop, monkeypatch)
+    gateway.scan.wait = 0.5
     try:
-        with pytest.raises(GatewayError, match=WAIT):
+        entered.wait(5)  # the scan holds in its first table, main.contacts, first by name
+        began = time.monotonic()
+        with pytest.raises(GatewayError) as refused:
             gateway.run_query("SELECT note FROM support_notes")
-        with pytest.raises(GatewayError, match=WAIT):
+        assert time.monotonic() - began >= 0.5
+        assert refused.value.reason == "still-checking"
+        # Five tables have unlabelled text columns: contacts, customers (city), newsletter_signups
+        # (source), orders (status) and support_notes, which is last by name until the query moves it.
+        assert re.fullmatch(
+            r"Still checking this table for personal data: main\.support_notes\. It is next in line, with 5 tables "
+            r"left to check in all \(the first check has run for \d+ seconds? so far\)\. Try again shortly\.",
+            str(refused.value),
+        )
+        with pytest.raises(GatewayError, match="main.contacts. It is being checked now"):
             gateway.describe_table("main.contacts")
         with pytest.raises(GatewayError, match=WAIT):  # a join reaches the table as well
             gateway.run_query("SELECT 1 FROM customers c JOIN contacts k ON c.id = k.ring")
-        assert "still checking this table" in gateway.list_tables()
+        assert "still checking this table for personal data, and a query on it waits for that check" in gateway.list_tables()
     finally:
         release.set()
     gateway.scan.join()
     assert first_row(gateway, "SELECT who FROM contacts LIMIT 1")[0].startswith("PERSON_")
     assert "still checking" not in gateway.list_tables()
+
+
+def test_a_first_query_on_the_last_table_of_a_large_file_is_answered_while_the_scan_runs(tmp_path, monkeypatch):
+    path = tmp_path / "large.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute(SHOP_SQL.read_text(encoding="utf-8"))
+        for i in range(200):
+            con.execute(f"CREATE TABLE a_{i:03d} AS SELECT id, full_name AS label, city AS place FROM customers")
+        con.execute("CREATE TABLE zz_contacts AS SELECT id, email AS box FROM customers")  # last by name
+    answered = threading.Event()
+    sample = DuckDBBackend.sample
+
+    def skip_after_the_answer(self, table, columns, rows, **options):
+        # So the test need not wait for the rest of the scan once it has its answer.
+        return [] if answered.is_set() else sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", skip_after_the_answer)
+    gateway = start(path, monkeypatch)
+    try:
+        answer = first_row(gateway, "SELECT box FROM zz_contacts WHERE id = 7")
+        left = gateway.scan.waiting()
+    finally:
+        answered.set()
+        gateway.scan.join()
+    assert answer == [expected_token("EMAIL", TOP_CUSTOMER["email"])]
+    assert {f"main.a_{i:03d}" for i in range(100, 200)} <= left  # the scan had not reached them
+
+
+def test_describe_table_waits_for_the_check_and_describes_what_it_found(shop, monkeypatch, raw_personal_values):
+    gateway = start(shop, monkeypatch)
+    try:
+        described = gateway.describe_table("main.support_notes")
+    finally:
+        gateway.scan.join()
+    assert "| note | VARCHAR | text, personal data replaced |" in described
+    assert expected_token("PERSON", "Kenji Bauer") in described
+    assert not [value for value in raw_personal_values if value in described]
 
 
 def test_a_second_start_reads_the_saved_file_and_does_not_scan(shop, monkeypatch):
@@ -320,6 +378,11 @@ def test_a_scan_that_fails_closes_only_its_table_and_says_only_the_error_class(s
 
     monkeypatch.setattr(DuckDBBackend, "sample", broken_for_notes)
     gateway = start(shop, monkeypatch)
+    gateway.scan.wait = 20
+    began = time.monotonic()
+    with pytest.raises(GatewayError, match="could not be checked for personal data"):
+        gateway.run_query("SELECT note FROM support_notes")
+    assert time.monotonic() - began < 10  # refused when the check failed, not when the wait ran out
     gateway.scan.join()
     with pytest.raises(GatewayError, match="could not be checked for personal data"):
         gateway.run_query("SELECT note FROM support_notes")
@@ -517,6 +580,81 @@ def test_postgres_value_scan_samples_spread_rows_and_finds_columns(postgres_demo
     )
     assert "note (detected by values)" in gateway.list_tables()
     gateway.backend.close()
+
+
+@pytest.fixture
+def sampled_schema(postgres_demo):
+    """A schema of the demo shop's customers repeated 5,000 times: a table, a view of it, and a
+    table of as many pages whose rows are all deleted but customers 1 to 10's first copies.
+
+    Yields the reader's backend, the table's size in pages, those 10 emails, and a function
+    listing what pg_stat_statements recorded for statements naming a table of the schema.
+    """
+    import psycopg
+    from psycopg import sql
+
+    from pseudogate.backends import PostgresBackend
+
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
+        monitor = conn.execute(
+            "SELECT extnamespace::regnamespace::text FROM pg_extension WHERE extname = 'pg_stat_statements'"
+        ).fetchone()
+        if not monitor:
+            pytest.skip("needs pg_stat_statements in the test database")
+        conn.execute("DROP SCHEMA IF EXISTS scan_sample CASCADE")
+        conn.execute("CREATE SCHEMA scan_sample")
+        conn.execute(
+            "CREATE TABLE scan_sample.events AS SELECT g * 100 + c.id AS id, c.email AS contact, c.city AS place "
+            "FROM customers c, generate_series(1, 5000) g"
+        )
+        conn.execute("CREATE VIEW scan_sample.events_view AS SELECT id, contact FROM scan_sample.events")
+        # Autovacuum would give the pages of deleted rows back; without it they stay, empty.
+        conn.execute("CREATE TABLE scan_sample.sparse WITH (autovacuum_enabled = false) AS SELECT * FROM scan_sample.events")
+        conn.execute("DELETE FROM scan_sample.sparse WHERE id > 110")
+        conn.execute(sql.SQL("GRANT USAGE ON SCHEMA scan_sample TO {}").format(sql.Identifier(READER_ROLE)))
+        conn.execute(sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA scan_sample TO {}").format(sql.Identifier(READER_ROLE)))
+        pages = conn.execute("SELECT pg_relation_size('scan_sample.events') / current_setting('block_size')::int").fetchone()[0]
+        first_ten = sorted(r[0] for r in conn.execute("SELECT email FROM customers WHERE id <= 10"))
+        conn.execute(f"SELECT {monitor[0]}.pg_stat_statements_reset()")
+
+        def recorded(table: str) -> list[tuple[str, int]]:
+            return conn.execute(
+                f"SELECT query, shared_blks_hit + shared_blks_read FROM {monitor[0]}.pg_stat_statements "
+                "WHERE query LIKE %s",
+                [f'%"scan_sample"."{table}"%'],
+            ).fetchall()
+
+        backend = PostgresBackend(postgres_demo)
+        try:
+            yield backend, pages, first_ten, recorded
+        finally:
+            backend.close()
+            conn.execute("DROP SCHEMA scan_sample CASCADE")
+
+
+def _sampled_table(backend, name: str):
+    return next(t for t in backend.load_catalog(["scan_sample"]).tables if t.name == name)
+
+
+def test_postgres_samples_a_table_with_tablesample_from_a_small_share_of_its_pages(sampled_schema):
+    backend, pages, _, recorded = sampled_schema
+    rows = backend.sample(_sampled_table(backend, "events"), ["contact"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS)
+    [(query, blocks)] = recorded("events")
+    assert "TABLESAMPLE SYSTEM" in query
+    assert blocks < pages / 4  # about 100 of the table's pages, not all of them
+    assert len(rows) == SAMPLE_ROWS and all("@example." in contact for (contact,) in rows)
+
+
+def test_postgres_samples_a_view_and_a_short_sample_by_sorting_every_row(sampled_schema):
+    backend, pages, first_ten, recorded = sampled_schema
+    rows = backend.sample(_sampled_table(backend, "events_view"), ["contact"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS)
+    [(query, blocks)] = recorded("events_view")
+    assert "TABLESAMPLE" not in query and "ORDER BY RANDOM()" in query
+    assert blocks >= pages  # the random sort reads the whole table under the view
+    assert len(rows) == SAMPLE_ROWS
+    rows = backend.sample(_sampled_table(backend, "sparse"), ["contact"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS)
+    assert sorted("TABLESAMPLE" in query for query, _ in recorded("sparse")) == [False, True]
+    assert sorted(contact for (contact,) in rows) == first_ten
 
 
 def build_postgres(dsn, monkeypatch):
