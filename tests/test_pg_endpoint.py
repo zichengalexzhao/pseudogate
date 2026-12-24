@@ -832,7 +832,7 @@ def test_a_named_statement_is_described_and_its_portal_read_in_batches(endpoint,
     assert replies[-2][1] == b"SELECT 12\x00"  # customer 7's twelve orders
     client.close()
     # Review finding: describing the statement ran it in full, which BigQuery bills; it reads no rows now.
-    described = "SELECT id FROM orders WHERE customer_id = NULL ORDER BY id LIMIT 0"
+    described = "SELECT id FROM orders WHERE customer_id = CAST(NULL AS INT) ORDER BY id LIMIT 0"
     executed = "SELECT id FROM orders WHERE customer_id = 7 ORDER BY id"
     assert sent_to_database == [rewrite(sql, gateway.catalog, max_rows=gateway.max_rows).sql for sql in (described, executed)]
 
@@ -1448,6 +1448,28 @@ def test_a_described_statement_whose_column_types_follow_its_parameters_runs(end
         at += 4 + size
     assert row[0] == "7"
     assert float(row[1]) == pytest.approx(316.42)  # order 1000's total, 158.21 in shop.sql, times 2
+
+
+def test_a_describe_announces_the_type_a_typed_parameter_gives_a_column(endpoint):
+    """A Describe bound every parameter as an untyped NULL, so total * $1 with a float8
+    parameter was announced as numeric and $1 as text, while Execute sent doubles and integers."""
+    client = RawClient(endpoint.server.host, endpoint.server.port)
+    try:
+        client.startup("agent")
+        client.scram("agent", endpoint.password)
+        client.until(b"Z")
+        client.send(b"P", b"typed\x00SELECT total * $1 AS doubled, $2 AS n FROM orders\x00" + struct.pack("!hii", 2, 701, 23))
+        client.send(b"D", b"Styped\x00")
+        client.send(b"S")
+        body = dict(client.until(b"Z"))[b"T"]
+    finally:
+        client.close()
+    fields, at = [], 2
+    for _ in range(struct.unpack("!h", body[:2])[0]):
+        end = body.index(b"\x00", at)
+        fields.append((body[at:end].decode(), struct.unpack("!i", body[end + 7:end + 11])[0]))
+        at = end + 19
+    assert fields == [("doubled", 701), ("n", 23)]
 
 
 @needs_psql
