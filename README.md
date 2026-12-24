@@ -510,7 +510,13 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   in the catalog and in a result, with rows or without: every integer as `bigint`, `TIME` as
   `interval` and JSON as `text`. `pg_settings` shows the session's settings, and
   `pg_stat_user_tables` has no rows. A query that mixes the catalog with a data table,
-  and statistics views such as `pg_stats`, are refused.
+  and statistics views such as `pg_stats`, are refused. When pseudogate reads the catalog
+  again (see `refresh_minutes` under Configuration), the copy is rebuilt before the next
+  catalog query: a new table or column is listed once its value check ends, typed as it
+  comes back, a dropped one leaves, and each table keeps its oid. A prepared statement
+  naming a dropped column gets SQLSTATE `42703`, and one whose columns changed since its
+  Describe, such as `SELECT *` after a column was added, gets `cached plan must not change
+  result type` (`0A000`), as Postgres sends, until the client prepares it again.
 - Sessions: `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints are accepted for clients that
   send them, but each statement is read on its own, with no snapshot shared between
   them; `BEGIN READ WRITE` is refused. `SET TRANSACTION` and `SET SESSION
@@ -1453,10 +1459,11 @@ sampled rows held no text, and in PHI mode every number column whose sampled row
 value, as a column added empty, on its table's newest rows by primary key, and a query on
 its table waits for that check too. On BigQuery a read describes each table with one API
 call, eight at a time, and a query that starts a read waits for it. A dropped table or
-column leaves `schema`, `list_tables` and `describe_table`. The log names each table and
-column added or dropped, never a value. A read that fails logs one line with the error's
-class and keeps the tables and columns read before. A DuckDB file cannot change while
-pseudogate holds it, so a DuckDB catalog is read only at startup.
+column leaves `schema`, `list_tables` and `describe_table`, and `serve-pg`'s catalog copy,
+which psql's `\dt` and `\d` read, follows each read (see Postgres endpoint). The log names
+each table and column added or dropped, never a value. A read that fails logs one line with
+the error's class and keeps the tables and columns read before. A DuckDB file cannot change
+while pseudogate holds it, so a DuckDB catalog is read only at startup.
 
 Command line options override the file:
 
@@ -1758,7 +1765,10 @@ column `pseudogate reveal` searches for a token (see
 [Seeing the value behind a token](#seeing-the-value-behind-a-token)). When a
 Postgres client asks for a prepared statement's columns before binding its parameters,
 pseudogate writes one more line, for the query it sends to learn them: the statement
-with every parameter NULL and `LIMIT 0`. The queries pseudogate sends on its own after
+with every parameter NULL and `LIMIT 0`. It sends that query again, with a line of its
+own, when a run of the statement comes back with column types other than the ones the
+client was told, such as `SELECT total * $1` with a `float8` parameter, to learn whether
+the statement's columns changed. The queries pseudogate sends on its own after
 startup, to detect personal data by values and to read `schema`'s value lists and date
 ranges, get no line. It is off unless set. A line holds:
 
@@ -1880,8 +1890,7 @@ container.
   view or a MySQL or MariaDB table whose primary key is not one integer column, such as a
   random UUID, stays as stored until the next start; on such a Postgres table, each read
   looks at about 100 pages picked at random, or about 5,000 for PHI mode's number check,
-  so it can take several reads. `serve-pg`'s catalog copy, which psql's `\dt` and BI tools
-  read, keeps the tables read at startup.
+  so it can take several reads.
 - `ORDER BY`, `MIN`, `MAX`, `substr`, `length`, `left`, `right`, `byte_length`,
   `bit_length` and `octet_length` on a token column are refused, also through
   a position into `*` and through a name a CTE, subquery or `UNION` gives it.

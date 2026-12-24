@@ -8,6 +8,12 @@ no row of data, no other table and no connection to the served database, so a ca
 query cannot read past what list_tables shows, however it is written. Its DuckDB has file
 access off, like the gateway's.
 
+A catalog reload (refresh.Refresh) can replace the gateway's catalog while clients are
+connected, so the copy is filled again before the next catalog query that finds the served
+tables changed; a query already running reads the copy as it was when it began. A table or
+column the copy has not listed yet stays out of it while its table waits for its value check,
+so a client sees it only typed as it comes back. A dropped one leaves at once.
+
 A query goes to the copy only when every table it reads is one of those catalog relations;
 a query that mixes them with served tables, or reads a catalog relation the copy lacks
 (pg_stats, pg_largeobject, ...), goes to the gateway, which refuses it as an unknown table.
@@ -17,6 +23,8 @@ from __future__ import annotations
 
 import re
 import threading
+from collections.abc import Callable
+from dataclasses import replace
 
 import duckdb
 import sqlglot
@@ -227,12 +235,24 @@ def _session_word(column: exp.Column) -> bool:
 
 
 class CatalogCopy:
-    """The catalog relations, filled for the served tables, in an in-memory DuckDB database."""
+    """The catalog relations, filled for the served tables, in an in-memory DuckDB database.
+
+    ``catalog`` returns the catalog the gateway serves now, and ``waiting`` the display names of
+    the tables whose value check has not ended (ValueScan.waiting).
+    """
 
     def __init__(
-        self, catalog: Catalog, *, dialect: str, database: str, version: str, phi: phi_rules.Mode | None = None
+        self,
+        catalog: Callable[[], Catalog],
+        *,
+        waiting: Callable[[], frozenset[str]] = frozenset,
+        dialect: str,
+        database: str,
+        version: str,
+        phi: phi_rules.Mode | None = None,
     ):
-        self.catalog = catalog
+        self._catalog = catalog
+        self._waiting = waiting
         self.dialect = dialect
         self.database = database
         self.version = version
@@ -257,25 +277,56 @@ class CatalogCopy:
         self._con.execute("CREATE TABLE pgcat.pseudogate_visible (oid BIGINT, qualified VARCHAR, visible BOOLEAN)")
         self._create_macros()
         self._shape = None
+        # (schema, table) -> the (name, type) of each column the copy listed when last filled;
+        # None until the first fill.
+        self._shown: dict[tuple[str, str], set[tuple[str, str]]] | None = None
+        self._oids = _Oids()
         self._fill()
 
     @property
     def schemas(self) -> list[str]:
-        return list(self.catalog.search_schemas)
+        return list(self._catalog().search_schemas)
 
-    def _shape_now(self):
-        # Every field a row is made from, so the copy is filled again when the value scan
-        # changes a column, and when the birth-year cutoff PHI mode's descriptions name moves
-        # on the first of January.
+    def _listed(self) -> Catalog:
+        """The served catalog as the copy lists it now.
+
+        While a table waits for its value check, only the columns the copy listed before are
+        listed, and a table it never listed is left out: a reload queues a new table or column
+        for that check, which decides what it comes back as, and a query on its table waits for
+        it. The first fill, at startup, lists every table, as list_tables names the tables the
+        startup scan is still checking.
+        """
+        # The catalog first, then which tables wait, as the gateway reads them: a reload queues
+        # a new table for its check before it replaces the catalog, so a new table this catalog
+        # holds unchecked is among those read here.
+        catalog = self._catalog()
+        waiting = self._waiting()
+        shown = self._shown
+        if shown is None or not waiting:
+            return catalog
+        tables = []
+        for table in catalog.tables:
+            if table.display_name not in waiting:
+                tables.append(table)
+            elif (table.schema, table.name) in shown:
+                listed = shown[(table.schema, table.name)]
+                tables.append(replace(table, columns=[c for c in table.columns if (c.name, c.type) in listed]))
+        return Catalog(catalog.dialect, tables, search_schemas=catalog.search_schemas, database=catalog.database)
+
+    def _shape_now(self, catalog: Catalog):
+        # Every field a row is made from, so the copy is filled again when a reload changes the
+        # tables or a value check ends or changes a column, and when the birth-year cutoff PHI
+        # mode's descriptions name moves on the first of January.
         cutoff = self.phi.cutoff() if self.phi else None
         return cutoff, tuple(
             (t.schema, t.name, tuple((c.name, c.type, c.kind, c.clean_text, c.change, c.why, c.description) for c in t.columns))
-            for t in self.catalog.tables
+            for t in catalog.tables
         )
 
     def _fill(self) -> None:
-        """Write the rows for the served tables; again when the value scan has changed a column."""
-        shape = self._shape_now()
+        """Write the rows for the tables listed now, when they differ from the rows written last."""
+        listed = self._listed()
+        shape = self._shape_now(listed)
         if shape == self._shape:
             return
         con = self._con
@@ -283,7 +334,7 @@ class CatalogCopy:
         for (schema, relation) in RELATIONS:
             con.execute(f'DELETE FROM {COPY_SCHEMAS[schema]}."{relation}"')
         con.execute("DELETE FROM pgcat.pseudogate_visible")
-        rows = _CatalogRows(self.catalog, self.dialect, self.database, shape[0])
+        rows = _CatalogRows(listed, self.dialect, self.database, shape[0], self._oids)
         for (schema, relation), filled in rows.tables().items():
             columns = [name for name, _ in RELATIONS[(schema, relation)]]
             for row in filled:
@@ -299,6 +350,7 @@ class CatalogCopy:
             con.execute("INSERT INTO pgcat.pseudogate_visible VALUES (?, ?, ?)", [oid, qualified, visible])
         con.execute("COMMIT")
         self._shape = shape
+        self._shown = {(t.schema, t.name): {(c.name, c.type) for c in _served_columns(t)} for t in listed.tables}
 
     def _fill_settings(self, settings: dict[str, str]) -> None:
         """pg_settings as this session sees it, as SHOW and current_setting() do.
@@ -714,29 +766,52 @@ def _pg_type_oid(dialect: str, column_type: str) -> int:
     return database_oid(dialect, column_type) or TEXT
 
 
+class _Oids:
+    """The oid of each schema and table the copy lists, kept from one fill to the next.
+
+    Postgres keeps an object's oid for its life, and clients read a table's oid in one query
+    and its columns by that oid in the next, as psql's \\d does: had a table taken another's
+    oid when a reload changed the tables in between, the second query would read the other
+    table's columns. A dropped table's oid is not given again, as in Postgres.
+    """
+
+    def __init__(self) -> None:
+        self._next = _FIRST_OID
+        self._schemas: dict[str, int] = dict(_NAMESPACE_OIDS)
+        self._tables: dict[tuple[str, str], int] = {}
+
+    def schema(self, name: str) -> int:
+        if name not in self._schemas:
+            self._schemas[name] = 2200 if name == "public" else self._next
+            self._next += 1
+        return self._schemas[name]
+
+    def tables(self, tables: list[Table]) -> dict[int, int]:
+        """id() of each table -> its oid; a table not among them loses its oid."""
+        kept = {}
+        for table in tables:
+            key = (table.schema, table.name)
+            if key not in self._tables:
+                self._tables[key] = self._next
+                self._next += 1
+            kept[key] = self._tables[key]
+        self._tables = kept
+        return {id(table): kept[(table.schema, table.name)] for table in tables}
+
+
 class _CatalogRows:
     """The rows of each catalog relation for the served tables."""
 
-    def __init__(self, catalog: Catalog, dialect: str, database: str, cutoff: int | None = None):
+    def __init__(self, catalog: Catalog, dialect: str, database: str, cutoff: int | None, oids: _Oids):
         self.catalog = catalog
         self.dialect = dialect
         self.database = database
         self.cutoff = cutoff  # PHI mode's birth-year cutoff; None when PHI mode is off
         self.visibility: list[tuple[int, str, bool]] = []
-        self.namespaces = {name: oid for name, oid in _NAMESPACE_OIDS.items()}
-        next_oid = _FIRST_OID
-        for table in catalog.tables:
-            if table.schema not in self.namespaces:
-                self.namespaces[table.schema] = 2200 if table.schema == "public" else next_oid
-                next_oid += 1
-        for schema in catalog.search_schemas:
-            if schema not in self.namespaces:
-                self.namespaces[schema] = 2200 if schema == "public" else next_oid
-                next_oid += 1
-        self.table_oids = {}
-        for table in catalog.tables:
-            self.table_oids[id(table)] = next_oid
-            next_oid += 1
+        self.namespaces = dict(_NAMESPACE_OIDS)
+        for schema in [table.schema for table in catalog.tables] + list(catalog.search_schemas):
+            self.namespaces.setdefault(schema, oids.schema(schema))
+        self.table_oids = oids.tables(catalog.tables)
 
     def tables(self) -> dict[tuple[str, str], list[dict]]:
         rows: dict[tuple[str, str], list[dict]] = {key: [] for key in RELATIONS}

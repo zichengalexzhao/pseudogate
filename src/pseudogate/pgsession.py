@@ -104,7 +104,14 @@ class PgError(Exception):
     """An error to send the client as an ErrorResponse."""
 
     def __init__(
-        self, code: str, message: str, *, severity: str = "ERROR", hint: str | None = None, reason: str | None = None
+        self,
+        code: str,
+        message: str,
+        *,
+        severity: str = "ERROR",
+        hint: str | None = None,
+        reason: str | None = None,
+        routine: str | None = None,
     ):
         super().__init__(message)
         self.code = code
@@ -112,6 +119,7 @@ class PgError(Exception):
         self.severity = severity
         self.hint = hint
         self.reason = reason or ENDPOINT_REFUSALS.get(code, "unsupported")  # for the audit line
+        self.routine = routine  # the Postgres function that would raise it, for clients that read the R field
 
 
 @dataclass
@@ -484,11 +492,14 @@ class Session:
         if prepared.kind != "query":
             return None
         if prepared.fields is None:
-            # Only the database knows the columns: ask it with every parameter NULL and LIMIT 0,
-            # so it reads no rows (and BigQuery stops at its free dry run).
-            sql = self.bind(prepared, [None] * len(prepared.param_oids), [0])
-            prepared.fields = self.run(prepared, _without_rows(sql, self._dialect(prepared)), max_rows=0).fields
+            prepared.fields = self._columns(prepared)
         return prepared.fields
+
+    def _columns(self, prepared: Prepared) -> list[tuple[str, int]]:
+        # Only the database knows the columns: ask it with every parameter NULL and LIMIT 0,
+        # so it reads no rows (and BigQuery stops at its free dry run).
+        sql = self.bind(prepared, [None] * len(prepared.param_oids), [0])
+        return self.run(prepared, _without_rows(sql, self._dialect(prepared)), max_rows=0).fields
 
     def refused(self, error: PgError) -> None:
         """Write the audit line of a statement refused before any line was written for it."""
@@ -511,7 +522,21 @@ class Session:
             raise _gateway_error(error) from None
         finally:
             self.in_hand = None  # the gateway writes the line, whatever the outcome
-        return self._rows(result, self.gateway.catalog.dialect, prepared.fields)
+        dialect = self.gateway.catalog.dialect
+        # A run for columns only (max_rows 0) is a Describe, such as the one _columns makes
+        # below: it announces the columns it finds rather than the ones announced before.
+        described = prepared.fields if max_rows != 0 else None
+        if described is not None and _fields(result, dialect, []) != described:
+            # The client was told other columns, and reads these rows by them. A catalog read
+            # can change a table under a prepared statement (a column added or dropped under
+            # SELECT *, or a check that turns a column into tokens); Postgres then refuses the
+            # statement in these words until it is prepared again, and pgjdbc prepares it again
+            # when the error names this routine. A column whose type follows a parameter also
+            # differs here, since a Describe binds every parameter as NULL and Execute binds
+            # typed values, so only a Describe run again tells whether the columns changed.
+            if self._columns(prepared) != described:
+                raise PgError("0A000", "cached plan must not change result type", routine="RevalidateCachedQuery")
+        return self._rows(result, dialect, described)
 
     def _catalog(self, sql: str, tree) -> Outcome:
         entry = Entry(TOOL_CATALOG, sql, self.client)
@@ -524,15 +549,9 @@ class Session:
         self._record(entry)
         return self._rows(result, "duckdb", None)
 
-    def _rows(self, result: Result, dialect: str, fields) -> Outcome:
-        types = result.types or [None] * len(result.columns)
-        if fields is None:
-            fields = []
-            for i, name in enumerate(result.columns):
-                oid = column_oid(dialect, types[i], [row[i] for row in result.rows])
-                if (result.cleaned is None or i in result.cleaned) and _cleaned_as_text(oid):
-                    oid = TEXT
-                fields.append((name, oid))
+    def _rows(self, result: Result, dialect: str, described: list[tuple[str, int]] | None) -> Outcome:
+        """The outcome of a query; ``described`` is what a Describe of its statement announced."""
+        fields = _fields(result, dialect, result.rows) if described is None else described
         outcome = Outcome(f"SELECT {len(result.rows)}", fields, result.rows)
         if result.truncated:
             outcome.notices.append(Notice(
@@ -718,6 +737,24 @@ class Session:
             raise PgError("26000", f'prepared statement "{name}" does not exist')
         del self.statements[name]
         return self._session(sql, Outcome("DEALLOCATE"))
+
+
+def _fields(result: Result, dialect: str, rows: list[tuple]) -> list[tuple[str, int]]:
+    """(name, type oid) of each result column, each type checked against its values in ``rows``.
+
+    A Describe reads no rows, so with ``rows`` empty this is what a Describe of the statement
+    announces for the same result columns: it equals what one announced before only while the
+    statement's columns and their types are unchanged, and while no parameter typed at Execute
+    sets a column's type, as in ``SELECT total * $1``, which a Describe binds as NULL.
+    """
+    types = result.types or [None] * len(result.columns)
+    fields = []
+    for i, name in enumerate(result.columns):
+        oid = column_oid(dialect, types[i], [row[i] for row in rows])
+        if (result.cleaned is None or i in result.cleaned) and _cleaned_as_text(oid):
+            oid = TEXT
+        fields.append((name, oid))
+    return fields
 
 
 def _cleaned_as_text(oid: int) -> bool:
