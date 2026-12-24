@@ -683,8 +683,9 @@ reads the saved file and is ready in 0.7. A scratch database of 200 tables with 
 text columns and 1,000 rows each is ready to serve in 0.9 seconds and fully checked in
 29; the second start takes 1.6. On Postgres, `ORDER BY random()` reads each whole table,
 and on DuckDB the spread sample does too, so a very large table or a view over a large join
-can hit `query_timeout` (30 seconds by default) and be skipped; label its columns, or list
-them under `public:`.
+can hit `query_timeout` (30 seconds by default). The scan then checks the table's first rows
+instead, and skips the table only when those also take longer, as for a view that aggregates
+a large join; label its columns, or list them under `public:`.
 
 ## Free text
 

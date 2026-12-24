@@ -212,7 +212,14 @@ class ValueScan:
 
     def _check(self, table: Table, columns: list[str], scanned: dict, detected: dict) -> None:
         name = table.display_name
-        rows = self._backend.sample(table, columns, self._rows, spread=True, cell_chars=CELL_CHARS)
+        try:
+            rows = self._backend.sample(table, columns, self._rows, spread=True, cell_chars=CELL_CHARS)
+        except QueryTimeout:
+            # Rows spread across a table are picked from all of it, while the first rows of a
+            # large table, or of a view over a join, often read at once. Checking those beats
+            # serving the table on name rules alone. BigQuery reads first rows both times.
+            logger.info("value scan table=%s ran past query_timeout picking rows, so its first rows are checked", name)
+            rows = self._backend.sample(table, columns, self._rows, cell_chars=CELL_CHARS)
         for index, column in enumerate(columns):
             values = [r[index][:CELL_CHARS] for r in rows if isinstance(r[index], str) and r[index].strip()]
             found = classify_values(self._detector, values) if values else None

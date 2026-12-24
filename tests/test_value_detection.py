@@ -459,21 +459,40 @@ def test_a_table_whose_rows_cannot_be_read_is_saved_as_unreadable_and_skipped_ne
     second.backend.close()
 
 
+def test_a_table_too_slow_to_sample_across_is_checked_from_its_first_rows(shop, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="pseudogate")
+    with duckdb.connect(str(shop)) as con:
+        # Picking rows across the view reads all of it, which is the contacts times 146 to the
+        # fourth power; its first rows read at once. Only values show that box holds emails.
+        con.execute("CREATE VIEW contact_mix AS SELECT c.box FROM contacts c, orders a, orders b, orders d, orders e")
+    gateway = start(shop, monkeypatch, "--query-timeout", "1")
+    gateway.scan.join(timeout=1 + 5)
+    assert "value scan table=main.contact_mix ran past query_timeout picking rows" in caplog.text
+    assert read_saved(DETECTED_FILE[0]).unreadable == frozenset()
+    assert first_row(gateway, "SELECT box FROM contact_mix LIMIT 1")[0].startswith("EMAIL_")
+    gateway.backend.close()
+
+
 def test_a_table_too_slow_to_sample_is_stopped_at_the_time_limit_and_served_on_names(shop, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="pseudogate")
     with duckdb.connect(str(shop)) as con:
-        # A sample spread through the view reads every row, and it has 146 to the fifth power.
-        con.execute("CREATE VIEW order_mix AS SELECT a.status FROM orders a, orders b, orders c, orders d, orders e")
+        # Even the first row of this view needs the whole join, 146 to the fifth power rows.
+        con.execute(
+            "CREATE VIEW status_totals AS SELECT a.status, count(*) AS orders"
+            " FROM orders a, orders b, orders c, orders d, orders e GROUP BY a.status"
+        )
     started = time.monotonic()
     gateway = start(shop, monkeypatch, "--query-timeout", "1")
-    gateway.scan.join(timeout=1 + 5)
+    gateway.scan.join(timeout=2 + 5)
     finished_at = time.monotonic() - started
-    assert "could not read rows from main.order_mix within query_timeout (1 s)" in caplog.text
-    assert read_saved(DETECTED_FILE[0]).unreadable == {"main.order_mix"}
+    assert "could not read rows from main.status_totals within query_timeout (1 s)" in caplog.text
+    assert read_saved(DETECTED_FILE[0]).unreadable == {"main.status_totals"}
     assert gateway.scan.waiting() == frozenset()
-    assert finished_at < 1 + 5  # the limit, plus starting and checking the other five tables
+    assert finished_at < 2 + 5  # two tries at the limit, plus starting and checking the other five tables
     assert first_row(gateway, "SELECT count(*) FROM orders") == [str(ORDER_COUNT)]
-    assert first_row(gateway, "SELECT status FROM order_mix LIMIT 1")[0] in {"delivered", "returned", "shipped"}
+    with pytest.raises(GatewayError) as stopped:
+        gateway.run_query("SELECT status FROM status_totals")
+    assert str(stopped.value) == stopped_after(1)
     gateway.backend.close()
 
 
