@@ -648,3 +648,49 @@ def test_readme_size_facts_match_what_the_server_sends():
     assert abs(stated_tokens - len(definitions) / 4) <= 10
     stated_instructions = int(re.search(r"About (\d+) characters of server instructions", text).group(1))
     assert abs(stated_instructions - len(instructions("postgres"))) <= 10
+
+
+# The README and the site show one demo-shop run with this fixed key: the VEIL-180 first-screen
+# before and after. The tokens are typed from that run, so a change to token making fails here.
+FIRST_SCREEN_KEY = "sample-key-for-the-readme-0123"
+FIRST_SCREEN_QUESTION = (
+    "SELECT full_name, email, city, COUNT(*) AS orders FROM customers c "
+    "JOIN orders o ON o.customer_id = c.id GROUP BY full_name, email, city "
+    "ORDER BY orders DESC LIMIT 3"
+)
+FIRST_SCREEN_TOKEN_ROWS = [
+    ("PERSON_eceb0ea326370c7e", "EMAIL_46f07896c99f4c28", "Milltown", "12"),
+    ("PERSON_5f8307e627109c17", "EMAIL_55a772f1cb5c0049", "Milltown", "10"),
+    ("PERSON_07f0aaa04682305c", "EMAIL_9cc81d6b17a55ee6", "Lakeview", "9"),
+]
+FIRST_SCREEN_RAW_ROWS = [
+    ("Kenji Bauer", "kenji.bauer@example.com", "Milltown", "12"),
+    ("Amara Lee", "amara.lee@example.net", "Milltown", "10"),
+    ("Mo Mensah", "mo.mensah@example.net", "Lakeview", "9"),
+]
+
+
+def test_first_screen_tables_are_one_demo_run_with_the_fixed_key(monkeypatch, tmp_path):
+    from conftest import DETECTED_FILE  # noqa: F401 - set by an autouse fixture
+    from pseudogate.cli import build_gateway, parse_args
+
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", FIRST_SCREEN_KEY)
+    gateway = build_gateway(parse_args(["--demo", "--detected-file", str(tmp_path / "detected.json")]))
+    if gateway.scan:
+        gateway.scan.join()
+    reply = gateway.run_query(FIRST_SCREEN_QUESTION)
+    rows = [
+        tuple(cell.strip() for cell in line.strip("|").split("|"))
+        for line in reply.splitlines()[2:5]
+    ]
+    assert rows == FIRST_SCREEN_TOKEN_ROWS
+    # The raw column of each row is the same city and count, in the same order.
+    assert [row[2:] for row in FIRST_SCREEN_RAW_ROWS] == [row[2:] for row in rows]
+
+    for page in (readme(), (SITE / "index.html").read_text(encoding="utf-8")):
+        for row in FIRST_SCREEN_TOKEN_ROWS + FIRST_SCREEN_RAW_ROWS:
+            assert row[0] in page and row[1] in page
+        assert FIRST_SCREEN_KEY in page
+        assert "sample data" in page
+        # A reader meets what is enforced, a guess and not covered before the first command.
+        assert page.index("Not covered") < page.index("claude mcp add")

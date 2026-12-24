@@ -84,7 +84,8 @@ h1 img {
      dark wordmark. */
   h1 img { box-shadow: 0 0 0 1px var(--edge); }
 }
-.tagline { margin: 0.75rem 0 1.5rem; font-size: 1.375rem; font-weight: 600; }
+.tagline { margin: 0.75rem 0 0.25rem; font-size: 1.375rem; font-weight: 600; }
+.label { margin: 0 0 1rem; color: var(--fg-muted); font-size: 0.9375rem; }
 h2 { margin: 2.5rem 0 0.75rem; font-size: 1.375rem; line-height: 1.3; }
 p, ul, figure { margin: 0 0 1rem; }
 .muted { color: var(--fg-muted); }
@@ -124,7 +125,9 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--edge);
 <body>
 <header>
   <h1><img src="mark.svg" alt="" width="60" height="60"><span class="name">pseudogate</span></h1>
-  <p class="tagline">Agent data gateway.</p>
+  <p class="tagline">Let your AI agent query your database without seeing the people in it.</p>
+  <p class="label">Agent data gateway</p>
+  <p>Other columns come back as stored, and through pseudogate the agent can only read.</p>
 </header>
 <main>
   <p>pseudogate sits between an AI agent and your database. The agent sends one read-only
@@ -141,24 +144,55 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--edge);
   the gateway the only way in</a>.</p>
 
   <h2>What the agent sees</h2>
-  <div class="term" role="region" aria-labelledby="tokens-caption" tabindex="0">
-    <p class="caption" id="tokens-caption">The made-up demo shop's top customers, as the agent gets them</p>
-    <table aria-labelledby="tokens-caption">
+  <p>The question to the agent: &ldquo;Which customers ordered most?&rdquo;</p>
+  <div class="term" role="region" aria-labelledby="before-caption" tabindex="0">
+    <p class="caption" id="before-caption">Straight to the database</p>
+    <table aria-labelledby="before-caption">
       <thead>
-        <tr><th scope="col">full_name</th><th scope="col">email</th><th scope="col">orders</th></tr>
+        <tr><th scope="col">full_name</th><th scope="col">email</th><th scope="col">city</th><th scope="col">orders</th></tr>
       </thead>
       <tbody>
-        <tr><td class="token">PERSON_afd1c68414659734</td><td class="token">EMAIL_ede6d8b11ab23e6d</td><td>12</td></tr>
-        <tr><td class="token">PERSON_69474da55045901d</td><td class="token">EMAIL_04066821811334fb</td><td>10</td></tr>
-        <tr><td class="token">PERSON_ed00f4473baf9592</td><td class="token">EMAIL_59e00f8149655aec</td><td>9</td></tr>
+        <tr><td>Kenji Bauer</td><td>kenji.bauer@example.com</td><td>Milltown</td><td>12</td></tr>
+        <tr><td>Amara Lee</td><td>amara.lee@example.net</td><td>Milltown</td><td>10</td></tr>
+        <tr><td>Mo Mensah</td><td>mo.mensah@example.net</td><td>Lakeview</td><td>9</td></tr>
       </tbody>
     </table>
   </div>
+  <div class="term" role="region" aria-labelledby="after-caption" tabindex="0">
+    <p class="caption" id="after-caption">Through pseudogate</p>
+    <table aria-labelledby="after-caption">
+      <thead>
+        <tr><th scope="col">full_name</th><th scope="col">email</th><th scope="col">city</th><th scope="col">orders</th></tr>
+      </thead>
+      <tbody>
+        <tr><td class="token">PERSON_eceb0ea326370c7e</td><td class="token">EMAIL_46f07896c99f4c28</td><td>Milltown</td><td>12</td></tr>
+        <tr><td class="token">PERSON_5f8307e627109c17</td><td class="token">EMAIL_55a772f1cb5c0049</td><td>Milltown</td><td>10</td></tr>
+        <tr><td class="token">PERSON_07f0aaa04682305c</td><td class="token">EMAIL_9cc81d6b17a55ee6</td><td>Lakeview</td><td>9</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="muted">Both tables come from one run of the made-up demo shop with the fixed sample
+  key <code>sample-key-for-the-readme-0123</code>, so the tokens repeat on every run. The
+  customers are sample data. <code>city</code> is not a personal column, so it is the same in
+  both.</p>
+  <h2>What it does and does not do</h2>
+  <ul>
+    <li><strong>Enforced.</strong> The agent sends one read-only <code>SELECT</code> at a time,
+    and pseudogate refuses anything else before the database is called. A column labelled
+    personal, or matched by name, comes back as a token the database computes with a keyed
+    hash, so its raw values never leave the database.</li>
+    <li><strong>A guess.</strong> A column nobody labelled is found by its name and, if you turn
+    it on, by its values and free-text cleaning, which can miss. A column it does not find comes
+    back as stored.</li>
+    <li><strong>Not covered.</strong> An agent, tool or script with its own database connection
+    goes around it. Tokens are pseudonyms, not anonymous data: the same person has the same token
+    in every query, and other columns can still point at someone.</li>
+  </ul>
   <figure>
     <img src="demo-last-frame.png" width="960" height="540" loading="lazy"
       alt="A terminal. Asked which customers ordered most, the agent calls list_tables, which shows full_name, email, phone and birth_date as personal columns, then run_query, which returns five rows of PERSON and EMAIL tokens with 12, 10, 9, 5 and 5 orders.">
     <figcaption>The demo's last frame: with no config, the agent gets names and emails as
-    tokens. They differ from the table above because the demo has no token key set, so each run
+    tokens. They differ from the tables above because the demo has no token key set, so each run
     makes a random key and gives the same customers new tokens. <a href="demo-no-config.gif">Play the demo</a>
     (a 15-second animated GIF).</figcaption>
   </figure>
