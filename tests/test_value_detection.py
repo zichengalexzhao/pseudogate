@@ -370,7 +370,7 @@ def test_a_query_that_reaches_the_detected_column_by_a_shape_no_name_shows_is_re
 def test_a_scan_that_fails_closes_only_its_table_and_says_only_the_error_class(shop, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="pseudogate")
     sample = DuckDBBackend.sample
-    query_waits = threading.Event()
+    contacts_started, query_waits = threading.Event(), threading.Event()
 
     class Watch(logging.Handler):
         def emit(self, record):
@@ -381,15 +381,18 @@ def test_a_scan_that_fails_closes_only_its_table_and_says_only_the_error_class(s
         if table.name == "support_notes":
             query_waits.wait(10)  # the check fails while the query waits for it
             raise KeyError("Kenji Bauer")
+        contacts_started.set()
         return sample(self, table, columns, rows, **options)
 
     monkeypatch.setattr(DuckDBBackend, "sample", broken_for_notes)
     watch = Watch()
     logging.getLogger("pseudogate").addHandler(watch)
     try:
-        # Only contacts and support_notes are left to check, so no other check ends while the query waits.
+        # Only contacts and support_notes are left to check, and contacts' check starts before the
+        # query, so the failing check is the last: no later check ends to end the query's wait.
         gateway = start(shop, monkeypatch, config="public: [customers.city, newsletter_signups.source, orders.status]\n")
         gateway.scan.wait = 20
+        contacts_started.wait(10)
         began = time.monotonic()
         with pytest.raises(GatewayError, match="could not be checked for personal data"):
             gateway.run_query("SELECT note FROM support_notes")
