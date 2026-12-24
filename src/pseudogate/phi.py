@@ -107,6 +107,10 @@ DATE_NUMBER = "a date stored as a number or text"
 DATE_INTERVAL = "an age or date stored as an interval, which can give away the date"
 TEXT = "text or JSON, which needs the phi extra"
 UNREAD_NUMBER = "a number in a table whose rows could not be read to check that it is not a record number"
+FEW_NUMBERS = (
+    "a number with too few values so far to check that it is not a record number; "
+    "a later catalog read checks it again"
+)
 # The stand-in kind of a number column found to hold record numbers, as a declared key gets.
 RECORD_NUMBER = "KEY"
 
@@ -117,6 +121,11 @@ NUMBER_SAMPLE_ROWS = 1000
 # A record number repeats only across one person's rows, while a code or a reading repeats
 # across people.
 NEAR_UNIQUE = 0.8
+# Values a catalog read needs in a number column's sample to judge it: 2 different values of 2
+# are as near-unique as record numbers, so a code filled on two new rows would pass for one.
+# With fewer, the column is withheld until a later read finds this many (withhold_few). The
+# startup scan judges a column on whatever values its sample holds.
+MIN_NUMBER_VALUES = 20
 # Last words of names of numbers that measure something: money, a length of stay, a count, a
 # dose or a reading. Such a column is served as stored, even when its values differ in nearly
 # every row, because an agent sums and averages it; startup warns about it instead.
@@ -436,6 +445,16 @@ def number_columns(table: Table) -> list[Column]:
     return [c for c in table.columns if c.change == VALUE and type_class(c.type) == "number"]
 
 
+def unjudged_numbers(table: Table) -> list[Column]:
+    """The number columns a check can still judge: those served as stored, and those a catalog
+    read withheld for too few values (withhold_few)."""
+    return [c for c in table.columns if _unjudged(c) and type_class(c.type) == "number"]
+
+
+def _unjudged(column: Column) -> bool:
+    return column.change == VALUE or (column.change == WITHHELD and column.why == FEW_NUMBERS)
+
+
 def judge_numbers(columns: list[Column], rows: list[tuple]) -> tuple[list[Column], list[Column]]:
     """The record numbers among ``columns``, and the measures whose values differ in nearly every row.
 
@@ -470,11 +489,29 @@ def _whole(value) -> bool:
 
 
 def apply_record_number(column: Column, kind: str) -> bool:
-    """Give a number column served as stored the stand-ins of a record number; whether it did."""
-    if kind != RECORD_NUMBER or column.change != VALUE or type_class(column.type) != "number":
+    """Give a number column still to judge the stand-ins of a record number; whether it did."""
+    if kind != RECORD_NUMBER or not _unjudged(column) or type_class(column.type) != "number":
         return False
     column.change, column.why, column.kind = FAKE, "", RECORD_NUMBER
     return True
+
+
+def withhold_few(columns: list[Column], rows: list[tuple]) -> list[Column]:
+    """Withhold the columns whose sample holds 1 to MIN_NUMBER_VALUES - 1 values, all whole, and
+    not named like a measure, and return them; serve again as stored those withheld so before.
+
+    ``rows`` is a sample of ``columns``, in their order. A column with no value holds nothing to
+    withhold, and one named like a measure or holding a fraction is never a record number.
+    """
+    withheld = []
+    for index, column in enumerate(columns):
+        values = [row[index] for row in rows if row[index] is not None]
+        if 0 < len(values) < MIN_NUMBER_VALUES and not is_measure(column) and all(_whole(v) for v in values):
+            column.change, column.why = WITHHELD, FEW_NUMBERS
+            withheld.append(column)
+        elif column.change == WITHHELD and column.why == FEW_NUMBERS:
+            column.change, column.why = VALUE, ""
+    return withheld
 
 
 def withhold_unread(columns: list[Column]) -> None:
@@ -495,6 +532,13 @@ def shared_number_warning(column: str, source: str) -> str:
     return (
         f"{column} comes back as made-up key stand-ins, as {source} does: a number column of the same name is "
         "taken to hold the same record numbers. List it under public: if it holds no identifier"
+    )
+
+
+def few_warning(column: str) -> str:
+    return (
+        f"{column} is withheld: its sampled rows hold fewer than {MIN_NUMBER_VALUES} values, too few to check that "
+        "it is not a record number, so each catalog read checks it again; list it under public: to serve it"
     )
 
 

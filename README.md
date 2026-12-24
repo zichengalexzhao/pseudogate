@@ -1038,7 +1038,14 @@ such as one a migration has just added, is not saved as checked: each catalog re
 again on its table's newest rows (see `refresh_minutes` under Configuration), without a billed
 query on BigQuery, and so does the next start. A table or column a catalog read finds is
 checked as at startup, and a record number in it, or in a column checked again, reaches the
-columns of its name in the tables already served.
+columns of its name in the tables already served. A catalog read judges a number column only
+once its sample holds at least 20 values: two values that differ look as unique as record
+numbers, so a code filled on two new rows, or a column of a new table of three rows, would
+pass for one. With 1 to 19 whole numbers, and not named like a measure, the column is withheld
+and checked again at each read, until its sample holds 20 and it comes back as stored or as
+key stand-ins. Meanwhile a record number of its name found in another column gives it that
+record number's stand-ins, and listing it under `public:` serves it. The startup scan judges
+whatever its sample holds.
 
 The check misses a record number that repeats across one person's rows in every table that
 holds it, under a name no column found elsewhere has, unless the table is large enough that
@@ -1440,7 +1447,8 @@ mode's classes and number check, and, with Presidio installed, the value check. 
 that names it waits for that check, as at startup (see Detection by values). In PHI mode a
 record number the check finds in a new table or column or in a column checked again, or one
 found before, gives its stand-ins to the number columns of its name in every table, new or
-served, and a table with such a column waits for that check too. Each read also checks again every text column whose
+served, and a table with such a column waits for that check too; a number column whose
+sample holds fewer than 20 values is withheld until a read finds 20. Each read also checks again every text column whose
 sampled rows held no text, and in PHI mode every number column whose sampled rows held no
 value, as a column added empty, on its table's newest rows by primary key, and a query on
 its table waits for that check too. On BigQuery a read describes each table with one API
@@ -1865,7 +1873,9 @@ container.
   `refresh_minutes` later or at the next start with `refresh_minutes: 0`. In PHI mode a
   served number column is another once a check after startup finds a record number of its
   name, in a new table or column or in a column checked again: it comes back as key
-  stand-ins once that check ends. A read checks only the newest
+  stand-ins once that check ends. In PHI mode a catalog read withholds a number column whose
+  sample holds 1 to 19 values until a read finds 20, which on a table that fills slowly can
+  take days; list it under `public:` to serve it. A read checks only the newest
   rows by primary key, so such a column filled only on older rows, or on new rows of a
   view or a MySQL or MariaDB table whose primary key is not one integer column, such as a
   random UUID, stays as stored until the next start; on such a Postgres table, each read

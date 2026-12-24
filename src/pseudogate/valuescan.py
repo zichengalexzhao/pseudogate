@@ -20,8 +20,10 @@ whose rows cannot be read has those number columns withheld until --rescan, unle
 named like a measure. A reload's tables take part as startup's do: each number column a
 reload checks, whether its table is new, it is new or it is checked again, gets the stand-ins
 of a record number of its name and gives its own to the columns of its name in every table,
-served ones included, which wait for that check. Once the startup checks end, at every start,
-PHI mode also counts which tables and public: columns can single out one person
+served ones included, which wait for that check. A reload's check withholds a number column
+whose sample holds too few values to judge (phi.withhold_few) and checks it again at each
+reload, while startup's judges whatever its sample holds. Once the startup checks end, at
+every start, PHI mode also counts which tables and public: columns can single out one person
 (singling.py), in the scan's thread, after ``then``.
 """
 
@@ -170,8 +172,8 @@ class ValueScan:
         self._thread: threading.Thread | None = None
         self._running = False  # a thread is checking tables; set and cleared under _lock
         # Tables not started yet, in the order they are checked: each with its text and number
-        # columns, and True when only its newest rows are read.
-        self._todo: list[tuple[Table, list[str], list[str], bool]] = []
+        # columns, True when only its newest rows are read, and True when a catalog read queued it.
+        self._todo: list[tuple[Table, list[str], list[str], bool, bool]] = []
         self._waits: dict[str, set[str]] = {}  # table -> tables whose check it waits for, itself among them until checked
         self._fresh: dict[str, set[str]] = {}  # queued or running table -> its unchecked number columns, ascii_lower
         self._current: str | None = None  # the table being checked now
@@ -234,10 +236,10 @@ class ValueScan:
 
     def _unchecked(self, table: Table) -> tuple[list[str], list[str]]:
         """The candidate text columns no sample has shown text in yet, and in PHI mode the number
-        columns no sample has shown a value in."""
+        columns not judged yet: no sample has shown a value in them, or too few (phi.withhold_few)."""
         done = self._scanned.get(table.display_name, frozenset())
         text = [name for name in self._text_columns(table) if name not in done]
-        numbers = [c.name for c in phi.number_columns(table) if c.name not in done] if self._numbers else []
+        numbers = [c.name for c in phi.unjudged_numbers(table) if c.name not in done] if self._numbers else []
         return text, numbers
 
     def start(self, then=None) -> None:
@@ -249,8 +251,8 @@ class ValueScan:
         """
         if self._numbers:
             then = self._singling_after(then)
-        self._todo = [(table, text, numbers, False) for table, text, numbers in self.apply_saved()]
-        self._fresh = {table.display_name: {ascii_lower(c) for c in numbers} for table, _, numbers, _ in self._todo}
+        self._todo = [(table, text, numbers, False, False) for table, text, numbers in self.apply_saved()]
+        self._fresh = {table.display_name: {ascii_lower(c) for c in numbers} for table, _, numbers, *_ in self._todo}
         self._waits = {table.display_name: {table.display_name} for table, *_ in self._todo}
         self._wait_on()
         self._pending.update(self._waits)
@@ -345,7 +347,7 @@ class ValueScan:
                 for column in table.columns
                 if any(column is kept for kept in old.columns)
             )
-            todo = [(table, text, numbers, False) for table, text, numbers in self._plan(tables, served)]
+            todo = [(table, text, numbers, False, True) for table, text, numbers in self._plan(tables, served)]
             for table in unchanged:
                 name = table.display_name
                 # A table already waiting is checked on every column it lacks; a failed one
@@ -355,10 +357,10 @@ class ValueScan:
                     continue
                 text, numbers = self._unchecked(table)
                 if text or numbers:
-                    todo.append((table, text, numbers, True))
-            for table, text, numbers, newest in todo:
+                    todo.append((table, text, numbers, True, True))
+            for table, text, numbers, newest, read in todo:
                 name = table.display_name
-                self._todo.append((table, text, numbers, newest))
+                self._todo.append((table, text, numbers, newest, read))
                 self._fresh[name] = {ascii_lower(c) for c in numbers}
                 self._waits.setdefault(name, set()).add(name)
                 self._pending.add(name)
@@ -514,14 +516,14 @@ class ValueScan:
 
     def _scan_all(self, startup: bool) -> None:
         while (item := self._next()) is not None:
-            table, text, numbers, newest = item
+            table, text, numbers, newest, read = item
             name = table.display_name
             failed = False
             unchecked = "columns" if numbers else "text columns"
             try:
                 # Numbers first: on BigQuery they can be read where text cannot (capped_query).
                 if numbers:
-                    self._check_numbers(table, numbers, newest)
+                    self._check_numbers(table, numbers, newest, read)
                     unchecked = "text columns"
                 # A close during the number check ends the table here: its text sample is a
                 # query of its own, which could hold the close up to query_timeout.
@@ -578,7 +580,7 @@ class ValueScan:
         if startup and not self._numbers and not any(c.kind or c.clean_text for t in self._catalog.tables for c in t.columns):
             logger.warning(NO_PERSONAL_WARNING)
 
-    def _next(self) -> tuple[Table, list[str], list[str], bool] | None:
+    def _next(self) -> tuple[Table, list[str], list[str], bool, bool] | None:
         with self._lock:
             if not self._todo:
                 # Cleared under the lock, so a table add() queues from now on starts a new thread.
@@ -635,10 +637,10 @@ class ValueScan:
                 self._scanned[name] = frozenset(self._scanned.get(name, frozenset()) | set(shown))
         logger.info("value scan table=%s sampled=%d", name, len(rows))
 
-    def _check_numbers(self, table: Table, names: list[str], newest: bool = False) -> None:
+    def _check_numbers(self, table: Table, names: list[str], newest: bool = False, read: bool = False) -> None:
         name = table.display_name
-        # A column another table's record number reached (_share) is no longer served as stored.
-        columns = [c for c in phi.number_columns(table) if c.name in names]
+        # A column another table's record number reached (_share) is judged already.
+        columns = [c for c in phi.unjudged_numbers(table) if c.name in names]
         if not columns:
             return
         wanted = [c.name for c in columns]
@@ -654,6 +656,15 @@ class ValueScan:
                 logger.warning("PHI mode: %s", phi.unread_warning(name))
                 raise
         records, measures = phi.judge_numbers(columns, rows)
+        # A catalog read often meets a column on its first few values, such as one a migration
+        # just added, so it withholds one with too few to judge; the startup scan judges
+        # whatever its sample holds.
+        withheld = {column.name for column in columns if column.why == phi.FEW_NUMBERS}
+        few = {column.name for column in phi.withhold_few(columns, rows)} if read else set()
+        records = [column for column in records if column.name not in few]
+        # Once per column: a slowly filling one stays withheld for many reads.
+        for column_name in sorted(few - withheld):
+            logger.warning("PHI mode: %s", phi.few_warning(f"{name}.{column_name}"))
         for column in records:
             self._apply(table, column.name, phi.RECORD_NUMBER)
             logger.warning("PHI mode: %s", phi.record_number_warning(f"{name}.{column.name}"))
@@ -665,7 +676,7 @@ class ValueScan:
             self._measures.update((name, column.name) for column in measures)
             # A column with no value in its sample shows nothing, as in an empty table or a column
             # a migration just added, so it is checked again at the next reload and start.
-            shown = {column for index, column in enumerate(wanted) if any(row[index] is not None for row in rows)}
+            shown = {column for index, column in enumerate(wanted) if any(row[index] is not None for row in rows)} - few
             if shown:
                 self._scanned[name] = frozenset(self._scanned.get(name, frozenset()) | shown)
         logger.info("value scan table=%s number columns sampled=%d", name, len(rows))
@@ -673,7 +684,7 @@ class ValueScan:
             self._share()
 
     def _share(self) -> None:
-        """Give every number column served as stored the stand-ins of a record number of its name.
+        """Give every number column still to judge the stand-ins of a record number of its name.
 
         A record number usually sits in one table with a row per person and repeats in others,
         such as a visits table, where it falls under phi.NEAR_UNIQUE and would come back raw.
@@ -697,7 +708,8 @@ class ValueScan:
         if not found:
             return
         for table in self._catalog.tables:
-            for column in phi.number_columns(table):
+            # A column withheld for too few values takes them too, so a join on it still matches.
+            for column in phi.unjudged_numbers(table):
                 source = found.get(ascii_lower(column.name))
                 if source is None:
                     continue

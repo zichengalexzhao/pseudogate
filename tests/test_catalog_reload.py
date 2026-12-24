@@ -13,6 +13,10 @@ logs one line.
 Intent (asked once PHI mode's number check and same-name stand-in sharing landed): a table or
 column picked up after startup gets that number check and that sharing too.
 
+Intent (the choice on review finding F14): a catalog read withholds a number column whose
+sample holds fewer than 20 values, too few to tell a record number from a code, and judges it
+once a later read finds 20; the startup scan judges whatever its sample holds.
+
 DuckDB files cannot change while pseudogate holds them, so these tests run on Postgres, and they
 call the reload instead of waiting for it. The data is the made-up demo shop and clinic.
 """
@@ -384,10 +388,14 @@ def test_phi_mode_withholds_a_text_column_added_after_startup_with_the_startup_i
 
 
 # Made-up chart numbers of five digits: key stand-ins have seven (fakes.py), so none can equal one.
-CHARTS = [41207, 41215, 41228, 41236, 41249, 41253]  # one row each in the charts table
+CHARTS = [  # one row each in the charts table: at least phi.MIN_NUMBER_VALUES, so a read judges them
+    41207, 41215, 41228, 41236, 41249, 41253, 41262, 41270, 41281, 41294, 41302, 41317,
+    41325, 41338, 41346, 41359, 41361, 41374, 41388, 41395, 41403, 41416, 41429, 41437,
+]
 WARDS = {chart: 1 + i % 2 for i, chart in enumerate(CHARTS)}
 VISIT_CHARTS = [41207, 41207, 41215, 41228, 41228]  # one row per visit, so a chart repeats
-SCAN_CHARTS = [41236, 41236, 41249]
+SCAN_CHARTS = [41236, 41236, 41249]  # too few to judge alone
+TRIAGE = [1 + i % 5 for i in range(len(CHARTS))]  # made-up triage levels: a code that repeats
 
 
 def stand_ins(gateway, sql: str) -> list[str]:
@@ -403,8 +411,9 @@ def test_phi_mode_checks_the_numbers_of_a_table_added_after_startup_and_shares_i
 ):
     """A chart number no name rule matches, unique in a table made after startup, comes back as
     key stand-ins once that table is checked. Its stand-ins reach the chart column of another
-    table made with it and of a table served since startup, where a chart repeats, and the
-    tables still join on them. The served table waits for that check meanwhile."""
+    table made with it, too small to judge alone, and of a table served since startup, where a
+    chart repeats, and the tables still join on them. The served table waits for that check
+    meanwhile."""
     visits = f"{CLINIC_SCHEMA}.chart_visits"
     charts = f"{CLINIC_SCHEMA}.charts"
     scans = f"{CLINIC_SCHEMA}.chart_scans"
@@ -469,13 +478,18 @@ def test_phi_mode_checks_the_numbers_of_a_table_added_after_startup_and_shares_i
     assert [chart for chart in CHARTS if str(chart) in caplog.text] == []
 
 
-def test_phi_mode_checks_a_number_column_added_empty_again_at_the_next_reload_once_filled(
+def test_phi_mode_withholds_a_number_column_filled_after_startup_until_a_read_finds_20_values(
     postgres_clinic, monkeypatch, caplog
 ):
-    """A number column a migration adds is empty when the reload first checks it, so only a column
-    whose sample held a value counts as checked, and each reload checks the others again, on the
-    table's newest rows. The table is the test's own, so no demo row changes."""
+    """Number columns a migration adds are empty when the read first checks them, so they stay
+    served and each read checks them again on the table's newest rows. Filled on two rows, a
+    chart number and a triage code each hold two different values, too few to tell the one from
+    the other, so both are withheld, and the log says so once, not again at the read that finds
+    a third. Once each holds 24 values, the next read judges them: the chart numbers come back
+    as key stand-ins and the triage codes as stored. The table is the test's own, so no demo
+    row changes."""
     requests = f"{CLINIC_SCHEMA}.chart_requests"
+    filled = [f"({3001 + i}, {WARDS[chart]}, {chart}, {TRIAGE[i]})" for i, chart in enumerate(CHARTS)]
     caplog.set_level(logging.INFO, logger="pseudogate")
     as_owner(
         f"CREATE TABLE {requests} (id INTEGER PRIMARY KEY, ward INTEGER)",
@@ -485,22 +499,38 @@ def test_phi_mode_checks_a_number_column_added_empty_again_at_the_next_reload_on
     try:
         gateway = open_phi_clinic(postgres_clinic, monkeypatch)
         try:
-            as_owner(f"ALTER TABLE {requests} ADD COLUMN chart INTEGER")
+            as_owner(f"ALTER TABLE {requests} ADD COLUMN chart INTEGER, ADD COLUMN triage_level INTEGER")
             gateway.refresh.reload()
             gateway.scan.join()
-            as_owner(
-                f"INSERT INTO {requests} VALUES "
-                + ", ".join(f"({3000 + i}, {WARDS[chart]}, {chart})" for i, chart in enumerate(CHARTS, 1))
-            )
-            filled = gateway.refresh.reload()
+            empty = table_rows(gateway.run_query("SELECT COUNT(chart) FROM chart_requests"))
+            as_owner(f"INSERT INTO {requests} VALUES " + ", ".join(filled[:2]))
+            few = gateway.refresh.reload()
+            gateway.scan.join()
+            described = gateway.describe_table("chart_requests")
+            with pytest.raises(GatewayError) as withheld:
+                gateway.run_query("SELECT chart FROM chart_requests WHERE chart IS NOT NULL")
+            as_owner(f"INSERT INTO {requests} VALUES " + filled[2])
+            gateway.refresh.reload()
+            gateway.scan.join()
+            as_owner(f"INSERT INTO {requests} VALUES " + ", ".join(filled[3:]))
+            gateway.refresh.reload()
             gateway.scan.join()
             charts = stand_ins(gateway, "SELECT chart FROM chart_requests WHERE chart IS NOT NULL")
+            levels = stand_ins(gateway, "SELECT triage_level FROM chart_requests WHERE triage_level IS NOT NULL")
         finally:
             if gateway.hints is not None:
                 gateway.hints.join()
             gateway.backend.close()
     finally:
         as_owner(f"DROP TABLE {requests}")
-    assert not filled  # filling the column changed no table or column the catalog lists
+    rows = {row[0]: row[2] for row in table_rows(described.split("\n\n")[0])}
+    assert empty == [["0"]]
+    assert not few  # filling the columns changed no table or column the catalog lists
+    assert rows["chart"] == rows["triage_level"] == f"withheld: {phi.FEW_NUMBERS}"
+    assert f"chart is withheld in PHI mode: {phi.FEW_NUMBERS}" in str(withheld.value)
     assert len(set(charts)) == len(CHARTS) and all(is_key_stand_in(value) for value in charts)
+    assert sorted(levels) == sorted(str(level) for level in TRIAGE)
+    for column in ("chart", "triage_level"):
+        assert caplog.text.count(f"{requests}.{column} is withheld: its sampled rows hold fewer than 20 values") == 1
     assert f"{requests}.chart comes back as made-up key stand-ins" in caplog.text
+    assert f"{requests}.triage_level comes back as made-up key stand-ins" not in caplog.text
