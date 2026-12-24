@@ -492,20 +492,22 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   pseudogate logs a warning at startup. `--tls-cert FILE --tls-key FILE` turn on TLS and
   then refuse connections without it (clients connect with `sslmode=require`).
 - SQL: queries are written in the served database's SQL, as with `run_query`: DuckDB SQL
-  for a DuckDB file, MySQL's for MySQL or MariaDB. A bound parameter (`$1`) is put into the query as a typed value and
-  checked like one, so comparing it with a personal column is refused too. A parameter
+  for a DuckDB file, MySQL's for MySQL or MariaDB. A bound parameter (`$1`) is put into the
+  query as a typed value and checked like one, so comparing it with a personal column is
+  refused too. That holds on MySQL, MariaDB and BigQuery as well, whose SQL has no `$1`. A parameter
   the client sends without a type takes the type Postgres would give it: the column it is
   compared with, its cast, or `bigint` in `LIMIT`. A date or timestamp sent with a zone
-  offset, as pgjdbc sends dates, is read as Postgres reads it. On MySQL and MariaDB a bound
-  parameter is not read yet: it is refused as a column that does not exist, so write the value
-  into the query.
+  offset, as pgjdbc sends dates, is read as Postgres reads it. On MySQL and MariaDB, which have
+  no zoned time, a `timestamptz` parameter is written as its UTC time, a `uuid` or `json`
+  one as text, and an array parameter is refused. A `$1` in a query sent without bound
+  values is refused, as `run_query` refuses it, and on MySQL `@name` is refused as a user
+  variable, in `run_query`'s words.
 - Catalog: a query that reads only `pg_catalog` and `information_schema`, such as psql's
   `\dt` and `\d customers` or a BI tool's schema browser, is answered from a copy that
   holds only the tables pseudogate serves, with personal columns typed `text` and
-  described as tokens. On MySQL and MariaDB, where pseudogate does not read the result's column
-  types yet, a column is typed as its values come back: every integer as `bigint`, `TIME` as `interval` and JSON
-  as `text`, and a result with no rows types every column `text`. `pg_settings` shows the
-  session's settings, and
+  described as tokens. On MySQL and MariaDB a column is typed as its values come back,
+  in the catalog and in a result, with rows or without: every integer as `bigint`, `TIME` as
+  `interval` and JSON as `text`. `pg_settings` shows the session's settings, and
   `pg_stat_user_tables` has no rows. A query that mixes the catalog with a data table,
   and statistics views such as `pg_stats`, are refused.
 - Sessions: `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints are accepted for clients that

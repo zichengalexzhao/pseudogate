@@ -30,6 +30,7 @@ import struct
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +40,7 @@ import pytest
 from conftest import (
     CUSTOMER_COUNT,
     JOIN_OF_FIVE,
+    MYSQL_READER,
     ORDER_COUNT,
     POSTGRES_DSN,
     TOP_CUSTOMER,
@@ -50,6 +52,7 @@ from conftest import (
     watch_database,
 )
 from psycopg.conninfo import make_conninfo
+from psycopg.types.json import Jsonb
 from test_free_text import KENJI_NOTE, RAW_TEXT_QUERIES
 from test_phi import open_clinic
 from test_phi_text import Marks
@@ -57,6 +60,8 @@ from test_phi_text import Marks
 from bench.phi.traces import packb, packed_message
 from pseudogate import pgwire
 from pseudogate.cli import build_endpoint, endpoint_password, main, parse_serve_pg_args
+from pseudogate.gateway import GatewayError
+from pseudogate.pgtypes import SCALARS
 from pseudogate.pgwire import PASSWORD_ENV, PgServer, open_tls
 from pseudogate.rewrite import rewrite
 from pseudogate.source import SOURCE_ENV, SOURCE_OPTIONS
@@ -146,8 +151,8 @@ def test_the_top_customer_question_works_through_the_endpoint(endpoint):
 @pytest.mark.skipif(shutil.which("psql") is None, reason="psql is not installed")
 def test_psql_reads_tokens_and_lists_the_served_tables(shop_source, monkeypatch):
     """Also over MySQL and MariaDB, from the plan's MySQL proof part, which asks to try serve-pg
-    with psql there. pseudogate reads no column types from their results, so an integer column
-    comes back, and is listed, as bigint."""
+    with psql there. Their results come back as PyMySQL reads them, so an integer column comes
+    back, and is listed, as bigint."""
     integer = "bigint" if shop_source[0] == "mysql" else "integer"
     gateway = open_gateway(*shop_source, monkeypatch=monkeypatch)
     endpoint = serve(gateway)
@@ -231,6 +236,126 @@ def test_a_date_function_on_a_token_column_keeps_the_databases_error_code(endpoi
         pytest.skip("DuckDB errors carry no SQLSTATE")
     with endpoint.connect() as conn, pytest.raises(psycopg.errors.UndefinedFunction, match="birth_date comes back as a token"):
         conn.execute("SELECT extract(year FROM birth_date) FROM customers")
+
+
+@pytest.fixture
+def shop_endpoint(shop_source, monkeypatch, audit_path):
+    """serve-pg over the demo shop on each database the tests can start."""
+    gateway = open_gateway(*shop_source, "--audit-log", str(audit_path), monkeypatch=monkeypatch)
+    served = serve(gateway)
+    yield served
+    served.server.close()
+    gateway.backend.close()
+    gateway.audit.close()
+
+
+@pytest.mark.parametrize("binary", [False, True], ids=["text", "binary"])
+def test_a_bound_parameter_is_read_as_a_value_on_every_database(shop_endpoint, binary):
+    """From trying serve-pg over MySQL and MariaDB: sqlglot's MySQL dialect reads $1 as a column
+    name, so psycopg's count of customer 7's orders was refused there as a column not in orders."""
+    bound = (
+        "SELECT count(*), min(ordered_on) FROM orders "
+        "WHERE customer_id = %s AND ordered_on >= %s AND total > %s AND status <> %s LIMIT %s"
+    )
+    typed = (
+        "SELECT count(*), min(ordered_on) FROM orders "
+        "WHERE customer_id = 7 AND ordered_on >= '2024-03-01' AND total > 50.5 AND status <> 'x'' OR ''1''=''1' LIMIT 5"
+    )
+    values = [TOP_CUSTOMER["id"], datetime.date(2024, 3, 1), decimal.Decimal("50.5"), "x' OR '1'='1", 5]
+    with shop_endpoint.connect() as conn:
+        count = conn.execute("SELECT count(*) FROM orders WHERE customer_id = %s", [TOP_CUSTOMER["id"]], binary=binary)
+        assert count.fetchone() == (TOP_CUSTOMER["orders"],)
+        expected = conn.execute(typed).fetchone()
+        assert conn.execute(bound, values, binary=binary).fetchone() == expected
+    assert expected == (6, datetime.date(2024, 3, 13))  # customer 7's orders from March 2024 over $50.50, in shop.sql
+
+
+@pytest.mark.parametrize("table", ["orders", "customers"])
+def test_a_column_is_typed_alike_with_rows_without_rows_and_in_the_catalog(shop_endpoint, shop_source, table):
+    """From trying serve-pg over MySQL and MariaDB: a result with no rows, and so every Describe of
+    a statement, announced each column as text there, as the backend read no result types."""
+    sql = f"SELECT * FROM {table} WHERE {'customer_id' if table == 'orders' else 'id'} = %s"
+    with shop_endpoint.connect() as conn:
+        with_rows = conn.execute(sql, [TOP_CUSTOMER["id"]]).description
+        without_rows = conn.execute(sql, [-1]).description
+        listed = listed_columns(conn, table)
+    described = described_types(shop_endpoint, sql.replace("%s", "$1"))
+
+    def named(fields) -> list[tuple[str, str]]:
+        return [(name, SCALARS[oid].sql) for name, oid in fields]
+
+    assert named((d.name, d.type_code) for d in with_rows) == named((d.name, d.type_code) for d in without_rows)
+    assert named((d.name, d.type_code) for d in without_rows) == named(described) == listed
+    # MySQL and MariaDB results come back as PyMySQL reads them, with every integer a bigint.
+    # Token columns are text everywhere; Postgres keeps the shop's other VARCHAR columns.
+    integer = "bigint" if shop_source[0] == "mysql" else "integer"
+    varchar = "character varying" if shop_source[0] == "postgres" else "text"
+    types = {
+        "orders": [integer, integer, "date", "numeric", varchar],
+        "customers": [integer, "text", "text", "text", "text", varchar, "date"],
+    }
+    assert [sql_type for _, sql_type in listed] == types[table]
+
+
+@pytest.mark.parametrize("binary", [False, True], ids=["simple", "extended"])
+def test_a_mysql_user_variable_is_refused_as_run_query_refuses_it(mysql_server, monkeypatch, audit_path, binary):
+    """From trying serve-pg over MySQL and MariaDB: SELECT @n was refused there as a named
+    parameter, a reason that misleads the reader, while run_query names the user variable."""
+    gateway = open_gateway("mysql", mysql_server.url(MYSQL_READER), "--audit-log", str(audit_path), monkeypatch=monkeypatch)
+    served = serve(gateway)
+    try:
+        with pytest.raises(GatewayError) as agent:
+            gateway.run_query("SELECT @n")
+        with served.connect() as conn, pytest.raises(psycopg.errors.FeatureNotSupported) as client:
+            conn.execute("SELECT @n", binary=binary)  # binary results go through Parse, Bind and Execute
+    finally:
+        served.server.close()
+        gateway.backend.close()
+        gateway.audit.close()
+    assert client.value.diag.message_primary == str(agent.value) == (
+        "User variables such as @n are not available through pseudogate; write values into the SQL instead."
+    )
+    lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert [(line["tool"], line["reason"]) for line in lines] == [("run_query", "variable"), ("postgres", "variable")]
+
+
+# What a parameter sent to MySQL or MariaDB comes back as: as sent, or as the type MySQL keeps it as.
+MYSQL_ROUND_TRIP = [(value, value) for value in ROUND_TRIP if not isinstance(value, (bool, list))] + [
+    (True, 1),  # MySQL has no boolean type; TRUE is 1
+    UNTYPED_LIST,
+    # No zoned type either: the time is written as UTC, the time zone the endpoint reports.
+    (datetime.datetime(2024, 1, 2, 3, 4, 5, 678000, tzinfo=datetime.timezone(datetime.timedelta(hours=2))),
+     datetime.datetime(2024, 1, 2, 1, 4, 5, 678000)),
+    (datetime.time(3, 4, 5, 500000), datetime.timedelta(hours=3, minutes=4, seconds=5, microseconds=500000)),
+    (uuid.UUID("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+    (Jsonb({"a": 1}), '{"a": 1}'),
+]
+
+
+@pytest.fixture
+def mysql_endpoint(mysql_server, monkeypatch):
+    gateway = open_gateway("mysql", mysql_server.url(MYSQL_READER), monkeypatch=monkeypatch)
+    served = serve(gateway)
+    yield served
+    served.server.close()
+    gateway.backend.close()
+
+
+@pytest.mark.parametrize("binary", [False, True], ids=["text", "binary"])
+@pytest.mark.parametrize("value", MYSQL_ROUND_TRIP, ids=lambda pair: repr(pair[0]))
+def test_a_bound_parameter_comes_back_from_mysql_as_mysql_keeps_it(mysql_endpoint, value, binary):
+    """A timestamp keeps its fraction of a second: a plain CAST AS DATETIME rounds it away on MySQL
+    and cuts it on MariaDB."""
+    sent, returned = value
+    with mysql_endpoint.connect() as conn:
+        (got,) = conn.execute("SELECT %s AS v", [sent], binary=binary).fetchone()
+    assert (type(got), got) == (type(returned), returned)
+
+
+def test_an_array_parameter_is_refused_on_mysql_with_why(mysql_endpoint):
+    with mysql_endpoint.connect() as conn, pytest.raises(psycopg.errors.InvalidTextRepresentation) as refused:
+        conn.execute("SELECT id FROM orders WHERE customer_id IN (%s)", [[1, 2]])
+    assert "MySQL and MariaDB have no arrays; send each value as a parameter of its own" in str(refused.value)
 
 
 # ---- writes and transactions -------------------------------------------------------------

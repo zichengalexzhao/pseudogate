@@ -793,6 +793,25 @@ MYSQL_SYNTAX_MODES = frozenset({
 MYSQL_POWERFUL_PRIVILEGES = ("FILE", "SUPER")
 MYSQL_GLOBAL_GRANT = re.compile(r"^GRANT (?P<privileges>.+?) ON \*\.\* TO ")
 MYSQL_QUOTED_NAME = re.compile(r"`((?:[^`]|``)*)`")
+# A result column's type code, as the protocol sends it, named as information_schema's DATA_TYPE
+# names the column's type, so a result and the catalog copy map it to one Postgres type. The
+# string and blob codes stand for both text and bytes; MYSQL_BYTES_TYPES names the bytes ones.
+MYSQL_TYPE_CODES = {
+    0: "DECIMAL", 1: "TINYINT", 2: "SMALLINT", 3: "INT", 4: "FLOAT", 5: "DOUBLE", 7: "TIMESTAMP",
+    8: "BIGINT", 9: "MEDIUMINT", 10: "DATE", 11: "TIME", 12: "DATETIME", 13: "YEAR", 14: "DATE",
+    15: "VARCHAR", 16: "BIT", 245: "JSON", 246: "DECIMAL", 247: "ENUM", 248: "SET", 249: "TEXT",
+    250: "TEXT", 251: "TEXT", 252: "TEXT", 253: "VARCHAR", 254: "CHAR",
+}  # fmt: skip
+MYSQL_BYTES_TYPES = {"VARCHAR": "VARBINARY", "CHAR": "BINARY", "TEXT": "BLOB"}
+MYSQL_BINARY_CHARSET = 63
+
+
+def mysql_type_name(type_code: int, charset: int) -> str | None:
+    """A result column's type, as information_schema names it; None for NULL and GEOMETRY."""
+    name = MYSQL_TYPE_CODES.get(type_code)
+    if charset == MYSQL_BINARY_CHARSET and name in MYSQL_BYTES_TYPES:
+        return MYSQL_BYTES_TYPES[name]
+    return name
 
 
 class MySQLBackend:
@@ -1013,12 +1032,17 @@ class MySQLBackend:
                 cursor = self._begin()
                 cursor.execute(sql, args)
                 columns = [d[0] for d in cursor.description or ()]
+                # PEP 249's description holds no character set, and only the field's tells
+                # BINARY, VARBINARY and BLOB from CHAR, VARCHAR and TEXT, as PyMySQL itself tells
+                # them apart, so the type is read from its field packets.
+                fields = cursor._result.fields if cursor.description else []
+                types = [mysql_type_name(f.type_code, f.charsetnr) for f in fields]
                 rows = cursor.fetchmany(max_rows + 1)
             except self._pymysql.MySQLError as error:
                 raise self._error(error) from None
             finally:
                 self._end_transaction()
-        return Result(columns, list(rows[:max_rows]), truncated=len(rows) > max_rows)
+        return Result(columns, list(rows[:max_rows]), truncated=len(rows) > max_rows, types=types)
 
     def sample(
         self,

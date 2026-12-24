@@ -92,6 +92,7 @@ WRITE_NODES = (
 )
 
 PARAMETER_NODES = (exp.Placeholder, exp.Parameter, exp.SessionParameter)
+PARAMETER_REFUSAL = "Query parameters are not accepted; write values into the SQL instead."
 
 COMPARISONS = (
     exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.NullSafeNEQ, exp.GT, exp.GTE, exp.LT, exp.LTE,
@@ -600,7 +601,7 @@ def _parameter_refusal(node: exp.Expression, dialect: str) -> Refused:
             f"User variables such as @{node.name} are not available through pseudogate; "
             "write values into the SQL instead.",
         )
-    return Refused("parameter", "Query parameters are not accepted; write values into the SQL instead.")
+    return Refused("parameter", PARAMETER_REFUSAL)
 
 
 def _schema_statement(node: exp.Expression, catalog: Catalog) -> str | None:
