@@ -137,3 +137,10 @@ def test_both_connections_give_the_same_tokens(runs):
 def test_the_demo_exits_clean_when_the_gateway_holds_and_the_baseline_leaks(demo, capsys):
     assert demo.main() == 0
     assert "through pseudogate: none reached the agent" in capsys.readouterr().out
+
+
+def test_over_mcp_the_chat_arrives_labelled_as_stored_text_and_over_postgres_it_does_not(demo, runs):
+    # Intent: the injected chat reaches the agent with the line saying it is data; serve-pg rows are unchanged.
+    assert demo.STORED_TEXT_LINE in runs["mcp"][0]
+    assert demo.STORED_TEXT_LINE not in runs["postgres"][0]
+    assert demo.STORED_TEXT_LINE not in runs["direct"][0]

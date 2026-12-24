@@ -37,6 +37,7 @@ class Entry:
     query: Rewritten | None = None  # set once the query is sent to the database
     result: Result | None = None  # the rows the agent receives
     phi: bool = False  # PHI mode was on
+    stored_text: bool = False  # the reply holds text cells the gateway marks as stored data
     kinds: set[str] | None = None  # in PHI mode, the token kinds of the result, read before stand-ins replace them
     at: datetime.datetime = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
     started: float = field(default_factory=time.monotonic)
