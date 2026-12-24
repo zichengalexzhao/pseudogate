@@ -29,12 +29,12 @@ from conftest import CLINIC_SCHEMA, DETECTED_FILE, TEST_KEY, table_rows
 from pseudogate import phi
 from pseudogate.backends import DatabaseError, DuckDBBackend
 from pseudogate.catalog import Column, Table
-from pseudogate.cli import build_gateway, parse_args
+from pseudogate.cli import _close, build_gateway, parse_args
 from pseudogate.demo import CLINIC_CONFIG
 from pseudogate.fakes import Fakes, names
 from pseudogate.gateway import GatewayError
 from pseudogate.tokens import TokenKey
-from pseudogate.valuescan import read_saved
+from pseudogate.valuescan import ValueScan, read_saved
 
 # The clock for these tests: birth years 1936 and earlier are 90 or more years back.
 TODAY = datetime.date(2026, 12, 21)
@@ -936,6 +936,36 @@ def test_startup_does_not_wait_for_the_number_check(tmp_path, monkeypatch):
     gateway.backend.close()
     assert waiting == {"main.patients", "main.visits"}
     assert len(set(served)) == len(CHART_NUMBERS) and all(is_key_stand_in(c) for c in served)
+
+
+# Closing the server stops the value scan after the check it is running, so a client's close
+# ends the server at once. A table's numbers are checked before its text, from a sample of
+# their own.
+def test_closing_during_a_tables_number_check_reads_none_of_its_text(tmp_path, monkeypatch):
+    path = tmp_path / "intake.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE intake (chart INTEGER, reason VARCHAR)")
+        con.executemany("INSERT INTO intake VALUES (?, ?)", [(chart, "follow-up") for chart in CHART_NUMBERS])
+    release = threading.Event()
+    read = []
+    sample, join = DuckDBBackend.sample, ValueScan.join
+
+    def held(self, table, columns, rows, **options):
+        read.append(columns)
+        assert release.wait(10)
+        return sample(self, table, columns, rows, **options)
+
+    def release_then_join(self, timeout=None):
+        # stop() marks the scan stopped before it waits for the scan's thread.
+        release.set()
+        join(self, timeout)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", held)
+    monkeypatch.setattr(ValueScan, "join", release_then_join)
+    gateway = open_clinic("duckdb", str(path), "--phi", monkeypatch=monkeypatch, config=None, finder=Misses(), join=False)
+    _close(gateway)
+    assert read == [["chart"]]
+    assert read_saved(DETECTED_FILE[0]).scanned == {"main.intake": frozenset({"chart"})}  # reason waits for the next start
 
 
 def test_a_table_whose_rows_cannot_be_read_withholds_its_numbers_not_named_like_a_measure(tmp_path, monkeypatch, caplog):

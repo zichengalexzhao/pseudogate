@@ -351,7 +351,9 @@ class ValueScan:
                 if numbers:
                     self._check_numbers(table, numbers)
                     unchecked = "text columns"
-                if text:
+                # A close during the number check ends the table here: its text sample is a
+                # query of its own, which could hold the close up to query_timeout.
+                if text and not self._stopped.is_set():
                     self._check_text(table, text)
             except QueryTimeout as stopped:
                 logger.warning(
@@ -411,7 +413,7 @@ class ValueScan:
         rows = self._sample(table, columns, self._rows, cell_chars=CELL_CHARS)
         for index, column in enumerate(columns):
             if self._stopped.is_set():
-                return  # not added to scanned, so the next start checks the whole table again
+                return  # its text columns are not added to scanned, so the next start checks them again
             values = [r[index][:CELL_CHARS] for r in rows if isinstance(r[index], str) and r[index].strip()]
             found = classify_values(self._detector, values) if values else None
             if found:
