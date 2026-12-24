@@ -1048,7 +1048,8 @@ def test_the_catalog_follows_a_column_the_value_scan_removes(tmp_path, monkeypat
     places = ["4410 Larkspur Hollow Rd", "88 Kestrevar Lane", "12 Gwendraith Court"]
     with duckdb.connect(str(db)) as con:
         con.execute("CREATE TABLE intake (visit INTEGER, remark VARCHAR)")
-        con.executemany("INSERT INTO intake VALUES (?, ?)", [(n, place) for n, place in enumerate(places)])
+        # Every row is a first visit: a different number in each row would be withheld as a record number.
+        con.executemany("INSERT INTO intake VALUES (?, ?)", [(1, place) for place in places])
     config = tmp_path / "pseudogate.yaml"
     config.write_text('detect: "values"\n')
     finder = HeldFinder(**{place: "ADDRESS" for place in places})

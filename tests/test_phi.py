@@ -369,7 +369,8 @@ SHAPES = {
     "phone": re.compile(r"[2-9]\d\d-555-01\d\d"),  # the range kept for fiction
     "fax": re.compile(r"[2-9]\d\d-555-01\d\d"),
     "email": re.compile(r"[a-z]+\.[a-z]+\d+@example\.com"),  # RFC 2606
-    "ssn": re.compile(r"9\d\d-\d\d-\d{4}"),  # area numbers 900 to 999 are never issued
+    # Areas 000 and 666 are never assigned as SSNs; group 00 and serial 0000 are not drawn.
+    "ssn": re.compile(r"(000|666)-(0[1-9]|[1-9]\d)-(?!0000)\d{4}"),
 }
 DOCUMENTATION_NETWORKS = [ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")]
 
@@ -525,6 +526,20 @@ def test_value_equal_to_an_earlier_stand_in_gets_its_own():
     assert fakes.late_matches == 1
 
 
+# IRS Publication 1915: an ITIN "is a nine-digit number beginning with the number 9, has a range
+# of numbers from 50 to 65, 70 to 88, 90 to 92 and 94 to 99 for the fourth and fifth digits".
+ITIN = re.compile(r"9\d\d-(5\d|6[0-5]|7\d|8[0-8]|9[0-2]|9[4-9])-\d{4}")
+
+
+def test_a_stand_in_ssn_is_never_itin_shaped():
+    # The ask: draw SSN stand-ins from areas 000 or 666, which no ITIN uses. Areas 900 to 999,
+    # drawn before, gave an ITIN's shape about 44 times in 100.
+    fakes = Fakes(TokenKey(TEST_KEY.encode()))
+    drawn = [fakes.for_value("SSN", f"666-00-{serial:04d}") for serial in range(1, 5001)]
+    assert len(set(drawn)) == 5000
+    assert [ssn for ssn in drawn if ITIN.fullmatch(ssn) or ssn.startswith("9")] == []
+
+
 def test_many_values_never_share_a_stand_in():
     # RFC 5737 holds 762 IPv4 hosts; past them stand-ins move to the IPv6 documentation block.
     fakes = Fakes(TokenKey(TEST_KEY.encode()), rng=random.Random(3))
@@ -571,8 +586,8 @@ def test_anything_but_equality_grouping_and_counting_on_an_identifier_is_refused
 
 def test_refusal_does_not_repeat_a_value_the_agent_typed(duckdb_clinic):
     with pytest.raises(GatewayError) as refused:
-        duckdb_clinic.run_query("SELECT * FROM patients WHERE ssn = '666-01-4821'")
-    assert "666-01-4821" not in str(refused.value)
+        duckdb_clinic.run_query("SELECT * FROM patients WHERE ssn = '666-00-4821'")
+    assert "666-00-4821" not in str(refused.value)
 
 
 ALLOWED = [
@@ -733,6 +748,85 @@ def test_foreign_key_takes_the_kind_it_points_to(tmp_path, monkeypatch):
     assert rows == [["2020", "2"]]
 
 
+# --- numbers no rule names ------------------------------------------------------------------
+#
+# The ask: in PHI mode a number column whose name matches no rule came back raw, as a made-up
+# chart number did. Withhold such a column when its values are unique or near-unique per row,
+# until it is listed public; never withhold charges, lengths of stay or other measures, and warn
+# on those instead. Every value below is made up.
+
+CHART_NUMBERS = [7781204, 7781205, 7781311, 7781420, 7781533, 7781647]
+
+
+def open_records(tmp_path, monkeypatch, config: str | None = None):
+    path = tmp_path / "records.duckdb"
+    if not path.exists():
+        with duckdb.connect(str(path)) as con:
+            con.execute(
+                "CREATE TABLE patients (chart INTEGER, ward INTEGER, hba1c DOUBLE);"
+                "CREATE TABLE visits (charge DECIMAL(10, 2), billed_charge DECIMAL(10, 2), length_of_stay_days INTEGER);"
+            )
+            con.executemany(
+                "INSERT INTO patients VALUES (?, ?, ?)",
+                [(chart, 1 + i % 2, 5.4 + i / 10) for i, chart in enumerate(CHART_NUMBERS)],
+            )
+            con.executemany(
+                "INSERT INTO visits VALUES (?, ?, ?)",
+                [(180.00, 1840.00, 3), (180.00, 5120.50, 6), (95.00, 210.00, 0), (95.00, 2675.25, 2), (180.00, 1460.00, 9)],
+            )
+    settings = None
+    if config is not None:
+        settings = tmp_path / "pseudogate.yaml"
+        settings.write_text(config, encoding="utf-8")
+    return open_clinic("duckdb", str(path), "--phi", monkeypatch=monkeypatch, config=settings)
+
+
+def test_a_unique_whole_number_no_rule_names_is_withheld(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="pseudogate")
+    gateway = open_records(tmp_path, monkeypatch)
+    with pytest.raises(GatewayError) as refused:
+        gateway.run_query("SELECT chart FROM patients")
+    everything = gateway.run_query("SELECT * FROM patients")
+    listed = gateway.list_tables()
+    gateway.backend.close()
+    assert refused.value.reason == "phi-hidden-column"
+    assert f"chart is withheld in PHI mode: {phi.UNIQUE_NUMBER}" in str(refused.value)
+    assert columns_of(everything) == ["ward", "hba1c"]
+    assert f"withheld: chart ({phi.UNIQUE_NUMBER})" in listed
+    assert "main.patients.chart is withheld" in caplog.text and "List it under public:" in caplog.text
+    assert [n for n in CHART_NUMBERS if str(n) in everything + listed + caplog.text] == []
+
+
+def test_a_record_number_listed_public_comes_back(tmp_path, monkeypatch, caplog):
+    gateway = open_records(tmp_path, monkeypatch, "public:\n  - patients.chart\n")
+    rows = table_rows(gateway.run_query("SELECT chart FROM patients"))
+    gateway.backend.close()
+    assert sorted(int(row[0]) for row in rows) == CHART_NUMBERS
+    assert "main.patients.chart is listed under public:" in caplog.text
+
+
+def test_a_repeated_charge_comes_back_as_stored(tmp_path, monkeypatch, caplog):
+    gateway = open_records(tmp_path, monkeypatch)
+    rows = table_rows(gateway.run_query("SELECT charge FROM visits"))
+    gateway.backend.close()
+    assert sorted(row[0] for row in rows) == ["180.00", "180.00", "180.00", "95.00", "95.00"]
+    assert "main.visits.charge " not in caplog.text
+
+
+def test_a_unique_measure_comes_back_with_a_startup_warning(tmp_path, monkeypatch, caplog):
+    gateway = open_records(tmp_path, monkeypatch)
+    rows = table_rows(gateway.run_query("SELECT billed_charge, length_of_stay_days FROM visits"))
+    readings = table_rows(gateway.run_query("SELECT hba1c FROM patients"))
+    gateway.backend.close()
+    warned = sorted(r.getMessage().split(" ")[2] for r in caplog.records if "is a measure served as stored" in r.getMessage())
+    assert sorted(row[1] for row in rows) == ["0", "2", "3", "6", "9"]
+    assert "5120.50" in [row[0] for row in rows]
+    assert len(readings) == len(CHART_NUMBERS)
+    # A charge and a length of stay by their names, a reading by its fractions.
+    assert warned == ["main.patients.hba1c", "main.visits.billed_charge", "main.visits.length_of_stay_days"]
+    assert [v for v in ("1840", "5120.5", "2675.25") if v in caplog.text] == []
+
+
 # --- the leak scan ---------------------------------------------------------------------------
 
 
@@ -764,7 +858,7 @@ def leak_scan_replies(gateway) -> list[str]:
     for sql in (
         f"SELECT mrn FROM patients WHERE mrn = '{mrn}' AND no_such_column = 1",
         "SELECT upper(full_name) FROM patients",
-        "SELECT * FROM patients WHERE ssn = '666-01-4821'",
+        "SELECT * FROM patients WHERE ssn = '666-00-4821'",
         "SELECT notes, intake FROM patients",
         "SELECT to_json(p) FROM patients p",
     ):

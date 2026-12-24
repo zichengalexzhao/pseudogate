@@ -89,7 +89,8 @@ withheld otherwise; you can select, group
 by, count and test them for NULL, and read a long cell in pieces with substr(column, 198,
 200) in the outermost select list, nothing else. PHI mode returns stand-ins for identifiers
 it finds and can miss others. A year 90 or more years back comes back grouped. Other years, 3-digit ZIP codes, sex,
-clinical values, unmatched numbers and anything the finder missed come back as stored.
+clinical values, numbers no rule names and anything the finder missed come back as stored;
+a whole-number column whose values differ in nearly every row is withheld, as a record number.
 Start with schema, then run_query. describe_table adds sample rows for one table.
 """
 

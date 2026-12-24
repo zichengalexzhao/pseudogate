@@ -13,6 +13,8 @@ them before any reply (phitext.py), and SQL cannot compute on them meanwhile:
 - ZIP codes keep their first 3 digits where that area held more than 20,000 people in the
   2020 Census, else become 000;
 - street, city, county, coordinates, geography and image columns are removed;
+- a number column no rule names is withheld when a sample of its values is whole numbers
+  nearly all different, as record numbers are, unless its name or fractions mark a measure;
 - text, JSON and other binary columns are cleaned in this process when the phi extra is
   installed, and withheld otherwise.
 
@@ -32,6 +34,7 @@ import logging
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
 
@@ -98,6 +101,29 @@ TIME_OF_DAY = "a time of day, which is part of a date"
 DATE_NUMBER = "a date stored as a number or text"
 DATE_INTERVAL = "an age or date stored as an interval, which can give away the date"
 TEXT = "text or JSON, which needs the phi extra"
+UNIQUE_NUMBER = "a whole number different in nearly every row, as a record number is; the owner can list it under public: to serve it"
+UNREAD_NUMBER = "a number in a table whose rows could not be read to check that it is not a record number"
+
+# Rows sampled from a table to tell a record number from other numbers. They are spread across
+# the table: its first rows, as stored, can be one person's rows and repeat one record number.
+NUMBER_SAMPLE_ROWS = 1000
+# A number column is near-unique when at least this share of its sampled values are different.
+# A record number repeats only across one person's rows, while a code or a reading repeats
+# across people.
+NEAR_UNIQUE = 0.8
+# Last words of names of numbers that measure something: money, a length of stay, a count, a
+# dose or a reading. Such a column is never withheld, even when its values differ in nearly
+# every row, because an agent sums and averages it; startup warns about it instead.
+MEASURE_TERMS = (
+    "amount", "amt", "charge", "charges", "cost", "costs", "price", "fee", "fees", "paid", "payment",
+    "payments", "balance", "total", "billed", "allowed", "copay", "deductible", "revenue", "income",
+    "salary", "wage", "wages", "cents", "dollars", "usd",
+    "los", "length_of_stay", "stay", "days", "hours", "minutes", "mins", "seconds", "secs", "duration",
+    "count", "cnt", "qty", "quantity", "units", "visits", "admissions", "readmissions",
+    "dose", "dosage", "mg", "ml", "weight", "height", "bmi", "temp", "temperature", "pulse", "rate",
+    "bp", "systolic", "diastolic", "glucose", "score", "pct", "percent", "percentage", "ratio", "kg",
+    "lbs", "cm",
+)
 
 # Where a refusal of a removed or withheld column points; the Postgres endpoint swaps it for its own.
 HIDDEN_COLUMN_HINT = "Call describe_table to see what each column comes back as."
@@ -385,6 +411,72 @@ def _share_key_kinds(tables: list[Table]) -> None:
         for name in names:
             if columns[name].labelled not in LABELS:
                 columns[name].kind = kind
+
+
+def number_columns(table: Table) -> list[Column]:
+    """The number columns of a classified table that PHI mode would serve as stored."""
+    return [c for c in table.columns if c.change == VALUE and type_class(c.type) == "number"]
+
+
+def judge_numbers(columns: list[Column], rows: list[tuple] | None) -> list[Column]:
+    """Withhold each column that holds a record number's kind of values, and return the
+    measures whose values differ in nearly every row, which stay served.
+
+    ``rows`` is a sample of ``columns``, in their order, or None when the table's rows could not
+    be read; then every column not named like a measure is withheld. A column whose sample is
+    whole numbers at least NEAR_UNIQUE different is withheld, unless its name marks a measure.
+    One with a fraction in its sample is a measure, whatever its name. A column with no value
+    in the sample shows nothing to withhold.
+    """
+    measures = []
+    for index, column in enumerate(columns):
+        measure = _ends_with(name_words(column.name), MEASURE_TERMS)
+        if rows is None:
+            if not measure:
+                column.change, column.why = WITHHELD, UNREAD_NUMBER
+            continue
+        values = [row[index] for row in rows if row[index] is not None]
+        if not values or len(set(values)) < NEAR_UNIQUE * len(values):
+            continue
+        if measure or not all(_whole(value) for value in values):
+            measures.append(column)
+        else:
+            column.change, column.why = WITHHELD, UNIQUE_NUMBER
+    return measures
+
+
+def _whole(value) -> bool:
+    """Whether a sampled number has no fraction. BigQuery's sample gives numbers as text."""
+    try:
+        number = Decimal(value.strip() if isinstance(value, str) else value)
+    except (InvalidOperation, TypeError, ValueError):
+        return False
+    return number.is_finite() and number == number.to_integral_value()
+
+
+def log_numbers(tables: list[Table], measures: list[str], unread: list[str]) -> None:
+    """Startup lines for the number columns judge_numbers withheld or warned about, naming columns and never a value."""
+    for table in tables:
+        for column in table.columns:
+            if column.change == WITHHELD and column.why == UNIQUE_NUMBER:
+                logger.warning(
+                    "PHI mode: %s.%s is withheld: its sampled values are whole numbers nearly all different, as a "
+                    "record number's are. List it under public: if it holds no identifier",
+                    table.display_name,
+                    column.name,
+                )
+    for name in unread:
+        logger.warning("PHI mode: %s", unread_warning(name))
+    for name in measures:
+        logger.warning("PHI mode: %s", measure_warning(name))
+
+
+def unread_warning(table: str) -> str:
+    return f"{table}'s rows could not be read, so its number columns not named like a measure are withheld until a restart reads them"
+
+
+def measure_warning(column: str) -> str:
+    return f"{column} is a measure served as stored, and its sampled values differ in nearly every row, so one value can single out one person"
 
 
 def log_changes(tables: list[Table]) -> None:

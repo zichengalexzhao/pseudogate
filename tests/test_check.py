@@ -199,6 +199,9 @@ def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_k
         ["ok", "phi: main.visits.diagnosis_notes: withheld: text or JSON, which needs the phi extra: start pseudogate "
          "with uvx --python 3.12 --from 'pseudogate[phi]' pseudogate, or pip install 'pseudogate[phi]'"],
         ["warn", "phi: main.patients.state is listed under public:, so its values reach the agent unchanged; make sure it holds no PHI"],
+        # Seven visits, seven different charges: a measure is served, with a warning.
+        ["warn", "phi: main.visits.charge is a measure served as stored, and its sampled values differ in nearly every row, "
+         "so one value can single out one person"],
     ):
         assert expected in lines
     assert not [line for line in lines if line[1].startswith("token: ")]
@@ -207,7 +210,23 @@ def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_k
     ]
     # Typed from src/pseudogate/demo/clinic.sql: a source value of each identifier column.
     shown = "\n".join(out + as_json)
-    assert [v for v in ("Zephyrine Quillfeather", "CLN-48213", "666-01-4821", "(503) 555-0142", "zephyrine.q@example.org", "1931-05-09", "97405") if v in shown] == []
+    assert [v for v in ("Zephyrine Quillfeather", "CLN-48213", "666-00-4821", "(503) 555-0142", "zephyrine.q@example.org", "1931-05-09", "97405") if v in shown] == []
+
+
+def test_phi_mode_names_a_withheld_record_number_and_how_to_serve_it(capsys, tmp_path):
+    # Intent: a number column no rule names, whose values differ in every row, is withheld in
+    # PHI mode until it is listed public, and check says so as the server would. Made-up numbers.
+    db = tmp_path / "charts.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE patients (chart INTEGER, ward INTEGER)")
+        con.executemany("INSERT INTO patients VALUES (?, ?)", [(7781204, 1), (7781205, 2), (7781311, 1), (7781420, 2)])
+    code, out = check(capsys, "--duckdb", str(db), "--phi")
+    lines = [line.split(None, 1) for line in out[:-1]]
+    assert code == 0
+    assert ["warn", "phi: main.patients.chart: withheld: a whole number different in nearly every row, as a record "
+            "number is; the owner can list it under public: to serve it"] in lines
+    assert not [line for line in lines if "main.patients.ward" in line[1]]
+    assert [n for n in ("7781204", "7781205", "7781311", "7781420") if n in "\n".join(out)] == []
 
 
 @pytest.fixture

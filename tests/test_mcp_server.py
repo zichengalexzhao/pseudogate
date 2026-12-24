@@ -212,7 +212,7 @@ def test_clinic_in_phi_mode_tells_the_agent_stand_ins_are_not_real(tmp_path):
     assert "| mrn | VARCHAR | made-up MRN stand-in, not the real value |" in text_of(described)
     assert len(table_rows(text_of(rows))) == 8
     # Typed from src/pseudogate/demo/clinic.sql: a source value of each identifier column read.
-    raw = ("Zephyrine Quillfeather", "CLN-48213", "666-01-4821", "(503) 555-0142", "zephyrine.q@example.org", "1931-05-09", "97405")
+    raw = ("Zephyrine Quillfeather", "CLN-48213", "666-00-4821", "(503) 555-0142", "zephyrine.q@example.org", "1931-05-09", "97405")
     # A stand-in's run of random digits, such as an 8-digit MRN, can hold 97405 by chance, so a
     # value counts as shown only where no digit touches it, as in test_phi.py's leak scan.
     assert [v for v in raw if re.search(rf"(?<!\d){re.escape(v)}(?!\d)", shown)] == []

@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import __version__, credentials, phi
 from .audit import AuditLog
-from .backends import DatabaseError
+from .backends import DatabaseError, QueryTimeout
 from .check import HOW, Report, tables_text
 from .config import DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, Settings, load_settings, positive_int, query_seconds
 from .detect import NO_PERSONAL_WARNING, detect_columns
@@ -551,6 +551,11 @@ def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catal
     report.add("ok", "phi", phi.NOTICE_CLEAN if clean_text else phi.notice(_phi_fix(args)))
     backend.load_keys(catalog)
     phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text, fix=_phi_fix(args))
+    measures, unread = _check_phi_numbers(backend, catalog)
+    for name in unread:
+        report.add("warn", "phi", phi.unread_warning(name), table=name)
+    for name in measures:
+        report.add("warn", "phi", phi.measure_warning(name), column=name)
     if clean_text:
         # Loaded as at startup, where a model that cannot load stops the server.
         from . import phitext
@@ -572,8 +577,40 @@ def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catal
             elif column.change != phi.VALUE:
                 how = column.labelled or column.detected
                 by = f", {HOW.get(how, how)}" if column.change == phi.FAKE and how else ""
-                report.add("ok", "phi", f"{name}: {phi.describe(column, cutoff)}{by}",
+                # A record number is a guess from sampled values, which the owner may need to correct.
+                status = "warn" if column.why in (phi.UNIQUE_NUMBER, phi.UNREAD_NUMBER) else "ok"
+                report.add(status, "phi", f"{name}: {phi.describe(column, cutoff)}{by}",
                            column=name, change=column.change, kind=column.kind, how=how)
+
+
+def _check_phi_numbers(backend, catalog: Catalog) -> tuple[list[str], list[str]]:
+    """Sample each table's number columns that PHI mode would serve as stored, and withhold
+    record numbers among them (phi.judge_numbers).
+
+    Returns the measures whose values differ in nearly every row, and the tables whose rows
+    could not be read. The sample is read into memory, counted and dropped, as the value scan's
+    is; no value is logged.
+    """
+    measures: list[str] = []
+    unread: list[str] = []
+    tables = [(table, phi.number_columns(table)) for table in catalog.tables]
+    tables = [(table, columns) for table, columns in tables if columns]
+    if tables:
+        logger.info("PHI mode: checking number columns in %d tables for record numbers", len(tables))
+    for table, columns in tables:
+        names = [c.name for c in columns]
+        try:
+            try:
+                rows = backend.sample(table, names, phi.NUMBER_SAMPLE_ROWS, spread=True)
+            except QueryTimeout:
+                # As in the value scan: a table too large to sample across in time is checked from its first rows.
+                rows = backend.sample(table, names, phi.NUMBER_SAMPLE_ROWS)
+        except DatabaseError:
+            # Not logged: the error's text may quote a value.
+            rows = None
+            unread.append(table.display_name)
+        measures += [f"{table.display_name}.{c.name}" for c in phi.judge_numbers(columns, rows)]
+    return measures, unread
 
 
 def _check_value_extras(report: Report, args: argparse.Namespace, settings: Settings | None, wanted: bool):
@@ -913,7 +950,9 @@ def _build_phi_gateway(
         logger.warning(PHI_CLEANS_TEXT_ITSELF if clean_text else PHI_CLEANS_NO_TEXT)
     backend.load_keys(catalog)
     phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text, fix=fix)
+    measures, unread = _check_phi_numbers(backend, catalog)
     phi.log_changes(catalog.tables)
+    phi.log_numbers(catalog.tables, measures, unread)
     fakes = Fakes(key)
     mode = phi.Mode(fakes, fix=fix)
     finder = phitext.load_finder() if clean_text else None

@@ -894,7 +894,8 @@ legal advice. Use it under a business associate agreement or an expert's review.
 PHI mode gives many columns one change drawn from the HIPAA Safe Harbor list
 ([45 CFR 164.514(b)(2)](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-E/section-164.514)).
 It does not apply that method in full. A number whose name matches no rule stays
-as stored. It can miss identifiers.
+as stored, unless its sampled values are whole numbers nearly all different, as record
+numbers are: then it is withheld until you list it under `public:`. It can miss identifiers.
 A column's change is made inside the database, so its raw value never leaves it, except for
 text, JSON and binary columns: with the phi extra, pseudogate reads those raw and cleans them
 in its own process before any reply. Without it, text and JSON are withheld with the command
@@ -925,7 +926,8 @@ pseudogate logs the limit once at every start in PHI mode.
 | other binary types, when the phi extra is installed | LangGraph msgpack decoded and cleaned, other bytes removed |
 | binary types without the phi extra | removed |
 | other text, JSON and arrays, without the phi extra; dates kept as numbers or text; ages or dates kept as intervals | withheld |
-| numbers and booleans with other names | unchanged |
+| other numbers whose sampled values are whole and at least 4 in 5 different, as record numbers are | withheld until listed under `public:`, with a startup warning |
+| other numbers and booleans, and measures such as charges and lengths of stay | unchanged; a measure whose sampled values differ in nearly every row gets a startup warning |
 | a column listed under `public:` | unchanged, with a startup warning |
 
 Health names join the name rules in PHI mode: `mrn`, `member_id`, `subscriber_id`,
@@ -942,6 +944,19 @@ of `SELECT *`, and naming one is refused with the reason. `list_tables` and
 for each column it lists, which leaves out removed and withheld columns. The startup log
 names each column's change, never a value.
 
+A number column that no rule names and that is not a key can still hold a record number,
+such as a chart number. At startup PHI mode reads up to 1,000 rows of each table that has
+such columns, spread across the table (on BigQuery, its first rows, which bills no bytes),
+counts how many of each column's values are different, and drops the rows. A column whose
+values are whole numbers and at least 4 in 5 different is withheld until you list it under
+`public:`. A column named like a measure, such as `charge`, `amount`, `total`,
+`length_of_stay_days`, `count`, `dose` or `score`, or one with a fraction in its sample, is
+never withheld, since an agent sums and averages measures; when its values differ in nearly
+every row, the startup log and `pseudogate check` warn that one value can single out one
+person. When a table's rows cannot be read, its number columns not named like a measure are
+withheld. On a small table, where every row is read, a record number that repeats across one
+person's rows can fall under the 4-in-5 line and stay as stored.
+
 ### Made-up stand-ins
 
 An identifier comes back as a realistic made-up value of its kind instead of a token, so an
@@ -953,9 +968,9 @@ agent reads `Marylynn Still` and `434-555-0196` rather than `PERSON_eceb0ea32637
 | Lan Steen | 31113308 | 273-555-0163 | 1937 | 89 | 000 | 1 |
 | Alexandra Fullerton | 82311225 | 731-555-0150 | 1965 | 61 | 100 | 1 |
 
-Some stand-ins use a range set aside so they reach no one. Names and company names come
-from Census lists, and record numbers are random in a real shape, so those can match a real
-person, company or identifier:
+Phone, fax, email, URL, IP address and SSN stand-ins come from ranges set aside, so they
+reach no one. Names and company names come from Census lists, and record numbers are random
+in a real shape, so those can match a real person, company or identifier:
 
 | Kind | Stand-in |
 | --- | --- |
@@ -965,7 +980,7 @@ person, company or identifier:
 | email | `first.last` and a number at `example.com` ([RFC 2606](https://www.rfc-editor.org/rfc/rfc2606)) |
 | URL | a path on a host under `example.com` |
 | IP address | the documentation blocks of [RFC 5737](https://www.rfc-editor.org/rfc/rfc5737), then [RFC 3849](https://www.rfc-editor.org/rfc/rfc3849) for IPv6 |
-| SSN | area numbers 900 to 999, which are never issued |
+| SSN | area number 000 or 666, which the [Social Security Administration never assigns](https://www.ssa.gov/employer/randomization.html); every ITIN begins with 9 ([IRS Publication 1915](https://www.irs.gov/pub/irs-pdf/p1915.pdf)) |
 | medical record, plan, account, license, vehicle, plate, device and other IDs, keys | random letters and digits in the usual shape of that kind |
 
 How they work:
@@ -1061,7 +1076,8 @@ uvx install PyTorch built for CUDA, several GB more; for the CPU build, run
 
 Stand-ins look like real values, so an agent cannot tell from real ones an identifier the
 finder missed, and that miss is hard to spot. A year 90 or more years back comes back grouped. Other years, 3-digit ZIP codes, sex,
-clinical values and unmatched numbers come back as stored. It is not a promise that none is missed.
+clinical values and numbers no rule names come back as stored, except a whole-number column
+whose values differ in nearly every row, which is withheld. It is not a promise that none is missed.
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
 Nemotron-PII and on 200 made-up agent traces. PHI mode left 48 of 6,143 identifiers raw on the
