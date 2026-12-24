@@ -258,11 +258,15 @@ def test_a_mysql_root_user_is_refused(scratch_env, tmp_path, mysql_server):
     """Intent (the MySQL setup work): the server calls the powerful-user check before serving."""
     from pseudogate.backends import mysql_connect_args
 
+    password = mysql_connect_args(mysql_server.admin_url)["password"]
     session = serve(scratch_env, "--mysql", mysql_server.admin_url, cwd=tmp_path)
-    line = one_line(session)
-    assert line.startswith(f"refusing to connect to {mysql_server.product} as root: it is root")
-    assert line.endswith("Connect as a user that can only SELECT the tables you serve.")
-    assert mysql_connect_args(mysql_server.admin_url)["password"] not in "".join(session.log)
+    line = (
+        f"refusing to connect to {mysql_server.product} as root: it is root, so it can read or write files on the "
+        "database server or change its settings. Connect as a user that can only SELECT the tables you serve."
+    )
+    # Every copy of the password is hidden, so a root password such as CI's "root" hides that word too.
+    assert one_line(session) == line.replace(password, "[hidden]")
+    assert password not in "".join(session.log)
 
 
 def test_an_unreadable_source_is_answered_without_quoting_it(scratch_env, tmp_path):
