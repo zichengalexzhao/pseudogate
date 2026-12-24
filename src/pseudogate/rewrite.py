@@ -630,6 +630,10 @@ def _compared_token(side: exp.Expression, token_column) -> Column | None:
     (PARTITION BY email) is a number, and a subquery returns its select list. A window
     function's arguments and a subquery's select list and FROM still count, so
     lag(email) OVER (...) and (SELECT email FROM ...) do.
+
+    A COUNT, a condition (IS NULL, a comparison, AND, NOT), a CASE or IF test and an
+    aggregate's FILTER clause return a number or a boolean, never the token, so they
+    do not count either.
     """
     queue = deque([side])
     while queue:
@@ -639,7 +643,13 @@ def _compared_token(side: exp.Expression, token_column) -> Column | None:
             if found:
                 return found
             continue
+        if isinstance(node, (exp.Predicate, exp.Connector, exp.Not, exp.Count)):
+            continue
         skipped = next((keys for kinds, keys in _ROW_CHOOSING if isinstance(node, kinds)), frozenset())
+        if isinstance(node, (exp.Case, exp.If)):
+            skipped = skipped | {"this"}
+        elif isinstance(node, exp.Filter):
+            skipped = skipped | {"expression"}
         queue.extend(child for child in node.iter_expressions() if child.arg_key not in skipped)
     return None
 
