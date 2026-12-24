@@ -32,7 +32,16 @@ from pathlib import Path
 
 import psycopg
 import pytest
-from conftest import MYSQL_WRITER, ORDER_COUNT, POSTGRES_DSN, PROGRAM_ROLE, open_gateway, role_dsn, table_rows
+from conftest import (
+    MYSQL_WRITER,
+    ORDER_COUNT,
+    POSTGRES_DSN,
+    PROGRAM_ROLE,
+    open_gateway,
+    role_dsn,
+    table_rows,
+    watch_database,
+)
 from psycopg.conninfo import make_conninfo
 
 from pseudogate.backends import DatabaseError
@@ -230,19 +239,6 @@ def sent(cases: list[Case], *, endpoint: bool = False) -> list:
         for source, field in SOURCES.items()
         if (field in case.endpoint_on if endpoint else getattr(case, field))
     ]
-
-
-def watch_database(gateway, monkeypatch) -> list[str]:
-    """The SQL of every query the gateway sends to the database from now on."""
-    seen = []
-    execute = gateway.backend.execute
-
-    def watched(query, *rest):
-        seen.append(query.sql)
-        return execute(query, *rest)
-
-    monkeypatch.setattr(gateway.backend, "execute", watched)
-    return seen
 
 
 @pytest.mark.parametrize(("shop_source", "case"), sent(CASES + MYSQL_CASES), indirect=["shop_source"])

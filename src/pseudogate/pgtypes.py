@@ -95,7 +95,7 @@ _BIGQUERY = {
     "RECORD": 114, "STRUCT": 114,
 }
 _NESTED = ("STRUCT", "MAP", "UNION")  # DuckDB types sent as JSON text
-# MySQL and MariaDB results carry no column types, so the endpoint announces each column by its
+# The MySQL backend leaves Result.types empty, so the endpoint announces each column by its
 # values as PyMySQL reads them: every integer, YEAR and the catalog's boolean (TINYINT(1)) as
 # bigint, TIME as interval (a timedelta) and JSON as text. information_schema's DATA_TYPE drops
 # UNSIGNED, which bigint holds for every width but BIGINT itself.

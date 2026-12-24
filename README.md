@@ -502,8 +502,8 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
 - Catalog: a query that reads only `pg_catalog` and `information_schema`, such as psql's
   `\dt` and `\d customers` or a BI tool's schema browser, is answered from a copy that
   holds only the tables pseudogate serves, with personal columns typed `text` and
-  described as tokens. On MySQL and MariaDB, whose results carry no column types, a column
-  is typed as its values come back: every integer as `bigint`, `TIME` as `interval` and JSON
+  described as tokens. On MySQL and MariaDB, where pseudogate does not read the result's column
+  types yet, a column is typed as its values come back: every integer as `bigint`, `TIME` as `interval` and JSON
   as `text`, and a result with no rows types every column `text`. `pg_settings` shows the
   session's settings, and
   `pg_stat_user_tables` has no rows. A query that mixes the catalog with a data table,
