@@ -372,6 +372,11 @@ def _extras_in_use(args: argparse.Namespace) -> set[str]:
     return extras
 
 
+def _phi_fix(args: argparse.Namespace) -> str:
+    """The one fix for a missing phi extra: it names the source's extra too, so following it drops nothing."""
+    return install_fix({"phi", *_extras_in_use(args)})
+
+
 def _phi_mode(args: argparse.Namespace, settings: Settings | None) -> bool:
     return bool(getattr(args, "phi", False) or (settings is not None and settings.phi))
 
@@ -532,7 +537,7 @@ def _check_phi_extra(report: Report, args) -> bool:
     report.add(
         "warn",
         "extras",
-        f"PHI mode withholds text and JSON columns without the phi extra; to clean them, {install_fix({'phi', *_extras_in_use(args)})}",
+        f"PHI mode withholds text and JSON columns without the phi extra; to clean them, {_phi_fix(args)}",
         missing="phi",
     )
     return False
@@ -543,9 +548,9 @@ def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catal
     clean_text = _check_phi_extra(report, args)
     if wanted:
         report.add("warn", "text", PHI_CLEANS_TEXT_ITSELF if clean_text else PHI_CLEANS_NO_TEXT)
-    report.add("ok", "phi", phi.NOTICE_CLEAN if clean_text else phi.NOTICE)
+    report.add("ok", "phi", phi.NOTICE_CLEAN if clean_text else phi.notice(_phi_fix(args)))
     backend.load_keys(catalog)
-    phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text)
+    phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text, fix=_phi_fix(args))
     if clean_text:
         # Loaded as at startup, where a model that cannot load stops the server.
         from . import phitext
@@ -902,14 +907,15 @@ def _build_phi_gateway(
     from . import phitext
 
     clean_text = phitext.available()
-    logger.warning(phi.NOTICE_CLEAN if clean_text else phi.NOTICE)
+    fix = _phi_fix(args)
+    logger.warning(phi.NOTICE_CLEAN if clean_text else phi.notice(fix))
     if args.clean_free_text or settings.clean_free_text:
         logger.warning(PHI_CLEANS_TEXT_ITSELF if clean_text else PHI_CLEANS_NO_TEXT)
     backend.load_keys(catalog)
-    phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text)
+    phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text, fix=fix)
     phi.log_changes(catalog.tables)
     fakes = Fakes(key)
-    mode = phi.Mode(fakes)
+    mode = phi.Mode(fakes, fix=fix)
     finder = phitext.load_finder() if clean_text else None
     cleaner = phitext.Cleaner(fakes, finder, cutoff=mode.cutoff) if finder else None
     scan = None

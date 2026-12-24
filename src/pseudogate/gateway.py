@@ -199,7 +199,7 @@ class Gateway:
                 "identifiers; SQL can select, group, count and test them for NULL, and read a long cell in "
                 "pieces with substr in the outermost select list, nothing else."
                 if self.phi_cleaner
-                else f"Text and JSON are withheld; to clean them, {phi_rules.PHI_EXTRA}."
+                else f"Text and JSON are withheld; to clean them, {self.phi.fix}."
             )
         ]
         groups = (

@@ -18,6 +18,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Fixed
 
+- In PHI mode without the phi extra, the startup notice, each withheld text column line in `check` and the withheld sentence in `list_tables` now name the same install line as `check`'s extras line, with the source's own extra, such as `pseudogate[phi,postgres]`. They named `pseudogate[phi]` alone, and following that dropped the database's driver.
 - A comparison whose side only counts a token column or tests it for `NULL`, such as `HAVING count(DISTINCT email) > 1`, `CASE WHEN email IS NULL ...` or `count(*) FILTER (WHERE email IS NOT NULL)`, now runs instead of being refused as a typed filter. A token column that feeds the compared value is still refused.
 
 ### Changed
