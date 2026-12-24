@@ -1428,11 +1428,12 @@ read again when the file changed), BigQuery policy tags, the name rules, `strict
 mode's classes and, with Presidio installed, the value check. A query that names it waits
 for that check, as at startup (see Detection by values). Each read also checks again every
 text column whose sampled rows held no text, as a column added empty, and a query on its
-table waits for that check too. A dropped table or column leaves `schema`, `list_tables` and
-`describe_table`. The log names each table and column added or dropped, never a value. A
-read that fails logs one line with the error's class and keeps the tables and columns read
-before. A DuckDB file cannot change while pseudogate holds it, so a DuckDB catalog is read
-only at startup.
+table waits for that check too. On BigQuery a read describes each table with one API call,
+eight at a time, and a query that starts a read waits for it. A dropped table or column
+leaves `schema`, `list_tables` and `describe_table`. The log names each table and column
+added or dropped, never a value. A read that fails logs one line with the error's class and
+keeps the tables and columns read before. A DuckDB file cannot change while pseudogate holds
+it, so a DuckDB catalog is read only at startup.
 
 Command line options override the file:
 

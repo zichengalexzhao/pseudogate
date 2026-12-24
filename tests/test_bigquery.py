@@ -5,7 +5,8 @@ reveal lookup, PHI mode reads BigQuery's keys, (the plan's query time limit) a j
 query_timeout is answered at the limit, carries BigQuery's own job timeout and is cancelled, and
 reading every table through the subquery of its checked columns scans no more bytes than reading
 the table directly, and (the plan's catalog refresh part) a catalog reload gives a column added
-after startup its policy tag's kind and keeps unqualified names in the startup dataset. The
+after startup its policy tag's kind and a new table its keys, keeps unqualified names in the
+startup dataset, and reads the tables' descriptions several at a time. The
 stand-in tests show the order of jobs the gateway sends; the live tests
 run against a real BigQuery project and are skipped unless PSEUDOGATE_TEST_BIGQUERY_PROJECT names
 one (a free sandbox project is enough). Set PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an
@@ -273,6 +274,7 @@ def test_a_catalog_reload_reads_new_policy_tags_and_keeps_names_in_the_startup_d
     # lists as the place unqualified names are looked up, so on a project with no datasets set,
     # a dataset made later whose name sorts first changed which table "orders" read.
     from google.cloud import bigquery
+    from google.cloud.bigquery.table import PrimaryKey, TableConstraints
 
     tag = "projects/p/locations/us/taxonomies/1/policyTags/2"
     columns = [bigquery.SchemaField("id", "INT64"), bigquery.SchemaField("total", "NUMERIC")]
@@ -284,15 +286,65 @@ def test_a_catalog_reload_reads_new_policy_tags_and_keeps_names_in_the_startup_d
     gateway.refresh = Refresh(gateway, Rules(schemas=[], labels=[], public=[], detect="names", strict=False), 10)
     tagged = bigquery.SchemaField("buyer", "STRING", policy_tags=bigquery.PolicyTagList(names=[tag]))
     client.tables[("shop", "orders")] = bigquery.Table("demo-project.shop.orders", schema=[*columns, tagged])
-    client.tables[("a_ci", "orders")] = bigquery.Table("demo-project.a_ci.orders", schema=columns)
+    copy = bigquery.Table("demo-project.a_ci.orders", schema=columns)
+    copy.table_constraints = TableConstraints(primary_key=PrimaryKey(columns=["id"]), foreign_keys=None)
+    client.tables[("a_ci", "orders")] = copy
     changes = gateway.refresh.reload()
     gateway.query("SELECT buyer FROM orders", "postgres", max_rows=0)
     read = sqlglot.parse_one(client.sent[-1], read="bigquery")
     assert (changes.added_tables, changes.added_columns) == (["a_ci.orders"], ["shop.orders.buyer"])
     assert "shop.orders(id int64, total numeric, buyer string token:EMAIL)" in gateway.schema()
+    assert "a_ci.orders(id int64 pk, total numeric)" in gateway.schema()  # a new table's keys, as at startup
     assert {(table.catalog, table.db, table.name) for table in read.find_all(sqlglot.exp.Table)} == {
         ("demo-project", "shop", "orders")
     }
+
+
+class Overlapping(Project):
+    """Stands in for the BigQuery client: each table read waits, up to a second, for another read
+    to be in flight, as slow API calls sent together overlap, and the most in flight is kept.
+    Tables named in ``broken`` fail to read."""
+
+    def __init__(self, tables, broken=()):
+        super().__init__(tables)
+        self.broken = set(broken)
+        self.in_flight = 0
+        self.most = 0
+        self.changed = threading.Condition()
+
+    def get_table(self, reference):
+        with self.changed:
+            self.in_flight += 1
+            self.most = max(self.most, self.in_flight)
+            self.changed.notify_all()
+            # Read one at a time, no second read ever comes, and each one goes on after a second's wait.
+            self.changed.wait_for(lambda: self.most > 1, timeout=1)
+            self.in_flight -= 1
+        if reference.table_id in self.broken:
+            from google.api_core.exceptions import NotFound
+
+            raise NotFound(f"Not found: Table {reference.project}:{reference.dataset_id}.{reference.table_id}")
+        return super().get_table(reference)
+
+
+def test_the_catalog_reads_bigquery_tables_several_at_a_time_in_the_listed_order():
+    # From the review of the catalog refresh part: BigQuery describes one table per API call, and
+    # a reload a query starts runs inside the agent's tool call, so reading hundreds of tables one
+    # after another came near the minute after which MCP clients give up. One failed read still
+    # fails the whole read, so a failed reload keeps the catalog it had.
+    from google.api_core.exceptions import NotFound
+    from google.cloud import bigquery
+
+    names = [("shop", "orders"), ("shop", "customers"), ("shop", "support_notes"), ("shop_archive", "orders")]
+    tables = [bigquery.Table(f"demo-project.{d}.{t}", schema=[bigquery.SchemaField("id", "INT64")]) for d, t in names]
+    settings = BigQuerySettings(project="demo-project", max_bytes=GIGABYTE)
+    client = Overlapping(tables)
+    catalog = BigQueryBackend(settings, client=client).load_catalog([])
+    with pytest.raises(NotFound):
+        BigQueryBackend(settings, client=Overlapping(tables, broken={"support_notes"})).load_catalog([])
+    assert client.most > 1
+    assert [(t.schema, t.name) for t in catalog.tables] == names
+    assert catalog.search_schemas == ["shop"]
 
 
 def load_time_backend() -> BigQueryBackend:

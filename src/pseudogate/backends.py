@@ -139,6 +139,11 @@ HINT_SECONDS = 5
 # again never past query_timeout.
 HINT_BYTES = 100_000_000
 BIGQUERY_HINT_SECONDS = 30
+# BigQuery describes one table per API call, so the catalog read takes this many calls at once:
+# on a project with hundreds of tables, one after another would take tens of seconds, and a
+# reload a query starts runs inside the agent's tool call. Kept under the 10 connections the
+# client's HTTP session keeps open per host, so no call opens and drops one of its own.
+BIGQUERY_TABLE_READS = 8
 
 
 @dataclass
@@ -1178,33 +1183,36 @@ class BigQueryBackend:
     def load_catalog(self, schemas: list[str]) -> Catalog:
         project = self.settings.project
         datasets = schemas or self.settings.datasets or [d.dataset_id for d in self._client.list_datasets(project)]
+        listed = [(dataset, item.reference) for dataset in datasets for item in self._client.list_tables(f"{project}.{dataset}")]
+        # map keeps the listed order, so a name resolves as it did read one table at a time, and
+        # raises the first failed call's error, so a reload that fails keeps the last catalog.
+        with concurrent.futures.ThreadPoolExecutor(BIGQUERY_TABLE_READS, thread_name_prefix="pseudogate-catalog") as pool:
+            described = list(pool.map(self._client.get_table, [reference for _, reference in listed]))
         tables = []
-        for dataset in datasets:
-            for item in self._client.list_tables(f"{project}.{dataset}"):
-                table = self._client.get_table(item.reference)
-                columns = []
-                for f in table.schema:
-                    kind = self._kind(f)
-                    columns.append(
-                        Column(
-                            name=f.name,
-                            type="ARRAY" if f.mode == "REPEATED" else f.field_type,
-                            kind=kind,
-                            description=f.description or "",
-                            labelled="policy_tag" if kind else "",
-                        )
-                    )
-                tables.append(
-                    Table(
-                        dataset,
-                        table.table_id,
-                        columns,
-                        table.description or "",
-                        database=project,
-                        pseudo_columns=_load_time_columns(table.time_partitioning),
+        for (dataset, _), table in zip(listed, described):
+            columns = []
+            for f in table.schema:
+                kind = self._kind(f)
+                columns.append(
+                    Column(
+                        name=f.name,
+                        type="ARRAY" if f.mode == "REPEATED" else f.field_type,
+                        kind=kind,
+                        description=f.description or "",
+                        labelled="policy_tag" if kind else "",
                     )
                 )
-                self._constraints[(dataset, table.table_id)] = getattr(table, "table_constraints", None)
+            tables.append(
+                Table(
+                    dataset,
+                    table.table_id,
+                    columns,
+                    table.description or "",
+                    database=project,
+                    pseudo_columns=_load_time_columns(table.time_partitioning),
+                )
+            )
+            self._constraints[(dataset, table.table_id)] = getattr(table, "table_constraints", None)
         return Catalog("bigquery", tables, search_schemas=datasets[:1], database=project)
 
     def load_keys(self, catalog: Catalog) -> None:
