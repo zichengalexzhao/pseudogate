@@ -19,21 +19,30 @@ check, and only then is refused, saying how many tables are left and roughly how
 is served before its check, and a table whose check fails stays closed. On Postgres a table is
 sampled with TABLESAMPLE SYSTEM, and a view, or a sample that comes back short, by sorting every
 row by a random number.
+
+Intent (a reported crash): a server whose MCP client closes the session while the value scan is
+still running exits cleanly, without "libblis: Aborting." or an abort signal. Closing stops the
+scan, waits for the check running then, and saves the tables already checked, so the next start
+checks only the rest.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
+import subprocess
+import sys
 import threading
 import time
 
 import duckdb
 import pytest
-from conftest import DETECTED_FILE, ORDER_COUNT, POSTGRES_DSN, READER_ROLE, TEST_KEY, TOP_CUSTOMER, expected_token, stopped_after, table_rows
+from conftest import DETECTED_FILE, ORDER_COUNT, POSTGRES_DSN, READER_ROLE, TEST_KEY, TOP_CUSTOMER, expected_token, in_background, stopped_after, table_rows
 
 from pseudogate.backends import DuckDBBackend
-from pseudogate.cli import build_gateway, parse_args
+from pseudogate.cli import _close, build_gateway, parse_args
 from pseudogate.demo import SHOP_SQL
 from pseudogate.gateway import GatewayError
 from pseudogate.valuescan import CELL_CHARS, FREE_TEXT, SAMPLE_ROWS, read_saved
@@ -212,6 +221,113 @@ def test_a_second_start_reads_the_saved_file_and_does_not_scan(shop, monkeypatch
     assert second.scan.waiting() == frozenset()
     assert first_row(second, "SELECT who FROM contacts LIMIT 1")[0].startswith("PERSON_")
     assert first_row(second, "SELECT note FROM support_notes WHERE id = 2")[0].startswith("PERSON_")
+
+
+def test_closing_the_server_waits_for_the_check_running_and_saves_the_tables_checked(shop, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="pseudogate")
+    entered, release = threading.Event(), threading.Event()
+    sampled = []
+    sample = DuckDBBackend.sample
+
+    def held_in_customers(self, table, columns, rows, **options):
+        sampled.append(table.name)
+        if table.name == "customers":
+            entered.set()
+            release.wait(10)
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", held_in_customers)
+    gateway = start(shop, monkeypatch)
+    assert entered.wait(10)  # main.contacts is checked; the scan holds in main.customers, second by name
+    closed = in_background(_close, gateway)
+    try:
+        with pytest.raises(TimeoutError):
+            closed.result(timeout=0.5)
+    finally:
+        release.set()
+    closed.result(timeout=10)
+    assert sampled == ["contacts", "customers"]  # no table after the one running
+    saved = read_saved(DETECTED_FILE[0])
+    assert set(saved.scanned) == {"main.contacts"}  # main.customers was cut short after its rows were read
+    assert ("main.contacts", "who") in saved.detected
+    assert saved.unreadable == frozenset()  # the backend was still open for the check running
+    assert "value scan stopped as the server closes" in caplog.text
+    assert "value scan finished" not in caplog.text
+
+    sampled.clear()
+
+    def watch(self, table, columns, rows, **options):
+        sampled.append(table.name)
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", watch)
+    second = start(shop, monkeypatch)
+    second.scan.join()
+    assert sampled == ["customers", "newsletter_signups", "orders", "support_notes"]
+    assert first_row(second, "SELECT who FROM contacts LIMIT 1")[0].startswith("PERSON_")
+    _close(second)
+
+
+# Run as the server: each column's check spends half a second in BLIS matrix multiplies, the
+# library spaCy's model runs on, and nothing finds personal data. BLIS frees its memory in an
+# exit handler and aborts the process when another thread is inside one of its calls.
+BUSY_IN_BLIS_SERVER = """
+import sys, time
+import blis.py, numpy
+import pseudogate.cli
+
+class BusyInBlis:
+    def find_all(self, values):
+        matrix = numpy.ones((1024, 1024), dtype="f")
+        end = time.monotonic() + 0.5
+        while time.monotonic() < end:
+            blis.py.gemm(matrix, matrix)
+        return [[] for _ in values]
+
+    def spans(self, text, entities):
+        return []
+
+pseudogate.cli.Detector = BusyInBlis
+pseudogate.cli.main(sys.argv[1:])
+"""
+
+
+def test_a_session_closed_while_the_scan_is_inside_blis_ends_the_server_cleanly(shop, tmp_path):
+    errors = tmp_path / "server.log"
+    command = [sys.executable, "-c", BUSY_IN_BLIS_SERVER, "--duckdb", str(shop), "--detected-file", str(DETECTED_FILE[0])]
+    environment = {**os.environ, "PSEUDOGATE_TOKEN_KEY": TEST_KEY}
+    with errors.open("w", encoding="utf-8") as log, subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=environment, cwd=tmp_path
+    ) as server:
+        try:
+            hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+            assert "result" in _ask(server, 1, "initialize", hello)
+            _send(server, {"method": "notifications/initialized"})
+            # Answered while the scan runs, as when an agent reads the schema and is done.
+            assert "result" in _ask(server, 2, "tools/call", {"name": "schema", "arguments": {}})
+            server.stdin.close()
+            code = server.wait(timeout=30)
+        except BaseException:
+            server.kill()
+            raise
+    text = errors.read_text(encoding="utf-8")
+    assert code == 0, text
+    assert "libblis" not in text and "failed" not in text, text
+    assert "value scan stopped as the server closes" in text
+
+
+def _send(server: subprocess.Popen, message: dict) -> None:
+    server.stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
+    server.stdin.flush()
+
+
+def _ask(server: subprocess.Popen, number: int, method: str, params: dict) -> dict:
+    _send(server, {"id": number, "method": method, "params": params})
+    while line := server.stdout.readline():
+        message = json.loads(line)
+        if message.get("id") == number:
+            return message
+    raise AssertionError("the server closed its output before answering")
 
 
 def test_a_start_in_an_unwritable_folder_saves_to_the_cache_and_the_next_start_reads_it(shop, tmp_path, monkeypatch, caplog):

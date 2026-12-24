@@ -1007,9 +1007,7 @@ def build_endpoint(args: argparse.Namespace) -> PgServer:
     try:
         return PgServer(gateway, password=password, host=args.host, port=args.port, tls=tls)
     except (OSError, ValueError):
-        gateway.backend.close()
-        if gateway.audit:
-            gateway.audit.close()
+        _close(gateway)
         raise
 
 
@@ -1021,9 +1019,7 @@ def run_serve_pg(args: argparse.Namespace) -> None:
         pass
     finally:
         server.close()
-        server.gateway.backend.close()
-        if server.gateway.audit:
-            server.gateway.audit.close()
+        _close(server.gateway)
 
 
 def run_suggest(args: argparse.Namespace) -> str:
@@ -1165,6 +1161,9 @@ def _open_gateway(args: argparse.Namespace, source: Source) -> Gateway:
 def _close(gateway: Gateway) -> None:
     if gateway.hints is not None:
         gateway.hints.stop()
+    # Before the backend closes: the check the scan is running still reads from it.
+    if gateway.scan is not None:
+        gateway.scan.stop()
     gateway.backend.close()
     if gateway.audit:
         gateway.audit.close()

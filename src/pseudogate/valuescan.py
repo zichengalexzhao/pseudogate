@@ -124,6 +124,7 @@ class ValueScan:
         self._ended = threading.Condition(self._lock)  # notified when a table's check ends
         self._pending: set[str] = set()
         self._failed: set[str] = set()
+        self._stopped = threading.Event()
         self._saved = Saved({}, {}) if rescan or not path.exists() else read_saved(path)
         self.unreadable: frozenset[str] = self._saved.unreadable  # tables served on name rules alone
         self._thread: threading.Thread | None = None
@@ -249,6 +250,18 @@ class ValueScan:
         if self._thread:
             self._thread.join(timeout)
 
+    def stop(self) -> None:
+        """Check no further column, wait for the scan's thread to end, and save the tables checked.
+
+        Call it before closing the backend and before the process exits. spaCy's matrix library,
+        BLIS, frees its memory in an exit handler and aborts the process when this thread is
+        inside one of its calls then. A table whose check is cut short is checked on the next start.
+        """
+        with self._lock:
+            self._stopped.set()
+            self._todo.clear()
+        self.join()
+
     def _apply(self, table: Table, name: str, kind: str) -> None:
         column = next(c for c in table.columns if c.name == name)
         if kind == FREE_TEXT:
@@ -298,6 +311,9 @@ class ValueScan:
                 write_saved(self._path, Saved(scanned, detected, frozenset(unreadable)))
             except OSError as error:
                 logger.warning("could not save %s: %s", self._path.name, type(error).__name__)
+        if self._stopped.is_set():
+            logger.info("value scan stopped as the server closes; tables it did not check are checked on the next start")
+            return
         logger.info("value scan finished")
         if not any(c.kind or c.clean_text for t in self._catalog.tables for c in t.columns):
             logger.warning(NO_PERSONAL_WARNING)
@@ -321,6 +337,8 @@ class ValueScan:
             logger.info("value scan table=%s ran past query_timeout picking rows, so its first rows are checked", name)
             rows = self._backend.sample(table, columns, self._rows, cell_chars=CELL_CHARS)
         for index, column in enumerate(columns):
+            if self._stopped.is_set():
+                return  # not added to scanned, so the next start checks the whole table again
             values = [r[index][:CELL_CHARS] for r in rows if isinstance(r[index], str) and r[index].strip()]
             found = classify_values(self._detector, values) if values else None
             if found:
