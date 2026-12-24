@@ -37,11 +37,6 @@ import pytest
 from pseudogate.cli import build_gateway, parse_args
 from pseudogate.demo import CLINIC_MYSQL_SQL, CLINIC_SQL, DEMO_CONFIG, SHOP_MYSQL_SQL, SHOP_SQL, build_demo_duckdb
 
-# Set before any test imports spaCy: BLIS reads them once, and its threaded matrix multiply
-# crashed Python on macOS (see freetext._single_thread_blas).
-os.environ.setdefault("BLIS_NUM_THREADS", "1")
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-
 TEST_KEY = "pseudogate-test-key-0123456789"
 POSTGRES_DSN = os.environ.get("PSEUDOGATE_TEST_POSTGRES_DSN")  # a superuser, for setting up and watching
 READER_ROLE = "pseudogate_reader"
