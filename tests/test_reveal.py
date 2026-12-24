@@ -143,6 +143,15 @@ def test_a_token_no_column_holds_says_so(tmp_path):
     )
 
 
+def test_an_argument_that_is_not_a_token_is_refused_before_any_lookup(tmp_path):
+    code, output, _ = reveal([KENJI_EMAIL_TOKEN, "kenji.bauer@example.com", "--demo"], tmp_path)
+    assert (code, output) == (
+        2,
+        "pseudogate: 'kenji.bauer@example.com' is not a token: a token is its kind, an underscore and 16 hex digits, "
+        "such as EMAIL_0123456789abcdef\n",
+    )
+
+
 def test_each_lookup_writes_an_audit_line_with_the_token_and_never_the_value(tmp_path, raw_personal_values):
     audit = tmp_path / "audit.jsonl"
     code, output, _ = reveal([KENJI_EMAIL_TOKEN, "--demo", "--audit-log", str(audit)], tmp_path)
@@ -180,10 +189,10 @@ def test_a_column_found_by_values_is_searched_as_the_server_saved_it(tmp_path):
 
 
 def test_a_lookup_past_the_time_limit_is_stopped(tmp_path):
-    # Four billion rows of demo emails: computing each one's token takes minutes, far past the limit.
+    # 400 billion rows of demo emails: computing each one's token takes minutes, far past the limit.
     database = build_demo_duckdb(tmp_path / "shop.duckdb")
     with duckdb.connect(str(database)) as con:
-        con.execute("CREATE VIEW many_emails AS SELECT c.email FROM customers c, range(100000000)")
+        con.execute("CREATE VIEW many_emails AS SELECT c.email FROM customers c, range(10000000000)")
     audit = tmp_path / "audit.jsonl"
     code, output, seconds = reveal(
         [
