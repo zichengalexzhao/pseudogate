@@ -380,9 +380,19 @@ class DuckDBBackend:
         )
 
     def sample(
-        self, table: Table, columns: list[str], rows: int, *, spread: bool = False, cell_chars: int | None = None
+        self,
+        table: Table,
+        columns: list[str],
+        rows: int,
+        *,
+        spread: bool = False,
+        cell_chars: int | None = None,
+        capped_query: bool = False,
     ) -> list[tuple]:
-        """Rows of the given columns, raw: the first ones, or with ``spread`` ones from across the table."""
+        """Rows of the given columns, raw: the first ones, or with ``spread`` ones from across the table.
+
+        ``capped_query`` matters only on BigQuery: DuckDB reads a view's rows as a table's.
+        """
         sql = _sample_sql(table, columns, rows, self.dialect, spread=spread, cell_chars=cell_chars)
         deadline = _Deadline(self._con, self.timeout)
         with self._lock:
@@ -598,7 +608,14 @@ class PostgresBackend:
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
 
     def sample(
-        self, table: Table, columns: list[str], rows: int, *, spread: bool = False, cell_chars: int | None = None
+        self,
+        table: Table,
+        columns: list[str],
+        rows: int,
+        *,
+        spread: bool = False,
+        cell_chars: int | None = None,
+        capped_query: bool = False,
     ) -> list[tuple]:
         """Rows of the given columns, raw: the first ones, or with ``spread`` ones from across the table.
 
@@ -606,6 +623,7 @@ class PostgresBackend:
         at random with TABLESAMPLE SYSTEM, and takes its rows at random from those pages. A
         view cannot take TABLESAMPLE, and pages of deleted rows can leave the sample short,
         so then every row is sorted by a random number instead, which reads the whole table.
+        ``capped_query`` matters only on BigQuery.
         """
         with self._lock:
             started = time.monotonic()
@@ -1003,8 +1021,16 @@ class MySQLBackend:
         return Result(columns, list(rows[:max_rows]), truncated=len(rows) > max_rows)
 
     def sample(
-        self, table: Table, columns: list[str], rows: int, *, spread: bool = False, cell_chars: int | None = None
+        self,
+        table: Table,
+        columns: list[str],
+        rows: int,
+        *,
+        spread: bool = False,
+        cell_chars: int | None = None,
+        capped_query: bool = False,
     ) -> list[tuple]:
+        """Rows of the given columns, raw; ``capped_query`` matters only on BigQuery."""
         sql = _sample_sql(table, columns, rows, self.dialect, spread=spread, cell_chars=cell_chars)
         with self._lock:
             try:
@@ -1286,10 +1312,23 @@ class BigQueryBackend:
             logger.warning("could not cancel a BigQuery job that ran past query_timeout error=%s", type(error).__name__)
 
     def sample(
-        self, table: Table, columns: list[str], rows: int, *, spread: bool = False, cell_chars: int | None = None
+        self,
+        table: Table,
+        columns: list[str],
+        rows: int,
+        *,
+        spread: bool = False,
+        cell_chars: int | None = None,
+        capped_query: bool = False,
     ) -> list[tuple]:
-        # Reading rows through the table data API bills no bytes, unlike SELECT ... LIMIT.
-        # It can only read from the top, so ``spread`` is ignored, and the caller cuts long cells.
+        """The first rows of the given columns, read through the table data API, which bills no bytes,
+        unlike SELECT ... LIMIT. It can only read from the top, so ``spread`` is ignored, and the
+        caller cuts long cells.
+
+        The API cannot read a view. With ``capped_query``, a table it cannot read is read with a
+        query instead, as a schema hint is (hint_rows): only when its dry run reads under
+        HINT_BYTES and no more than max_bytes, billed for what it reads.
+        """
         from google.api_core.exceptions import GoogleAPICallError, RetryError
 
         bigquery = self._bigquery
@@ -1310,7 +1349,23 @@ class BigQueryBackend:
         except RetryError:
             raise QueryTimeout(seconds) from None
         except GoogleAPICallError as error:
-            raise DatabaseError(getattr(error, "message", None) or str(error)) from None
+            if not capped_query:
+                raise DatabaseError(getattr(error, "message", None) or str(error)) from None
+        cells = [exp.column(c, quoted=True) for c in columns]
+        ref = exp.Table(
+            this=exp.to_identifier(table.name, quoted=True),
+            db=exp.to_identifier(table.schema, quoted=True),
+            catalog=exp.to_identifier(table.database, quoted=True),
+        )
+        sql = exp.select(*cells).from_(ref).limit(rows).sql(dialect=self.dialect)
+        try:
+            found = self.hint_rows(sql, rows)
+        except TimeoutError:
+            # job.result() past its time limit; the job's own timeout stops it in BigQuery.
+            raise QueryTimeout(min(BIGQUERY_HINT_SECONDS, seconds)) from None
+        if found is None:
+            raise DatabaseError(f"reading {table.display_name} with a query would read more than the cap on billed bytes")
+        return found
 
     def hint_rows(self, sql: str, rows: int) -> list[tuple] | None:
         """Up to ``rows`` rows of a schema hint query, or None when its dry run reads HINT_BYTES or
