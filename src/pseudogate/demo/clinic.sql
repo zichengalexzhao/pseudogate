@@ -2,8 +2,10 @@
 -- names are invented, emails and web addresses use the reserved example.org domain, phone
 -- numbers use the fictional 555-01xx range, IP addresses are in the private 10.0.0.0/8 block,
 -- and Social Security numbers start with 666, which is never issued.
--- Values are chosen so none can equal or appear inside a PHI mode stand-in, which keeps the
--- leak test exact. The file runs unchanged on DuckDB and Postgres.
+-- Identifier values are chosen so none can equal or appear inside a PHI mode stand-in, which
+-- keeps the leak test exact. A ZIP code can appear inside one: a stand-in's run of random
+-- digits, such as an MRN, can hold it by chance, so tests look for a ZIP code only where no
+-- digit touches it. The file runs unchanged on DuckDB and Postgres.
 
 CREATE TABLE providers (
     id VARCHAR PRIMARY KEY,
