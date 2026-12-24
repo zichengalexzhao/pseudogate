@@ -374,6 +374,16 @@ def test_live_tokens_match_duckdb_and_postgres(bigquery_demo):
     assert not gateway.key.appears_in(jobs[0].query)
 
 
+# A live run of the five-way join was ended by BigQuery itself about 3.5 s in, with
+# billingTierLimitExceeded, since it spends much CPU on few bytes; that hides whether the time
+# limit stopped it. Each step of a recursive query runs as a stage of its own, so 400 steps
+# outlast the limit on little CPU. BigQuery stops a recursive query at 500 steps.
+SLOW_COUNT = (
+    "WITH RECURSIVE steps AS (SELECT 1 AS step UNION ALL SELECT step + 1 FROM steps WHERE step < 400) "
+    "SELECT count(*) AS {marker} FROM steps, orders"
+)
+
+
 def test_live_job_past_the_time_limit_is_stopped_and_the_next_query_answers(bigquery_demo):
     from google.api_core.exceptions import GoogleAPICallError
 
@@ -381,7 +391,7 @@ def test_live_job_past_the_time_limit_is_stopped_and_the_next_query_answers(bigq
     gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE, query_timeout=2)
     started = time.monotonic()
     with pytest.raises(GatewayError) as stopped:
-        gateway.run_query(JOIN_OF_FIVE.replace(") FROM", f") AS {marker} FROM", 1))
+        gateway.run_query(SLOW_COUNT.format(marker=marker))
     stopped_at = time.monotonic() - started
     assert str(stopped.value) == stopped_after(2)
     # The margin covers the dry run, which checks the byte cap before the limit's clock starts.
@@ -390,6 +400,9 @@ def test_live_job_past_the_time_limit_is_stopped_and_the_next_query_answers(bigq
     # Waits for the job to end, cancelled by pseudogate or stopped by BigQuery's job timeout.
     with pytest.raises(GoogleAPICallError):
         job.result(timeout=60)
+    # result() last read the job while it ran, then raises its failure from the wait for its
+    # rows, so the job's error result is still None until it is reloaded.
+    job.reload()
     assert job.error_result["reason"] in {"stopped", "timeout"}
     assert job._properties["configuration"]["jobTimeoutMs"] == "2000"
     assert table_rows(gateway.run_query("SELECT count(*) FROM orders")) == [[str(ORDER_COUNT)]]
