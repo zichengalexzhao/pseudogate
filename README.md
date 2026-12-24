@@ -520,9 +520,10 @@ pseudogate refuses, with a message saying what to do instead:
   stand-in the same value has in a column (reason `typed-value`). A date part word such as
   `date_part('dow', ordered_on)` is not counted, and a query whose reply has no cleaned text is
   not checked. A database error shows `[personal data]` in place of each personal value it
-  quotes, typed or stored, never its token or stand-in. A value built from typed pieces, such
-  as `'kenji.bauer' || '@example.com'`, is not refused: a personal value found in a result
-  column that typed text reaches shows `[personal data]` too (see Free text)
+  quotes, typed or stored, never its token or stand-in. A value built from pieces, typed
+  ones such as `'kenji.bauer' || '@example.com'` or letters cut out of stored text, is not
+  refused: a personal value found in a result column the query builds shows
+  `[personal data]` too (see Free text)
 - anything but selecting, grouping, counting and testing for `NULL` on a text column
   found to hold personal data inside text, such as a function, a filter or a sort on it
   (see Detection by values)
@@ -794,17 +795,25 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   that quote a cell are cleaned too, with `[personal data]` in place of each value found
   rather than its token.
 - Dict keys, lists and structs are cleaned.
-- A personal value found in a result column that text typed in the query reaches shows
-  `[personal data]`, never its token, since the query could have built it from pieces, as
-  in `SELECT 'kenji.bauer' || '@example.com'`, and its token would name the row it matches.
-  pseudogate follows each output column back through CTEs, subqueries, `VALUES` and
-  `UNION`, and counts a literal, a struct key and a subquery column read whole, as in
-  `to_json(t)`, but not a filter, a condition, a sort or a `substr` position. A line after
-  the table says what the mark means. Other columns keep their tokens: in
-  `SELECT id, 'tag' AS kind, note`, `note` is cleaned as usual. A column computed from a
-  cleaned column and typed text, such as `coalesce(note, 'none')`, shows the mark, and so
-  does every cleaned column of a query holding typed text whose columns pseudogate cannot
-  follow, such as `* EXCLUDE (id)` beside a literal.
+- A personal value found in a result column whose value the query builds shows
+  `[personal data]`, never its token, since the query could have spelled a value it chose
+  and its token would name the row it matches. A query builds a value from text it types,
+  as in `SELECT 'kenji.bauer' || '@example.com'`, or by joining or computing stored values,
+  as with letters cut out of city names one at a time and put together with `||`,
+  `concat`, `string_agg` or `chr(ascii(...))`. pseudogate follows each output column back
+  through CTEs, subqueries, `VALUES`, `UNION` and a star's `REPLACE`, and counts a literal,
+  a struct key, a subquery column read whole, as in `to_json(t)`, and every function or
+  operator but those that return one stored value at a time or keep values apart: `CASE`,
+  `coalesce`, `nullif`, `greatest`, `least`, `min`, `max`, `any_value`, `first`, `last`,
+  `lag`, `lead` and similar window functions, `substr`, `left`, `right`, `trim`, `upper`,
+  `lower`, `initcap`, casts, lists, structs and JSON. A filter, a condition, a sort, a
+  `substr` position and a `lag` offset do not count. A line after the table says what the
+  mark means.
+  Other columns keep their tokens: in `SELECT id, 'tag' AS kind, note`, `note` is cleaned as
+  usual, and so is `substr(note, 1, 40)`. A column that joins a cleaned column with other
+  text, such as `coalesce(note, 'none')` or `first_name || ' ' || last_name`, shows the mark
+  in place of each value found, and so does every cleaned column of a query pseudogate
+  cannot follow that builds a value, such as `* EXCLUDE (id)` beside a literal or a `||`.
 - A match must be spelled the same as the stored value to give the same token:
   `Kenji.Bauer@example.com` and `kenji.bauer@example.com` get different tokens.
 - Cleaning is a guess, and it reads English only. Presidio can miss a name or tokenize
@@ -949,8 +958,9 @@ How they work:
   swaps it back to its keyed token before the database sees the query. A value that is not a
   stand-in from this run is refused without being repeated. So is a value that holds
   personal data when typed in the select list, as in `SELECT 'SSN 123-45-6789'`. A value
-  found only once typed pieces are put together, as in `SELECT 'Ada ' || 'Lovelace'`, shows
-  `[personal data]` instead of a stand-in, as in Free text.
+  found only once pieces are put together, typed ones as in `SELECT 'Ada ' || 'Lovelace'` or
+  letters cut out of stored text, shows `[personal data]` instead of a stand-in, as in Free
+  text.
 - A stand-in is never one of the identifier values already read when it is drawn: each one
   drawn is checked against the keyed tokens already read, and every token in a reply is read
   before any stand-in for it is drawn. A value read later can still equal an earlier
@@ -1611,10 +1621,12 @@ container.
   text cells. A city, a postcode and a date
   together can still point to one person.
 - Tokens are pseudonyms, not anonymous data. Anyone with the key can compute the token of a value
-  they already know. With free-text cleaning on, a query can still get that token with no key
-  by cutting the value's letters out of other stored text, such as city names, and joining
-  them; a value typed in the select list, whole or in pieces, shows `[personal data]`
-  instead. Keep the key secret, and change it to unlink old tokens.
+  they already know. With free-text cleaning on, a value the query builds, typed in the
+  select list or joined from pieces of stored text such as letters of city names, shows
+  `[personal data]` instead of its token. A query can still get a token with no key when the
+  value's letters stand together, in order, inside one stored text: `substr` and `initcap`
+  can cut "Lena Santos" out of a stored "Helena Santoso" and give that name's token. Keep the
+  key secret, and change it to unlink old tokens.
 - The key has to be kept apart from the agent. `pseudogate check` warns when a client
   settings file or a `.env` file in the agent's folder sets `PSEUDOGATE_TOKEN_KEY`. It does
   not move the key, and the warning has no key value. A program running as the same user

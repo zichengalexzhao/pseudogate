@@ -18,6 +18,11 @@ Intent (a reported leak): a value the query builds from text it typed, in pieces
 together, through a CTE, a subquery, VALUES or a UNION, or as a struct key, never gets the token
 its column gives: a value found in an output column that typed text reaches shows
 [personal data], and other columns keep their tokens.
+
+Intent (a reported leak): a value the query spells out of letters cut from other stored text,
+such as city names, and joined never gets the token its column gives either: a value found in
+an output column the query builds by joining or computing stored values shows [personal data],
+and one stored text cut or chosen keeps its tokens.
 """
 
 from __future__ import annotations
@@ -34,7 +39,7 @@ from pseudogate.cli import build_gateway, parse_args
 from pseudogate.config import load_settings
 from pseudogate.demo import DEMO_CONFIG
 from pseudogate.freetext import MAX_CELL_CHARS, WITHHELD, Cleaner, DetectionError, Detector
-from pseudogate.gateway import PERSONAL_MARK, TYPED_MARK_NOTE, GatewayError
+from pseudogate.gateway import PERSONAL_MARK, BUILT_MARK_NOTE, GatewayError
 from pseudogate.rewrite import rewrite
 from pseudogate.tokens import TokenKey
 
@@ -402,7 +407,7 @@ def test_an_email_built_in_the_select_list_never_gets_its_column_token(cleaning_
     assert KENJI_EMAIL not in reply
     assert TOP_CUSTOMER["email"] not in reply
     assert PERSONAL_MARK in reply
-    assert TYPED_MARK_NOTE in reply
+    assert BUILT_MARK_NOTE in reply
 
 
 def test_an_email_built_as_a_struct_key_never_gets_its_column_token(cleaning_gateway):
@@ -443,21 +448,115 @@ def test_an_email_built_where_nothing_is_cleaned_comes_back_as_typed(detected_ga
     assert table_rows(reply) == [["kenji.bauer@example.com"]]
 
 
+# Source: a value whose letters were cut out of other stored text and joined came back as the
+# token its column gives. Letters of the demo shop's city names, one at a time beside a blank
+# literal, spelled customer 4's name and gave the token customers.full_name has for her.
+LENA = expected_token("PERSON", "Lena Santos")
+# Each letter of "Lena Santos" as (customer id, position in that customer's city); None is the blank.
+LENA_LETTERS = [(1, 1), (1, 4), (4, 8), (1, 2), None, (17, 1), (1, 2), (4, 8), (4, 5), (4, 6), (9, 8)]
+LETTERS = [
+    "' '" if at is None else f"(SELECT substr(city, {at[1]}, 1) FROM customers WHERE id = {at[0]})" for at in LENA_LETTERS
+]
+CUT_NAMES = [
+    "SELECT " + " || ".join(LETTERS) + " AS n",
+    "SELECT concat(" + ", ".join(LETTERS) + ") AS n",
+    "SELECT " + " || ".join(f"chr(ascii({p}))" for p in LETTERS) + " AS n",
+    "SELECT string_agg(c, '' ORDER BY k) AS n FROM ("
+    + " UNION ALL ".join(f"SELECT {k} AS k, {p} AS c" for k, p in enumerate(LETTERS))
+    + ") l",
+    "WITH l AS (SELECT "
+    + ", ".join(f"{p} AS c{i}" for i, p in enumerate(LETTERS))
+    + ") SELECT "
+    + " || ".join(f"c{i}" for i in range(len(LETTERS)))
+    + " AS n FROM l",
+]
+
+
+def test_the_cut_letters_spell_a_customer_name():
+    cities = {1: "Lakeview", 4: "Milltown", 9: "Hillcrest", 17: "Springfield"}
+    assert "".join(" " if at is None else cities[at[0]][at[1] - 1] for at in LENA_LETTERS) == "Lena Santos"
+
+
+@pytest.mark.parametrize("sql", CUT_NAMES)
+def test_a_name_cut_letter_by_letter_from_stored_text_never_gets_its_token(cleaning_gateway, sql):
+    reply = cleaning_gateway.run_query(sql)
+    assert LENA not in reply
+    assert table_rows(reply) == [[PERSONAL_MARK]]
+    assert BUILT_MARK_NOTE in reply
+
+
+def test_a_name_cut_from_stored_text_beside_a_detected_column_never_gets_its_token(detected_gateway):
+    # Value detection cleans the UNION's one output column, as it reads the note.
+    reply = detected_gateway.run_query(
+        "SELECT note FROM support_notes WHERE id = 4 UNION ALL SELECT " + " || ".join(LETTERS)
+    )
+    assert LENA not in reply
+    assert PERSONAL_MARK in reply
+
+
 @pytest.mark.parametrize(
-    "sql, typed",
+    "sql",
     [
-        # Filters, conditions, sorts, a date part word, blank text, a type's size, and where and
-        # how long a text function cuts never come back as text.
+        "SELECT note FROM support_notes WHERE id = 1",
+        "SELECT substr(note, 1, 23) AS n FROM support_notes WHERE id = 1",
+        "SELECT coalesce(note, '') AS n FROM support_notes WHERE id = 1",
+        "SELECT max(note) AS n FROM support_notes WHERE id = 1",
+        "SELECT CASE WHEN id = 1 THEN note END AS n FROM support_notes WHERE id = 1",
+        "SELECT n FROM (SELECT note AS n FROM support_notes WHERE id = 1) s",
+    ],
+)
+def test_one_stored_text_cut_or_chosen_keeps_its_tokens(backend_source, tmp_path, monkeypatch, detector, sql):
+    # With detect: names, SQL may compute on the note. A piece of one stored text, or one stored
+    # text a query chooses, holds no letters from anywhere else, so its values keep their tokens.
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    gateway = names_only_gateway(*backend_source, tmp_path, monkeypatch)
+    try:
+        reply = gateway.run_query(sql)
+    finally:
+        gateway.backend.close()
+    assert table_rows(reply)[0][0].startswith(f"{KENJI} called from")
+    assert PERSONAL_MARK not in reply
+
+
+def test_two_stored_texts_joined_show_the_mark(backend_source, tmp_path, monkeypatch, detector):
+    # Joined pieces of stored text cannot be told apart from cut letters, so a value found
+    # there is marked, though each text selected on its own keeps its tokens.
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    gateway = names_only_gateway(*backend_source, tmp_path, monkeypatch)
+    try:
+        joined = gateway.run_query(
+            "SELECT s.note || ' ' || c.city AS n FROM support_notes s JOIN customers c ON c.id = s.customer_id "
+            "WHERE s.id = 1"
+        )
+    finally:
+        gateway.backend.close()
+    mark = PERSONAL_MARK
+    assert table_rows(joined) == [[f"{mark} called from {mark} about a late parcel. Send the update to {mark}. Milltown"]]
+    assert BUILT_MARK_NOTE in joined
+
+
+@pytest.mark.parametrize(
+    "sql, built",
+    [
+        # Filters, conditions, sorts, blank text, a type's size, and where and how long a text
+        # function cuts never come back as text.
         (
             "SELECT c.email, o.status FROM customers c JOIN orders o ON o.customer_id = c.id AND o.status <> 'x' "
             "WHERE o.status = 'shipped' GROUP BY 1, 2 ORDER BY 2 LIMIT 5",
             (),
         ),
-        ("SELECT CASE WHEN status = 'paid' THEN status END, count(*) FILTER (WHERE status = 'x') FROM orders", ()),
-        ("SELECT date_part('dow', ordered_on), status || ' ', CAST(total AS VARCHAR(20)) FROM orders", ()),
-        ("SELECT substr(note, 1, 40), left(note, 3), lpad(note, 9) FROM support_notes", ()),
-        ("SELECT * EXCLUDE (id) FROM orders", ()),  # a star it cannot follow, but no typed text
+        ("SELECT CASE WHEN status = 'paid' THEN status END, max(total) FILTER (WHERE status = 'x') FROM orders", ()),
+        ("SELECT coalesce(status, ''), CAST(total AS VARCHAR(20)), upper(status) FROM orders", ()),
+        ("SELECT substr(note, 1, 40), left(note, 3), right(note, 2), trim(note), initcap(note) FROM support_notes", ()),
+        ("SELECT * EXCLUDE (id) FROM orders", ()),  # a star it cannot follow, but nothing built
+        ("SELECT * REPLACE (upper(status) AS status) FROM orders", ()),
         ("SELECT to_json(c) FROM customers c", ()),  # a catalog table read whole
+        # One stored value at a time, chosen, or kept apart in a list.
+        ("SELECT min(status), max(total), any_value(status), list(status) FROM orders", ()),
+        ("SELECT lag(status) OVER (ORDER BY id), first_value(status) OVER (PARTITION BY customer_id) FROM orders", ()),
+        ("SELECT lead(status, 2) OVER (ORDER BY id), nth_value(status, 3) OVER (ORDER BY id) FROM orders", ()),
+        ("SELECT lag(status, 1, 'none') OVER (ORDER BY id) FROM orders", (True,)),  # a default it typed
+        ("SELECT (SELECT city FROM customers WHERE id = 1) AS c", ()),
         # Typed text is followed to the outputs it reaches, and only those.
         ("SELECT id, 'tag' AS kind, note FROM support_notes", (False, True, False)),
         ("SELECT * FROM (SELECT note, 'tag' AS kind FROM support_notes) s", (False, True)),
@@ -468,12 +567,22 @@ def test_an_email_built_where_nothing_is_cleaned_comes_back_as_typed(detected_ga
         ("SELECT struct_pack(k := id) FROM orders", (True,)),  # a struct key
         ("SELECT 666 || '-' || 1", (True,)),
         ("SELECT * EXCLUDE (id), 'x' FROM orders", None),  # a star it cannot follow beside typed text
+        ("SELECT * REPLACE ('x' AS status) FROM orders", None),
+        # Joining or computing stored values builds one, however few the pieces and wherever cut.
+        ("SELECT date_part('dow', ordered_on), status || ' ', CAST(total AS VARCHAR(20)) FROM orders", (True, True, False)),
+        ("SELECT substr(city, 1, 1) || substr(city, 2, 1) FROM customers", (True,)),
+        ("SELECT (SELECT substr(city, 1, 1) FROM customers WHERE id = 1) || ' ' AS n", (True,)),
+        ("SELECT concat(city, city), string_agg(city, ''), chr(ascii(city)), lpad(city, 9) FROM customers", (True,) * 4),
+        ("SELECT city, CAST(id * id AS VARCHAR), CAST(count(*) AS VARCHAR) FROM customers GROUP BY city", (False, True, True)),
+        ("WITH l AS (SELECT substr(city, 1, 1) AS a, substr(city, 2, 1) AS b FROM customers) SELECT a, a || b FROM l", (False, True)),
+        ("WITH t AS (SELECT * REPLACE (city || city AS city) FROM customers) SELECT city FROM t", (True,)),
+        ("SELECT note FROM support_notes UNION ALL SELECT city || city FROM customers", (True,)),
     ],
 )
-def test_which_output_columns_typed_text_reaches(demo_duckdb, monkeypatch, sql, typed):
+def test_which_output_columns_the_query_builds(demo_duckdb, monkeypatch, sql, built):
     gateway = open_gateway("duckdb", str(demo_duckdb), monkeypatch=monkeypatch)
     try:
-        assert rewrite(sql, gateway.catalog, max_rows=gateway.max_rows).typed_outputs == typed
+        assert rewrite(sql, gateway.catalog, max_rows=gateway.max_rows).built_outputs == built
     finally:
         gateway.backend.close()
 
@@ -493,7 +602,7 @@ def test_a_note_beside_typed_text_keeps_its_tokens(cleaning_gateway, detected_ga
         reply = gateway.run_query(sql)
         assert KENJI_NOTE in reply, sql
         assert PERSONAL_MARK not in reply, sql
-        assert TYPED_MARK_NOTE not in reply, sql
+        assert BUILT_MARK_NOTE not in reply, sql
 
 
 def test_a_note_computed_with_typed_text_shows_the_mark(backend_source, tmp_path, monkeypatch, detector):
@@ -509,7 +618,7 @@ def test_a_note_computed_with_typed_text_shows_the_mark(backend_source, tmp_path
         gateway.backend.close()
     mark = PERSONAL_MARK
     assert table_rows(built) == [[f"{mark} called from {mark} about a late parcel. Send the update to {mark}."]]
-    assert TYPED_MARK_NOTE in built
+    assert BUILT_MARK_NOTE in built
     assert table_rows(bare) == [[KENJI_NOTE]]
 
 

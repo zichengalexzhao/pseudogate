@@ -126,11 +126,12 @@ class Rewritten:
     # The text literals the client typed outside any filter. They can come back in a result,
     # where a cleaner would give a personal value in one the token or stand-in a column has.
     typed_text: tuple[str, ...] = ()
-    # For each output column, whether text the query typed can reach it: a literal, alone or
-    # built into a value with more, or a name the query writes that becomes data, such as a
-    # struct key. A cleaner must not give a value found there its token or stand-in. Empty when
-    # no typed text reaches any output; None when the select list cannot be traced.
-    typed_outputs: tuple[bool, ...] | None = ()
+    # For each output column, whether the query can build its value rather than read one stored
+    # value: from text it typed, alone or joined with more, or a name it writes that becomes
+    # data, such as a struct key; or by joining or computing stored values, such as letters cut
+    # out of other text. A cleaner must not give a value found there its token or stand-in.
+    # Empty when the query builds no output; None when the select list cannot be traced.
+    built_outputs: tuple[bool, ...] | None = ()
     # Each name the SQL gives a catalog table, its alias or else its own name, folded; a name
     # that stands for two different tables is left out. For naming the table of a missing column.
     references: dict[str, Table] = field(default_factory=dict)
@@ -186,7 +187,7 @@ def rewrite(
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
     # After cut_pieces, which leaves a piece's whole column where its start and length were,
     # and before the token subqueries, whose own SQL holds literals the client did not type.
-    typed_outputs = _typed_outputs(tree, sources, dialect, phi=phi is not None)
+    built_outputs = _built_outputs(tree, sources, dialect, phi=phi is not None)
     columns = _read_columns(tree, sources)
     references = _references(sources)
     named_columns = frozenset(
@@ -228,7 +229,7 @@ def rewrite(
         settled_outputs=settled_outputs,
         text_pieces=text_pieces,
         typed_text=typed_text,
-        typed_outputs=typed_outputs,
+        built_outputs=built_outputs,
         references=references,
         named_columns=named_columns,
     )
@@ -1176,46 +1177,73 @@ _TYPED_VALUES = (
     exp.Literal, exp.HexString, exp.ByteString, exp.BitString, exp.RawString, exp.National, exp.UnicodeString,
 )  # fmt: skip
 # Parts of an expression whose value never comes back in its result: a condition, which rows a
-# query, join or window reads and in what order, and where and how long a text function cuts.
-# Conditions, counts and types are left out whole in _TypedTrace.typed.
+# query, join or window reads and in what order, where and how long a text function cuts, how
+# many rows back a window function looks, and the characters initcap starts a word after, which
+# sqlglot fills in when the query gives none. Conditions and types are left out whole in
+# _BuiltTrace.built.
 _NOT_RETURNED = (
     *_ROW_CHOOSING,
     ((exp.Case, exp.If), frozenset({"this"})),
     (exp.Filter, frozenset({"expression"})),
     (exp.Substring, frozenset({"start", "length"})),
-    ((exp.Left, exp.Right, exp.Pad), frozenset({"expression"})),
-    (exp.Repeat, frozenset({"times"})),
+    ((exp.Left, exp.Right), frozenset({"expression"})),
+    ((exp.Lag, exp.Lead, exp.NthValue), frozenset({"offset"})),
+    (exp.Initcap, frozenset({"expression"})),
 )
+# A boolean or a type, never text a query can choose.
+_NOT_TEXT = (exp.Predicate, exp.Connector, exp.Not, exp.DataType)
+# Functions and operators whose value is one value they are given, chosen, cut, recased or cast,
+# or several kept apart in a list, struct or JSON value, whose texts a cleaner reads one by one.
+# None joins two values into one text, so none can spell a value out of letters of others.
+_CARRIES = (
+    exp.Paren, exp.Dot, exp.Collate, exp.Columns,
+    exp.Case, exp.If, exp.Coalesce, exp.Nullif, exp.Greatest, exp.Least,
+    exp.Min, exp.Max, exp.AnyValue, exp.First, exp.Last, exp.Mode, exp.ArgMin, exp.ArgMax,
+    exp.FirstValue, exp.LastValue, exp.NthValue, exp.Lag, exp.Lead,
+    exp.Substring, exp.Left, exp.Right, exp.Trim, exp.Upper, exp.Lower, exp.Initcap, exp.Cast,
+    exp.Array, exp.Struct, exp.ArrayAgg, exp.JSONArrayAgg, exp.JSONFormat, exp.Unnest,
+)  # fmt: skip
+# The same for functions that arrive as Anonymous.
+_CARRYING_FUNCTIONS = frozenset({"to_json", "to_jsonb", "row_to_json", "array_to_json", "json_group_array", "jsonb_agg"})
 
 
-def _typed_outputs(
+def _built_outputs(
     tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str, *, phi: bool
 ) -> tuple[bool, ...] | None:
-    """For each output column, whether text the query typed can reach it; empty when none can,
-    None when the select list cannot be traced.
+    """For each output column, whether the query can build its value rather than read one stored
+    value; empty when it builds none, None when the select list cannot be traced.
 
     A cleaner gives a personal value it finds the token or stand-in the same value has in a
-    column. Typed text that reaches a result, even split across literals as in
-    'kenji.bauer' || '@example.com', or written as a struct key or a column name of a subquery
-    read whole, would then give anyone who knows a value the token that finds its row.
+    column. A value the query builds would then give anyone who knows a value the token that
+    finds its row: from text it typed, even split across literals as in
+    'kenji.bauer' || '@example.com' or written as a struct key, or from letters cut out of
+    stored text and joined, as in substr(city, 1, 1) || substr(city, 4, 1) || ...
     """
-    trace = _TypedTrace(tree, sources, dialect, phi)
-    if not trace.typed(tree):
+    trace = _BuiltTrace(tree, sources, dialect, phi)
+    if not trace.built(tree):
         return ()
     outputs = trace.outputs(tree)
     return None if _UNKNOWN in outputs else tuple(outputs)
 
 
-class _TypedTrace(_OutputTrace):
-    """Which output columns of a query text it typed can reach.
+def _replaced(star: exp.Star) -> list[exp.Expression]:
+    """The values a star's REPLACE puts in place of columns."""
+    return [alias.this for alias in star.args.get("replace") or []]
 
-    Text reaches an expression through a literal, a struct key the query names, or a column
-    of a CTE, subquery or VALUES list that it reaches, followed by name as _TokenTrace follows
-    tokens: a name typed text reaches anywhere in the query counts everywhere in it. A name
-    pseudogate cannot place counts too: the database names an unnamed expression itself, such
-    as Postgres's replace for replace(...) or BigQuery's f0_, and a CTE or subquery read whole,
-    as in to_json(t), puts the column names the query gave it in the value. A blank text, a date
-    part word, a type's size, and the position and length a text function cuts at do not count.
+
+class _BuiltTrace(_OutputTrace):
+    """Which output columns of a query hold a value it builds.
+
+    A query builds a value from text it typed: a literal, or a struct key it names. It also
+    builds one with any function or operator but those in _CARRIES, such as ||, concat,
+    string_agg, chr or arithmetic, which can join or compute pieces of stored values into a
+    value no row holds. A column of a CTE, subquery or VALUES list that holds a built value is
+    followed by name as _TokenTrace follows tokens: a name built anywhere in the query counts
+    everywhere in it. A name pseudogate cannot place counts too: the database names an unnamed
+    expression itself, such as Postgres's replace for replace(...) or BigQuery's f0_, and a CTE
+    or subquery read whole, as in to_json(t), puts the column names the query gave it in the
+    value. A blank text, a type's size, and the position and length a text function cuts at do
+    not count.
     """
 
     def __init__(self, tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str, phi: bool):
@@ -1234,42 +1262,52 @@ class _TypedTrace(_OutputTrace):
         self._names = {ascii_lower(a.alias) for a in tree.find_all(exp.Alias)} | {
             ascii_lower(column.name) for a in tree.find_all(exp.TableAlias) for column in a.args.get("columns") or []
         }
-        self._typed_names: set[str] = set()
+        self._built_names: set[str] = set()
         changed = True
         while changed:
             changed = False
             for name in list(self._renames(tree)):
-                if name not in self._typed_names:
-                    self._typed_names.add(name)
+                if name not in self._built_names:
+                    self._built_names.add(name)
                     changed = True
 
-    def typed(self, node: exp.Expression) -> bool:
+    def built(self, node: exp.Expression) -> bool:
         queue = deque([node])
         while queue:
             node = queue.popleft()
             if isinstance(node, exp.Column):
                 if self._column(node):
                     return True
+                if isinstance(node.this, exp.Star):
+                    queue.extend(_replaced(node.this))
                 continue
             if isinstance(node, _TYPED_VALUES):
-                blank = node.is_string and not str(node.this).strip() if isinstance(node, exp.Literal) else False
-                if not blank and not (isinstance(node, exp.Literal) and _is_date_part_unit(node)):
+                if not (isinstance(node, exp.Literal) and node.is_string and not str(node.this).strip()):
                     return True
                 continue
             if isinstance(node, exp.Star):
                 if self._star_reads_derived(node):
                     return True
+                queue.extend(_replaced(node))
                 continue
-            if isinstance(node, (exp.Predicate, exp.Connector, exp.Not, exp.Count, exp.DataType)):
-                continue  # a boolean, a number or a type, never text the query typed
+            if isinstance(node, _NOT_TEXT):
+                continue
             if isinstance(node, exp.PropertyEQ) or (isinstance(node, exp.Alias) and not isinstance(node.parent, exp.Select)):
                 return True  # a struct key the query names, as in {'k': 1}, struct_pack(k := 1) or STRUCT(1 AS k)
+            if isinstance(node, (exp.Func, exp.Binary, exp.Unary)) and not self._carries(node):
+                return True
             skipped = frozenset().union(*(keys for kinds, keys in _NOT_RETURNED if isinstance(node, kinds)))
             queue.extend(child for child in node.iter_expressions() if child.arg_key not in skipped)
         return False
 
+    @staticmethod
+    def _carries(node: exp.Expression) -> bool:
+        if isinstance(node, exp.Anonymous):
+            return str(node.this).lower() in _CARRYING_FUNCTIONS
+        return isinstance(node, _CARRIES)
+
     def _item(self, node: exp.Expression) -> bool:
-        return self.typed(node)
+        return self.built(node)
 
     def _catalog(self, table: Table) -> list:
         served = _served_outputs(table) if self._phi else [c for c in table.columns if not c.hidden]
@@ -1279,7 +1317,7 @@ class _TypedTrace(_OutputTrace):
         if not node.expressions:
             return [_UNKNOWN]
         first = node.expressions[0]
-        return [self.typed(node)] * (len(first.expressions) if isinstance(first, exp.Tuple) else 1)
+        return [self.built(node)] * (len(first.expressions) if isinstance(first, exp.Tuple) else 1)
 
     def _column(self, node: exp.Column) -> bool:
         name = ascii_lower(node.name)
@@ -1288,13 +1326,13 @@ class _TypedTrace(_OutputTrace):
             return qualifier not in self._catalog_tables
         if qualifier in self._catalog_tables:
             return False
-        if name in self._typed_names or (not qualifier and name in self._derived):
+        if name in self._built_names or (not qualifier and name in self._derived):
             return True
         if qualifier in self._catalog_columns:
             return False  # a field of a catalog column, such as a struct's
         if name in self._catalog_columns or name in self._names:
             return False
-        return qualifier != "" or name not in self._catalog_tables  # a catalog table read whole is not typed
+        return qualifier != "" or name not in self._catalog_tables  # a catalog table read whole is not built
 
     def _star_reads_derived(self, star: exp.Star) -> bool:
         """Whether a bare * outside COUNT, in a select list or a function's argument, reads a CTE or subquery."""
@@ -1304,9 +1342,10 @@ class _TypedTrace(_OutputTrace):
         return select is not None and any(id(relation) not in self._tables for relation in _from_relations(select))
 
     def _renames(self, tree: exp.Expression):
-        """Each name, folded, that typed text reaches: an alias, a column list's name, a set operation's output name."""
+        """Each name, folded, that holds a built value: an alias, a star's REPLACE or RENAME, a
+        column list's name, a set operation's output name."""
         for alias in tree.find_all(exp.Alias):
-            if isinstance(alias.parent, exp.Select) and self.typed(alias.this):
+            if isinstance(alias.parent, (exp.Select, exp.Star)) and self.built(alias.this):
                 yield ascii_lower(alias.alias)
         for table_alias in tree.find_all(exp.TableAlias):
             names = table_alias.args.get("columns") or []
