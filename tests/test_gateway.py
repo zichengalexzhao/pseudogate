@@ -183,6 +183,19 @@ def test_typed_value_filter_on_personal_column_is_refused(gateway, where):
         gateway.run_query(f"SELECT c.id FROM customers c WHERE {where}")
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT city, count(*) FROM customers GROUP BY city HAVING count(DISTINCT email) > 1",
+        "SELECT count(*) FROM customers WHERE CASE WHEN email IS NULL THEN 0 ELSE 1 END = 1",
+        "SELECT count(*) FILTER (WHERE email IS NOT NULL) > 2 FROM customers",
+        "SELECT count(*) FROM customers WHERE email IS NULL = false",
+    ],
+)
+def test_counting_or_null_testing_a_token_column_in_a_comparison_runs(gateway, sql):
+    assert table_rows(gateway.run_query(sql))
+
+
 def test_typed_value_inside_an_aggregate_is_refused(gateway):
     with pytest.raises(GatewayError, match="email comes back as a token"):
         gateway.run_query("SELECT count(CASE WHEN email = 'a@b.com' THEN 1 END) FROM customers")

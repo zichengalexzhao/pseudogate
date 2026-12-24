@@ -5,6 +5,10 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A comparison whose side only counts a token column or tests it for `NULL`, such as `HAVING count(DISTINCT email) > 1`, `CASE WHEN email IS NULL ...` or `count(*) FILTER (WHERE email IS NOT NULL)`, now runs instead of being refused as a typed filter. A token column that feeds the compared value is still refused.
+
 ### Changed
 
 - The README and the site now open with what pseudogate does for you, "Let your AI agent query your database without seeing the people in it", and state the limit beside it: other columns come back as stored, and the agent can only read. "Agent data gateway" is a small label under it. A before-and-after pair of tables from one demo-shop run with a fixed sample key follows, then what is enforced, what is a guess and what is not covered, including that tokens are pseudonyms, not anonymous data.
