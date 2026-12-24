@@ -13,6 +13,11 @@ slice, a cast, a LIKE filter that confirms a guessed email, a sort, a group or j
 function of it, a whole-row read, the join that would map each customer's tokens to the names
 in their notes, and a guessed note put beside it by INTERSECT or UNION and then grouped with
 it. A substr of it in the outermost select list is cut from the cleaned text.
+
+Intent (a reported leak): a value the query builds from text it typed, in pieces joined
+together, through a CTE, a subquery, VALUES or a UNION, or as a struct key, never gets the token
+its column gives: a value found in an output column that typed text reaches shows
+[personal data], and other columns keep their tokens.
 """
 
 from __future__ import annotations
@@ -29,7 +34,8 @@ from pseudogate.cli import build_gateway, parse_args
 from pseudogate.config import load_settings
 from pseudogate.demo import DEMO_CONFIG
 from pseudogate.freetext import MAX_CELL_CHARS, WITHHELD, Cleaner, DetectionError, Detector
-from pseudogate.gateway import ERROR_MARK, GatewayError
+from pseudogate.gateway import PERSONAL_MARK, TYPED_MARK_NOTE, GatewayError
+from pseudogate.rewrite import rewrite
 from pseudogate.tokens import TokenKey
 
 KENJI = expected_token("PERSON", "Kenji Bauer")
@@ -202,7 +208,7 @@ def test_a_database_error_that_quotes_a_note_marks_its_personal_data(backend_sou
     finally:
         gateway.backend.close()
     assert "rejected the query" in str(refusal.value)
-    assert ERROR_MARK in str(refusal.value)
+    assert PERSONAL_MARK in str(refusal.value)
     assert KENJI not in str(refusal.value)
     assert not [raw for raw in NOTE_RAW if raw in str(refusal.value)]
 
@@ -373,6 +379,140 @@ def test_a_typed_email_in_the_select_list_does_not_come_back_as_its_column_token
         assert TOP_CUSTOMER["email"] not in str(refusal.value)
 
 
+# Source: a review found that the check above cleans each literal on its own, so an email split
+# across literals in the select list came back as the token customers.email has for customer 7.
+# An email typed as a quoted name that becomes data, as a column of a subquery read whole, did too.
+BUILT_EMAILS = [
+    "SELECT 'kenji.bauer' || '@example.com' AS e",
+    "SELECT replace('kenji.bauer#example.com', '#', '@') AS e",
+    "SELECT concat('kenji.bauer', '@', 'example.com') AS e",
+    "SELECT chr(107) || 'enji.bauer' || chr(64) || 'example.com' AS e",
+    "SELECT CASE WHEN id = 7 THEN 'kenji.bauer' END || '@example.com' AS e FROM customers WHERE id = 7",
+    "WITH t AS (SELECT 'kenji.bauer' AS a) SELECT a || '@example.com' AS e FROM t",
+    "SELECT x || y AS e FROM (SELECT 'kenji.bauer' AS x) a, (SELECT '@example.com' AS y) b",
+    "SELECT a || b AS e FROM (VALUES ('kenji.bauer', '@example.com')) v(a, b)",
+    "SELECT note FROM support_notes WHERE id = 4 UNION ALL SELECT 'kenji.bauer' || '@example.com'",
+    'SELECT to_json(t) AS j FROM (SELECT 1 AS "kenji.bauer@example.com") t',
+]
+
+
+@pytest.mark.parametrize("sql", BUILT_EMAILS)
+def test_an_email_built_in_the_select_list_never_gets_its_column_token(cleaning_gateway, sql):
+    reply = cleaning_gateway.run_query(sql)
+    assert KENJI_EMAIL not in reply
+    assert TOP_CUSTOMER["email"] not in reply
+    assert PERSONAL_MARK in reply
+    assert TYPED_MARK_NOTE in reply
+
+
+def test_an_email_built_as_a_struct_key_never_gets_its_column_token(cleaning_gateway):
+    if cleaning_gateway.catalog.dialect != "duckdb":
+        pytest.skip("struct literals are DuckDB's")
+    for sql in (
+        """SELECT struct_pack("kenji.bauer@example.com" := id) AS s FROM orders LIMIT 1""",
+        "SELECT {'kenji.bauer@example.com': 1} AS s",
+    ):
+        reply = cleaning_gateway.run_query(sql)
+        assert KENJI_EMAIL not in reply, sql
+        assert TOP_CUSTOMER["email"] not in reply, sql
+        assert PERSONAL_MARK in reply, sql
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT note FROM support_notes WHERE id = 4 UNION ALL SELECT 'kenji.bauer' || '@example.com'",
+        "SELECT CASE WHEN note IS NULL THEN '' ELSE 'kenji.bauer' || '@example.com' END AS e "
+        "FROM support_notes WHERE id = 1",
+        "WITH t AS (SELECT note, 'kenji.bauer' AS a FROM support_notes WHERE id = 4) "
+        "SELECT note, a || '@example.com' AS e FROM t",
+    ],
+)
+def test_an_email_built_beside_a_detected_column_never_gets_its_column_token(detected_gateway, sql):
+    # Value detection cleans only output that reads the note, or every output when the trace of
+    # which does cannot follow the query; the built email is in that output each time.
+    reply = detected_gateway.run_query(sql)
+    assert KENJI_EMAIL not in reply
+    assert TOP_CUSTOMER["email"] not in reply
+    assert PERSONAL_MARK in reply
+
+
+def test_an_email_built_where_nothing_is_cleaned_comes_back_as_typed(detected_gateway):
+    # No output reads a cleaned column, so the reply is not cleaned and gives no token at all.
+    reply = detected_gateway.run_query("SELECT 'kenji.bauer' || '@example.com' AS e")
+    assert table_rows(reply) == [["kenji.bauer@example.com"]]
+
+
+@pytest.mark.parametrize(
+    "sql, typed",
+    [
+        # Filters, conditions, sorts, a date part word, blank text, a type's size, and where and
+        # how long a text function cuts never come back as text.
+        (
+            "SELECT c.email, o.status FROM customers c JOIN orders o ON o.customer_id = c.id AND o.status <> 'x' "
+            "WHERE o.status = 'shipped' GROUP BY 1, 2 ORDER BY 2 LIMIT 5",
+            (),
+        ),
+        ("SELECT CASE WHEN status = 'paid' THEN status END, count(*) FILTER (WHERE status = 'x') FROM orders", ()),
+        ("SELECT date_part('dow', ordered_on), status || ' ', CAST(total AS VARCHAR(20)) FROM orders", ()),
+        ("SELECT substr(note, 1, 40), left(note, 3), lpad(note, 9) FROM support_notes", ()),
+        ("SELECT * EXCLUDE (id) FROM orders", ()),  # a star it cannot follow, but no typed text
+        ("SELECT to_json(c) FROM customers c", ()),  # a catalog table read whole
+        # Typed text is followed to the outputs it reaches, and only those.
+        ("SELECT id, 'tag' AS kind, note FROM support_notes", (False, True, False)),
+        ("SELECT * FROM (SELECT note, 'tag' AS kind FROM support_notes) s", (False, True)),
+        ("WITH t AS (SELECT 'kenji.bauer' AS a) SELECT a || '@example.com', 1 > 0 FROM t", (True, False)),
+        ("SELECT note FROM support_notes UNION ALL SELECT 'x'", (True,)),
+        ("SELECT col0 FROM (VALUES ('x'))", (True,)),  # a name the database gave
+        ('SELECT to_json(t) FROM (SELECT 1 AS "a@b.example") t', (True,)),  # a subquery read whole
+        ("SELECT struct_pack(k := id) FROM orders", (True,)),  # a struct key
+        ("SELECT 666 || '-' || 1", (True,)),
+        ("SELECT * EXCLUDE (id), 'x' FROM orders", None),  # a star it cannot follow beside typed text
+    ],
+)
+def test_which_output_columns_typed_text_reaches(demo_duckdb, monkeypatch, sql, typed):
+    gateway = open_gateway("duckdb", str(demo_duckdb), monkeypatch=monkeypatch)
+    try:
+        assert rewrite(sql, gateway.catalog, max_rows=gateway.max_rows).typed_outputs == typed
+    finally:
+        gateway.backend.close()
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id, 'tag' AS kind, note FROM support_notes WHERE id = 1",
+        "SELECT * FROM (SELECT 'tag' AS kind, note FROM support_notes WHERE id = 1) s",
+        "WITH t AS (SELECT note, 'tag' AS kind FROM support_notes WHERE id = 1) SELECT kind, note FROM t",
+        "SELECT CASE WHEN note IS NULL THEN 'none' END AS missing, note FROM support_notes WHERE id = 1",
+    ],
+)
+def test_a_note_beside_typed_text_keeps_its_tokens(cleaning_gateway, detected_gateway, sql):
+    # Only the output columns typed text reaches are marked; the note itself is not one.
+    for gateway in (cleaning_gateway, detected_gateway):
+        reply = gateway.run_query(sql)
+        assert KENJI_NOTE in reply, sql
+        assert PERSONAL_MARK not in reply, sql
+        assert TYPED_MARK_NOTE not in reply, sql
+
+
+def test_a_note_computed_with_typed_text_shows_the_mark(backend_source, tmp_path, monkeypatch, detector):
+    # With detect: names, SQL may compute on the note. A value found where typed text reaches
+    # cannot be told apart from a typed one, so the note's values are marked there too, and
+    # the note selected on its own keeps its tokens.
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    gateway = names_only_gateway(*backend_source, tmp_path, monkeypatch)
+    try:
+        built = gateway.run_query("SELECT coalesce(note, 'none') AS n FROM support_notes WHERE id = 1")
+        bare = gateway.run_query("SELECT note FROM support_notes WHERE id = 1")
+    finally:
+        gateway.backend.close()
+    mark = PERSONAL_MARK
+    assert table_rows(built) == [[f"{mark} called from {mark} about a late parcel. Send the update to {mark}."]]
+    assert TYPED_MARK_NOTE in built
+    assert table_rows(bare) == [[KENJI_NOTE]]
+
+
 # Source: a task fixing the demo refusing date_part('dow', ordered_on) and SELECT 'Mark' AS label
 # with reason typed-value, though value detection marks only support_notes.note.
 def test_a_date_part_name_runs_when_the_query_reads_no_cleaned_column(detected_gateway):
@@ -417,7 +557,7 @@ def test_an_error_quoting_a_typed_email_marks_it_when_no_cleaned_column_is_read(
         detected_gateway.run_query(f"SELECT CAST('{TOP_CUSTOMER['email']}' AS INTEGER) FROM orders")
     assert TOP_CUSTOMER["email"] not in str(failure.value)
     assert "EMAIL" not in str(failure.value)
-    assert ERROR_MARK in str(failure.value)
+    assert PERSONAL_MARK in str(failure.value)
 
 
 def test_an_error_that_quoted_a_typed_email_only_in_its_sql_line_keeps_its_first_sentence(detected_gateway):

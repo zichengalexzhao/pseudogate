@@ -449,10 +449,21 @@ class Cleaner:
         walk(value, collect)
         return walk(value, replace)
 
-    def clean(self, result: Result, only: frozenset[int] | None = None) -> Result:
-        """Clean every column, or only the columns at the positions in ``only``."""
+    def clean(
+        self,
+        result: Result,
+        only: frozenset[int] | None = None,
+        *,
+        mark: str | None = None,
+        mark_at: frozenset[int] | None = frozenset(),
+    ) -> Result:
+        """Clean every column, or only the columns at the positions in ``only``. At the positions
+        in ``mark_at``, all of them when it is None, each value found becomes ``mark``."""
         rows = [
-            tuple(self.clean_value(v) if only is None or i in only else v for i, v in enumerate(row))
+            tuple(
+                self.clean_value(v, mark if mark_at is None or i in mark_at else None) if only is None or i in only else v
+                for i, v in enumerate(row)
+            )
             for row in result.rows
         ]
         return dataclasses.replace(result, rows=rows)
