@@ -73,14 +73,11 @@ class Detector:
         return [Span(r.start, r.end, entities[r.entity_type]) for r in found if r.entity_type in entities]
 
     def find(self, text: str) -> list[Span]:
-        """Non-overlapping spans of names, emails and phones, leaving out anything inside an existing token."""
-        protected = [m.span() for m in TOKEN_IN_TEXT.finditer(text)]
-        spans = sorted(self.spans(text), key=lambda s: (s.start, s.start - s.end))
+        """Non-overlapping spans of names, emails and phones, with any token already in the text cut out of them."""
+        spans = sorted(outside_tokens(self.spans(text), text), key=lambda s: (s.start, s.start - s.end))
         kept: list[Span] = []
         for span in spans:
             if kept and span.start < kept[-1].end:
-                continue
-            if any(span.start < end and start < span.end for start, end in protected):
                 continue
             kept.append(span)
         return kept
@@ -228,13 +225,44 @@ def chunks(text: str) -> list[tuple[int, int]]:
     return pieces
 
 
-def _merge(spans: list[Span], text: str) -> tuple[Span, ...]:
-    """Spans with overlapping ones joined into one, so no part of either is left raw; anything inside an existing token is left out."""
-    protected = [m.span() for m in TOKEN_IN_TEXT.finditer(text)]
-    merged: list[Span] = []
-    for span in sorted(spans, key=lambda s: (s.start, s.start - s.end)):
-        if _overlaps(span, protected):
+def outside_tokens(spans, text: str) -> list:
+    """The spans with every token already in text cut out of them.
+
+    A finder can read a token and the value written right beside it as one value, such as
+    "PERSON_0123456789abcdef Kenji Bauer" as one name. Dropping that span would leave the value
+    raw, and replacing it whole would replace the token too, so each part beside a token becomes
+    a span of its own, without the spaces and punctuation between them. A part with fewer than
+    two letters or digits, such as the s of "PERSON_0123456789abcdef's", is no value.
+    """
+    tokens = [m.span() for m in TOKEN_IN_TEXT.finditer(text)]
+    ends = [end for _, end in tokens]
+    out = []
+    for span in spans:
+        edges = [span.start]
+        i = bisect.bisect_right(ends, span.start)
+        while i < len(tokens) and tokens[i][0] < span.end:
+            edges += [max(tokens[i][0], span.start), min(tokens[i][1], span.end)]
+            i += 1
+        if len(edges) == 1:
+            out.append(span)
             continue
+        edges.append(span.end)
+        for low, high in zip(edges[::2], edges[1::2]):
+            if low > span.start:
+                while low < high and not text[low].isalnum():
+                    low += 1
+            if high < span.end:
+                while high > low and not text[high - 1].isalnum():
+                    high -= 1
+            if sum(c.isalnum() for c in text[low:high]) >= 2:
+                out.append(dataclasses.replace(span, start=low, end=high))
+    return out
+
+
+def _merge(spans: list[Span], text: str) -> tuple[Span, ...]:
+    """Spans with overlapping ones joined into one, so no part of either is left raw; tokens already in the text are cut out first."""
+    merged: list[Span] = []
+    for span in sorted(outside_tokens(spans, text), key=lambda s: (s.start, s.start - s.end)):
         if merged and span.start < merged[-1].end:
             if span.end > merged[-1].end:
                 merged[-1] = Span(merged[-1].start, span.end, merged[-1].kind)

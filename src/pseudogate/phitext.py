@@ -27,7 +27,7 @@ from functools import lru_cache
 from .backends import Result
 from .detect import name_words
 from .fakes import SHAPES, Fakes, names
-from .freetext import MAX_CELL_CHARS, WALK_ON, WITHHELD, walk
+from .freetext import MAX_CELL_CHARS, WALK_ON, WITHHELD, outside_tokens, walk
 from .phi import (
     AGE,
     BIRTH_YEAR,
@@ -42,7 +42,7 @@ from .phi import (
     json_key_change,
     large_zip_areas,
 )
-from .tokens import TOKEN_IN_TEXT, TOKEN_PATTERN
+from .tokens import TOKEN_PATTERN
 
 MODEL = "OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1"
 REVISION = "a2360d3f42526fc660ac3b2b2301e1c2d94eba61"
@@ -333,15 +333,14 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     CA or TX, SFO, JFK and CHF but not USD or LAX, and nearly every lower-case code. A column
     of codes would otherwise come back partly as made-up names, and grouping by it would split.
     A code inside longer text, such as the J of "J. Smith", keeps what the finder found.
+
+    A keyed token already in the text is cut out of every span, so the swap still finds it and a
+    value written right beside it is still replaced.
     """
     if _is_short_code(text):
         return []
     spans = list(found) + code_spans(text) + date_spans(text) + year_spans(text) + age_spans(text)
-    return _join_names(text, _merge(spans))
-
-
-def _hits_token(text: str, span: Span) -> bool:
-    return any(span.start < end and start < span.end for start, end in (m.span() for m in TOKEN_IN_TEXT.finditer(text)))
+    return _join_names(text, _merge(outside_tokens(spans, text)))
 
 
 def _is_pickle(data: bytes) -> bool:
@@ -574,9 +573,8 @@ class Cleaner:
         return self.fakes.for_value(kind, _as_text(value)) if mark is None else mark
 
     def _replace(self, text: str, spans: list[Span], mark: str | None = None) -> str:
-        kept = [span for span in spans if not _hits_token(text, span)]
         out, last = [], 0
-        for span in kept:
+        for span in spans:
             out.append(text[last : span.start])
             out.append(self._replacement(text[span.start : span.end], span.kind, mark))
             last = span.end
