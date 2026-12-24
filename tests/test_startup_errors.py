@@ -209,6 +209,20 @@ def test_a_missing_mysql_extra_names_the_uvx_and_pip_installs(scratch_env, tmp_p
     )
 
 
+def test_a_missing_presidio_extra_on_mysql_keeps_the_mysql_extra_in_the_fix():
+    """Intent (the MySQL setup work): a missing extra's fix names the mysql extra too, so following it
+    does not drop the MySQL driver."""
+    from pseudogate.cli import parse_args, startup_failure
+    from pseudogate.extras import MissingExtra
+    from pseudogate.source import from_args
+
+    args = parse_args(["--mysql", "mysql://reader@127.0.0.1:1/shop", "--clean-free-text"])
+    error = MissingExtra("presidio", "checking values and cleaning free text need the presidio extra and the spaCy model en_core_web_lg")
+    line = startup_failure(error, from_args(args, {}), args)
+    assert "start pseudogate with uvx --python 3.12 --from 'pseudogate[mysql,presidio]' " in line
+    assert "or pip install 'pseudogate[mysql,presidio]'" in line
+
+
 def test_mysql_refusing_the_password(scratch_env, tmp_path, mysql_server):
     """Intent (the MySQL setup work): a wrong password prints one line, and never the password, whether
     it came in MYSQL_PWD or in the URL."""
