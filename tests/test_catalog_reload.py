@@ -209,7 +209,7 @@ def test_a_query_naming_a_table_the_catalog_lacks_reads_it_again_at_most_once_a_
         now[0] += 1
         described = shop.describe_table("gift_card_uses")
     finally:
-        as_owner("DROP TABLE gift_cards, gift_card_uses")
+        as_owner("DROP TABLE IF EXISTS gift_cards, gift_card_uses")
     assert first == [["25.00"]]
     assert within_the_minute.value.reason == "unknown-table"
     assert "spent" in described
