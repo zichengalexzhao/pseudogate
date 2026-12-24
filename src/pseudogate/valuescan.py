@@ -2,15 +2,19 @@
 
 For each table, a sample of rows is read into memory, checked with the rule
 ``pseudogate suggest`` uses, and dropped. Only table names, column names and token kinds
-are logged or saved. Until a table is checked, queries that touch it are refused. A table
-whose rows cannot be read is never checked: it is served on name rules alone until --rescan.
+are logged or saved. Nothing is served from a table before its check: a query that touches
+an unchecked table moves it to the front of the scan and waits for its check, up to
+QUERY_WAIT seconds, and is refused after that. A table whose rows cannot be read is never
+checked: it is served on name rules alone until --rescan.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +33,7 @@ logger = logging.getLogger("pseudogate")
 SAVED_FILE = "pseudogate.detected.yaml"
 SAMPLE_ROWS = 20
 CELL_CHARS = 1000
+QUERY_WAIT = 15  # seconds a query waits for the check of an unchecked table it names
 # In the saved file, the "kind" of a column whose text holds personal data but is not one kind of it.
 FREE_TEXT = "free_text"
 HOW = "values"
@@ -114,13 +119,19 @@ class ValueScan:
         self._rows = rows
         self._save = save  # False for `pseudogate check`, which must leave the saved file as the server wrote it
         self._on_kind = on_kind
+        self.wait = QUERY_WAIT
         self._lock = threading.Lock()
+        self._ended = threading.Condition(self._lock)  # notified when a table's check ends
         self._pending: set[str] = set()
         self._failed: set[str] = set()
         self._saved = Saved({}, {}) if rescan or not path.exists() else read_saved(path)
         self.unreadable: frozenset[str] = self._saved.unreadable  # tables served on name rules alone
         self._thread: threading.Thread | None = None
-        self._todo: list[tuple[Table, list[str]]] = []
+        self._todo: list[tuple[Table, list[str]]] = []  # tables not started yet, in the order they are checked
+        self._current: str | None = None  # the table being checked now
+        self._started = 0.0  # when its check began, by time.monotonic()
+        self._checks = 0  # checks ended so far,
+        self._spent = 0.0  # and the seconds they took
 
     def start(self) -> None:
         """Apply the saved decisions, then check the other tables in a background thread."""
@@ -149,15 +160,73 @@ class ValueScan:
         with self._lock:
             return frozenset(self._pending | self._failed)
 
+    def wait_for(self, tables: list[Table]) -> None:
+        """Move these tables to the front of the scan and wait until each one's check ends.
+
+        Returns after ``wait`` seconds even if a check is still running. A check already
+        running is never stopped, so the wait can include the end of another table's check.
+        """
+        wanted = [table.display_name for table in tables]
+        deadline = time.monotonic() + self.wait
+        with self._lock:
+            front = sorted(
+                (item for item in self._todo if item[0].display_name in wanted),
+                key=lambda item: wanted.index(item[0].display_name),
+            )
+            if front:
+                self._todo = front + [item for item in self._todo if item[0].display_name not in wanted]
+            unchecked = [name for name in wanted if name in self._pending]
+            if unchecked:
+                logger.info("a query waits up to %g seconds for the value check of %s", self.wait, ", ".join(unchecked))
+            while self._pending.intersection(wanted):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return
+                self._ended.wait(left)
+
     def refusal(self, table: Table) -> str:
+        name = table.display_name
+        with self._lock:
+            if name in self._failed:
+                return (
+                    f"{name} could not be checked for personal data, so it is closed. "
+                    "Ask the person running pseudogate to look at its log."
+                )
+            left = len(self._pending)
+            if name == self._current:
+                place = "being checked now"
+            else:
+                ahead = next((i for i, (t, _) in enumerate(self._todo) if t.display_name == name), 0)
+                place = "next in line" if ahead == 0 else f"behind {_count(ahead, 'other table')}"
+            running = time.monotonic() - self._started if self._current else 0.0
+            each = self._spent / self._checks if self._checks else 0.0
+            # A query is refused only after waiting, so the check now running is often slower than
+            # those before it, and the pace so far would understate it: its own time is said instead.
+            if self._checks and running <= each:
+                pace = f" (about {_duration(left * each)} at the pace so far)"
+            elif self._checks:
+                rest = left - 1
+                pace = f" (the check now running has taken {_duration(running)} so far"
+                if rest:
+                    others = "the other one takes" if rest == 1 else f"the other {rest} take"
+                    pace += f"; {others} about {_duration(rest * each)} at the pace so far"
+                pace += ")"
+            elif self._current:
+                pace = f" (the first check has run for {_duration(running)} so far)"
+            else:
+                pace = ""
+        return (
+            f"Still checking this table for personal data: {name}. It is {place}, with "
+            f"{_count(left, 'table')} left to check in all{pace}. Try again shortly."
+        )
+
+    def status(self, table: Table) -> str:
+        """What a table listing says about a table queries may not touch yet."""
         with self._lock:
             failed = table.display_name in self._failed
         if failed:
-            return (
-                f"{table.display_name} could not be checked for personal data, so it is closed. "
-                "Ask the person running pseudogate to look at its log."
-            )
-        return f"Still checking this table, try again shortly: {table.display_name}."
+            return self.refusal(table).rstrip(".")
+        return "still checking this table for personal data, and a query on it waits for that check"
 
     def join(self, timeout: float | None = None) -> None:
         if self._thread:
@@ -177,8 +246,10 @@ class ValueScan:
         scanned = dict(self._saved.scanned)
         detected = dict(self._saved.detected)
         unreadable = set(self._saved.unreadable)
-        for table, columns in self._todo:
+        while (item := self._next()) is not None:
+            table, columns = item
             name = table.display_name
+            failed = False
             try:
                 self._check(table, columns, scanned, detected)
             except QueryTimeout as stopped:
@@ -188,18 +259,15 @@ class ValueScan:
                     stopped.seconds,
                 )
                 unreadable.add(name)
-                self._finish(name)
             except DatabaseError:
                 # A view the database cannot read row by row; the error text may quote data, so it is left out.
                 logger.warning("could not read rows from %s, so its text columns were not checked by value", name)
                 unreadable.add(name)
-                self._finish(name)
             except Exception as error:
                 # Only this table stays closed; say only the error's class, its message may quote a value.
                 logger.error("value scan failed table=%s error=%s", name, type(error).__name__)
-                with self._lock:
-                    self._pending.discard(name)
-                    self._failed.add(name)
+                failed = True
+            self._finish(name, failed)
         self.unreadable = frozenset(unreadable)
         if self._save:
             try:
@@ -209,6 +277,14 @@ class ValueScan:
         logger.info("value scan finished")
         if not any(c.kind or c.clean_text for t in self._catalog.tables for c in t.columns):
             logger.warning(NO_PERSONAL_WARNING)
+
+    def _next(self) -> tuple[Table, list[str]] | None:
+        with self._lock:
+            if not self._todo:
+                return None
+            item = self._todo.pop(0)
+            self._current, self._started = item[0].display_name, time.monotonic()
+            return item
 
     def _check(self, table: Table, columns: list[str], scanned: dict, detected: dict) -> None:
         name = table.display_name
@@ -232,8 +308,24 @@ class ValueScan:
             # A table with no rows shows nothing, so it is checked again on the next start.
             scanned[name] = frozenset(scanned.get(name, frozenset()) | set(columns))
         logger.info("value scan table=%s sampled=%d", name, len(rows))
-        self._finish(name)
 
-    def _finish(self, name: str) -> None:
+    def _finish(self, name: str, failed: bool) -> None:
+        # Called only after the check applied what it found, so a query let through sees it.
         with self._lock:
             self._pending.discard(name)
+            if failed:
+                self._failed.add(name)
+            self._current = None
+            self._checks += 1
+            self._spent += time.monotonic() - self._started
+            self._ended.notify_all()
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" + ("" if number == 1 else "s")
+
+
+def _duration(seconds: float) -> str:
+    if seconds < 90:
+        return _count(max(1, math.ceil(seconds)), "second")
+    return _count(round(seconds / 60), "minute")

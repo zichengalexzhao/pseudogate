@@ -65,8 +65,9 @@ def connect(errlog: Path, args: list[str], calls: list[tuple[str, dict]], env: d
         with errlog.open("a", encoding="utf-8") as log:
             async with Client(stdio_client(params, errlog=log)) as client:
                 tools = (await client.list_tools()).tools
-                # A started server checks values in the background and refuses queries on a
-                # table until it is checked; an agent retries, and so does this client.
+                # A started server checks values in the background; a query on a table not
+                # checked yet waits for it, and is refused if that takes too long. This client
+                # waits for the whole scan, so each call sees every table checked.
                 for _ in range(120):
                     listing = await client.call_tool("list_tables", {})
                     if "still checking" not in "\n".join(part.text for part in listing.content):

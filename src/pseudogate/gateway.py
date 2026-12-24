@@ -113,7 +113,7 @@ class Gateway:
                     f"{name} (detected by values)" for name in cleaned
                 )
             if waiting and table.display_name in waiting:
-                line += "; " + self.scan.refusal(table).rstrip(".").replace("Still checking", "still checking")
+                line += "; " + self.scan.status(table)
             if table.description:
                 line += f". {table.description}"
             lines.append(line)
@@ -133,6 +133,11 @@ class Gateway:
         if found is None:
             logger.info("describe_table refused reason=unknown-table")
             raise GatewayError(f"Table {table} is not available. Call list_tables to see the tables you can read.")
+        ref = self.catalog.table_ref(found).sql(dialect=self.catalog.dialect)
+        # The sample rows come first: their query waits for the table's value check, and the
+        # columns are described with what that check found.
+        entry = Entry("describe_table", f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}", client, user, phi=self.phi is not None)
+        result = self._run(entry.sql, entry.tool, entry=entry)
         lines = [f"{found.display_name}" + (f": {found.description}" if found.description else "")]
         lines.append("| column | type | comes back as | description |")
         lines.append("| --- | --- | --- | --- |")
@@ -148,9 +153,6 @@ class Gateway:
                     else "value"
                 )
             lines.append(f"| {column.name} | {column.type} | {shown} | {_cell(self._note(column.description))} |")
-        ref = self.catalog.table_ref(found).sql(dialect=self.catalog.dialect)
-        entry = Entry("describe_table", f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}", client, user, phi=self.phi is not None)
-        result = self._run(entry.sql, entry.tool, entry=entry)
         if self.phi:
             heading = "Sample rows (PHI mode changes applied; made-up stand-ins are not real values):"
         else:
@@ -200,7 +202,7 @@ class Gateway:
                 if found:
                     line += f"; {words}: " + ", ".join(found)
             if waiting and table.display_name in waiting:
-                line += "; " + self.scan.refusal(table).rstrip(".").replace("Still checking", "still checking")
+                line += "; " + self.scan.status(table)
             if table.description:
                 line += f". {table.description}"
             lines.append(line)
@@ -281,15 +283,22 @@ class Gateway:
         sql, tool = entry.sql, entry.tool
         cleaner = self.cleaner
         try:
-            # Read before rewriting: a table that finishes its check during the rewrite
-            # was rewritten without its detected columns and must still wait.
-            waiting = self.scan.waiting() if self.scan else frozenset()
-            query = rewrite(
-                sql, self.catalog, max_rows=self.max_rows, allow_functions=self.allow_functions, phi=self.phi
-            )
-            for table in query.tables:
-                if table.display_name in waiting:
-                    raise Refused("still-checking", self.scan.refusal(table))
+            waited = False
+            while True:
+                # Read before rewriting: a table that finishes its check during the rewrite
+                # was rewritten without its detected columns and must still wait.
+                waiting = self.scan.waiting() if self.scan else frozenset()
+                query = rewrite(
+                    sql, self.catalog, max_rows=self.max_rows, allow_functions=self.allow_functions, phi=self.phi
+                )
+                unchecked = [table for table in query.tables if table.display_name in waiting]
+                if not unchecked:
+                    break
+                if waited:
+                    raise Refused("still-checking", self.scan.refusal(unchecked[0]))
+                # Then rewritten again, with the columns the checks found.
+                self.scan.wait_for(unchecked)
+                waited = True
             only = None  # clean every output column
             marked: frozenset[int] | None = frozenset()  # output positions that came through a cleaner; None is all
             if cleaner is None and self.column_cleaner and query.text_columns != frozenset():

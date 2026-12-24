@@ -108,6 +108,9 @@ BIGQUERY_MISSING_COLUMN = (
     re.compile(r"Unrecognized name: (?P<name>[^;\s]+)(?:; Did you mean (?P<match>[^?\s]+)\?)?"),
     re.compile(r"Name (?P<name>\S+) not found inside (?P<qualifier>\S+)"),
 )
+# A Postgres spread sample reads this many pages per row asked: 100 pages, 800 kB, for 20
+# rows. Each page holds at least one row unless its rows were deleted, so it finds enough.
+SAMPLE_PAGES_PER_ROW = 5
 BIGQUERY_TYPE_ERRORS = (
     "No matching signature for",
     "Invalid date",
@@ -182,20 +185,30 @@ def _mark_keys(catalog: Catalog, keys) -> None:
 
 
 def _sample_sql(
-    table: Table, columns: list[str], rows: int, dialect: str, *, spread: bool = False, cell_chars: int | None = None
+    table: Table,
+    columns: list[str],
+    rows: int,
+    dialect: str,
+    *,
+    spread: bool = False,
+    cell_chars: int | None = None,
+    percent: float | None = None,
 ) -> str:
     """The first ``rows`` rows, or with ``spread`` rows picked across the whole table.
 
     ``cell_chars`` cuts each cell in the database, so a huge text cell never reaches memory.
+    On Postgres, ``percent`` picks the rows from that share of the table's pages
+    (TABLESAMPLE SYSTEM) rather than from all of them.
     """
     cells = [exp.column(c, quoted=True) for c in columns]
     if cell_chars:
         cells = [exp.Substring(this=c, start=exp.Literal.number(1), length=exp.Literal.number(cell_chars)) for c in cells]
     query = exp.select(*cells)
     ref = exp.Table(this=exp.to_identifier(table.name, quoted=True), db=exp.to_identifier(table.schema, quoted=True))
+    if percent is not None:
+        ref.set("sample", exp.TableSample(method=exp.var("SYSTEM"), percent=exp.Literal.number(repr(percent))))
     query = query.from_(ref)
     if spread and dialect == "postgres":
-        # A view cannot take TABLESAMPLE, so Postgres sorts by a random number instead.
         query = query.order_by(exp.Rand()).limit(rows)
         return query.sql(dialect=dialect)
     sql = query.sql(dialect=dialect)
@@ -541,12 +554,26 @@ class PostgresBackend:
     def sample(
         self, table: Table, columns: list[str], rows: int, *, spread: bool = False, cell_chars: int | None = None
     ) -> list[tuple]:
-        sql = _sample_sql(table, columns, rows, self.dialect, spread=spread, cell_chars=cell_chars)
+        """Rows of the given columns, raw: the first ones, or with ``spread`` ones from across the table.
+
+        A spread sample of a table reads about SAMPLE_PAGES_PER_ROW pages per row asked, picked
+        at random with TABLESAMPLE SYSTEM, and takes its rows at random from those pages. A
+        view cannot take TABLESAMPLE, and pages of deleted rows can leave the sample short,
+        so then every row is sorted by a random number instead, which reads the whole table.
+        """
         with self._lock:
             started = time.monotonic()
             try:
                 with self._open().cursor() as cursor:
-                    cursor.execute(sql)
+                    percent = self._sample_percent(cursor, table, rows) if spread else None
+                    if percent is not None:
+                        cursor.execute(
+                            _sample_sql(table, columns, rows, self.dialect, spread=True, cell_chars=cell_chars, percent=percent)
+                        )
+                        found = cursor.fetchall()
+                        if len(found) >= rows or percent >= 100:
+                            return found
+                    cursor.execute(_sample_sql(table, columns, rows, self.dialect, spread=spread, cell_chars=cell_chars))
                     return cursor.fetchall()
             except self._psycopg.Error as error:
                 if self._timed_out(error, started):
@@ -560,6 +587,34 @@ class PostgresBackend:
         # limit counts as stopped by statement_timeout. This clock starts before the server's,
         # so it never reads less than the time the server counted.
         return error.sqlstate == QUERY_CANCELED and time.monotonic() - started >= self.timeout
+
+    def _sample_percent(self, cursor, table: Table, rows: int) -> float | None:
+        """The share of a table's pages to sample for ``rows`` rows, or None for a view or foreign table.
+
+        The size is read from the files, which is exact even before the table was ever analyzed.
+        A query on a table also reads its partitions and inheriting tables, so their pages count;
+        a partitioned table's own size is 0.
+        """
+        cursor.execute(
+            """
+            SELECT c.relkind, (
+                WITH RECURSIVE tree(oid) AS (
+                    VALUES (c.oid)
+                    UNION ALL
+                    SELECT i.inhrelid FROM pg_inherits i JOIN tree t ON i.inhparent = t.oid
+                )
+                SELECT sum(pg_relation_size(oid)) FROM tree
+            )::bigint / current_setting('block_size')::bigint
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %s AND c.relname = %s
+            """,
+            [table.schema, table.name],
+        )
+        found = cursor.fetchone()
+        if found is None or found[0] not in ("r", "p", "m"):
+            return None
+        pages = found[1] or 0
+        return min(100.0, 100.0 * rows * SAMPLE_PAGES_PER_ROW / pages) if pages else 100.0
 
     def _end_transaction(self) -> None:
         # A lost connection is already closed; rolling it back would raise over the
