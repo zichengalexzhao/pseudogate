@@ -198,10 +198,21 @@ class ValueScan:
             else:
                 ahead = next((i for i, (t, _) in enumerate(self._todo) if t.display_name == name), 0)
                 place = "next in line" if ahead == 0 else f"behind {_count(ahead, 'other table')}"
-            if self._checks:
-                pace = f" (about {_duration(left * self._spent / self._checks)} at the pace so far)"
+            running = time.monotonic() - self._started if self._current else 0.0
+            each = self._spent / self._checks if self._checks else 0.0
+            # A query is refused only after waiting, so the check now running is often slower than
+            # those before it, and the pace so far would understate it: its own time is said instead.
+            if self._checks and running <= each:
+                pace = f" (about {_duration(left * each)} at the pace so far)"
+            elif self._checks:
+                rest = left - 1
+                pace = f" (the check now running has taken {_duration(running)} so far"
+                if rest:
+                    others = "the other one takes" if rest == 1 else f"the other {rest} take"
+                    pace += f"; {others} about {_duration(rest * each)} at the pace so far"
+                pace += ")"
             elif self._current:
-                pace = f" (the first check has run for {_duration(time.monotonic() - self._started)} so far)"
+                pace = f" (the first check has run for {_duration(running)} so far)"
             else:
                 pace = ""
         return (

@@ -660,7 +660,8 @@ each cell.
   moves it to the front of the scan and waits up to 15 seconds for its check. If the
   check is still running then, it is refused with "Still checking this table for
   personal data", how many tables are left and roughly how long they take at the pace so
-  far. `list_tables` says which tables are still being checked. If a table's check
+  far; when the check now running is slower than those before it, it says how long that
+  check has run. `list_tables` says which tables are still being checked. If a table's check
   fails, the table stays closed and the log names the error class.
 - The decisions are saved to `pseudogate.detected.yaml` beside the config file (or in
   the current folder, or where `--detected-file` says; when the current folder cannot be
@@ -688,13 +689,13 @@ the unlabelled demo shop is ready in 1.5 seconds and fully checked in 1.8; a sec
 reads the saved file and is ready in 0.7. A scratch database of 200 tables with four
 text columns and 1,000 rows each is ready to serve in 0.9 seconds and fully checked in
 29; the second start takes 1.6. On Postgres, a table's sample reads about 100 pages
-(800 kB) whatever its size: on a made-up table of 3 million rows (317 MB) it took under
-0.01 seconds, where sorting the whole table by `random()` took about 1 second. A Postgres
-view is still read whole, and on DuckDB the spread sample reads each whole table, so a view
-over a large join or a very large DuckDB table can hit `query_timeout` (30 seconds by
-default). The scan then checks the table's first rows instead, and skips the table only when
-those also take longer, as for a view that aggregates a large join; label its columns, or
-list them under `public:`.
+(800 kB) whatever its size: on a made-up table of 3 million rows (317 MB, 40,576 pages) it
+took 3 to 15 milliseconds, where sorting the whole table by `random()` read every page and
+took about 1 second. A Postgres view is still read whole, and on DuckDB the spread sample
+reads each whole table, so a view over a large join or a very large DuckDB table can hit
+`query_timeout` (30 seconds by default). The scan then checks the table's first rows instead,
+and skips the table only when those also take longer, as for a view that aggregates a large
+join; label its columns, or list them under `public:`.
 
 ## Free text
 

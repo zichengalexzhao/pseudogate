@@ -134,6 +134,38 @@ def test_a_query_whose_table_is_not_checked_within_the_wait_is_refused_with_the_
     assert "still checking" not in gateway.list_tables()
 
 
+def test_a_refusal_behind_a_slow_check_says_how_long_that_check_has_run(shop, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    sample = DuckDBBackend.sample
+
+    def slow_second(self, table, columns, rows, **options):
+        if table.name == "contacts":
+            return []  # the first check, quick
+        if table.name == "customers":
+            entered.set()
+            release.wait(10)
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(DuckDBBackend, "sample", slow_second)
+    gateway = start(shop, monkeypatch)
+    gateway.scan.wait = 0.5
+    try:
+        entered.wait(5)
+        with pytest.raises(GatewayError) as refused:
+            gateway.run_query("SELECT note FROM support_notes")
+        # Seen live: one slow check among quick ones, and the pace of the quick ones alone said
+        # about 2 seconds for a scan that took 7 more.
+        assert re.fullmatch(
+            r"Still checking this table for personal data: main\.support_notes\. It is next in line, with 4 tables "
+            r"left to check in all \(the check now running has taken \d+ seconds? so far; the other 3 take about "
+            r"\d+ seconds? at the pace so far\)\. Try again shortly\.",
+            str(refused.value),
+        )
+    finally:
+        release.set()
+    gateway.scan.join()
+
+
 def test_a_first_query_on_the_last_table_of_a_large_file_is_answered_while_the_scan_runs(tmp_path, monkeypatch):
     path = tmp_path / "large.duckdb"
     with duckdb.connect(str(path)) as con:
