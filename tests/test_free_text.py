@@ -409,11 +409,24 @@ def test_an_email_typed_as_a_format_string_is_still_refused(cleaning_gateway):
 
 
 def test_an_error_quoting_a_typed_email_gives_no_details_when_no_cleaned_column_is_read(detected_gateway):
+    # Both databases quote the text they failed to convert in the error's first sentence.
+    with pytest.raises(GatewayError) as failure:
+        detected_gateway.run_query(f"SELECT CAST('{TOP_CUSTOMER['email']}' AS INTEGER) FROM orders")
+    assert TOP_CUSTOMER["email"] not in str(failure.value)
+    assert "EMAIL" not in str(failure.value)
+    assert "withheld" in str(failure.value)
+
+
+def test_an_error_that_quoted_a_typed_email_only_in_its_sql_line_keeps_its_first_sentence(detected_gateway):
+    # From the SQL-errors work: quoted SQL lines are dropped from database errors, and the first
+    # sentence is kept. DuckDB quotes the typed email only on its LINE 1 line here.
+    if detected_gateway.catalog.dialect != "duckdb":
+        pytest.skip("Postgres quotes the typed text in its first sentence, as the test above covers")
     with pytest.raises(GatewayError) as failure:
         detected_gateway.run_query(f"SELECT '{TOP_CUSTOMER['email']}' + 1 FROM orders")
     assert TOP_CUSTOMER["email"] not in str(failure.value)
     assert "EMAIL" not in str(failure.value)
-    assert "withheld" in str(failure.value)
+    assert "Could not choose a best candidate function" in str(failure.value)
 
 
 def test_an_error_on_a_date_part_query_keeps_its_hint(detected_gateway):
