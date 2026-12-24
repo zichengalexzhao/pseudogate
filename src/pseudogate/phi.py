@@ -48,13 +48,20 @@ from .refusal import Refused
 logger = logging.getLogger("pseudogate")
 
 # Both forms: an MCP client that starts pseudogate with uvx is not fixed by pip install.
+# A fix that names only the phi extra would replace the source's own extra, so callers pass
+# the whole fix, built from every extra the server uses.
 PHI_EXTRA = install_fix({"phi"})
-NOTICE = (
-    "PHI mode is on: columns get Safe Harbor changes inside the database, and text and JSON "
-    f"columns are withheld until the phi extra is installed ({PHI_EXTRA}). It can miss PHI in text, "
-    "and in columns whose name and type do not show it; it alone does not make data de-identified "
-    "under HIPAA; this is not legal advice"
-)
+
+
+def notice(fix: str = PHI_EXTRA) -> str:
+    return (
+        "PHI mode is on: columns get Safe Harbor changes inside the database, and text and JSON "
+        f"columns are withheld until the phi extra is installed ({fix}). It can miss PHI in text, "
+        "and in columns whose name and type do not show it; it alone does not make data de-identified "
+        "under HIPAA; this is not legal advice"
+    )
+
+
 NOTICE_CLEAN = (
     "PHI mode is on: columns get Safe Harbor changes inside the database, and text and JSON "
     "are cleaned in this process by a finder that can miss identifiers. It can miss PHI in text, "
@@ -90,7 +97,7 @@ BINARY = "binary data"
 TIME_OF_DAY = "a time of day, which is part of a date"
 DATE_NUMBER = "a date stored as a number or text"
 DATE_INTERVAL = "an age or date stored as an interval, which can give away the date"
-TEXT = f"text or JSON, which needs the phi extra: {PHI_EXTRA}"
+TEXT = "text or JSON, which needs the phi extra"
 
 # Where a refusal of a removed or withheld column points; the Postgres endpoint swaps it for its own.
 HIDDEN_COLUMN_HINT = "Call describe_table to see what each column comes back as."
@@ -314,7 +321,7 @@ def json_key_change(name: str) -> tuple[str, str | None] | None:
     return None
 
 
-def classify(tables: list[Table], public: list[Label], *, clean_text: bool = False) -> None:
+def classify(tables: list[Table], public: list[Label], *, clean_text: bool = False, fix: str = PHI_EXTRA) -> None:
     """Give every column its PHI change.
 
     A labelled column keeps its kind, so stand-ins join where its tokens would; a label wins
@@ -338,8 +345,11 @@ def classify(tables: list[Table], public: list[Label], *, clean_text: bool = Fal
             else:
                 column.change, column.why, column.kind = _change_for_name(column)
                 column.detected = "name" if column.change == FAKE else ""
-            if clean_text and column.change == WITHHELD and column.why == TEXT:
-                column.change, column.why = CLEAN, "text"
+            if column.change == WITHHELD and column.why == TEXT:
+                if clean_text:
+                    column.change, column.why = CLEAN, "text"
+                else:
+                    column.why = f"{TEXT}: {fix}"
             elif clean_text and column.change == REMOVED and column.why == BINARY:
                 if _ends_with(name_words(column.name), PICTURE_TERMS):
                     column.why = PICTURE  # a photo stays removed: no checkpoint blob is named photo
@@ -519,6 +529,7 @@ class Mode:
 
     fakes: Fakes
     today: Callable[[], datetime.date] = datetime.date.today
+    fix: str = PHI_EXTRA  # how to install the phi extra, as the notice and list_tables word it
 
     def cutoff(self) -> int:
         return birth_cutoff(self.today())

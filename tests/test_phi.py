@@ -18,6 +18,7 @@ import json
 import logging
 import random
 import re
+import sys
 from urllib.parse import urlparse
 
 import duckdb
@@ -633,6 +634,33 @@ def test_a_misspelled_column_lists_only_the_columns_phi_mode_serves(clinic, clin
 # --- what the agent and the person running pseudogate are told -----------------------------
 
 
+@pytest.mark.parametrize(
+    ("source", "url", "extras"),
+    [
+        ("postgres", "postgresql://reader@127.0.0.1:1/clinic", "phi,postgres"),
+        ("mysql", "mysql://reader@127.0.0.1:1/clinic", "mysql,phi"),
+    ],
+)
+def test_every_line_that_names_the_phi_fix_names_the_source_extra_too(source, url, extras, clinic_duckdb, monkeypatch):
+    # Following a fix that names the phi extra alone would replace the database's own extra.
+    from pseudogate.cli import _phi_fix
+
+    monkeypatch.setattr("pseudogate.phitext.available", lambda: False)
+    monkeypatch.setitem(sys.modules, "presidio_analyzer", None)
+    fix = _phi_fix(parse_args([f"--{source}", url, "--phi"]))
+    assert f"pseudogate[{extras}]" in fix and "pseudogate[phi]" not in fix
+
+    assert fix in phi.notice(fix)
+    gateway = open_clinic("duckdb", str(clinic_duckdb), "--phi", monkeypatch=monkeypatch, config=None)
+    gateway.phi.fix = fix
+    listed = gateway.list_tables()
+    gateway.backend.close()
+    classified = Table("main", "t", [Column("notes", "VARCHAR")])
+    phi.classify([classified], [], fix=fix)
+    assert classified.columns[0].why == f"{phi.TEXT}: {fix}"
+    assert f"to clean them, {fix}." in listed
+
+
 def test_list_and_describe_say_what_each_column_becomes(duckdb_clinic):
     listed = duckdb_clinic.list_tables()
     described = duckdb_clinic.describe_table("patients")
@@ -646,7 +674,7 @@ def test_list_and_describe_say_what_each_column_becomes(duckdb_clinic):
     assert rows["age"] == "age; over 89 shown as '90 or older'"
     assert rows["zip"] == "first 3 ZIP digits; 000 where that area has 20,000 people or fewer"
     assert rows["photo"] == "removed: binary data"
-    assert rows["intake"] == f"withheld: {phi.TEXT}"
+    assert rows["intake"] == f"withheld: {phi.TEXT}: {phi.PHI_EXTRA}"
     assert rows["state"] == "value, listed under public: and served unchanged"
 
 
