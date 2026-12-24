@@ -17,11 +17,12 @@ number column of the same name, so a table waits for the check of each other tab
 an unchecked number column of a name it shares. A table's declared primary key of one number
 column, which already comes back as key stand-ins, shares them the same way at start. A table
 whose rows cannot be read has those number columns withheld until --rescan, unless they are
-named like a measure. A reload's tables take part as startup's do: a new table's number
-columns are checked, get the stand-ins of a record number of their name, and give theirs to
-the columns of their name in every table, served ones included, which wait for that check.
-Once the startup checks end, at every start, PHI mode also counts which tables and public:
-columns can single out one person (singling.py), in the scan's thread, after ``then``.
+named like a measure. A reload's tables take part as startup's do: each number column a
+reload checks, whether its table is new, it is new or it is checked again, gets the stand-ins
+of a record number of its name and gives its own to the columns of its name in every table,
+served ones included, which wait for that check. Once the startup checks end, at every start,
+PHI mode also counts which tables and public: columns can single out one person
+(singling.py), in the scan's thread, after ``then``.
 """
 
 from __future__ import annotations
