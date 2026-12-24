@@ -10,7 +10,8 @@ checked: it is served on name rules alone until --rescan.
 In PHI mode the scan also reads the number columns no rule names and tells record numbers
 from measures (phi.judge_numbers). A record number becomes key stand-ins, and so does every
 number column of the same name, so a table waits for the check of each other table that has
-an unchecked number column of a name it shares. A table whose rows cannot be read has those
+an unchecked number column of a name it shares. A table's declared primary key of one number
+column, which already comes back as key stand-ins, shares them the same way at start. A table whose rows cannot be read has those
 number columns withheld until --rescan, unless they are named like a measure.
 """
 
@@ -457,12 +458,18 @@ class ValueScan:
         Stand-ins of one kind join, so the tables still join on it. Only the column found by
         its values is saved as detected; the others are found again from it at each start, so
         listing it under public: serves them as stored too.
+
+        A declared primary key of one number column already comes back as key stand-ins
+        (phi.classify), so it is a source too, known before any check. A part of a key of
+        several columns, such as a line number, is no record number of its own and is not.
         """
         found: dict[str, str] = {}
         for table in self._catalog.tables:
+            key = [c for c in table.columns if c.primary]
             for column in table.columns:
                 judged = self._detected.get((table.display_name, column.name)) == phi.RECORD_NUMBER
-                if judged and column.change == phi.FAKE and phi.type_class(column.type) == "number":
+                declared = key == [column] and column.kind == phi.RECORD_NUMBER
+                if (judged or declared) and column.change == phi.FAKE and phi.type_class(column.type) == "number":
                     found.setdefault(ascii_lower(column.name), f"{table.display_name}.{column.name}")
         if not found:
             return

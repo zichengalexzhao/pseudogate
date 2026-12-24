@@ -835,6 +835,37 @@ def test_a_number_column_of_a_record_numbers_name_gets_its_stand_ins(tmp_path, m
     assert "main.visits.chart comes back as made-up key stand-ins, as main.patients.chart does" in caplog.text
 
 
+def test_a_number_column_named_as_a_declared_primary_key_gets_its_stand_ins(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "keyed.duckdb"
+    wards = {chart: 1 + i % 2 for i, chart in enumerate(CHART_NUMBERS)}
+    with duckdb.connect(str(path)) as con:
+        # No foreign key ties visits to patients. beds has a key of two columns, whose parts are
+        # no record numbers of their own.
+        con.execute(
+            "CREATE TABLE patients (chart INTEGER PRIMARY KEY, ward INTEGER);"
+            "CREATE TABLE visits (chart INTEGER, ward INTEGER);"
+            "CREATE TABLE beds (ward INTEGER, bed INTEGER, PRIMARY KEY (ward, bed));"
+        )
+        con.executemany("INSERT INTO patients VALUES (?, ?)", list(wards.items()))
+        con.executemany("INSERT INTO visits VALUES (?, ?)", [(chart, wards[chart]) for chart in VISIT_CHARTS])
+        con.executemany("INSERT INTO beds VALUES (?, ?)", [(1, 1), (1, 2), (2, 1)])
+    gateway = open_clinic("duckdb", str(path), "--phi", monkeypatch=monkeypatch, config=None)
+    visits = table_rows(gateway.run_query("SELECT chart, ward FROM visits"))
+    patients = set(charts(gateway, "SELECT chart FROM patients"))
+    by_ward = table_rows(
+        gateway.run_query(
+            "SELECT p.ward, COUNT(*) FROM visits v JOIN patients p ON v.chart = p.chart GROUP BY p.ward ORDER BY p.ward"
+        )
+    )
+    gateway.backend.close()
+    assert {chart for chart, _ in visits} <= patients and len(patients) == len(CHART_NUMBERS)
+    # Visits of 7781204 and 7781311 are in ward 1, the one of 7781205 in ward 2.
+    assert by_ward == [["1", "4"], ["2", "1"]]
+    assert sorted(ward for _, ward in visits) == ["1", "1", "1", "1", "2"]
+    assert "main.visits.chart comes back as made-up key stand-ins, as main.patients.chart does" in caplog.text
+    assert "main.visits.ward comes back" not in caplog.text
+
+
 def test_a_record_number_listed_public_comes_back(tmp_path, monkeypatch, caplog):
     # Listed after a first start saved it as a record number, as an owner fixing a false hit does.
     open_records(tmp_path, monkeypatch).backend.close()

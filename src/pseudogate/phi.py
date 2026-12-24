@@ -15,8 +15,8 @@ them before any reply (phitext.py), and SQL cannot compute on them meanwhile:
 - street, city, county, coordinates, geography and image columns are removed;
 - a number column no rule names becomes made-up key stand-ins when a sample of its values is
   whole numbers nearly all different, as record numbers are, unless its name or fractions mark
-  a measure, and so does every number column of the same name (the value scan, valuescan.py,
-  checks this in the background);
+  a measure, and so does every number column of the same name as it or as a declared primary
+  key of one number column (the value scan, valuescan.py, checks this in the background);
 - text, JSON and other binary columns are cleaned in this process when the phi extra is
   installed, and withheld otherwise.
 

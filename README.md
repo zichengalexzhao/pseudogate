@@ -963,9 +963,11 @@ key stand-ins, as a key does, until you list it under `public:`. A number column
 name in any other table gets the same stand-ins: a chart number repeats in a visits table,
 where its values are not nearly all different. Equal values get equal stand-ins, so the
 tables still join, group and count on it. Listing the found column under `public:` serves the
-columns of its name as stored too. A code different in each row that names no one, such as a
-lookup table's department code or a row number, also comes back as stand-ins; list it under
-`public:` to serve it.
+columns of its name as stored too. A table's declared primary key of one number column, which
+comes back as key stand-ins as every key does, gives them to number columns of its name the
+same way, from the start; a part of a key of several columns does not. A code different in
+each row that names no one, such as a lookup table's department code or a row number, also
+comes back as stand-ins; list it under `public:` to serve it.
 
 A column named like a measure, such as `charge`, `amount`, `total`, `length_of_stay_days`,
 `count`, `dose` or `score`, or one with a fraction in its sample, is served as stored, since
@@ -1800,7 +1802,8 @@ those are installed, and skip those checks when not. Optional suites:
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
   works). The tests load the demo tables, and two copies of `orders` partitioned by
   `customer_id` ranges and by load day, into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
-  (default `pseudogate_demo`), and leave the dataset in place for the next run. They use
+  (default `pseudogate_demo`), create a view `order_tickets` over `orders` there, and leave
+  the dataset in place for the next run. They use
   Application Default Credentials, or an access token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
 
 The PHI accuracy bench measures, for each of the 18 Safe Harbor identifier kinds, how many
