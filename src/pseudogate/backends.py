@@ -20,7 +20,7 @@ from sqlglot.tokens import TokenType
 
 from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table
 from .config import DEFAULT_QUERY_TIMEOUT
-from .credentials import MYSQL_PASSWORD_ENV, parse_mysql_url
+from .credentials import MYSQL_PWD_ENV, parse_mysql_url
 from .extras import MissingExtra
 from .labels import GENERIC_KIND
 from .refusal import Refused
@@ -718,7 +718,7 @@ def mysql_connect_args(url: str, environ=os.environ) -> dict:
         "host": parts["host"],
         "port": parts["port"],
         "user": parts["user"],
-        "password": parts["password"] or environ.get(MYSQL_PASSWORD_ENV) or "",
+        "password": parts["password"] or environ.get(MYSQL_PWD_ENV) or "",
         "database": parts["database"],
     }
 

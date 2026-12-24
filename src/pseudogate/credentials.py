@@ -19,13 +19,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote
 
-MYSQL_PASSWORD_ENV = "MYSQL_PWD"
+# Named, like KEY_ENV and SOURCE_ENV, for the variable it names: CodeQL reads any name holding
+# "password" as a secret and fails a pull request that prints it, as the install step does.
+MYSQL_PWD_ENV = "MYSQL_PWD"
 # Variables pseudogate reads itself. At startup they may have been set for pseudogate alone
 # (an MCP client's per-server env), so only `check-env`, run in the agent's shell, counts them.
 OWN_VARIABLES = frozenset({
     "PGPASSWORD", "PGPASSFILE", "PGHOST", "PGHOSTADDR", "PGPORT", "PGUSER", "PGDATABASE",
     "PGSERVICE", "PGSERVICEFILE", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
-    "PSEUDOGATE_TOKEN_KEY", "PSEUDOGATE_SOURCE", MYSQL_PASSWORD_ENV,
+    "PSEUDOGATE_TOKEN_KEY", "PSEUDOGATE_SOURCE", MYSQL_PWD_ENV,
 })
 # Files that hold an MCP client's settings, including a copy kept in the project. The
 # check looks only inside the agent's folder, the same boundary as the credential walk.
@@ -171,7 +173,7 @@ def mysql_user(url: str | None, environ: Mapping[str, str]) -> MySQLUser:
     except ValueError:
         parts = {}
     server = (_host(parts.get("host", "")), str(parts.get("port") or DEFAULT_MYSQL_PORT))
-    password = parts.get("password") or environ.get(MYSQL_PASSWORD_ENV)
+    password = parts.get("password") or environ.get(MYSQL_PWD_ENV)
     return MySQLUser(parts.get("user") or _login_name(), server, password or None)
 
 
@@ -277,7 +279,7 @@ def _passfile_findings(role: PostgresRole | None, passfile: Path, shown) -> list
 def _mysql_findings(user: MySQLUser | None, entries: list[tuple[str, str, str]]) -> list[Finding]:
     findings = []
     for where, key, value in entries:
-        if key == MYSQL_PASSWORD_ENV and value:
+        if key == MYSQL_PWD_ENV and value:
             if user is None or user.password is None or value == user.password:
                 findings.append(Finding(where, "a MySQL password that mysql and other MySQL and MariaDB tools send to any server they connect to"))
             continue

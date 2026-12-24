@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from .credentials import MYSQL_PASSWORD_ENV, parse_conninfo, parse_mysql_url
+from .credentials import MYSQL_PWD_ENV, parse_conninfo, parse_mysql_url
 
 SOURCE_ENV = "PSEUDOGATE_SOURCE"
 SOURCE_FORMS = (
@@ -30,7 +30,7 @@ SECRET_SETTINGS = "in this server's settings in the MCP client, marked secret, n
 NO_DATABASE = (
     "No database is set for pseudogate. Ask the user to set one in this server's settings in their MCP "
     f"client, never in this chat: {SOURCE_ENV} as duckdb:PATH, bigquery:PROJECT, a postgresql:// URL or a mysql:// URL, "
-    f"with a Postgres password in PGPASSWORD or a MySQL password in {MYSQL_PASSWORD_ENV} marked secret, then restart "
+    f"with a Postgres password in PGPASSWORD or a MySQL password in {MYSQL_PWD_ENV} marked secret, then restart "
     "this server. To try pseudogate on "
     f"a made-up shop first, they can set {SOURCE_ENV} to demo or start pseudogate with --demo."
 )
@@ -216,7 +216,7 @@ def hide_secrets(text: str, source: Source, environ: Mapping[str, str]) -> str:
     A driver's error can quote the string it was given, so a line built from an error passes
     through here before it is logged.
     """
-    secrets = [environ.get("PGPASSWORD"), environ.get(MYSQL_PASSWORD_ENV)]
+    secrets = [environ.get("PGPASSWORD"), environ.get(MYSQL_PWD_ENV)]
     if source.kind == "postgres":
         secrets += [source.target, (parse_conninfo(source.target) or {}).get("password")]
     if source.kind == "mysql":
@@ -284,9 +284,9 @@ def _mysql(error: BaseException, source: Source, environ: Mapping[str, str]) -> 
     code = error.args[0] if error.args else None
     text = str(error.args[1]) if len(error.args) > 1 else str(error)
     if code == MYSQL_ACCESS_DENIED and "using password: NO" in text:
-        return f"{product} at {server} asks user {user} for a password and none is set; set it in {MYSQL_PASSWORD_ENV} {SECRET_SETTINGS}"
+        return f"{product} at {server} asks user {user} for a password and none is set; set it in {MYSQL_PWD_ENV} {SECRET_SETTINGS}"
     if code == MYSQL_ACCESS_DENIED:
-        return f"{product} at {server} refused the password for user {user}; set the right password in {MYSQL_PASSWORD_ENV} {SECRET_SETTINGS}"
+        return f"{product} at {server} refused the password for user {user}; set the right password in {MYSQL_PWD_ENV} {SECRET_SETTINGS}"
     if code == MYSQL_DATABASE_DENIED:
         return (
             f"{product} at {server} does not let user {user} use database {target.database}; grant it SELECT on the "

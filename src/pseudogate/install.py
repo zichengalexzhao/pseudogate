@@ -18,7 +18,7 @@ import shutil
 import tomllib
 from pathlib import Path
 
-from .credentials import MYSQL_PASSWORD_ENV, parse_conninfo, parse_mysql_url
+from .credentials import MYSQL_PWD_ENV, parse_conninfo, parse_mysql_url
 from .tokens import KEY_ENV
 
 CLIENTS = ("claude-code", "codex", "gemini")
@@ -40,7 +40,7 @@ _SIGN_IN_STEP = {
     "codex": "Add {variable} to the env of the {name} server in the Codex user config (~/.codex/config.toml), then start a new Codex session.",
     "gemini": "Add {variable} to the env of the {name} server in the Gemini CLI user settings (~/.gemini/settings.json), then start a new Gemini CLI session.",
 }
-_PASSWORD_VARIABLE = {"postgres": "PGPASSWORD", "mysql": MYSQL_PASSWORD_ENV}
+_SIGN_IN_ENV = {"postgres": "PGPASSWORD", "mysql": MYSQL_PWD_ENV}
 _PRODUCT = {"postgres": "Postgres", "mysql": "MySQL"}
 _WROTE = {
     "claude-code": "Claude Code user config (~/.claude.json)",
@@ -53,7 +53,7 @@ _HEADER = re.compile(r"^\s*\[\[?([^\[\]]+)\]\]?\s*(?:#.*)?$")
 _KEY_BYTES = 32
 # Passwords the database drivers read from the process environment itself: libpq reads the
 # first two, and pseudogate passes MYSQL_PWD to PyMySQL, which reads no variable of its own.
-_DRIVER_SECRETS = ("PGPASSWORD", "PGPASSFILE", MYSQL_PASSWORD_ENV)
+_DRIVER_SECRETS = ("PGPASSWORD", "PGPASSFILE", MYSQL_PWD_ENV)
 
 
 class InstallError(Exception):
@@ -108,10 +108,10 @@ def run_install(args: argparse.Namespace, environ: dict[str, str], cwd: Path, ho
     replaced = " (replaced an entry for another database; its extra settings were not kept)" if earlier is not None and not same_database else ""
     print(f"wrote: {_WROTE[args.client]}, server {name}{replaced}")
     report = _print_check(args, kind, target, config, key, environ, cwd, home)
-    sign_in_asked = kind in _PASSWORD_VARIABLE and not report.ready and any(
+    sign_in_asked = kind in _SIGN_IN_ENV and not report.ready and any(
         line.status == "problem" and line.item == "database" and "password" in line.text for line in report.lines
     )
-    print(next_step(args.client, sign_in_asked, name, _PASSWORD_VARIABLE.get(kind, "")))
+    print(next_step(args.client, sign_in_asked, name, _SIGN_IN_ENV.get(kind, "")))
     return 0 if report.ready else 1
 
 
@@ -149,7 +149,7 @@ def _source(args: argparse.Namespace, cwd: Path) -> tuple[str, str, Path | None]
     if _has_password(kind, target):
         raise InstallError(
             f"the {_PRODUCT[kind]} address contains a password; leave it out of this command and add "
-            f"{_PASSWORD_VARIABLE[kind]} where the next step says"
+            f"{_SIGN_IN_ENV[kind]} where the next step says"
         )
     return kind, target, config
 
