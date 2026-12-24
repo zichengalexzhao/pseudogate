@@ -1037,9 +1037,9 @@ on one or two columns served with their values can narrow to one person and read
 that person's row: on the demo clinic, `WHERE state = 'DC'` returns one patient, and a join
 reads that patient's diagnosis code and charge. pseudogate does not refuse such a query.
 
-At every start in PHI mode, once the value scan's checks end, the startup log and
-`pseudogate check` warn about what can single out one person, naming tables and columns and
-never a value:
+At every start in PHI mode, once the value scan's checks end and schema's value hints are
+read, the startup log warns about what can single out one person, and `pseudogate check`
+reports the same, naming tables and columns and never a value:
 
 - tables with fewer than 11 rows, since the
   [CMS cell size suppression policy](https://www.hhs.gov/guidance/document/cms-cell-suppression-policy)
@@ -1053,13 +1053,14 @@ pseudogate: PHI mode: main.patients.state is listed under public:, and nearly ev
 ```
 
 Each count is one query in the database, one per table and one per `public:` column, on the
-connection schema hints use: it stops after 5 seconds or `query_timeout`, whichever is
-shorter, and on BigQuery it runs only when its dry run reads under 100 MB and no more than
-`max_bytes`. Only the counts leave the database. They are read again at each start and never
-saved. A table or column whose count fails gets no warning. A number column served as stored
-has its own warning, above. No warning does not mean no one can be singled out: two or three
-columns together, such as a birth year, a 3-digit ZIP code and a `public:` column, can single
-someone out in a table of any size.
+connection schema hints use, so the agent's queries do not wait behind them. It stops after
+5 seconds on DuckDB, Postgres, MySQL and MariaDB and 30 seconds on BigQuery, and never later
+than `query_timeout`. On BigQuery a count runs only when its dry run reads under 100 MB and no
+more than `max_bytes`, and it is billed like any query. Only the counts leave the database.
+They are read again at each start and never saved. A table or column whose count fails gets
+no warning. A number column served as stored has its own warning, above. No warning does not
+mean no one can be singled out: two or three columns together, such as a birth year, a 3-digit
+ZIP code and a `public:` column, can single someone out in a table of any size.
 
 ### Made-up stand-ins
 

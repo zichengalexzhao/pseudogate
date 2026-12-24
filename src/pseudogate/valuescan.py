@@ -14,7 +14,7 @@ an unchecked number column of a name it shares. A table's declared primary key o
 column, which already comes back as key stand-ins, shares them the same way at start. A table whose rows cannot be read has those
 number columns withheld until --rescan, unless they are named like a measure. Once the checks
 end, at every start, PHI mode also counts which tables and public: columns can single out one
-person (singling.py), in the scan's thread, before ``then``.
+person (singling.py), in the scan's thread, after ``then``.
 """
 
 from __future__ import annotations
@@ -204,10 +204,10 @@ class ValueScan:
 
         ``then`` runs in that thread once every table is checked, or in a thread of its own when
         none needs checking; join() waits for it either way. In PHI mode the singling counts run
-        just before it.
+        just after it, so the schema hints it reads never wait behind them.
         """
         if self._numbers:
-            then = self._singling_first(then)
+            then = self._singling_after(then)
         self._todo = self.apply_saved()
         self._waits = self._waits_for(self._todo)
         self._pending.update(self._waits)
@@ -222,13 +222,13 @@ class ValueScan:
                 self._thread = threading.Thread(target=then, name=name, daemon=True)
                 self._thread.start()
 
-    def _singling_first(self, then):
+    def _singling_after(self, then):
         def run() -> None:
+            if then is not None:
+                then()
             # A scan stopped as the server closes starts no count.
             if not self._stopped.is_set():
                 self.singling = singling.check(self._backend, self._catalog, self._stopped.is_set)
-            if then is not None:
-                then()
 
         return run
 

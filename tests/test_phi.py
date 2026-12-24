@@ -1164,7 +1164,9 @@ def test_a_table_of_11_rows_or_more_whose_public_columns_repeat_gets_no_singling
     ]
 
 
-def test_closing_during_the_singling_counts_starts_no_further_count(clinic_duckdb, monkeypatch):
+def test_schema_hints_are_read_before_the_singling_counts_and_a_close_starts_no_further_count(clinic_duckdb, monkeypatch):
+    # Review finding: the counts ran before the hints, so an agent's schema hints waited behind
+    # one count per table and per public: column.
     release, started = threading.Event(), threading.Event()
     counts = []
     read, join = DuckDBBackend.hint_rows, ValueScan.join
@@ -1173,7 +1175,7 @@ def test_closing_during_the_singling_counts_starts_no_further_count(clinic_duckd
         if "first_rows" in sql:  # a singling count, not a schema hint
             counts.append(sql)
             started.set()
-        assert release.wait(10)
+            assert release.wait(10)
         return read(self, sql, rows)
 
     def release_then_join(self, timeout=None):
@@ -1185,7 +1187,9 @@ def test_closing_during_the_singling_counts_starts_no_further_count(clinic_duckd
     monkeypatch.setattr(ValueScan, "join", release_then_join)
     gateway = open_clinic("duckdb", str(clinic_duckdb), monkeypatch=monkeypatch, join=False)
     assert started.wait(10)
+    hints_read = gateway.hints.join(0)
     _close(gateway)
+    assert hints_read
     assert len(counts) == 1  # of 10: one per clinic table and one per public: column
 
 
