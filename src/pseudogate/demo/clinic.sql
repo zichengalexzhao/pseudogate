@@ -87,6 +87,11 @@ CREATE TABLE transport (
     pickup_lng DOUBLE PRECISION
 );
 
+COMMENT ON COLUMN providers.specialty IS 'Clinical specialty the provider practices.';
+COMMENT ON COLUMN visits.reason_code IS 'Short code for the reason for the visit.';
+COMMENT ON COLUMN visits.diagnosis_notes IS 'Free text a clinician wrote about the visit.';
+COMMENT ON COLUMN visits.length_of_stay_days IS 'Whole days between admit and discharge.';
+
 INSERT INTO providers VALUES
     ('PR-01', 'Ilsabet Marrowind', 'MD-ORX-71122', 'cardiology', 97405),
     ('PR-02', 'Cadwallon Fenwyck', 'MD-MAX-30418', 'family medicine', 2134),
