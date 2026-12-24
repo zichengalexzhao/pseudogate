@@ -23,6 +23,11 @@ Intent (a reported leak): a value the query spells out of letters cut from other
 such as city names, and joined never gets the token its column gives either: a value found in
 an output column the query builds by joining or computing stored values shows [personal data],
 and one stored text cut or chosen keeps its tokens.
+
+Intent (a reported leak): a name written right after a token in one text cell, such as a token
+column joined to a note, is replaced like any other name. Presidio can read the token and the
+name as one name, and that span used to be dropped whole because it touched a token, so the
+name came back raw.
 """
 
 from __future__ import annotations
@@ -254,6 +259,31 @@ def test_a_span_inside_an_existing_token_is_dropped():
         analyze=lambda **_: [SimpleNamespace(entity_type="PERSON", start=start + 2, end=start + 9)]
     )
     assert Detector(analyzer).find(text) == []
+
+
+def test_a_span_over_a_token_and_the_name_after_it_keeps_the_name():
+    text = f"{KENJI_EMAIL} Kenji Bauer asked about the late parcel."
+    end = text.index(" asked")
+    analyzer = SimpleNamespace(analyze=lambda **_: [SimpleNamespace(entity_type="PERSON", start=0, end=end)])
+    assert [(s.kind, text[s.start : s.end]) for s in Detector(analyzer).find(text)] == [("PERSON", "Kenji Bauer")]
+    cleaned = Cleaner(TokenKey(TEST_KEY.encode()), Detector(analyzer)).clean_text(text)
+    assert cleaned == f"{KENJI_EMAIL} {KENJI} asked about the late parcel."
+
+
+def test_a_letter_left_beside_a_token_is_no_name():
+    text = f"{KENJI}'s parcel is late."
+    end = text.index(" parcel")
+    analyzer = SimpleNamespace(analyze=lambda **_: [SimpleNamespace(entity_type="PERSON", start=0, end=end)])
+    assert Detector(analyzer).find(text) == []
+    assert Cleaner(TokenKey(TEST_KEY.encode()), Detector(analyzer)).clean_text(text) == text
+
+
+def test_a_name_written_right_after_a_token_gets_its_token(detector):
+    # Presidio reads this email token and the name after it as one name.
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), detector)
+    text = f"{KENJI_EMAIL} Kenji Bauer asked about the late parcel."
+    assert cleaner.clean_text(text) == f"{KENJI_EMAIL} {KENJI} asked about the late parcel."
+    assert cleaner.clean_text(text, PERSONAL_MARK) == f"{KENJI_EMAIL} {PERSONAL_MARK} asked about the late parcel."
 
 
 def test_a_missing_spacy_model_stops_startup_without_downloading(monkeypatch):
@@ -533,6 +563,22 @@ def test_two_stored_texts_joined_show_the_mark(backend_source, tmp_path, monkeyp
     mark = PERSONAL_MARK
     assert table_rows(joined) == [[f"{mark} called from {mark} about a late parcel. Send the update to {mark}. Milltown"]]
     assert BUILT_MARK_NOTE in joined
+
+
+def test_a_token_column_joined_to_a_note_marks_the_name_after_the_token(backend_source, tmp_path, monkeypatch, detector):
+    # Presidio reads customer 7's full_name token and the name that opens the note as one name.
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    gateway = names_only_gateway(*backend_source, tmp_path, monkeypatch)
+    try:
+        joined = gateway.run_query(
+            "SELECT c.full_name || ' ' || s.note AS n FROM support_notes s JOIN customers c ON c.id = s.customer_id "
+            "WHERE s.id = 1"
+        )
+    finally:
+        gateway.backend.close()
+    mark = PERSONAL_MARK
+    assert table_rows(joined) == [[f"{KENJI} {mark} called from {mark} about a late parcel. Send the update to {mark}."]]
+    assert not [raw for raw in NOTE_RAW if raw in joined]
 
 
 @pytest.mark.parametrize(

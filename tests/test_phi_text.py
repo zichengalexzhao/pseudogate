@@ -242,6 +242,18 @@ def test_a_company_name_the_model_finds_takes_the_employer_columns_stand_in():
     assert cleaned == f"Works night shifts at {shared.for_token(KEY.token('COMPANY', 'Vexholt Cooperage'))}"
 
 
+def test_a_value_written_right_after_a_keyed_token_is_still_replaced():
+    # The model and the code rule can read a token and the identifier after it as one span. The
+    # token stays for the swap, and the identifier gets the fake its column gets.
+    shared = fakes()
+    token = KEY.token("PERSON", "Zebadiah Quux")
+    clean = Cleaner(shared, Marks(**{f"{token}:666-01-4821": "SSN"}))
+    text = f"Checked {token}:666-01-4821 before the visit."
+    ssn = shared.for_token(KEY.token("SSN", "666-01-4821"))
+    assert clean.clean_text(text) == f"Checked {token}:{ssn} before the visit."
+    assert clean.clean_text(text, PERSONAL_MARK) == f"Checked {token}:{PERSONAL_MARK} before the visit."
+
+
 def test_a_fake_is_not_computed_from_the_value():
     first = Fakes(KEY, random.Random(1)).for_value("PERSON", "Zebadiah Quux")
     second = Fakes(KEY, random.Random(1)).for_value("PERSON", "Completely Different Name")
