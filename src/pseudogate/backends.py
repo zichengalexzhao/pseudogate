@@ -118,6 +118,8 @@ BIGQUERY_TYPE_ERRORS = (
     "Bad numeric value",
     "Bad bool value",
 )
+# Seconds a BigQuery cancel request, sent once the agent has its answer, may take with its retries.
+CANCEL_SECONDS = 30.0
 
 
 @dataclass
@@ -692,14 +694,7 @@ class BigQueryBackend:
                     key, query.uses_key, maximum_bytes_billed=cap, job_timeout_ms=_milliseconds(seconds)
                 ),
             )
-            try:
-                rows_iter = job.result(max_results=max_rows + 1, timeout=seconds)
-            except concurrent.futures.TimeoutError:
-                self._cancel(job)
-                raise QueryTimeout(seconds) from None
-            columns = [f.name for f in rows_iter.schema]
-            types = [f.field_type + ("[]" if f.mode == "REPEATED" else "") for f in rows_iter.schema]
-            rows = [tuple(row.values()) for row in rows_iter]
+            columns, types, rows = self._read_until(job, max_rows + 1, started + seconds)
         except GoogleAPICallError as error:
             # BigQuery stops a job at job_timeout_ms itself and reports it failed. This clock
             # started before the job was created, so it never reads less than BigQuery's.
@@ -713,14 +708,54 @@ class BigQueryBackend:
             ) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, bytes_scanned=scanned, types=types)
 
-    def _cancel(self, job) -> None:
-        from google.api_core.exceptions import GoogleAPICallError
+    def _read_until(self, job, max_results: int, deadline: float) -> tuple[list, list, list]:
+        """Wait for a job and read its rows, or raise QueryTimeout at the deadline and cancel it."""
+        from google.api_core.exceptions import RetryError
 
+        bigquery = self._bigquery
+        seconds = self.settings.query_timeout
+        answer: concurrent.futures.Future = concurrent.futures.Future()
+
+        def read() -> None:
+            try:
+                # The retry's deadline ends this thread's retries once the agent has its answer.
+                rows_iter = job.result(
+                    max_results=max_results, timeout=seconds, retry=bigquery.DEFAULT_RETRY.with_deadline(seconds)
+                )
+                schema = rows_iter.schema
+                types = [f.field_type + ("[]" if f.mode == "REPEATED" else "") for f in schema]
+                answer.set_result(([f.name for f in schema], types, [tuple(row.values()) for row in rows_iter]))
+            except BaseException as error:
+                answer.set_exception(error)
+
+        # QueryJob.result's timeout does not bound its wait: each poll asks BigQuery to hold the
+        # request open for up to ten seconds, under a transport timeout of at least 120, so it
+        # returns only when BigQuery ends the job, seconds after job_timeout_ms. This thread stops
+        # waiting at the deadline instead. The client may be shared between threads: its DB-API
+        # module declares threadsafety 2.
+        threading.Thread(target=read, name="bigquery-read", daemon=True).start()
         try:
-            job.cancel()
-        except GoogleAPICallError as error:
-            # job_timeout_ms already asks BigQuery to stop the job; the agent's answer is the
-            # same whether this second request lands.
+            return answer.result(timeout=max(0.0, deadline - time.monotonic()))
+        except (concurrent.futures.TimeoutError, RetryError):
+            # A RetryError comes only past the deadline, which each request counts from its own
+            # start. The agent's answer does not wait for the cancel request's round trip.
+            threading.Thread(target=self._cancel, args=(job,), name="bigquery-cancel", daemon=True).start()
+            raise QueryTimeout(seconds) from None
+
+    def _cancel(self, job) -> None:
+        bigquery = self._bigquery
+        try:
+            # A new job object, since the reading thread may still be updating this one.
+            self._client.cancel_job(
+                job.job_id,
+                project=job.project,
+                location=job.location,
+                timeout=CANCEL_SECONDS,
+                retry=bigquery.DEFAULT_RETRY.with_deadline(CANCEL_SECONDS),
+            )
+        except Exception as error:
+            # job_timeout_ms already asks BigQuery to stop the job, and this thread has no caller
+            # to raise to: the agent was answered when the limit passed.
             logger.warning("could not cancel a BigQuery job that ran past query_timeout error=%s", type(error).__name__)
 
     def sample(
