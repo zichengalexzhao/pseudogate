@@ -104,7 +104,14 @@ class PgError(Exception):
     """An error to send the client as an ErrorResponse."""
 
     def __init__(
-        self, code: str, message: str, *, severity: str = "ERROR", hint: str | None = None, reason: str | None = None
+        self,
+        code: str,
+        message: str,
+        *,
+        severity: str = "ERROR",
+        hint: str | None = None,
+        reason: str | None = None,
+        routine: str | None = None,
     ):
         super().__init__(message)
         self.code = code
@@ -112,6 +119,7 @@ class PgError(Exception):
         self.severity = severity
         self.hint = hint
         self.reason = reason or ENDPOINT_REFUSALS.get(code, "unsupported")  # for the audit line
+        self.routine = routine  # the Postgres function that would raise it, for clients that read the R field
 
 
 @dataclass
@@ -524,15 +532,19 @@ class Session:
         self._record(entry)
         return self._rows(result, "duckdb", None)
 
-    def _rows(self, result: Result, dialect: str, fields) -> Outcome:
-        types = result.types or [None] * len(result.columns)
-        if fields is None:
-            fields = []
-            for i, name in enumerate(result.columns):
-                oid = column_oid(dialect, types[i], [row[i] for row in result.rows])
-                if (result.cleaned is None or i in result.cleaned) and _cleaned_as_text(oid):
-                    oid = TEXT
-                fields.append((name, oid))
+    def _rows(self, result: Result, dialect: str, described: list[tuple[str, int]] | None) -> Outcome:
+        """The outcome of a query; ``described`` is what a Describe of its statement announced."""
+        if described is None:
+            fields = _fields(result, dialect, result.rows)
+        elif _fields(result, dialect, []) == described:
+            fields = described
+        else:
+            # The client was told other columns, and reads these rows by them. A catalog read
+            # can change a table under a prepared statement (a column added or dropped under
+            # SELECT *, or a check that turns a column into tokens); Postgres then refuses the
+            # statement in these words until it is prepared again, and pgjdbc prepares it again
+            # when the error names this routine.
+            raise PgError("0A000", "cached plan must not change result type", routine="RevalidateCachedQuery")
         outcome = Outcome(f"SELECT {len(result.rows)}", fields, result.rows)
         if result.truncated:
             outcome.notices.append(Notice(
@@ -718,6 +730,22 @@ class Session:
             raise PgError("26000", f'prepared statement "{name}" does not exist')
         del self.statements[name]
         return self._session(sql, Outcome("DEALLOCATE"))
+
+
+def _fields(result: Result, dialect: str, rows: list[tuple]) -> list[tuple[str, int]]:
+    """(name, type oid) of each result column, each type checked against its values in ``rows``.
+
+    A Describe reads no rows, so with ``rows`` empty this is what a Describe of the statement
+    announced, while its columns and their types are unchanged.
+    """
+    types = result.types or [None] * len(result.columns)
+    fields = []
+    for i, name in enumerate(result.columns):
+        oid = column_oid(dialect, types[i], [row[i] for row in rows])
+        if (result.cleaned is None or i in result.cleaned) and _cleaned_as_text(oid):
+            oid = TEXT
+        fields.append((name, oid))
+    return fields
 
 
 def _cleaned_as_text(oid: int) -> bool:

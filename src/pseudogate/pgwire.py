@@ -158,7 +158,8 @@ class PgServer:
         self.max_connections = max_connections
         catalog = gateway.catalog
         self.copy = CatalogCopy(
-            catalog,
+            lambda: gateway.catalog,
+            waiting=lambda: gateway.scan.waiting() if gateway.scan else frozenset(),
             dialect=catalog.dialect,
             database=catalog.database or "pseudogate",
             version=f"PostgreSQL {SERVER_VERSION} (pseudogate)",
@@ -247,10 +248,14 @@ def _cstring(text: str) -> bytes:
     return text.encode("utf-8").replace(b"\x00", b"") + b"\x00"
 
 
-def _error_fields(severity: str, code: str, message: str, hint: str | None = None) -> bytes:
+def _error_fields(
+    severity: str, code: str, message: str, hint: str | None = None, routine: str | None = None
+) -> bytes:
     body = b"S" + _cstring(severity) + b"V" + _cstring(severity) + b"C" + _cstring(code) + b"M" + _cstring(message)
     if hint:
         body += b"H" + _cstring(hint)
+    if routine:
+        body += b"R" + _cstring(routine)
     return body + b"\x00"
 
 
@@ -519,7 +524,7 @@ class Connection:
                     self.skipping = True
 
     def _error(self, error: PgError) -> None:
-        self.send(b"E", _error_fields(error.severity, error.code, error.message, error.hint))
+        self.send(b"E", _error_fields(error.severity, error.code, error.message, error.hint, error.routine))
 
     def _notice(self, notice: Notice) -> None:
         self.send(b"N", _error_fields(notice.severity, notice.code, notice.message))

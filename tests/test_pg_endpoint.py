@@ -38,6 +38,7 @@ import duckdb
 import psycopg
 import pytest
 from conftest import (
+    CLINIC_SCHEMA,
     CUSTOMER_COUNT,
     JOIN_OF_FIVE,
     MYSQL_READER,
@@ -53,12 +54,14 @@ from conftest import (
 )
 from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
+from test_catalog_reload import GRANT, as_owner, open_phi_clinic
 from test_free_text import KENJI_NOTE, RAW_TEXT_QUERIES
 from test_phi import open_clinic
 from test_phi_text import Marks
 
 from bench.phi.traces import packb, packed_message
-from pseudogate import pgwire
+from pseudogate import phi, pgwire
+from pseudogate.backends import PostgresBackend
 from pseudogate.cli import build_endpoint, endpoint_password, main, parse_serve_pg_args
 from pseudogate.gateway import GatewayError
 from pseudogate.pgtypes import SCALARS
@@ -148,7 +151,22 @@ def test_the_top_customer_question_works_through_the_endpoint(endpoint):
     assert top == [(KENJI_EMAIL, TOP_CUSTOMER["orders"])]
 
 
-@pytest.mark.skipif(shutil.which("psql") is None, reason="psql is not installed")
+needs_psql = pytest.mark.skipif(shutil.which("psql") is None, reason="psql is not installed")
+
+
+def psql(endpoint: Endpoint, command: str) -> str:
+    """psql's unaligned output, without headers, of one command sent through the endpoint."""
+    done = subprocess.run(
+        ["psql", "-X", "-A", "-t", "-h", endpoint.server.host, "-p", str(endpoint.server.port),
+         "-U", "agent", "-d", "shop", "-c", command],
+        env=dict(os.environ, PGPASSWORD=endpoint.password, PGCONNECT_TIMEOUT="5"),
+        capture_output=True, text=True, timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+@needs_psql
 def test_psql_reads_tokens_and_lists_the_served_tables(shop_source, monkeypatch):
     """Also over MySQL and MariaDB, from the plan's MySQL proof part, which asks to try serve-pg
     with psql there. Their results come back as PyMySQL reads them, so an integer column comes
@@ -156,23 +174,12 @@ def test_psql_reads_tokens_and_lists_the_served_tables(shop_source, monkeypatch)
     integer = "bigint" if shop_source[0] == "mysql" else "integer"
     gateway = open_gateway(*shop_source, monkeypatch=monkeypatch)
     endpoint = serve(gateway)
-    env = dict(os.environ, PGPASSWORD=endpoint.password, PGCONNECT_TIMEOUT="5")
-
-    def psql(command: str) -> str:
-        done = subprocess.run(
-            ["psql", "-X", "-A", "-t", "-h", endpoint.server.host, "-p", str(endpoint.server.port),
-             "-U", "agent", "-d", "shop", "-c", command],
-            env=env, capture_output=True, text=True, timeout=60,
-        )
-        assert done.returncode == 0, done.stderr
-        return done.stdout
-
     try:
-        assert psql("SELECT full_name, email FROM customers WHERE id = 7").split() == [f"{KENJI}|{KENJI_EMAIL}"]
-        assert [line.split("|")[1] for line in psql(r"\dt").split()] == SERVED
-        described = [line.split("|")[:2] for line in psql(r"\d customers").split()]
+        assert psql(endpoint, "SELECT full_name, email FROM customers WHERE id = 7").split() == [f"{KENJI}|{KENJI_EMAIL}"]
+        assert [line.split("|")[1] for line in psql(endpoint, r"\dt").split()] == SERVED
+        described = [line.split("|")[:2] for line in psql(endpoint, r"\d customers").split()]
         assert described[:3] == [["id", integer], ["full_name", "text"], ["email", "text"]]
-        described = [line.split("|")[:2] for line in psql(r"\d orders").split()]
+        described = [line.split("|")[:2] for line in psql(endpoint, r"\d orders").split()]
         assert described[2:4] == [["ordered_on", "date"], ["total", "numeric"]]
     finally:
         endpoint.server.close()
@@ -982,6 +989,11 @@ def described_types(endpoint: Endpoint, sql: str) -> list[tuple[str, int]]:
     return fields
 
 
+def message_fields(body: bytes) -> dict[str, str]:
+    """The fields of an ErrorResponse or NoticeResponse, by their one-letter codes."""
+    return {field[:1].decode(): field[1:].decode() for field in body.split(b"\x00") if field}
+
+
 def notices_on_sign_in(endpoint: Endpoint) -> list[dict[str, str]]:
     """The fields of each notice the endpoint sends between sign-in and its first ReadyForQuery."""
     client = RawClient(endpoint.server.host, endpoint.server.port)
@@ -991,10 +1003,7 @@ def notices_on_sign_in(endpoint: Endpoint) -> list[dict[str, str]]:
         replies = client.until(b"Z")
     finally:
         client.close()
-    return [
-        {field[:1].decode(): field[1:].decode() for field in body.split(b"\x00") if field}
-        for kind, body in replies if kind == b"N"
-    ]
+    return [message_fields(body) for kind, body in replies if kind == b"N"]
 
 
 def test_phi_catalog_lists_only_the_served_columns_typed_as_they_come_back(clinic_endpoint, monkeypatch):
@@ -1192,6 +1201,249 @@ def test_the_catalog_follows_a_column_the_value_scan_removes(tmp_path, monkeypat
         gateway.backend.close()
     assert scanning == [("visit", "integer"), ("remark", "text")]
     assert scanned == [("visit", "integer")]
+
+
+# ---- catalog reloads ---------------------------------------------------------------------
+# Intent (the plan's "endpoint refresh" part): once pseudogate read the catalog again while it
+# ran, serve-pg's catalog copy still listed the tables read at startup. Now the copy is rebuilt
+# between statements when the catalog changes: \dt and \d list a new table or column once its
+# value check ends, typed as it comes back, a dropped one leaves, a prepared statement naming a
+# dropped column gets the error Postgres gives, and PHI mode's copy keeps listing only the
+# columns it serves. A DuckDB file cannot change while pseudogate holds it, so these run on
+# Postgres, and they call the reload instead of waiting for it. The data is the made-up demo
+# shop and clinic.
+
+# orders in src/pseudogate/demo/shop.sql, as psql's \d lists it on Postgres.
+ORDERS_AS_LISTED = [
+    ("id", "integer"), ("customer_id", "integer"), ("ordered_on", "date"), ("total", "numeric"),
+    ("status", "character varying"),
+]
+
+
+def psql_columns(endpoint: Endpoint, table: str) -> list[tuple[str, str]]:
+    """(name, type) of each column psql's \\d lists for a table."""
+    return [tuple(line.split("|")[:2]) for line in psql(endpoint, rf"\d {table}").splitlines()]
+
+
+def psql_tables(endpoint: Endpoint) -> list[str]:
+    """The table names psql's \\dt lists."""
+    return [line.split("|")[1] for line in psql(endpoint, r"\dt").splitlines()]
+
+
+@dataclass
+class HeldSamples:
+    entered: threading.Event  # a value check began to sample a table
+    release: threading.Event  # set by the test to let it read
+
+
+def hold_samples(monkeypatch) -> HeldSamples:
+    """Hold each value-check sample of a Postgres table until the test releases it."""
+    held = HeldSamples(threading.Event(), threading.Event())
+    sample = PostgresBackend.sample
+
+    def holding(self, table, columns, rows, **options):
+        held.entered.set()
+        assert held.release.wait(10), "the test never released the sample"
+        return sample(self, table, columns, rows, **options)
+
+    monkeypatch.setattr(PostgresBackend, "sample", holding)
+    return held
+
+
+@pytest.fixture
+def reloading_endpoint(postgres_demo, monkeypatch):
+    """serve-pg over the demo shop on Postgres, with what the test needs to read the catalog again."""
+    gateway = open_gateway("postgres", postgres_demo, monkeypatch=monkeypatch)
+    served = serve(gateway)
+    yield served, gateway
+    served.server.close()
+    gateway.backend.close()
+
+
+@pytest.fixture
+def checking_endpoint(postgres_demo, monkeypatch, detector):
+    """As reloading_endpoint, with value checks on and each sample held until the test releases it."""
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    gateway = open_gateway("postgres", postgres_demo, monkeypatch=monkeypatch)
+    served = serve(gateway)
+    held = hold_samples(monkeypatch)
+    yield served, gateway, held
+    held.release.set()
+    served.server.close()
+    gateway.backend.close()
+
+
+@needs_psql
+def test_a_column_added_after_a_reload_is_listed_by_backslash_d(checking_endpoint):
+    served, gateway, held = checking_endpoint
+    # payee matches no name rule, so only the value check finds the person in it.
+    as_owner(f"ALTER TABLE orders ADD COLUMN payee VARCHAR DEFAULT '{TOP_CUSTOMER['full_name']}'")
+    try:
+        gateway.refresh.reload()
+        assert held.entered.wait(10)
+        while_checking = psql_columns(served, "orders")
+        held.release.set()
+        gateway.scan.join()
+        checked = psql_columns(served, "orders")
+    finally:
+        held.release.set()
+        as_owner("ALTER TABLE orders DROP COLUMN payee")
+    assert while_checking == ORDERS_AS_LISTED
+    assert checked == ORDERS_AS_LISTED + [("payee", "text")]  # PERSON tokens are text
+
+
+@needs_psql
+def test_a_new_table_is_listed_only_after_its_check(checking_endpoint):
+    served, gateway, held = checking_endpoint
+    as_owner(
+        "CREATE TABLE refunds AS SELECT o.id, o.customer_id, c.full_name AS payee "
+        "FROM orders o JOIN customers c ON c.id = o.customer_id",
+        GRANT.format("refunds"),
+    )
+    try:
+        gateway.refresh.reload()
+        assert held.entered.wait(10)
+        while_checking = psql_tables(served)
+        held.release.set()
+        gateway.scan.join()
+        checked = psql_tables(served)
+        described = psql_columns(served, "refunds")
+    finally:
+        held.release.set()
+        as_owner("DROP TABLE refunds")
+    assert while_checking == SERVED
+    assert checked == sorted(SERVED + ["refunds"])
+    assert described == [("id", "integer"), ("customer_id", "integer"), ("payee", "text")]
+
+
+@needs_psql
+def test_a_table_dropped_after_a_reload_leaves_backslash_dt(postgres_demo, monkeypatch):
+    as_owner(
+        "ALTER TABLE orders ADD COLUMN gift_note VARCHAR DEFAULT 'Happy birthday'",
+        "CREATE TABLE gift_wraps AS SELECT 1 AS id, 'red' AS colour",
+        GRANT.format("gift_wraps"),
+    )
+    gateway = served = None
+    try:
+        gateway = open_gateway("postgres", postgres_demo, monkeypatch=monkeypatch)
+        served = serve(gateway)
+        tables, columns = psql_tables(served), psql_columns(served, "orders")
+        as_owner("ALTER TABLE orders DROP COLUMN gift_note", "DROP TABLE gift_wraps")
+        gateway.refresh.reload()
+        tables_after, columns_after = psql_tables(served), psql_columns(served, "orders")
+    finally:
+        as_owner("ALTER TABLE orders DROP COLUMN IF EXISTS gift_note", "DROP TABLE IF EXISTS gift_wraps")
+        if served is not None:
+            served.server.close()
+        if gateway is not None:
+            gateway.backend.close()
+    assert tables == sorted(SERVED + ["gift_wraps"])
+    assert columns == ORDERS_AS_LISTED + [("gift_note", "character varying")]
+    assert tables_after == SERVED
+    assert columns_after == ORDERS_AS_LISTED
+
+
+def test_a_reload_keeps_the_oid_of_each_table_listed_before(reloading_endpoint):
+    """psql's \\d reads a table's oid in one query and its columns by that oid in the next. carts
+    sorts before customers, so had the copy numbered the tables afresh, customers' oid would have
+    gone to carts, and a \\d customers across the reload would have listed carts' columns."""
+    served, gateway = reloading_endpoint
+    with served.connect() as conn:
+        before = dict(conn.execute("SELECT relname, oid FROM pg_class").fetchall())
+        as_owner("CREATE TABLE carts AS SELECT 1 AS id, 7 AS customer_id", GRANT.format("carts"))
+        try:
+            gateway.refresh.reload()
+            after = dict(conn.execute("SELECT relname, oid FROM pg_class").fetchall())
+        finally:
+            as_owner("DROP TABLE carts")
+    assert sorted(before) == SERVED
+    assert {name: after[name] for name in before} == before
+    assert after["carts"] not in before.values()
+
+
+def test_a_prepared_statement_naming_a_dropped_column_gets_42703(postgres_demo, monkeypatch):
+    as_owner("ALTER TABLE orders ADD COLUMN gift_note VARCHAR DEFAULT 'Happy birthday'")
+    gateway = served = None
+    sql = "SELECT gift_note FROM orders WHERE id = %s"
+    try:
+        gateway = open_gateway("postgres", postgres_demo, monkeypatch=monkeypatch)
+        served = serve(gateway)
+        with served.connect() as conn:
+            first = conn.execute(sql, [1000], prepare=True).fetchall()
+            as_owner("ALTER TABLE orders DROP COLUMN gift_note")
+            gateway.refresh.reload()
+            with pytest.raises(psycopg.errors.UndefinedColumn) as dropped:
+                conn.execute(sql, [1000], prepare=True)
+            counted = conn.execute("SELECT count(*) FROM orders").fetchone()
+    finally:
+        as_owner("ALTER TABLE orders DROP COLUMN IF EXISTS gift_note")
+        if served is not None:
+            served.server.close()
+        if gateway is not None:
+            gateway.backend.close()
+    assert first == [("Happy birthday",)]
+    assert dropped.value.sqlstate == "42703"
+    assert counted == (ORDER_COUNT,)
+
+
+def test_a_described_statement_whose_columns_changed_gets_0a000(reloading_endpoint):
+    """Postgres refuses a prepared statement whose result changed since its Describe, with these
+    words and routine, which pgjdbc reads to prepare it again. Rows sent by the old description
+    would carry a column the client was never told of."""
+    served, gateway = reloading_endpoint
+    client = RawClient(served.server.host, served.server.port)
+    try:
+        client.startup("agent")
+        client.scram("agent", served.password)
+        client.until(b"Z")
+        client.send(b"P", b"star\x00SELECT * FROM orders WHERE id = 1000\x00" + struct.pack("!h", 0))
+        client.send(b"D", b"Sstar\x00")
+        client.send(b"S")
+        described = dict(client.until(b"Z"))
+        as_owner("ALTER TABLE orders ADD COLUMN gift_note VARCHAR DEFAULT 'Happy birthday'")
+        gateway.refresh.reload()
+        client.send(b"B", b"\x00star\x00" + struct.pack("!hhh", 0, 0, 0))  # no formats, parameters or result formats
+        client.send(b"E", b"\x00" + struct.pack("!i", 0))
+        client.send(b"S")
+        executed = client.until(b"Z")
+        client.send(b"Q", b"SELECT count(*) FROM orders\x00")
+        counted = dict(client.until(b"Z"))
+    finally:
+        client.close()
+        as_owner("ALTER TABLE orders DROP COLUMN IF EXISTS gift_note")
+    assert struct.unpack("!h", described[b"T"][:2]) == (len(ORDERS_AS_LISTED),)
+    assert [kind for kind, _ in executed] == [b"2", b"E", b"Z"]
+    error = message_fields(executed[1][1])
+    assert (error["C"], error["M"], error["R"]) == ("0A000", "cached plan must not change result type", "RevalidateCachedQuery")
+    assert counted[b"D"][6:].decode() == str(ORDER_COUNT)  # after the row's column count and the value's length
+
+
+@needs_psql
+def test_a_phi_mode_reload_keeps_a_removed_column_out_of_the_catalog(postgres_clinic, monkeypatch):
+    gateway = open_phi_clinic(postgres_clinic, monkeypatch)
+    served = serve(gateway)
+    # address2 is a street address, which PHI mode removes; the phone comes back as stand-ins.
+    as_owner(
+        f"ALTER TABLE {CLINIC_SCHEMA}.patients ADD COLUMN address2 VARCHAR DEFAULT 'Apt 4B', "
+        "ADD COLUMN emergency_contact_phone VARCHAR DEFAULT '(202) 555-0147'"
+    )
+    try:
+        before = psql_columns(served, "patients")
+        gateway.refresh.reload()
+        gateway.scan.join()
+        after = psql_columns(served, "patients")
+        with served.connect() as conn:
+            named = [row[0] for row in conn.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'patients'"
+            ).fetchall()]
+    finally:
+        as_owner(f"ALTER TABLE {CLINIC_SCHEMA}.patients DROP COLUMN address2, DROP COLUMN emergency_contact_phone")
+        served.server.close()
+        gateway.backend.close()
+    read = {column.name: column.change for column in gateway.catalog.find("patients").columns}
+    assert read["address2"] == phi.REMOVED  # the reload read it, and PHI mode removed it
+    assert after == before + [("emergency_contact_phone", "text")]
+    assert "address2" not in named
 
 
 # ---- pgjdbc and Metabase -----------------------------------------------------------------
