@@ -343,7 +343,7 @@ def published_one_liners() -> dict[str, str]:
 def test_named_one_liners_carry_the_need_words_and_not_healthcare_words():
     lines = published_one_liners()
     assert lines["server.json"] == (
-        "Read-only SQL MCP server for Postgres, BigQuery, DuckDB: PII columns masked as stable tokens."
+        "Read-only SQL MCP server for DuckDB, Postgres, MySQL, MariaDB, BigQuery; PII masked as tokens."
     )
     assert lines["og:title"] == lines["site title"]
     assert lines["og:description"] == lines["site meta description"]

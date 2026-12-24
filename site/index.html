@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>pseudogate: MCP server with PII masking and read-only SQL for AI agents and LLMs on Postgres, BigQuery and DuckDB, stable tokens</title>
-<meta name="description" content="MCP server for AI agents and LLMs. It gives read-only SQL, with PII masking, on Postgres, BigQuery and DuckDB. Personal columns come back as stable tokens computed in the database.">
+<title>pseudogate: MCP server with PII masking and read-only SQL for AI agents and LLMs on DuckDB, Postgres, MySQL, MariaDB and BigQuery, stable tokens</title>
+<meta name="description" content="MCP server for AI agents and LLMs. It gives read-only SQL, with PII masking, on DuckDB, Postgres, MySQL, MariaDB and BigQuery. Personal columns come back as stable tokens computed in the database.">
 <link rel="canonical" href="https://zichengalexzhao.github.io/pseudogate/">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
@@ -15,8 +15,8 @@
 <link rel="describedby" href="llms.txt">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="pseudogate">
-<meta property="og:title" content="pseudogate: MCP server with PII masking and read-only SQL for AI agents and LLMs on Postgres, BigQuery and DuckDB, stable tokens">
-<meta property="og:description" content="MCP server for AI agents and LLMs. It gives read-only SQL, with PII masking, on Postgres, BigQuery and DuckDB. Personal columns come back as stable tokens computed in the database.">
+<meta property="og:title" content="pseudogate: MCP server with PII masking and read-only SQL for AI agents and LLMs on DuckDB, Postgres, MySQL, MariaDB and BigQuery, stable tokens">
+<meta property="og:description" content="MCP server for AI agents and LLMs. It gives read-only SQL, with PII masking, on DuckDB, Postgres, MySQL, MariaDB and BigQuery. Personal columns come back as stable tokens computed in the database.">
 <meta property="og:url" content="https://zichengalexzhao.github.io/pseudogate/">
 <meta property="og:image" content="https://zichengalexzhao.github.io/pseudogate/social-preview.png">
 <meta property="og:image:type" content="image/png">
@@ -137,7 +137,7 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--edge);
   unless strict is on, and tokens are pseudonyms, not anonymous data.</p>
   <p>It speaks <a href="https://modelcontextprotocol.io">MCP</a>, so any MCP client can use
   it. With <code>pseudogate serve-pg</code> it also speaks the Postgres protocol, so psql,
-  psycopg and other Postgres clients can too. It serves DuckDB, Postgres and BigQuery.</p>
+  psycopg and other Postgres clients can too. It serves DuckDB, Postgres, MySQL, MariaDB and BigQuery.</p>
   <p class="muted">It protects only what passes through it: an agent that holds its own
   database credentials can go around it. The README says
   <a href="https://github.com/zichengalexzhao/pseudogate#where-the-gateway-stops">how to make

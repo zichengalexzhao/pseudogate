@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "pseudogate"
 version = "0.3.1"
-description = "MCP server for AI agents and LLMs. It gives read-only SQL, with PII masking, on Postgres, BigQuery and DuckDB. Personal columns come back as stable tokens computed in the database."
+description = "MCP server for AI agents and LLMs. It gives read-only SQL, with PII masking, on DuckDB, Postgres, MySQL, MariaDB and BigQuery. Personal columns come back as stable tokens computed in the database."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -21,7 +21,7 @@ dependencies = [
 ]
 keywords = [
     "mcp", "mcp-server", "model-context-protocol", "ai-agents", "sql", "privacy", "pii",
-    "pseudonymization", "data-masking", "duckdb", "postgres", "bigquery", "dbt",
+    "pseudonymization", "data-masking", "duckdb", "postgres", "mysql", "mariadb", "bigquery", "dbt",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
