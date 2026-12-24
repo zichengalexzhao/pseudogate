@@ -42,6 +42,7 @@ postgres = ["psycopg[binary]>=3.2"]
 bigquery = ["google-cloud-bigquery>=3.20"]
 presidio = ["presidio-analyzer>=2.2"]
 phi = ["presidio-analyzer>=2.2", "transformers>=4.40", "torch>=2.2"]
+mysql = ["pymysql>=1.1"]
 
 [project.urls]
 Homepage = "https://zichengalexzhao.github.io/pseudogate/"
@@ -60,6 +61,7 @@ dev = [
     "pytest>=8",
     "duckdb>=1.1",
     "psycopg[binary]>=3.2",
+    "pymysql>=1.1",
     "google-cloud-bigquery>=3.20",
     "presidio-analyzer>=2.2",
     "en-core-web-lg",

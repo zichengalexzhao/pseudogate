@@ -14,6 +14,8 @@ The default run needs no database. Optional suites run only when you set a varia
 only against a throwaway database or sandbox project:
 
 - Postgres: `PSEUDOGATE_TEST_POSTGRES_DSN` (a superuser of a scratch server).
+- MySQL and MariaDB: `PSEUDOGATE_TEST_MYSQL_URL` and `PSEUDOGATE_TEST_MARIADB_URL` (root of a
+  scratch server, with its database in the URL).
 - BigQuery: `PSEUDOGATE_TEST_BIGQUERY_PROJECT`, and `PSEUDOGATE_TEST_BIGQUERY_DATASET`
   if you do not want the default `pseudogate_demo`.
 

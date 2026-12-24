@@ -23,7 +23,8 @@ uv run pytest
 ```
 
 The default run needs no database. Optional suites are described in the README under
-Development: Postgres (`PSEUDOGATE_TEST_POSTGRES_DSN`) and BigQuery
+Development: Postgres (`PSEUDOGATE_TEST_POSTGRES_DSN`), MySQL and MariaDB
+(`PSEUDOGATE_TEST_MYSQL_URL`, `PSEUDOGATE_TEST_MARIADB_URL`) and BigQuery
 (`PSEUDOGATE_TEST_BIGQUERY_PROJECT`). Point them only at throwaway databases and sandbox
 projects.
 

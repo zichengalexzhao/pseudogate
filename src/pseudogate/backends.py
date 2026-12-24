@@ -11,9 +11,12 @@ import math
 import re
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 
 from sqlglot import exp
+from sqlglot.dialects.mysql import MySQL
+from sqlglot.tokens import TokenType
 
 from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table
 from .config import DEFAULT_QUERY_TIMEOUT
@@ -21,7 +24,7 @@ from .extras import MissingExtra
 from .labels import GENERIC_KIND
 from .refusal import Refused
 from .rewrite import Rewritten
-from .tokens import BIGQUERY_PARAM_NAMES, TokenKey
+from .tokens import BIGQUERY_PARAM_NAMES, MYSQL_PARAM_NAMES, TokenKey
 
 logger = logging.getLogger("pseudogate")
 
@@ -74,7 +77,8 @@ class QueryTimeout(DatabaseError):
 
 
 def _milliseconds(seconds: float) -> int:
-    # Postgres and BigQuery take whole milliseconds, and Postgres reads 0 as no limit.
+    # Postgres, BigQuery and MySQL take whole milliseconds. Postgres, MySQL and MariaDB read 0
+    # as no limit, and MariaDB keeps whole microseconds, so a shorter limit would become none.
     return max(1, math.ceil(seconds * 1000))
 
 
@@ -218,7 +222,9 @@ def _sample_sql(
     if percent is not None:
         ref.set("sample", exp.TableSample(method=exp.var("SYSTEM"), percent=exp.Literal.number(repr(percent))))
     query = query.from_(ref)
-    if spread and dialect == "postgres":
+    if spread and dialect in ("postgres", "mysql"):
+        # MySQL has no TABLESAMPLE, so its spread sample sorts by a random number, as a Postgres
+        # view's does.
         query = query.order_by(exp.Rand()).limit(rows)
         return query.sql(dialect=dialect)
     sql = query.sql(dialect=dialect)
@@ -692,6 +698,338 @@ class PostgresBackend:
     def close(self) -> None:
         self.end_hints()
         self._conn.close()
+
+
+def mysql_connect_args(url: str) -> dict:
+    """PyMySQL's connection arguments from a mysql:// or mariadb:// URL.
+
+    Errors name the part that is wrong, never the URL, which can hold a password.
+    """
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("mysql", "mariadb"):
+        raise ValueError("a MySQL URL starts with mysql:// or mariadb://")
+    options = sorted(urllib.parse.parse_qs(parts.query, keep_blank_values=True))
+    if options:
+        raise ValueError(f"the MySQL URL has options pseudogate does not read: {', '.join(options)}")
+    database = urllib.parse.unquote(parts.path.lstrip("/"))
+    return {
+        "host": parts.hostname or "localhost",
+        "port": parts.port or 3306,
+        "user": urllib.parse.unquote(parts.username or ""),
+        "password": urllib.parse.unquote(parts.password or ""),
+        "database": database or None,
+    }
+
+
+def bind_mysql_pads(sql: str, pads: list[bytes]) -> tuple[str, list[bytes]]:
+    """The SQL with each pad's name swapped for PyMySQL's %s, and the pads in that order.
+
+    PyMySQL fills %s with Python's % operator over the whole statement, so every other % is
+    doubled. The names are found as SQL tokens, never as text, so a string literal or a quoted
+    name that spells one stays as written and is never filled with a pad.
+    """
+    values = dict(zip(MYSQL_PARAM_NAMES, pads))
+    tokens = MySQL().tokenize(sql)
+    pieces: list[str] = []
+    args: list[bytes] = []
+    at = 0
+    for colon, name in zip(tokens, tokens[1:]):
+        if (
+            colon.token_type == TokenType.COLON
+            and name.token_type == TokenType.VAR
+            and name.start == colon.end + 1
+            and name.text in values
+        ):
+            pieces += [sql[at : colon.start].replace("%", "%%"), "%s"]
+            args.append(values[name.text])
+            at = name.end + 1
+    pieces.append(sql[at:].replace("%", "%%"))
+    return "".join(pieces), args
+
+
+# The errors MySQL and MariaDB give for a statement stopped at max_execution_time and at
+# max_statement_time. Neither gives them for any other stop, such as KILL QUERY.
+MYSQL_TIMEOUTS = frozenset({3024, 1969})
+MYSQL_BAD_FIELD = 1054
+MYSQL_MISSING_COLUMN = re.compile(r"^Unknown column '(?:(?P<qualifier>.+)\.)?(?P<name>[^.]+)' in '")
+# A syntax error quotes the SQL that follows the mistake, which can hold a pad PyMySQL wrote
+# into the statement, so that part of the message is cut.
+MYSQL_QUOTED_SQL = re.compile(r" near '.*' at line \d+$", re.DOTALL)
+# sql_mode flags that change how the server reads SQL text: quotes, ||, backslashes, NOT, a space
+# after a function name, another database's syntax, or '' read as NULL. pseudogate writes SQL for
+# the default reading. MariaDB's ORACLE mode would also make CONCAT skip a NULL, so a NULL would
+# get a token.
+MYSQL_SYNTAX_MODES = frozenset({
+    "ANSI", "ANSI_QUOTES", "PIPES_AS_CONCAT", "NO_BACKSLASH_ESCAPES", "HIGH_NOT_PRECEDENCE", "IGNORE_SPACE",
+    "ORACLE", "MSSQL", "DB2", "POSTGRESQL", "MAXDB", "MYSQL323", "MYSQL40", "EMPTY_STRING_IS_NULL",
+})  # fmt: skip
+# Global privileges that read or write files on the server (FILE) or change its settings and
+# pass read_only (SUPER). ALL holds both.
+MYSQL_POWERFUL_PRIVILEGES = ("FILE", "SUPER")
+MYSQL_GLOBAL_GRANT = re.compile(r"^GRANT (?P<privileges>.+?) ON \*\.\* TO ")
+MYSQL_QUOTED_NAME = re.compile(r"`((?:[^`]|``)*)`")
+
+
+class MySQLBackend:
+    """MySQL 8 and MariaDB 10.6 or newer, through PyMySQL. ``mariadb`` says which answered."""
+
+    dialect = "mysql"
+
+    def __init__(self, url: str, timeout: float = DEFAULT_QUERY_TIMEOUT):
+        try:
+            import pymysql
+        except ImportError:
+            raise _missing_driver("mysql", "MySQL") from None
+        self._pymysql = pymysql
+        self.timeout = timeout
+        self._args = mysql_connect_args(url)
+        self.mariadb = False
+        self._conn = self._connect()
+        self._lock = threading.Lock()
+
+    @property
+    def product(self) -> str:
+        return "MariaDB" if self.mariadb else "MySQL"
+
+    def _connect(self):
+        # Autocommit, so the session settings below start no transaction; every query then
+        # runs in a transaction of its own that _begin starts and _end_transaction rolls back.
+        conn = self._pymysql.connect(**self._args, charset="utf8mb4", autocommit=True)
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT VERSION(), @@SESSION.sql_mode")
+                version, sql_mode = cursor.fetchone()
+                self.mariadb = "mariadb" in str(version).lower()
+                kept = [m for m in str(sql_mode).split(",") if m and m.upper() not in MYSQL_SYNTAX_MODES]
+                cursor.execute("SET SESSION sql_mode = %s", [",".join(kept)])
+                cursor.execute("SET SESSION TRANSACTION READ ONLY")
+                if self.mariadb:
+                    cursor.execute("SET SESSION max_statement_time = %s", [_milliseconds(self.timeout) / 1000])
+                else:
+                    cursor.execute("SET SESSION max_execution_time = %s", [_milliseconds(self.timeout)])
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _open(self):
+        """The connection, opened again when the server closed it.
+
+        A restart, a failover or a proxy that drops idle connections closes it. The query that
+        finds it closed fails; the next one gets a new connection with the same settings.
+        """
+        if not self._conn.open:
+            self._conn = self._connect()
+        return self._conn
+
+    def _begin(self):
+        cursor = self._open().cursor()
+        cursor.execute("START TRANSACTION READ ONLY")
+        return cursor
+
+    def _end_transaction(self) -> None:
+        # A lost connection is already closed; rolling it back would raise over the error
+        # that reported the loss.
+        if self._conn.open:
+            self._conn.rollback()
+
+    def refuse_powerful_role(self) -> None:
+        """Stop when the login user is root or holds FILE or SUPER, itself or through a role.
+
+        FILE reads and writes files on the database server, and MariaDB lets it write them even
+        inside a read-only transaction; SUPER changes the server's settings and passes read_only.
+        The query checks refuse every call that would use them, but a user without them keeps a
+        future gap in those checks from reaching the server's files or settings. A role counts
+        whether or not it is active, since the user could turn it on.
+        """
+        with self._lock:
+            try:
+                cursor = self._begin()
+                cursor.execute("SELECT CURRENT_USER()")
+                login, _, host = str(cursor.fetchone()[0]).rpartition("@")
+                found = None if login == "root" else self._powerful_grant(cursor, login, host)
+            finally:
+                self._end_transaction()
+        if login == "root":
+            why = "it is root"
+        elif found is None:
+            return
+        else:
+            privilege, role = found
+            held = "every privilege" if privilege == "ALL" else f"the {privilege} privilege"
+            why = f"it holds {held} through the role {role}" if role else f"it holds {held}"
+        raise RuntimeError(
+            f"refusing to connect to {self.product} as {login}: {why}, so it can read or write files on the "
+            "database server or change its settings. Connect as a user that can only SELECT the tables you serve."
+        )
+
+    def _powerful_grant(self, cursor, login: str, host: str) -> tuple[str, str | None] | None:
+        """(privilege, the role it comes through or None) for the first powerful grant, or None.
+
+        The grant lines are read here and never logged or shown: MariaDB's hold the password hash.
+        """
+        # Named, the account shows only its own grants; as CURRENT_USER(), MySQL adds its active roles'.
+        cursor.execute(f"SHOW GRANTS FOR {_mysql_name(login)}@{_mysql_name(host)}")
+        lines = [str(row[0]) for row in cursor.fetchall()]
+        held = _powerful_privilege(lines)
+        if held:
+            return held, None
+        if self.mariadb:
+            return self._mariadb_role_grant(cursor)
+        # A role grant line has no ON: GRANT `filer`@`%`,`audit`@`%` TO `reader`@`%`. USING adds
+        # a role's privileges, and those of the roles granted to it, to the user's own.
+        for line in lines:
+            if " ON " in line or not line.startswith("GRANT "):
+                continue
+            granted = line[len("GRANT ") : line.rindex(" TO ")]
+            names = MYSQL_QUOTED_NAME.findall(granted)
+            # The names come from SHOW GRANTS, where a backtick inside one is already doubled.
+            for role, role_host in zip(names[::2], names[1::2]):
+                cursor.execute(f"SHOW GRANTS FOR CURRENT_USER() USING `{role}`@`{role_host}`")
+                held = _powerful_privilege([str(row[0]) for row in cursor.fetchall()])
+                if held:
+                    return held, role.replace("``", "`")
+        return None
+
+    def _mariadb_role_grant(self, cursor) -> tuple[str, str] | None:
+        # MariaDB's SHOW GRANTS adds only the active role's privileges, and those of the roles
+        # granted to it, so each role the user may turn on is turned on in turn, and the role
+        # active before is turned back on.
+        cursor.execute("SELECT CURRENT_ROLE()")
+        (current,) = cursor.fetchone()
+        cursor.execute("SELECT DISTINCT ROLE_NAME FROM information_schema.APPLICABLE_ROLES WHERE GRANTEE = CURRENT_USER()")
+        roles = [str(row[0]) for row in cursor.fetchall()]
+        try:
+            for role in roles:
+                cursor.execute(f"SET ROLE {_mysql_name(role)}")
+                cursor.execute("SHOW GRANTS")
+                held = _powerful_privilege([str(row[0]) for row in cursor.fetchall()])
+                if held:
+                    return held, role
+        finally:
+            cursor.execute(f"SET ROLE {_mysql_name(current) if current else 'NONE'}")
+        return None
+
+    def load_catalog(self, schemas: list[str]) -> Catalog:
+        with self._lock:
+            try:
+                cursor = self._begin()
+                cursor.execute("SELECT DATABASE()")
+                (current,) = cursor.fetchone()
+                wanted = list(schemas) or ([current] if current else [])
+                if not wanted:
+                    raise ValueError("name a database in the MySQL URL, or the databases to serve as schemas")
+                marks = ", ".join(["%s"] * len(wanted))
+                cursor.execute(
+                    f"""
+                    SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_COMMENT
+                    FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA IN ({marks})
+                    ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION
+                    """,
+                    wanted,
+                )
+                rows = cursor.fetchall()
+                # A view's TABLE_COMMENT reads VIEW, which is no description.
+                cursor.execute(
+                    f"""
+                    SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_COMMENT
+                    FROM information_schema.TABLES
+                    WHERE TABLE_SCHEMA IN ({marks}) AND TABLE_TYPE <> 'VIEW'
+                    """,
+                    wanted,
+                )
+                table_comments = cursor.fetchall()
+            finally:
+                self._end_transaction()
+        tables = _group_tables([row[:4] for row in rows])
+        _set_comments(tables, table_comments, [(s, t, c, comment) for s, t, c, _, comment in rows])
+        return Catalog("mysql", tables, search_schemas=wanted)
+
+    def load_keys(self, catalog: Catalog) -> None:
+        """Mark primary and foreign keys; PHI mode treats them as identifiers."""
+        schemas = sorted({t.schema for t in catalog.tables})
+        if not schemas:
+            return
+        marks = ", ".join(["%s"] * len(schemas))
+        with self._lock:
+            try:
+                cursor = self._begin()
+                # A unique key's rows have no referenced table either, so PRIMARY is named.
+                cursor.execute(
+                    f"""
+                    SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME,
+                           REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+                    FROM information_schema.KEY_COLUMN_USAGE
+                    WHERE TABLE_SCHEMA IN ({marks})
+                      AND (CONSTRAINT_NAME = 'PRIMARY' OR REFERENCED_TABLE_NAME IS NOT NULL)
+                    """,
+                    schemas,
+                )
+                rows = cursor.fetchall()
+            finally:
+                self._end_transaction()
+        _mark_keys(catalog, rows)
+
+    def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
+        sql, args = bind_mysql_pads(query.sql, key.params()) if query.uses_key else (query.sql, None)
+        with self._lock:
+            try:
+                cursor = self._begin()
+                cursor.execute(sql, args)
+                columns = [d[0] for d in cursor.description or ()]
+                rows = cursor.fetchmany(max_rows + 1)
+            except self._pymysql.MySQLError as error:
+                raise self._error(error) from None
+            finally:
+                self._end_transaction()
+        return Result(columns, list(rows[:max_rows]), truncated=len(rows) > max_rows)
+
+    def sample(
+        self, table: Table, columns: list[str], rows: int, *, spread: bool = False, cell_chars: int | None = None
+    ) -> list[tuple]:
+        sql = _sample_sql(table, columns, rows, self.dialect, spread=spread, cell_chars=cell_chars)
+        with self._lock:
+            try:
+                cursor = self._begin()
+                cursor.execute(sql)
+                return list(cursor.fetchall())
+            except self._pymysql.MySQLError as error:
+                raise self._error(error) from None
+            finally:
+                self._end_transaction()
+
+    def _error(self, error) -> DatabaseError:
+        code = error.args[0] if error.args else None
+        if code in MYSQL_TIMEOUTS:
+            return QueryTimeout(self.timeout)
+        message = str(error.args[1]) if len(error.args) > 1 else str(error)
+        missing = None
+        if code == MYSQL_BAD_FIELD and (found := MYSQL_MISSING_COLUMN.match(message)):
+            missing = MissingColumn(found["name"], found["qualifier"])
+        return DatabaseError(MYSQL_QUOTED_SQL.sub("", message).strip(), missing_column=missing)
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def _powerful_privilege(grant_lines: list[str]) -> str | None:
+    """FILE, SUPER or ALL when a line grants it on every database, else None."""
+    for line in grant_lines:
+        found = MYSQL_GLOBAL_GRANT.match(line)
+        if not found:
+            continue
+        privileges = {p.strip().upper() for p in found["privileges"].split(",")}
+        if privileges & {"ALL", "ALL PRIVILEGES"}:
+            return "ALL"
+        for privilege in MYSQL_POWERFUL_PRIVILEGES:
+            if privilege in privileges:
+                return privilege
+    return None
+
+
+def _mysql_name(name: str) -> str:
+    return "`" + name.replace("`", "``") + "`"
 
 
 @dataclass

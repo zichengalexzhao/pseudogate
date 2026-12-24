@@ -11,6 +11,28 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
+    # Throwaway servers for the MySQL and MariaDB tests, which sign in as root only to create the
+    # demo tables and users.
+    services:
+      mysql:
+        image: mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: pseudogate_test
+        ports: ["3306:3306"]
+        # Over TCP, so the server that only sets up the data directory, with networking off, never counts.
+        options: >-
+          --health-cmd "mysqladmin ping --host 127.0.0.1 --password=root --silent"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      mariadb:
+        image: mariadb:10.6@sha256:75079c0fb96894284d00d035bc4bef94234814f6f6c28b79877bc69d3285d760
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: pseudogate_test
+        ports: ["3307:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
@@ -30,6 +52,8 @@ jobs:
       - run: uv run pytest
         env:
           PSEUDOGATE_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/pseudogate_test
+          PSEUDOGATE_TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/pseudogate_test
+          PSEUDOGATE_TEST_MARIADB_URL: mariadb://root:root@127.0.0.1:3307/pseudogate_test
       # PyPI shows the README from the built package, so a README it cannot render fails here.
       - run: uv build
       - run: uvx twine==7.0.0 check --strict dist/*
