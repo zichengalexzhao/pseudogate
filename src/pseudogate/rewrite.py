@@ -126,8 +126,6 @@ class Rewritten:
     # The text literals the client typed outside any filter. They can come back in a result,
     # where a cleaner would give a personal value in one the token or stand-in a column has.
     typed_text: tuple[str, ...] = ()
-    # Every text literal of the query, filters included. A database error can quote one.
-    all_text: tuple[str, ...] = ()
     # Each name the SQL gives a catalog table, its alias or else its own name, folded; a name
     # that stands for two different tables is left out. For naming the table of a missing column.
     references: dict[str, Table] = field(default_factory=dict)
@@ -160,14 +158,6 @@ def rewrite(
         sources.append((node, table))
 
     typed_text = _typed_text(tree)
-    # A date-part word names no person, and leaving it out keeps an error's hint about it.
-    all_text = tuple(
-        dict.fromkeys(
-            str(n.this)
-            for n in tree.find_all(exp.Literal)
-            if n.is_string and str(n.this).strip() and not _is_date_part_unit(n)
-        )
-    )
     swaps: list[tuple[exp.Literal, str]] = []
     typed_tokens: list[Column] = []
     settled_outputs = None
@@ -230,7 +220,6 @@ def rewrite(
         settled_outputs=settled_outputs,
         text_pieces=text_pieces,
         typed_text=typed_text,
-        all_text=all_text,
         references=references,
         named_columns=named_columns,
     )
