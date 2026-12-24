@@ -226,6 +226,11 @@ class _Deadline:
         with self._guard:
             self._running = False
         self._timer.cancel()
+        # The timer refers back to this object through _stop, a cycle only the garbage collector
+        # frees, and its thread lives on briefly after cancel(). Both would keep the connection
+        # open after its backend is dropped, so the file could not be opened again at once.
+        self._timer.join()
+        self._timer = None
 
     def _stop(self) -> None:
         with self._guard:
