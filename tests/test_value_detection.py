@@ -370,15 +370,19 @@ def test_a_query_that_reaches_the_detected_column_by_a_shape_no_name_shows_is_re
 def test_a_scan_that_fails_closes_only_its_table_and_says_only_the_error_class(shop, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="pseudogate")
     sample = DuckDBBackend.sample
+    checking = threading.Event()
 
     def broken_for_notes(self, table, columns, rows, **options):
         if table.name == "support_notes":
             raise KeyError("Kenji Bauer")
+        checking.set()
         return sample(self, table, columns, rows, **options)
 
     monkeypatch.setattr(DuckDBBackend, "sample", broken_for_notes)
-    gateway = start(shop, monkeypatch)
+    # Only contacts and support_notes are left to check, so no other check ends while the query waits.
+    gateway = start(shop, monkeypatch, config="public: [customers.city, newsletter_signups.source, orders.status]\n")
     gateway.scan.wait = 20
+    checking.wait(5)  # contacts, first by name, is being checked
     began = time.monotonic()
     with pytest.raises(GatewayError, match="could not be checked for personal data"):
         gateway.run_query("SELECT note FROM support_notes")
