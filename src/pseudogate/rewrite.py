@@ -101,7 +101,9 @@ COMPARISONS = (
 
 # Table clauses that stay on the raw table inside the token subquery: they choose
 # which rows or which version are read, or how, never which values come out. sqlglot writes
-# no table hint, such as WITH (NOLOCK), in these dialects, so a kept hint is left out of the SQL sent.
+# no table hint, such as WITH (NOLOCK), for DuckDB, Postgres or BigQuery, so a kept hint is left
+# out of the SQL sent there. For MySQL it writes the hint, which the server runs when it is an
+# index hint, such as USE INDEX, and rejects as a syntax error otherwise.
 INNER_TABLE_ARGS = ("version", "system_time", "when", "only", "sample", "partition", "hints")
 # Table clauses that move outside, onto the token subquery.
 OUTER_TABLE_ARGS = ("alias", "pivots", "joins", "laterals")
