@@ -20,7 +20,7 @@ from pathlib import Path
 
 import anyio
 import pytest
-from conftest import POSTGRES_DSN, READER_ROLE, TEST_KEY
+from conftest import MYSQL_READER, POSTGRES_DSN, READER_ROLE, TEST_KEY
 from mcp import Client, StdioServerParameters, stdio_client
 
 from pseudogate.cli import main
@@ -197,8 +197,80 @@ def test_a_missing_postgres_extra_in_phi_mode_keeps_the_phi_extra_in_the_fix(mon
     )
 
 
+def test_a_missing_mysql_extra_names_the_uvx_and_pip_installs(scratch_env, tmp_path):
+    """Intent (the MySQL setup work): the missing-extra line names uvx --from 'pseudogate[mysql]'."""
+    session = serve(
+        {**scratch_env, "PSEUDOGATE_SOURCE": "mysql://reader@127.0.0.1:1/shop"},
+        cwd=tmp_path, blocked=("pymysql", "presidio_analyzer"),
+    )
+    assert one_line(session) == (
+        "connecting to MySQL needs the mysql extra: start pseudogate with uvx --python 3.12 --from 'pseudogate[mysql]' "
+        "pseudogate, or pip install 'pseudogate[mysql]'"
+    )
+
+
+def test_a_missing_presidio_extra_on_mysql_keeps_the_mysql_extra_in_the_fix():
+    """Intent (the MySQL setup work): a missing extra's fix names the mysql extra too, so following it
+    does not drop the MySQL driver."""
+    from pseudogate.cli import parse_args, startup_failure
+    from pseudogate.extras import MissingExtra
+    from pseudogate.source import from_args
+
+    args = parse_args(["--mysql", "mysql://reader@127.0.0.1:1/shop", "--clean-free-text"])
+    error = MissingExtra("presidio", "checking values and cleaning free text need the presidio extra and the spaCy model en_core_web_lg")
+    line = startup_failure(error, from_args(args, {}), args)
+    assert "start pseudogate with uvx --python 3.12 --from 'pseudogate[mysql,presidio]' " in line
+    assert "or pip install 'pseudogate[mysql,presidio]'" in line
+
+
+def test_mysql_refusing_the_password(scratch_env, tmp_path, mysql_server):
+    """Intent (the MySQL setup work): a wrong password prints one line, and never the password, whether
+    it came in MYSQL_PWD or in the URL."""
+    from pseudogate.backends import mysql_connect_args
+
+    args = mysql_connect_args(mysql_server.url(MYSQL_READER))
+    address = f"{args['host']}:{args['port']}/{args['database']}"
+    for env in (
+        {"PSEUDOGATE_SOURCE": f"mysql://{MYSQL_READER}@{address}", "MYSQL_PWD": "wrong-password-7731"},
+        {"PSEUDOGATE_SOURCE": f"mysql://{MYSQL_READER}:wrong-password-7731@{address}"},
+    ):
+        session = serve({**scratch_env, **env}, cwd=tmp_path)
+        assert one_line(session) == (
+            f"MySQL at {args['host']}:{args['port']} refused the password for user {MYSQL_READER}; set the right "
+            "password in MYSQL_PWD in this server's settings in the MCP client, marked secret, never in chat or a project file"
+        )
+        assert "wrong-password-7731" not in session.instructions + "".join(text for _, text in session.answers)
+
+
+def test_mysql_asking_for_a_password_none_is_set_for(scratch_env, tmp_path, mysql_server):
+    from pseudogate.backends import mysql_connect_args
+
+    args = mysql_connect_args(mysql_server.url(MYSQL_READER))
+    source = f"mysql://{MYSQL_READER}@{args['host']}:{args['port']}/{args['database']}"
+    line = one_line(serve({**scratch_env, "PSEUDOGATE_SOURCE": source}, cwd=tmp_path))
+    assert line == (
+        f"MySQL at {args['host']}:{args['port']} asks user {MYSQL_READER} for a password and none is set; set it in "
+        "MYSQL_PWD in this server's settings in the MCP client, marked secret, never in chat or a project file"
+    )
+
+
+def test_a_mysql_root_user_is_refused(scratch_env, tmp_path, mysql_server):
+    """Intent (the MySQL setup work): the server calls the powerful-user check before serving."""
+    from pseudogate.backends import mysql_connect_args
+
+    password = mysql_connect_args(mysql_server.admin_url)["password"]
+    session = serve(scratch_env, "--mysql", mysql_server.admin_url, cwd=tmp_path)
+    line = (
+        f"refusing to connect to {mysql_server.product} as root: it is root, so it can read or write files on the "
+        "database server or change its settings. Connect as a user that can only SELECT the tables you serve."
+    )
+    # Every copy of the password is hidden, so a root password such as CI's "root" hides that word too.
+    assert one_line(session) == line.replace(password, "[hidden]")
+    assert password not in "".join(session.log)
+
+
 def test_an_unreadable_source_is_answered_without_quoting_it(scratch_env, tmp_path):
-    session = serve({**scratch_env, "PSEUDOGATE_SOURCE": "mysql://reader:planted-8812@db.internal/shop"}, cwd=tmp_path)
+    session = serve({**scratch_env, "PSEUDOGATE_SOURCE": "mssql://reader:planted-8812@db.internal/shop"}, cwd=tmp_path)
     assert one_line(session).startswith("PSEUDOGATE_SOURCE is not in a form pseudogate reads; set it to demo, duckdb:PATH")
     assert "planted-8812" not in "".join(session.log) + "".join(text for _, text in session.answers)
 

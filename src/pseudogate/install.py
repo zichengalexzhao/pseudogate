@@ -18,7 +18,7 @@ import shutil
 import tomllib
 from pathlib import Path
 
-from .credentials import parse_conninfo
+from .credentials import MYSQL_PWD_ENV, parse_conninfo, parse_mysql_url
 from .tokens import KEY_ENV
 
 CLIENTS = ("claude-code", "codex", "gemini")
@@ -36,20 +36,24 @@ _SESSION = {
 # Claude Code's own docs call ~/.claude/settings.json its "user settings", and an env there
 # reaches every command the agent runs, so the step names ~/.claude.json, which does not.
 _SIGN_IN_STEP = {
-    "claude-code": "Add PGPASSWORD to the env of the {name} entry in Claude Code's user config (~/.claude.json), then start a new Claude Code session.",
-    "codex": "Add PGPASSWORD to the env of the {name} server in the Codex user config (~/.codex/config.toml), then start a new Codex session.",
-    "gemini": "Add PGPASSWORD to the env of the {name} server in the Gemini CLI user settings (~/.gemini/settings.json), then start a new Gemini CLI session.",
+    "claude-code": "Add {variable} to the env of the {name} entry in Claude Code's user config (~/.claude.json), then start a new Claude Code session.",
+    "codex": "Add {variable} to the env of the {name} server in the Codex user config (~/.codex/config.toml), then start a new Codex session.",
+    "gemini": "Add {variable} to the env of the {name} server in the Gemini CLI user settings (~/.gemini/settings.json), then start a new Gemini CLI session.",
 }
+_SIGN_IN_ENV = {"postgres": "PGPASSWORD", "mysql": MYSQL_PWD_ENV}
+_PRODUCT = {"postgres": "Postgres", "mysql": "MySQL"}
 _WROTE = {
     "claude-code": "Claude Code user config (~/.claude.json)",
     "codex": "Codex user config (~/.codex/config.toml)",
     "gemini": "Gemini CLI user settings (~/.gemini/settings.json)",
 }
-_NAMES = {"demo": "pseudogate", "duckdb": "pseudogate-duckdb", "postgres": "pseudogate-postgres"}
+_NAMES = {"demo": "pseudogate", "duckdb": "pseudogate-duckdb", "postgres": "pseudogate-postgres", "mysql": "pseudogate-mysql"}
 _NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 _HEADER = re.compile(r"^\s*\[\[?([^\[\]]+)\]\]?\s*(?:#.*)?$")
 _KEY_BYTES = 32
-_PG_SECRETS = ("PGPASSWORD", "PGPASSFILE")
+# Passwords the database drivers read from the process environment itself: libpq reads the
+# first two, and pseudogate passes MYSQL_PWD to PyMySQL, which reads no variable of its own.
+_DRIVER_SECRETS = ("PGPASSWORD", "PGPASSFILE", MYSQL_PWD_ENV)
 
 
 class InstallError(Exception):
@@ -69,18 +73,20 @@ def parse_install_args(argv: list[str]) -> argparse.Namespace:
     source.add_argument("--demo", nargs="?", const="shop", choices=["shop"], help="the made-up demo shop")
     source.add_argument("--duckdb", metavar="PATH", help="DuckDB file, saved as an absolute path")
     source.add_argument("--postgres", metavar="DSN", help="Postgres address with no password in it")
+    source.add_argument("--mysql", metavar="URL", help="MySQL or MariaDB URL with no password in it")
     parser.add_argument("--name", metavar="NAME", help="server name (default depends on the database)")
     parser.add_argument("--config", metavar="FILE", help="pseudogate.yaml, saved as an absolute path")
     return parser.parse_args(argv)
 
 
-def next_step(client: str, sign_in_asked: bool, name: str) -> str:
+def next_step(client: str, sign_in_asked: bool, name: str, variable: str) -> str:
     """The one user action for this client, then the new-session sentence.
 
-    The password step is printed only when check says Postgres asked for a password:
-    a trust or peer sign-in or a ~/.pgpass entry needs none.
+    The password step, naming the password variable ``variable``, is printed only when check
+    says the database asked for a password: a Postgres trust or peer sign-in, a ~/.pgpass
+    entry or a MySQL user with no password needs none.
     """
-    action = _SIGN_IN_STEP[client].format(name=name) if sign_in_asked else _SESSION[client]
+    action = _SIGN_IN_STEP[client].format(name=name, variable=variable) if sign_in_asked else _SESSION[client]
     return f"next: {action} {NEW_SESSION}"
 
 
@@ -102,10 +108,10 @@ def run_install(args: argparse.Namespace, environ: dict[str, str], cwd: Path, ho
     replaced = " (replaced an entry for another database; its extra settings were not kept)" if earlier is not None and not same_database else ""
     print(f"wrote: {_WROTE[args.client]}, server {name}{replaced}")
     report = _print_check(args, kind, target, config, key, environ, cwd, home)
-    sign_in_asked = kind == "postgres" and not report.ready and any(
+    sign_in_asked = kind in _SIGN_IN_ENV and not report.ready and any(
         line.status == "problem" and line.item == "database" and "password" in line.text for line in report.lines
     )
-    print(next_step(args.client, sign_in_asked, name))
+    print(next_step(args.client, sign_in_asked, name, _SIGN_IN_ENV.get(kind, "")))
     return 0 if report.ready else 1
 
 
@@ -132,16 +138,24 @@ def _source(args: argparse.Namespace, cwd: Path) -> tuple[str, str, Path | None]
         return "demo", args.demo, config
     if args.duckdb:
         return "duckdb", str(_absolute_file(args.duckdb, cwd, "DuckDB file")), config
-    if _has_password(args.postgres):
+    kind, target = ("mysql", args.mysql) if args.mysql is not None else ("postgres", args.postgres)
+    if kind == "mysql":
+        from .backends import mysql_connect_args
+
+        try:
+            mysql_connect_args(target, {})
+        except ValueError as error:
+            raise InstallError(str(error)) from None
+    if _has_password(kind, target):
         raise InstallError(
-            "the Postgres address contains a password; leave it out of this command and add PGPASSWORD "
-            "where the next step says"
+            f"the {_PRODUCT[kind]} address contains a password; leave it out of this command and add "
+            f"{_SIGN_IN_ENV[kind]} where the next step says"
         )
-    return "postgres", args.postgres, config
+    return kind, target, config
 
 
-def _has_password(dsn: str) -> bool:
-    params = parse_conninfo(dsn)
+def _has_password(kind: str, address: str) -> bool:
+    params = parse_mysql_url(address) if kind == "mysql" else parse_conninfo(address)
     return bool(params and params.get("password"))
 
 
@@ -166,17 +180,15 @@ def _uvx() -> Path:
 
 def _launch_args(kind: str, target: str, config: Path | None) -> list[str]:
     # --python 3.12 keeps uvx from failing on a machine whose only Python is older than 3.11
-    # (the postgres extra needs it, and the plain package resolves the same way).
+    # (the postgres and mysql extras need it, and the plain package resolves the same way).
     args: list[str] = ["--python", "3.12"]
-    if kind == "postgres":
-        args += ["--from", "pseudogate[postgres]"]
+    if kind in ("postgres", "mysql"):
+        args += ["--from", f"pseudogate[{kind}]"]
     args.append("pseudogate")
     if kind == "demo":
         args.append("--demo")
-    elif kind == "duckdb":
-        args += ["--duckdb", target]
     else:
-        args += ["--postgres", target]
+        args += [f"--{kind}", target]
     if config is not None:
         args += ["--config", str(config)]
     return args
@@ -341,8 +353,9 @@ def _print_check(args, kind: str, target: str, config: Path | None, key: str, en
     """Print check for the entry we wrote and return its report.
 
     The shell's password is not in the entry, so check must not see it either. libpq reads
-    PGPASSWORD and PGPASSFILE from the process environment, not from the dict passed in,
-    so they are removed there for the length of the check.
+    PGPASSWORD and PGPASSFILE, and pseudogate's MySQL connection MYSQL_PWD, from the process
+    environment, not from the dict passed in, so they are removed there for the length of the
+    check.
     """
     from .cli import parse_args, run_check
 
@@ -350,9 +363,9 @@ def _print_check(args, kind: str, target: str, config: Path | None, key: str, en
     if config is not None:
         check_args += ["--config", str(config)]
     parsed = parse_args(check_args, check=True)
-    check_env = {k: v for k, v in environ.items() if k not in _PG_SECRETS}
+    check_env = {k: v for k, v in environ.items() if k not in _DRIVER_SECRETS}
     check_env[KEY_ENV] = key
-    held = {k: os.environ.pop(k) for k in _PG_SECRETS if k in os.environ}
+    held = {k: os.environ.pop(k) for k in _DRIVER_SECRETS if k in os.environ}
     try:
         report = run_check(parsed, check_env, cwd, home)
     finally:

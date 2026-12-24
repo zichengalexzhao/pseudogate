@@ -1,4 +1,4 @@
-"""PHI mode on the demo clinic, on DuckDB and on Postgres.
+"""PHI mode on the demo clinic, on DuckDB, Postgres, MySQL and MariaDB.
 
 Intent: PHI mode is off by default and on with `phi: safe_harbor` or `--phi`. When on, each
 column gets a Safe Harbor change inside the database: identifiers come back as realistic
@@ -91,6 +91,16 @@ def open_clinic(backend: str, source: str, *extra: str, monkeypatch, config=CLIN
     if gateway.phi:
         gateway.phi.today = lambda: TODAY
     return gateway
+
+
+@pytest.fixture(params=["duckdb", "postgres", "mysql", "mariadb"])
+def clinic_source(request, clinic_duckdb):
+    """The demo clinic on each database PHI mode serves; MySQL's and MariaDB's are clinic.mysql.sql."""
+    if request.param == "duckdb":
+        return "duckdb", str(clinic_duckdb)
+    if request.param == "postgres":
+        return "postgres", request.getfixturevalue("postgres_clinic")
+    return "mysql", request.getfixturevalue(f"{request.param}_clinic")
 
 
 @pytest.fixture
@@ -232,10 +242,12 @@ def test_columns_named_with_schema_and_table_read_their_changes(clinic):
     # Intent: BI tools such as Metabase name every column as schema.table.column, and such a
     # column failed on a table that is swapped for a subquery, as every PHI mode table is.
     # PT-0001 in clinic.sql: born 1931-05-09, age 93, died 2025-11-03.
-    table = f'"{clinic.catalog.search_schemas[0]}"."patients"'
+    q = "`" if clinic.catalog.dialect == "mysql" else '"'  # MySQL reads "..." as a string
+    table = f"{q}{clinic.catalog.search_schemas[0]}{q}.{q}patients{q}"
     rows = table_rows(
         clinic.run_query(
-            f'SELECT {table}."birth_date", {table}."age", {table}."death_date" FROM {table} WHERE {table}."deceased"'
+            f"SELECT {table}.{q}birth_date{q}, {table}.{q}age{q}, {table}.{q}death_date{q} FROM {table} "
+            f"WHERE {table}.{q}deceased{q}"
         )
     )
     assert rows == [["1936 or earlier", "90 or older", "2025"]]
@@ -318,6 +330,12 @@ HEALTH_NAMES = [
     ("x_ray", "BLOB", phi.REMOVED, None),
     ("is_mobile", "BOOLEAN", phi.VALUE, None),
     ("charge", "DECIMAL(10,2)", phi.VALUE, None),
+    # MySQL and MariaDB types, from the MySQL setup work. A YEAR column is a year of a date.
+    ("birth_year", "year", phi.BIRTH_YEAR, None),
+    ("death_year", "year", phi.YEAR, None),
+    ("visit_count", "mediumint", phi.VALUE, None),
+    ("x_ray", "mediumblob", phi.REMOVED, None),
+    ("service_area", "multipolygon", phi.REMOVED, None),
 ]
 
 
@@ -583,12 +601,15 @@ def test_reply_holding_a_keyed_token_in_any_spelling_is_withheld(duckdb_clinic):
 def test_database_error_keeps_its_words_without_keyed_tokens_or_the_rewritten_sql(clinic):
     # The SQL the database ran holds the keyed token of the stand-in filtered on. From the SQL-errors work:
     # in PHI mode too, the lines quoting that SQL are dropped and the error's first sentence stays.
+    if getattr(clinic.backend, "mariadb", False):
+        pytest.skip("MariaDB's default sql_mode answers a column left out of GROUP BY, so the query has no error")
+    words = "is not in GROUP BY clause" if clinic.catalog.dialect == "mysql" else "must appear in the GROUP BY clause"
     mrn = table_rows(clinic.run_query("SELECT mrn FROM patients WHERE deceased"))[0][0]
     with pytest.raises(GatewayError) as rejected:
         clinic.run_query(f"SELECT mrn, age FROM patients WHERE mrn = '{mrn}' GROUP BY mrn")
     message = str(rejected.value)
     assert message.startswith("The database rejected the query: ")
-    assert "must appear in the GROUP BY clause" in message
+    assert words in message
     assert not LOOSE_TOKEN.search(message)
     assert [quoted for quoted in ("LINE ", "^", "$1", "$2", "SHA256") if quoted in message] == []
 
@@ -596,7 +617,8 @@ def test_database_error_keeps_its_words_without_keyed_tokens_or_the_rewritten_sq
 def test_a_misspelled_column_lists_only_the_columns_phi_mode_serves(clinic, clinic_source):
     # From the SQL-errors work: a misspelled column is answered with the table's columns. Those removed or
     # withheld in PHI mode (HIDDEN above) are not columns the agent can select, so are not listed.
-    schema = {"duckdb": "main", "postgres": CLINIC_SCHEMA}[clinic_source[0]]
+    backend, source = clinic_source
+    schema = {"duckdb": "main", "postgres": CLINIC_SCHEMA}.get(backend) or urlparse(source).path.lstrip("/")
     with pytest.raises(GatewayError) as rejected:
         clinic.run_query("SELECT nmae FROM patients")
     head, _, matches = str(rejected.value).partition(" The database's closest matches: ")
@@ -706,9 +728,13 @@ def leak_scan_replies(gateway) -> list[str]:
     ]
     patient_id, mrn = table_rows(gateway.run_query("SELECT id, mrn FROM patients WHERE deceased"))[0]
     replies.append(gateway.run_query(f"SELECT *, mrn = '{mrn}' FROM patients WHERE id = '{patient_id}'"))
+    try:
+        # MySQL and MariaDB cast '1936 or earlier' to its leading number, 1936; the others fail.
+        replies.append(gateway.run_query("SELECT CAST(birth_date AS INTEGER) FROM patients"))
+    except GatewayError as failed:
+        replies.append(str(failed))
     for sql in (
         f"SELECT mrn FROM patients WHERE mrn = '{mrn}' AND no_such_column = 1",
-        "SELECT CAST(birth_date AS INTEGER) FROM patients",
         "SELECT upper(full_name) FROM patients",
         "SELECT * FROM patients WHERE ssn = '666-01-4821'",
         "SELECT notes, intake FROM patients",

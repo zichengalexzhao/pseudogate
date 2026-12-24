@@ -405,7 +405,7 @@ def test_serve_http_stops_with_one_line_when_it_cannot_open_a_database(idp, tmp_
 
     expected = (
         f"pseudogate: the DuckDB file {path} does not exist" if missing
-        else "pseudogate: no database is set: pass --duckdb, --postgres, --bigquery or --demo, or set PSEUDOGATE_SOURCE"
+        else "pseudogate: no database is set: pass --duckdb, --postgres, --mysql, --bigquery or --demo, or set PSEUDOGATE_SOURCE"
     )
     assert (done.returncode, done.stdout) == (2, "")
     assert len(done.stderr.splitlines()) == 1, done.stderr

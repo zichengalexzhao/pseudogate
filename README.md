@@ -97,10 +97,10 @@ code --add-mcp '{"name":"pseudogate","command":"uvx","args":["--python","3.12","
 
 Cursor: [add pseudogate](https://cursor.com/en/install-mcp?name=pseudogate&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyItLXB5dGhvbiIsIjMuMTIiLCJwc2V1ZG9nYXRlIiwiLS1kZW1vIl19), or put this in `~/.cursor/mcp.json` or Claude Desktop's `claude_desktop_config.json` (restart the app): `{"mcpServers":{"pseudogate":{"command":"uvx","args":["--python","3.12","pseudogate","--demo"]}}}`
 
-- **One install command.** `pseudogate install --client claude-code`, `codex` or `gemini`, with `--demo`, `--duckdb PATH` or `--postgres DSN`, writes that client's user-level entry. Without a `pseudogate` on the path, run it as `uvx --python 3.12 pseudogate install ...`, and for Postgres as `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate install ...` so the check can open the database. Saved paths are absolute. Every `uvx` command here passes `--python 3.12`: without it, a default uv Python older than 3.11 silently runs pseudogate 0.2.1, which has no `install`, and `uvx --python 3.12 pseudogate --version` shows which version runs. The token key is written into the entry and is not printed. A database password is not written into the entry or the shell.
+- **One install command.** `pseudogate install --client claude-code`, `codex` or `gemini`, with `--demo`, `--duckdb PATH`, `--postgres DSN` or `--mysql URL`, writes that client's user-level entry. Without a `pseudogate` on the path, run it as `uvx --python 3.12 pseudogate install ...`, for Postgres as `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate install ...` and for MySQL or MariaDB as `uvx --python 3.12 --from 'pseudogate[mysql]' pseudogate install ...`, so the check can open the database. Saved paths are absolute. Every `uvx` command here passes `--python 3.12`: without it, a default uv Python older than 3.11 silently runs pseudogate 0.2.1, which has no `install`, and `uvx --python 3.12 pseudogate --version` shows which version runs. The token key is written into the entry and is not printed. A database password is not written into the entry or the shell.
 - **A new session is required.** A client does not load a server added during the session that added it. Start a new session.
 - **Before adding it,** run `uvx --python 3.12 pseudogate check --demo` (for a real database, the same options or `PSEUDOGATE_SOURCE`). It lists what would be served and which columns become tokens, prints no value or secret, and exits 0 when ready.
-- **The one user step for a real database:** `pseudogate install` prints it for Claude Code, Codex and Gemini CLI. For Postgres that step is adding `PGPASSWORD` where the step names, never in the chat or the shell. The Postgres step is printed only when check says Postgres asked for a password; a trust sign-in or `~/.pgpass` needs none. For Cursor, VS Code, Claude Desktop and BigQuery, which install does not cover, put the database address, `PGPASSWORD` or `GOOGLE_APPLICATION_CREDENTIALS`, and `PSEUDOGATE_TOKEN_KEY` in that client's secret settings or environment for this server. Never put a password in the chat or in a file of the project. Until the password or credentials are set, every tool says so.
+- **The one user step for a real database:** `pseudogate install` prints it for Claude Code, Codex and Gemini CLI. For Postgres that step is adding `PGPASSWORD` where the step names, and for MySQL or MariaDB adding `MYSQL_PWD`, never in the chat or the shell. The step is printed only when check says the database asked for a password; a Postgres trust sign-in or `~/.pgpass`, or a MySQL user with no password, needs none. For Cursor, VS Code, Claude Desktop and BigQuery, which install does not cover, put the database address, `PGPASSWORD`, `MYSQL_PWD` or `GOOGLE_APPLICATION_CREDENTIALS`, and `PSEUDOGATE_TOKEN_KEY` in that client's secret settings or environment for this server. Never put a password in the chat or in a file of the project. Until the password or credentials are set, every tool says so.
 - **What to tell your user:** "This adds pseudogate, a Python package from PyPI, as an MCP server that runs on this computer and connects to your database with the credentials you give it, sending only read-only queries. I see tokens in place of the personal columns it tokenizes and every other column as it is, and `pseudogate check` lists which is which."
 
 See [Where the gateway stops](#where-the-gateway-stops) for what it does not cover.
@@ -667,7 +667,9 @@ For each table it samples 20 rows into memory, spread through the table. On Duck
 uses `USING SAMPLE`. On Postgres it picks about 100 pages of a table with
 `TABLESAMPLE SYSTEM` and takes 20 rows from them at random; a view, or a table whose
 sample comes back short because most of its rows were deleted, is sampled with
-`ORDER BY random() LIMIT 20`, which reads all of it. On BigQuery it reads the first 20 rows
+`ORDER BY random() LIMIT 20`, which reads all of it. MySQL and MariaDB have no
+`TABLESAMPLE`, so there every table is sampled with `ORDER BY RAND() LIMIT 20`, which also
+reads all of it. On BigQuery it reads the first 20 rows
 through the table data API, which bills no bytes. A table whose rows cannot be
 read, such as a BigQuery view, is skipped and logged. It checks only unlabelled text
 columns that you have not listed under `public:`, and only the first 1,000 characters of
@@ -1280,16 +1282,16 @@ says so (columns still unlabelled are then checked by name, see Unlabelled colum
 - dbt column meta in `manifest.json`: `pii: EMAIL` sets that kind and `pii: true`
   sets `PII`; table and column descriptions show in `list_tables`,
   `describe_table` and, for columns, `schema`. Table and column comments in Postgres
-  (`COMMENT ON`) and DuckDB are read when the catalog loads, and a dbt description fills only
-  a description the database left empty. A column note is cleaned like a reply before it
-  is shown.
+  (`COMMENT ON`), MySQL and MariaDB (`COMMENT`) and DuckDB are read when the catalog
+  loads, and a dbt description fills only a description the database left empty. A
+  column note is cleaned like a reply before it is shown.
 - BigQuery policy tags: a tagged column is personal, with the kind from
   `bigquery.policy_tags` or `PII`; a `RECORD` with a tagged field is personal as a whole
 
 Command line options override the file:
 
 ```
-pseudogate [--duckdb PATH | --postgres DSN | --bigquery PROJECT | --demo [shop|clinic]]
+pseudogate [--duckdb PATH | --postgres DSN | --mysql URL | --bigquery PROJECT | --demo [shop|clinic]]
         [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
         [--max-rows N] [--max-bytes N] [--query-timeout SECONDS] [--clean-free-text] [--phi]
         [--rescan] [--detected-file FILE] [--audit-log FILE]
@@ -1300,9 +1302,9 @@ pseudogate serve-pg <same options> [--host ADDRESS] [--port N]
 pseudogate check <same options as the server> [--json]
 pseudogate reveal TOKEN [TOKEN ...] <same options as the server>
 pseudogate install --client claude-code|codex|gemini
-        (--demo | --duckdb PATH | --postgres DSN) [--name NAME] [--config FILE]
+        (--demo | --duckdb PATH | --postgres DSN | --mysql URL) [--name NAME] [--config FILE]
 pseudogate suggest <same source options> [--rows N]
-pseudogate check-env [--duckdb PATH | --postgres DSN | --bigquery PROJECT] [--folder DIR]
+pseudogate check-env [--duckdb PATH | --postgres DSN | --mysql URL | --bigquery PROJECT] [--folder DIR]
 pseudogate flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-tag TAG]...
              [--mask-function NAME]... [--path-prefix DIR] [--strict]
              [--sarif FILE] [--comment FILE]
@@ -1315,6 +1317,9 @@ which sits in the agent's folder:
 - Postgres: `PGPASSWORD`, or `PGPASSFILE` naming a password file outside the agent's
   folder. Not in the DSN, the agent's shell or `~/.pgpass`, where psql and other tools
   find it by themselves.
+- MySQL and MariaDB: `MYSQL_PWD`. Not in the URL, the agent's shell, `~/.my.cnf` or
+  `~/.mylogin.cnf`, where the mysql client and other tools find it by themselves.
+  pseudogate reads no option file.
 - BigQuery: `GOOGLE_APPLICATION_CREDENTIALS` naming a service account key outside the
   agent's folder. Without it pseudogate signs in with gcloud's application-default
   credentials, which any Google tool the agent runs can use too, and it warns about
@@ -1333,6 +1338,7 @@ An option on the command line wins over the variable.
 | `bigquery:PROJECT` | BigQuery, running queries in `PROJECT` |
 | `postgresql://USER@HOST:PORT/DATABASE`, or `host=HOST dbname=DATABASE user=USER` | Postgres |
 | `postgres` | Postgres, from libpq's `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE` |
+| `mysql://USER@HOST:PORT/DATABASE`, or `mariadb://USER@HOST:PORT/DATABASE` | MySQL or MariaDB, with the password in `MYSQL_PWD` or the URL |
 
 ```sh
 claude mcp add --scope user pseudogate-postgres \
@@ -1355,7 +1361,7 @@ token and how it was labelled or detected, each column a secret name rule hid, e
 that still comes back as stored, whether the key is set, a missing extra or spaCy
 model, and credentials an agent could find (see [Credential check](#credential-check)). It
 also warns when a client settings file or a `.env` file in the agent's folder sets
-`PSEUDOGATE_TOKEN_KEY`, and, for Postgres or BigQuery, names
+`PSEUDOGATE_TOKEN_KEY`, and, for Postgres, MySQL, MariaDB or BigQuery, names
 the limit on where the HMAC pads can be recorded. It does not move the key or change
 logging. It prints no value from the database and no secret. A `raw` line names a column that
 comes back as stored. A `hidden` line names a column the owner hid.
@@ -1626,7 +1632,8 @@ Credentials for the database pseudogate serves are in 2 places above. ...
 ```
 
 It reads the shell's environment variables, `.env`, `.env.*`, `*.env` and `.envrc` files
-in the folder and three levels below it, `~/.pgpass` (or `PGPASSFILE`), and for BigQuery
+in the folder and three levels below it, `~/.pgpass` (or `PGPASSFILE`), for MySQL and
+MariaDB `~/.my.cnf` and `~/.mylogin.cnf`, and for BigQuery
 `GOOGLE_APPLICATION_CREDENTIALS` and gcloud's application-default credentials. For DuckDB
 it reports the database file when it lies inside the folder. A finding names the place and
 the role, never the secret. It exits with 1 when it finds one. Without a database option,
@@ -1634,7 +1641,8 @@ every database password it finds counts.
 
 At startup pseudogate runs the same check on the folder it was started in, which is
 the agent's project folder for most MCP clients, and logs a warning for each finding.
-There it leaves out the variables pseudogate reads itself, such as `PGPASSWORD`, since a
+There it leaves out the variables pseudogate reads itself, such as `PGPASSWORD` and
+`MYSQL_PWD`, since a
 client may have set them for pseudogate alone. When it was started in the filesystem root
 or the home folder, as some clients do, it reads only that folder's own `.env` files and
 not the folders below, which would include Desktop, Documents and Downloads.
@@ -1680,7 +1688,7 @@ container.
   `PROCESS`), the statement history in `performance_schema`, and the general and slow
   query logs can show them. Grant `PROCESS` only to people who may hold the key, and keep
   those logs off or readable only by them. A server error that quotes the SQL holding them
-  comes back without its details.
+  comes back without its details. `pseudogate check` names this limit and does not change it.
 - `ORDER BY`, `MIN`, `MAX`, `substr`, `length`, `left`, `right`, `byte_length`,
   `bit_length` and `octet_length` on a token column are refused, also through
   a position into `*` and through a name a CTE, subquery or `UNION` gives it.
@@ -1738,8 +1746,11 @@ those are installed, and skip those checks when not. Optional suites:
   shop, and create the users `pseudogate_reader`, `pseudogate_writer`, `pseudogate_files`,
   `pseudogate_super` and `pseudogate_role_files` and the role `pseudogate_file_role`, with
   a password made for the run, dropping them and ending their connections when they end.
-  One test sets the server's global `sql_mode` and puts it back, and one creates and drops
-  a table `pseudogate_badges`. CI runs them against MySQL 8.4 and MariaDB 10.6 services.
+  PHI mode's tests load the demo clinic from `src/pseudogate/demo/clinic.mysql.sql`, a MySQL
+  copy of `clinic.sql`, into a database named like the test database with `_clinic` after it,
+  and drop it when they end. One test sets the server's global `sql_mode` and puts it back,
+  and two create and drop the tables `pseudogate_badges` and `pseudogate_deaths`. CI runs them
+  against MySQL 8.4 and MariaDB 10.6 services.
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
   works). The tests load the demo tables, and two copies of `orders` partitioned by
   `customer_id` ranges and by load day, into `PSEUDOGATE_TEST_BIGQUERY_DATASET`

@@ -1,31 +1,26 @@
 """The MySQL and MariaDB backend.
 
 The server tests run when PSEUDOGATE_TEST_MYSQL_URL or PSEUDOGATE_TEST_MARIADB_URL names a
-throwaway database as root of its server, as mysql://root:password@host:3306/database. The
-fixture drops and recreates the demo shop's tables in that database from
-src/pseudogate/demo/shop.mysql.sql and creates the users below, which it drops, ending their
-connections, when the tests end: a reader that can only SELECT the demo tables, as a deployment
-would, and users that hold FILE, SUPER, or FILE through a role, which the backend must refuse.
-One test sets the server's global sql_mode and puts it back, and one creates and drops a table
-pseudogate_badges. The refusal tests at the end need no server.
+throwaway database as root of its server; conftest.py says what its fixtures create and drop.
+One test sets the server's global sql_mode and puts it back, and two create and drop the tables
+pseudogate_badges and pseudogate_deaths. The refusal tests at the end need no mysql_server.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-import os
 import secrets
 import time
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 import duckdb
 import pytest
 
-from pseudogate.backends import DatabaseError, MySQLBackend, QueryTimeout, mysql_connect_args
+from pseudogate.backends import DatabaseError, MySQLBackend, QueryTimeout
 from pseudogate.catalog import Catalog, Column, Table
 from pseudogate.config import load_settings
-from pseudogate.demo import DEMO_CONFIG, SHOP_MYSQL_SQL
+from pseudogate.demo import DEMO_CONFIG
 from pseudogate.detect import detect_columns
 from pseudogate.gateway import Gateway, GatewayError
 from pseudogate.labels import apply_labels, labels_from_config, read_dbt_manifest
@@ -35,9 +30,16 @@ from pseudogate.rewrite import Rewritten, rewrite
 from pseudogate.tokens import TokenKey
 
 from conftest import (
+    DETECTED_FILE,
     JOIN_OF_FIVE,
+    MYSQL_POWERFUL_USERS,
+    MYSQL_READER,
+    MYSQL_SHOP_TABLES,
+    MYSQL_WRITER,
     ORDER_COUNT,
+    ORDER_DATES,
     SIGNUPS_FROM_CUSTOMERS,
+    STATUS_VALUES,
     TEST_KEY,
     TOP_CUSTOMER,
     expected_token,
@@ -47,94 +49,6 @@ from conftest import (
     table_rows,
     wait_until_running,
 )
-
-ADMIN_URLS = {
-    "mysql": os.environ.get("PSEUDOGATE_TEST_MYSQL_URL"),
-    "mariadb": os.environ.get("PSEUDOGATE_TEST_MARIADB_URL"),
-}
-PRODUCTS = {"mysql": "MySQL", "mariadb": "MariaDB"}
-SHOP_TABLES = ("customers", "orders", "support_notes", "newsletter_signups")
-READER = "pseudogate_reader"
-FILE_ROLE = "pseudogate_file_role"
-# The users the backend must refuse, each with the reason its refusal gives.
-# Can write the demo tables, as a careless deployment's user could; the read-only layers must stop it.
-WRITER = "pseudogate_writer"
-POWERFUL_USERS = {
-    "pseudogate_files": "it holds the FILE privilege",
-    "pseudogate_super": "it holds the SUPER privilege",
-    "pseudogate_role_files": f"it holds the FILE privilege through the role {FILE_ROLE}",
-}
-PASSWORD = secrets.token_urlsafe(24)  # made for each run, for the users the fixture creates
-
-
-@dataclass
-class Server:
-    product: str  # MySQL or MariaDB, as the backend names it
-    admin_url: str
-    database: str
-
-    def url(self, user: str) -> str:
-        args = mysql_connect_args(self.admin_url)
-        return f"mysql://{user}:{PASSWORD}@{args['host']}:{args['port']}/{self.database}"
-
-    def admin(self):
-        import pymysql
-
-        return pymysql.connect(**mysql_connect_args(self.admin_url), autocommit=True)
-
-
-@pytest.fixture(scope="session", params=["mysql", "mariadb"])
-def server(request):
-    admin_url = ADMIN_URLS[request.param]
-    if not admin_url:
-        variable = "PSEUDOGATE_TEST_MYSQL_URL" if request.param == "mysql" else "PSEUDOGATE_TEST_MARIADB_URL"
-        pytest.skip(f"set {variable} to run the {PRODUCTS[request.param]} tests")
-    pytest.importorskip("pymysql")
-    database = mysql_connect_args(admin_url)["database"]
-    found = Server(PRODUCTS[request.param], admin_url, database)
-    users = [READER, WRITER, *POWERFUL_USERS]
-    conn = found.admin()
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute(f"DROP TABLE IF EXISTS {', '.join(SHOP_TABLES)}")
-            for statement in SHOP_MYSQL_SQL.read_text(encoding="utf-8").split(";\n"):
-                if statement.strip():
-                    cursor.execute(statement)
-            _drop_users(cursor, users)
-            for user in users:
-                cursor.execute(f"CREATE USER '{user}'@'%%' IDENTIFIED BY %s", [PASSWORD])  # %% for PyMySQL
-                cursor.execute(f"GRANT SELECT ON `{database}`.* TO '{user}'@'%'")
-            cursor.execute(f"GRANT INSERT, CREATE TEMPORARY TABLES ON `{database}`.* TO '{WRITER}'@'%'")
-            cursor.execute("GRANT FILE ON *.* TO 'pseudogate_files'@'%'")
-            cursor.execute("GRANT SUPER ON *.* TO 'pseudogate_super'@'%'")
-            # Granted, not made a default role: the user can turn it on, so it still counts.
-            cursor.execute(f"CREATE ROLE {FILE_ROLE}")
-            cursor.execute(f"GRANT FILE ON *.* TO {FILE_ROLE}")
-            cursor.execute(f"GRANT {FILE_ROLE} TO 'pseudogate_role_files'@'%'")
-    finally:
-        conn.close()
-    yield found
-    conn = found.admin()
-    try:
-        with conn.cursor() as cursor:
-            # A query the time limit failed to stop still holds the shop's tables, and DROP TABLE
-            # would wait for it as long as lock_wait_timeout allows, a year by default.
-            cursor.execute(
-                "SELECT ID FROM information_schema.PROCESSLIST WHERE USER IN (" + ", ".join(["%s"] * len(users)) + ")",
-                users,
-            )
-            for (connection_id,) in cursor.fetchall():
-                cursor.execute(f"KILL {int(connection_id)}")
-            _drop_users(cursor, users)
-            cursor.execute(f"DROP TABLE IF EXISTS {', '.join(SHOP_TABLES)}")
-    finally:
-        conn.close()
-
-
-def _drop_users(cursor, users: list[str]) -> None:
-    cursor.execute("DROP USER IF EXISTS " + ", ".join(f"'{user}'@'%'" for user in users))
-    cursor.execute(f"DROP ROLE IF EXISTS {FILE_ROLE}")
-
 
 def mysql_gateway(url: str, *, secret: bytes = TEST_KEY.encode(), timeout: float | None = None) -> Gateway:
     """A gateway over the MySQL demo shop, built as serving it would: the user check, the demo's
@@ -158,8 +72,8 @@ def mysql_gateway(url: str, *, secret: bytes = TEST_KEY.encode(), timeout: float
 
 
 @pytest.fixture
-def gateway(server):
-    gateway = mysql_gateway(server.url(READER))
+def gateway(mysql_server):
+    gateway = mysql_gateway(mysql_server.url(MYSQL_READER))
     yield gateway
     gateway.backend.close()
 
@@ -171,12 +85,12 @@ def duckdb_gateway(demo_duckdb, monkeypatch):
     gateway.backend.close()
 
 
-def test_the_mysql_shop_holds_the_same_rows_as_shop_sql(server, demo_duckdb):
+def test_the_mysql_shop_holds_the_same_rows_as_shop_sql(mysql_server, demo_duckdb):
     """The goal: CI loads the demo shop into MySQL as a copy of shop.sql."""
-    conn = server.admin()
+    conn = mysql_server.admin()
     try:
         with duckdb.connect(str(demo_duckdb), read_only=True) as kept:
-            for table in SHOP_TABLES:
+            for table in MYSQL_SHOP_TABLES:
                 with conn.cursor() as cursor:
                     cursor.execute(f"SELECT * FROM {table} ORDER BY 1, 2")
                     copied = list(cursor.fetchall())
@@ -218,19 +132,19 @@ def test_a_join_on_email_tokens_finds_the_signups_from_customers(gateway):
     assert table_rows(reply) == [[str(SIGNUPS_FROM_CUSTOMERS)]]
 
 
-def test_reveal_finds_the_value_behind_a_token(server, gateway):
+def test_reveal_finds_the_value_behind_a_token(mysql_server, gateway):
     """Intent: the plan's token lookup, pseudogate reveal: the database computes each value's token
     from the key's pads and returns the value whose token matches, as the text it hashed."""
     found = look_up(gateway.backend, gateway.catalog, gateway.key, expected_token("EMAIL", TOP_CUSTOMER["email"]))
-    assert (found.values, found.where) == ([TOP_CUSTOMER["email"]], f"{server.database}.customers.email")
+    assert (found.values, found.where) == ([TOP_CUSTOMER["email"]], f"{mysql_server.database}.customers.email")
 
 
 @pytest.mark.parametrize("key_bytes", [32, 100])
-def test_tokens_hold_for_a_key_of_any_bytes(server, key_bytes):
+def test_tokens_hold_for_a_key_of_any_bytes(mysql_server, key_bytes):
     """A key from random bytes, as pseudogate draws when none is set, puts bytes over 0x7f in the pads;
     one over 64 bytes is hashed first. The token stays the HMAC of the value."""
     secret = secrets.token_bytes(key_bytes)
-    gateway = mysql_gateway(server.url(READER), secret=secret)
+    gateway = mysql_gateway(mysql_server.url(MYSQL_READER), secret=secret)
     try:
         rows = gateway.query(f"SELECT email FROM customers WHERE id = {TOP_CUSTOMER['id']}", "run_query").rows
     finally:
@@ -239,16 +153,16 @@ def test_tokens_hold_for_a_key_of_any_bytes(server, key_bytes):
     assert rows == [(f"EMAIL_{digest[:16]}",)]
 
 
-def test_a_binary_column_is_hashed_from_its_stored_bytes(server):
+def test_a_binary_column_is_hashed_from_its_stored_bytes(mysql_server):
     """Bytes that are not UTF-8 do not survive a conversion to it: MySQL makes them NULL and MariaDB
     '?', so two badges would share a token. The token is the HMAC of the stored bytes instead."""
     badges = [(1, b"\x00\xff\x10"), (2, b"\x00\xfe\x10"), (3, None)]
-    conn = server.admin()
+    conn = mysql_server.admin()
     try:
         with conn.cursor() as cursor:
             cursor.execute("CREATE TABLE pseudogate_badges (id INTEGER PRIMARY KEY, badge VARBINARY(16))")
             cursor.executemany("INSERT INTO pseudogate_badges VALUES (%s, %s)", badges)
-        gateway = mysql_gateway(server.url(READER))
+        gateway = mysql_gateway(mysql_server.url(MYSQL_READER))
         try:
             table = gateway.catalog.find("pseudogate_badges")
             next(c for c in table.columns if c.name == "badge").kind = "BADGE"
@@ -277,18 +191,18 @@ def test_text_that_spells_a_pad_name_or_holds_a_percent_comes_back_as_written(ga
     assert rows == [(expected_token("EMAIL", TOP_CUSTOMER["email"]), ":pseudogate_ipad", "100%")]
 
 
-def test_a_server_sql_mode_that_reads_sql_differently_changes_no_token(server):
+def test_a_server_sql_mode_that_reads_sql_differently_changes_no_token(mysql_server):
     """ANSI quotes, || and no backslash escapes, or MariaDB's ORACLE mode, where CONCAT skips a NULL,
     would turn the NULL phone into a token and change what a literal holds."""
-    modes = "ORACLE,NO_BACKSLASH_ESCAPES" if server.product == "MariaDB" else "ANSI,NO_BACKSLASH_ESCAPES"
-    conn = server.admin()
+    modes = "ORACLE,NO_BACKSLASH_ESCAPES" if mysql_server.product == "MariaDB" else "ANSI,NO_BACKSLASH_ESCAPES"
+    conn = mysql_server.admin()
     try:
         with conn.cursor() as cursor:
             cursor.execute("SELECT @@GLOBAL.sql_mode")
             (before,) = cursor.fetchone()
             cursor.execute("SET GLOBAL sql_mode = %s", [modes])
         try:
-            gateway = mysql_gateway(server.url(READER))
+            gateway = mysql_gateway(mysql_server.url(MYSQL_READER))
         finally:
             with conn.cursor() as cursor:
                 cursor.execute("SET GLOBAL sql_mode = %s", [before])
@@ -308,13 +222,13 @@ def test_a_server_sql_mode_that_reads_sql_differently_changes_no_token(server):
     ]
 
 
-def test_a_write_past_the_parser_fails_in_the_server(server):
+def test_a_write_past_the_parser_fails_in_the_server(mysql_server):
     """The goal's second read-only layer, in two parts: the session is READ ONLY, and each query runs
     in START TRANSACTION READ ONLY. Each stops a write that got past the parser on its own, even as a
     user allowed to write."""
     import pymysql
 
-    gateway = mysql_gateway(server.url(WRITER))
+    gateway = mysql_gateway(mysql_server.url(MYSQL_WRITER))
     insert = "INSERT INTO orders VALUES (9999, 1, '2025-06-01', 10.00, 'shipped')"
     try:
         with pytest.raises(pymysql.MySQLError) as in_session:
@@ -333,22 +247,22 @@ def test_a_write_past_the_parser_fails_in_the_server(server):
     assert table_rows(reply) == [[str(ORDER_COUNT)]]
 
 
-@pytest.mark.parametrize("user", ["root", *POWERFUL_USERS])
-def test_a_user_that_can_reach_server_files_or_settings_is_refused(server, user):
+@pytest.mark.parametrize("user", ["root", *MYSQL_POWERFUL_USERS])
+def test_a_user_that_can_reach_server_files_or_settings_is_refused(mysql_server, user):
     """The goal: refuse to serve as root or a user holding SUPER or FILE, as Postgres refuses a superuser."""
-    url = server.admin_url if user == "root" else server.url(user)
-    why = "it is root" if user == "root" else POWERFUL_USERS[user]
+    url = mysql_server.admin_url if user == "root" else mysql_server.url(user)
+    why = "it is root" if user == "root" else MYSQL_POWERFUL_USERS[user]
     with pytest.raises(RuntimeError) as refused:
         mysql_gateway(url)
     assert str(refused.value) == (
-        f"refusing to connect to {server.product} as {user}: {why}, so it can read or write files on the "
+        f"refusing to connect to {mysql_server.product} as {user}: {why}, so it can read or write files on the "
         "database server or change its settings. Connect as a user that can only SELECT the tables you serve."
     )
 
 
-def test_a_query_past_the_time_limit_is_stopped_and_the_next_one_answers(server):
+def test_a_query_past_the_time_limit_is_stopped_and_the_next_one_answers(mysql_server):
     """The goal: the query time limit maps to max_execution_time (MySQL) or max_statement_time (MariaDB)."""
-    gateway = mysql_gateway(server.url(READER), timeout=1)
+    gateway = mysql_gateway(mysql_server.url(MYSQL_READER), timeout=1)
     started = time.monotonic()
     join = in_background(gateway.run_query, JOIN_OF_FIVE)
     wait_until_running(gateway.backend)
@@ -362,21 +276,21 @@ def test_a_query_past_the_time_limit_is_stopped_and_the_next_one_answers(server)
     assert table_rows(answered) == [[str(ORDER_COUNT)]]
 
 
-def test_a_time_limit_under_a_microsecond_still_stops_a_query(server, gateway):
+def test_a_time_limit_under_a_microsecond_still_stops_a_query(mysql_server, gateway):
     """MariaDB keeps max_statement_time in whole microseconds and reads 0 as no limit, so a limit
     under a microsecond would have let the query run with none."""
-    backend = MySQLBackend(server.url(READER), timeout=1e-7)
+    backend = MySQLBackend(mysql_server.url(MYSQL_READER), timeout=1e-7)
     query = rewrite(JOIN_OF_FIVE, gateway.catalog, max_rows=10)
     stopped = in_background(backend.execute, query, TokenKey(TEST_KEY.encode()), 10).exception(timeout=3)
     backend.close()
     assert isinstance(stopped, QueryTimeout)
 
 
-def test_schema_lists_the_shop_from_information_schema(server, gateway):
+def test_schema_lists_the_shop_from_information_schema(mysql_server, gateway):
     """The goal: catalog columns from information_schema, with the tables' comments and keys."""
     lines = gateway.schema().splitlines()
-    db = server.database
-    assert [line.split("(")[0] for line in lines] == [f"{db}.{table}" for table in sorted(SHOP_TABLES)]
+    db = mysql_server.database
+    assert [line.split("(")[0] for line in lines] == [f"{db}.{table}" for table in sorted(MYSQL_SHOP_TABLES)]
     assert lines[0].startswith(
         f'{db}.customers(id int pk "Customer number, used by orders.customer_id.", '
         'full_name varchar token:PERSON "First and last name.", '
@@ -388,12 +302,12 @@ def test_schema_lists_the_shop_from_information_schema(server, gateway):
     assert 'total decimal "Order total in dollars."' in lines[2]
 
 
-def test_a_misspelled_column_is_answered_with_the_tables_columns(server, gateway):
+def test_a_misspelled_column_is_answered_with_the_tables_columns(mysql_server, gateway):
     """MySQL's unknown-column error gets the answer every backend gives: the table and its columns."""
     with pytest.raises(GatewayError) as answer:
         gateway.run_query("SELECT c.emial FROM customers c")
     assert str(answer.value) == (
-        f"The database rejected the query. Column emial is not in {server.database}.customers. "
+        f"The database rejected the query. Column emial is not in {mysql_server.database}.customers. "
         "Its columns: id, full_name, email, phone, birth_date, city, signed_up_on. The closest matches: email."
     )
 
@@ -420,15 +334,169 @@ def test_a_syntax_error_never_quotes_the_sql_that_holds_the_pads(gateway):
         f"SELECT CAST(CONCAT('{'a' * 350}', email) AS UNSIGNED) - 1 FROM customers",
     ],
 )
-def test_an_error_that_quotes_the_token_sql_never_shows_a_pad(server, gateway, sql):
+def test_an_error_that_quotes_the_token_sql_never_shows_a_pad(mysql_server, gateway, sql):
     """An out-of-range error, BIGINT UNSIGNED or DOUBLE, quotes the expression that failed, and over a
     token column that expression holds the pads in hex. The key must never reach a reply."""
     with pytest.raises(GatewayError) as rejected:
         gateway.run_query(sql)
     assert str(rejected.value) == (
-        f"The database rejected the query: {server.product} error 1690 (details withheld because they quote "
+        f"The database rejected the query: {mysql_server.product} error 1690 (details withheld because they quote "
         "the SQL that computes tokens). Token columns hold text, so a cast or arithmetic on one is a likely cause."
     )
+
+
+def test_the_mysql_clinic_holds_the_same_rows_as_clinic_sql(mysql_server, request, clinic_duckdb):
+    """The MySQL setup work: PHI mode is tested on a MySQL copy of the clinic, clinic.mysql.sql."""
+    import pymysql
+
+    from pseudogate.backends import mysql_connect_args
+
+    url = request.getfixturevalue("mariadb_clinic" if mysql_server.product == "MariaDB" else "mysql_clinic")
+    conn = pymysql.connect(**{**mysql_connect_args(mysql_server.admin_url), "database": mysql_connect_args(url)["database"]})
+    try:
+        with duckdb.connect(str(clinic_duckdb), read_only=True) as kept:
+            tables = [row[0] for row in kept.execute("SELECT table_name FROM information_schema.tables ORDER BY 1").fetchall()]
+            assert len(tables) == 7
+            for table in tables:
+                with conn.cursor() as cursor:
+                    cursor.execute(f"SELECT * FROM {table} ORDER BY 1")
+                    copied = [tuple(_json_read(value) for value in row) for row in cursor.fetchall()]
+                stored = [tuple(_json_read(value) for value in row) for row in kept.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()]
+                assert copied == stored, table
+    finally:
+        conn.close()
+
+
+def _json_read(value):
+    """A JSON document as the object it holds, since MySQL stores JSON in a form of its own; other values as they are."""
+    import json
+
+    if isinstance(value, str) and value.startswith("{"):
+        return json.loads(value)
+    return value
+
+
+def test_schema_shows_the_clinics_foreign_keys_and_comments(mysql_server, request, monkeypatch, tmp_path):
+    """The MySQL setup work: primary and foreign keys and column comments from information_schema."""
+    from pseudogate.cli import build_gateway, parse_args
+
+    url = request.getfixturevalue("mariadb_clinic" if mysql_server.product == "MariaDB" else "mysql_clinic")
+    db = f"{mysql_server.database}_clinic"
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text("value_hints: false\n", encoding="utf-8")  # so each key follows its column's type
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    gateway = build_gateway(parse_args(["--mysql", url, "--config", str(config), "--detected-file", str(DETECTED_FILE[0])]))
+    try:
+        visits = next(line for line in gateway.schema().splitlines() if line.startswith(f"{db}.visits("))
+    finally:
+        gateway.backend.close()
+    assert visits.startswith(f"{db}.visits(id varchar pk, patient_id varchar fk:{db}.patients.id, provider_id varchar fk:{db}.providers.id, ")
+    assert 'reason_code varchar "Short code for the reason for the visit."' in visits
+
+
+def test_schema_shows_the_shops_status_values_and_order_dates(mysql_server, monkeypatch):
+    """Intent (value hints): schema shows a short text column's values and a date column's range, as on DuckDB."""
+    gateway = open_gateway("mysql", mysql_server.url(MYSQL_READER), monkeypatch=monkeypatch)
+    try:
+        orders = next(line for line in gateway.schema().splitlines() if ".orders(" in line)
+    finally:
+        gateway.backend.close()
+    assert f"ordered_on date {ORDER_DATES}" in orders
+    assert f"status varchar {STATUS_VALUES}" in orders
+
+
+def test_hint_queries_run_on_a_connection_of_their_own(mysql_server):
+    """The MySQL setup work: hint queries run on a read-only connection of their own, so an agent's
+    query never waits behind one."""
+    backend = MySQLBackend(mysql_server.url(MYSQL_READER))
+    try:
+        # MariaDB 10.6 names the setting tx_read_only, a name MySQL 8 dropped.
+        read_only_setting = "tx_read_only" if mysql_server.product == "MariaDB" else "transaction_read_only"
+        [(hint_connection, read_only)] = backend.hint_rows(f"SELECT CONNECTION_ID(), @@SESSION.{read_only_setting}", 1)
+        agent = backend.execute(Rewritten("SELECT CONNECTION_ID()", [], False), TokenKey(TEST_KEY.encode()), 5)
+    finally:
+        backend.close()
+    assert agent.rows != [(hint_connection,)]
+    assert read_only == 1
+
+
+@pytest.mark.parametrize(
+    ("query_timeout", "hint_seconds", "agent_seconds"),
+    [
+        (30, 5, 30),  # the default query_timeout: hints stop sooner, at HINT_SECONDS
+        (2, 2, 2),  # a shorter query_timeout stops hints too
+    ],
+)
+def test_a_hint_query_has_its_own_time_limit_and_agent_queries_keep_theirs(mysql_server, query_timeout, hint_seconds, agent_seconds):
+    """The MySQL setup work: hint queries stop at min(HINT_SECONDS, query_timeout); an agent's query keeps query_timeout."""
+    backend = MySQLBackend(mysql_server.url(MYSQL_READER), timeout=query_timeout)
+    # MariaDB keeps the limit in seconds, MySQL in milliseconds.
+    limit = "@@SESSION.max_statement_time" if mysql_server.product == "MariaDB" else "@@SESSION.max_execution_time / 1000"
+    try:
+        [(hint_limit,)] = backend.hint_rows(f"SELECT {limit}", 1)
+        agent = backend.execute(Rewritten(f"SELECT {limit}", [], False), TokenKey(TEST_KEY.encode()), 5)
+    finally:
+        backend.close()
+    assert float(hint_limit) == hint_seconds
+    assert [float(value) for (value,) in agent.rows] == [agent_seconds]
+
+
+def test_a_hint_query_past_its_limit_is_stopped_while_an_agent_query_answers(mysql_server):
+    """The MySQL setup work: a hint query past its limit is stopped, and an agent's query answers while it runs."""
+    backend =MySQLBackend(mysql_server.url(MYSQL_READER), timeout=1)
+    started = time.monotonic()
+    hint = in_background(backend.hint_rows, JOIN_OF_FIVE, 1)
+    wait_until_running(backend, lock="_hint_lock")
+    try:
+        agent = backend.execute(Rewritten("SELECT count(*) FROM orders", [], False), TokenKey(TEST_KEY.encode()), 5)
+        assert not hint.done()  # answered while the hint query still ran
+        stopped = hint.exception(timeout=1 + 2)
+        stopped_at = time.monotonic() - started
+    finally:
+        backend.close()
+    assert agent.rows == [(ORDER_COUNT,)]
+    assert isinstance(stopped, DatabaseError)
+    assert stopped_at < 1 + 2
+
+
+def test_a_mysql_session_uses_tls_when_the_server_offers_it(mysql_shop):
+    """Review of the MySQL setup work: the mysql extra needs a PyMySQL that uses TLS when the server
+    offers it, as MySQL 8.4 does, so queries and the pads in their statement text are not sent in
+    plain text. (MariaDB 10.6 offers no TLS until it is given a certificate.)"""
+    backend = MySQLBackend(mysql_shop.url(MYSQL_READER))
+    try:
+        result = backend.execute(Rewritten("SHOW SESSION STATUS LIKE 'Ssl_cipher'", [], False), TokenKey(TEST_KEY.encode()), 5)
+    finally:
+        backend.close()
+    [(name, cipher)] = result.rows
+    assert name == "Ssl_cipher"
+    assert cipher != ""
+
+
+def test_phi_mode_groups_a_year_column_as_a_date_column(mysql_server, monkeypatch):
+    """The MySQL setup work: PHI mode's year change in the MySQL dialect, for MySQL's YEAR type, which
+    holds a number: a year 90 or more years back is grouped, as in a date column."""
+    import datetime
+
+    from pseudogate.cli import build_gateway, parse_args
+
+    conn = mysql_server.admin()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("CREATE TABLE pseudogate_deaths (id INTEGER PRIMARY KEY, death_year YEAR)")
+            cursor.executemany("INSERT INTO pseudogate_deaths VALUES (%s, %s)", [(1, 1934), (2, 1990), (3, None)])
+        monkeypatch.setattr("pseudogate.phitext.available", lambda: False)
+        gateway = build_gateway(parse_args(["--mysql", mysql_server.url(MYSQL_READER), "--phi", "--detected-file", str(DETECTED_FILE[0])]))
+        try:
+            gateway.phi.today = lambda: datetime.date(2026, 12, 21)  # 1936 and earlier are 90 or more years back
+            rows = table_rows(gateway.run_query("SELECT death_year FROM pseudogate_deaths"))
+        finally:
+            gateway.backend.close()
+    finally:
+        with conn.cursor() as cursor:
+            cursor.execute("DROP TABLE IF EXISTS pseudogate_deaths")
+        conn.close()
+    assert sorted(rows) == [["1936 or earlier"], ["1990"], ["NULL"]]  # id holds stand-ins, so no ORDER BY id
 
 
 # No server from here on: the parser refuses these before any database sees them.

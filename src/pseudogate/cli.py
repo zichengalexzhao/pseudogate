@@ -29,7 +29,19 @@ from .hints import ValueHints
 from .catalog import Catalog
 from .labels import apply_labels, labels_from_config, read_dbt_manifest
 from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, PgServer, open_tls
-from .source import NO_DATABASE_LOG, SOURCE_ENV, SOURCE_FORMS, SOURCE_OPTIONS, Source, describe, explain, from_args, hide_secrets, postgres_target
+from .source import (
+    NO_DATABASE_LOG,
+    SOURCE_ENV,
+    SOURCE_FORMS,
+    SOURCE_OPTIONS,
+    Source,
+    describe,
+    explain,
+    from_args,
+    hide_secrets,
+    mysql_target,
+    postgres_target,
+)
 from .suggest import DEFAULT_SAMPLE_ROWS, render, suggest
 from .tokens import KEY_ENV, TOKEN_PATTERN, TokenKey
 from .valuescan import SAVED_FILE, ValueScan
@@ -44,6 +56,11 @@ POSTGRES_PAD_LIMIT = (
 BIGQUERY_PAD_LIMIT = (
     "BigQuery keeps query parameters in the job's metadata, so principals who can read the project's jobs can read "
     "the pads. This check does not change that"
+)
+MYSQL_PAD_LIMIT = (
+    "the MySQL driver writes the pads into the statement text, so the process list (to users with PROCESS), "
+    "performance_schema's statement history and the general and slow query logs can show them; grant PROCESS only "
+    "to people who may hold the key and keep those logs off or private. This check does not change logging"
 )
 PHI_CLEANS_NO_TEXT = "PHI mode withholds text and JSON columns, so clean_free_text has nothing to clean"
 PHI_CLEANS_TEXT_ITSELF = "PHI mode cleans text itself, so clean_free_text has nothing to clean"
@@ -63,6 +80,12 @@ def _add_source_options(parser: argparse.ArgumentParser) -> None:
         metavar="DSN",
         help="Postgres connection string; set the password in PGPASSWORD where pseudogate starts (for MCP, its "
         "user-level entry), not in the DSN or ~/.pgpass",
+    )
+    source.add_argument(
+        "--mysql",
+        metavar="URL",
+        help="MySQL or MariaDB URL, mysql://USER@HOST:PORT/DATABASE or mariadb://...; set the password in MYSQL_PWD "
+        "where pseudogate starts (for MCP, its user-level entry), not in the URL or ~/.my.cnf",
     )
     source.add_argument(
         "--bigquery",
@@ -135,7 +158,8 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
             description="Run pseudogate's startup with the server's options and environment, without serving, and "
             "print one line per fact: the database, the tables served, each column that becomes a token and how it "
             "was labelled or detected, whether the token key is set, a client settings or .env file in the agent's "
-            "folder that sets the key, the Postgres parameter-log limit or the BigQuery job-metadata limit, missing extras, and "
+            "folder that sets the key, the Postgres parameter-log, MySQL statement-text or BigQuery job-metadata limit, "
+            "missing extras, and "
             "credentials an agent could read. It never prints a value, a password or the key, and it does not move the "
             "key or change logging. Exit code 0 means ready, 1 a problem, 2 a usage error.",
         )
@@ -279,20 +303,22 @@ def parse_check_env_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="pseudogate check-env",
         description="Look for the database credentials pseudogate uses where an agent can read them: this "
-        "shell's environment, .env files in the folder, ~/.pgpass, Google's credentials files and, for DuckDB, the "
-        "database file itself. Run it in the shell and folder the agent works in. Without a database option, every "
+        "shell's environment, .env files in the folder, ~/.pgpass, ~/.my.cnf, ~/.mylogin.cnf, Google's credentials "
+        "files and, for DuckDB, the database file itself. Run it in the shell and folder the agent works in. Without "
+        "a database option, every "
         "database credential found counts. Prints where each one is, never its value. Exit code 1 means one was found.",
     )
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--duckdb", metavar="PATH", help="the DuckDB file pseudogate serves")
     source.add_argument("--postgres", metavar="DSN", help="the connection string pseudogate uses")
+    source.add_argument("--mysql", metavar="URL", help="the MySQL or MariaDB URL pseudogate uses")
     source.add_argument("--bigquery", metavar="PROJECT", help="the BigQuery project pseudogate serves")
     parser.add_argument("--folder", default=".", metavar="DIR", help="the agent's working folder (default: the current folder)")
     return parser.parse_args(argv)
 
 
 def _source(args: argparse.Namespace) -> tuple[str | None, str | None]:
-    for name in ("duckdb", "postgres", "bigquery"):
+    for name in ("duckdb", "postgres", "mysql", "bigquery"):
         # An empty --postgres connects with libpq's variables alone.
         if getattr(args, name, None) is not None:
             return name, getattr(args, name)
@@ -333,7 +359,7 @@ def _extras_in_use(args: argparse.Namespace) -> set[str]:
     A missing extra's fix names them all; naming one alone would drop another, such as
     presidio for a server that checks values without being asked to.
     """
-    extras = {kind for kind in ("postgres", "bigquery") if getattr(args, kind, None) is not None}
+    extras = {kind for kind in ("postgres", "mysql", "bigquery") if getattr(args, kind, None) is not None}
     readable = _readable_settings(args)
     if _phi_mode(args, readable):
         from . import phitext
@@ -394,6 +420,9 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
     if source is not None:
         try:
             settings, backend, catalog = _prepare(args)
+            if source.kind == "mysql":
+                # A mysql:// URL reaches MariaDB too, so the source line names what answered.
+                report.lines[0].text = describe(source, environ, backend.product)
         except Exception as error:
             message = startup_failure(error, source, args)
             if message is None:
@@ -421,11 +450,13 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
         else:
             _check_key(report, environ)
         _check_key_place(report, folder, home)
-        # The pads are bind parameters on Postgres and BigQuery even when PHI mode draws
-        # its own key, so the limit is named for the database in use. The check does not
-        # read or change that database's logging.
+        # The pads are bind parameters on Postgres and BigQuery, and statement text on MySQL,
+        # even when PHI mode draws its own key, so the limit is named for the database in use.
+        # The check does not read or change that database's logging.
         if source is not None and source.kind == "postgres":
             report.add("warn", "logging", POSTGRES_PAD_LIMIT, limit="postgres-parameter-log")
+        elif source is not None and source.kind == "mysql":
+            report.add("warn", "logging", MYSQL_PAD_LIMIT, limit="mysql-statement-text")
         elif source is not None and source.kind == "bigquery":
             report.add("warn", "logging", BIGQUERY_PAD_LIMIT, limit="bigquery-job-metadata")
         if settings is not None:
@@ -613,6 +644,8 @@ def _check_credentials(report: Report, args, source: Source, environ, folder: Pa
         return
     if kind == "postgres":
         places = "environment variables pseudogate does not read itself, this folder's .env files or ~/.pgpass"
+    elif kind == "mysql":
+        places = "environment variables pseudogate does not read itself, this folder's .env files, ~/.my.cnf or ~/.mylogin.cnf"
     elif environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
         places = "this folder's .env files, and the key file GOOGLE_APPLICATION_CREDENTIALS names is outside this folder"
     else:
@@ -697,14 +730,17 @@ def _prepare(
         from .backends import DuckDBBackend
 
         backend = DuckDBBackend(args.duckdb, timeout=settings.query_timeout)
-    elif args.postgres is not None:
-        from .backends import PostgresBackend
+    elif args.postgres is not None or args.mysql is not None:
+        from .backends import MySQLBackend, PostgresBackend
 
-        backend = PostgresBackend(args.postgres, timeout=settings.query_timeout)
+        if args.postgres is not None:
+            backend = PostgresBackend(args.postgres, timeout=settings.query_timeout)
+        else:
+            backend = MySQLBackend(args.mysql, timeout=settings.query_timeout)
         if serve:
             try:
                 backend.refuse_powerful_role()
-            except RuntimeError:
+            except BaseException:
                 backend.close()
                 raise
     else:
@@ -958,6 +994,10 @@ def _cached_detected_file(args: argparse.Namespace) -> Path:
         # Connecting with libpq's variables alone: they say which database it is.
         target = postgres_target(args.postgres, os.environ)
         source = args.postgres or f"postgres:{target.user}@{target.server}/{target.dbname}"
+    elif args.mysql is not None:
+        # Named by user, server and database, so the password, in the URL or not, changes no file name.
+        found = mysql_target(args.mysql)
+        source = f"mysql:{found.user}@{found.server}/{found.database}"
     else:
         source = f"bigquery:{args.bigquery}"
     return _cache_folder() / f"{hashlib.sha256(source.encode()).hexdigest()[:16]}.detected.yaml"

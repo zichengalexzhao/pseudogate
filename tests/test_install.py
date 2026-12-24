@@ -5,7 +5,8 @@ Gemini CLI user entry for the demo, a DuckDB file or Postgres, with absolute pat
 passes --python 3.12 when the postgres extra is needed, generates a token key that is
 not printed, runs check, and prints the one next step for that client, including that
 a new session is required. A database password is not written into the client file or
-the shell. The new-session sentence is also in For AI agents and llms.txt.
+the shell. The new-session sentence is also in For AI agents and llms.txt. The MySQL setup
+work adds a MySQL source, started with --python 3.12 and the mysql extra.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
+from conftest import MYSQL_READER
 
 from pseudogate.cli import main
 
@@ -48,6 +50,7 @@ def home(tmp_path, monkeypatch) -> Path:
     monkeypatch.setenv("PATH", str(bindir))
     monkeypatch.delenv("PGPASSWORD", raising=False)
     monkeypatch.delenv("PGPASSFILE", raising=False)
+    monkeypatch.delenv("MYSQL_PWD", raising=False)
     monkeypatch.delenv("PSEUDOGATE_TOKEN_KEY", raising=False)
     work = tmp_path / "work"
     work.mkdir()
@@ -415,3 +418,43 @@ def test_adding_a_config_file_on_a_rerun_keeps_the_password_and_says_nothing_was
     assert saved["env"]["PGPASSWORD"] == PASSWORD
     assert "--config" in saved["args"]
     assert "replaced" not in out
+
+
+MYSQL_CLOSED_PORT = "mysql://reader@127.0.0.1:1/shop"
+
+
+def test_a_mysql_entry_starts_python_312_with_the_mysql_extra(home, capsys):
+    code, out, _ = install(capsys, "--client", "claude-code", "--mysql", MYSQL_CLOSED_PORT)
+    saved = server(home, "claude-code", "pseudogate-mysql")
+    assert saved["args"] == ["--python", "3.12", "--from", "pseudogate[mysql]", "pseudogate", "--mysql", MYSQL_CLOSED_PORT]
+    assert "cannot reach MySQL at 127.0.0.1:1" in out
+    assert "MYSQL_PWD" not in out
+    assert code == 1
+
+
+def test_a_password_in_the_mysql_url_is_refused_and_not_printed(home, capsys, caplog):
+    code, out, err = install(capsys, "--client", "codex", "--mysql", f"mysql://reader:{PASSWORD}@127.0.0.1:1/shop")
+    logged = err + caplog.text
+    assert code == 2
+    assert not (home / ".codex" / "config.toml").exists()
+    assert PASSWORD not in out + logged
+    assert "the MySQL address contains a password; leave it out of this command and add MYSQL_PWD" in logged
+
+
+def test_the_mysql_password_step_when_check_runs_without_the_shells_mysql_pwd(home, capsys, monkeypatch, mysql_server):
+    """The reader has a password, and the shell's MYSQL_PWD holds it: check runs without it, as the new
+    entry would, so MySQL asks for one and the step says to add MYSQL_PWD to the entry."""
+    from pseudogate.backends import mysql_connect_args
+
+    args = mysql_connect_args(mysql_server.url(MYSQL_READER))
+    monkeypatch.setenv("MYSQL_PWD", args["password"])
+    url = f"mysql://{MYSQL_READER}@{args['host']}:{args['port']}/{args['database']}"
+    code, out, err = install(capsys, "--client", "gemini", "--mysql", url)
+    step = [line for line in out.splitlines() if line.startswith("next:")][0]
+    assert step.startswith(
+        "next: Add MYSQL_PWD to the env of the pseudogate-mysql server in the Gemini CLI user settings (~/.gemini/settings.json)"
+    )
+    assert f"asks user {MYSQL_READER} for a password and none is set" in out
+    assert args["password"] not in out + err + (home / ".gemini" / "settings.json").read_text(encoding="utf-8")
+    assert os.environ["MYSQL_PWD"] == args["password"]
+    assert code == 1

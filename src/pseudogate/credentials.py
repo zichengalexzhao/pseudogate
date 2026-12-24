@@ -3,8 +3,9 @@
 pseudogate limits only what passes through it. If the agent's shell or working folder
 holds the same credentials, the agent can connect to the database itself. This looks
 where tools pick credentials up without being told: environment variables, .env files in
-the working folder, ~/.pgpass, the Google credentials file, and the DuckDB file itself.
-A finding names the place and the database role, never the secret.
+the working folder, ~/.pgpass, MySQL's ~/.my.cnf and ~/.mylogin.cnf, the Google
+credentials file, and the DuckDB file itself. A finding names the place and the database
+role or user, never the secret.
 """
 
 from __future__ import annotations
@@ -12,17 +13,21 @@ from __future__ import annotations
 import getpass
 import os
 import re
+import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote
 
+# Named, like KEY_ENV and SOURCE_ENV, for the variable it names: CodeQL reads any name holding
+# "password" as a secret and fails a pull request that prints it, as the install step does.
+MYSQL_PWD_ENV = "MYSQL_PWD"
 # Variables pseudogate reads itself. At startup they may have been set for pseudogate alone
 # (an MCP client's per-server env), so only `check-env`, run in the agent's shell, counts them.
 OWN_VARIABLES = frozenset({
     "PGPASSWORD", "PGPASSFILE", "PGHOST", "PGHOSTADDR", "PGPORT", "PGUSER", "PGDATABASE",
     "PGSERVICE", "PGSERVICEFILE", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
-    "PSEUDOGATE_TOKEN_KEY", "PSEUDOGATE_SOURCE",
+    "PSEUDOGATE_TOKEN_KEY", "PSEUDOGATE_SOURCE", MYSQL_PWD_ENV,
 })
 # Files that hold an MCP client's settings, including a copy kept in the project. The
 # check looks only inside the agent's folder, the same boundary as the credential walk.
@@ -72,6 +77,21 @@ _LOCAL_HOSTS = frozenset({"", "localhost", "127.0.0.1", "::1"})
 _CONNINFO_KEYS = frozenset({"host", "hostaddr", "port", "dbname", "user", "password", "service", "passfile"})
 _CONNINFO_PAIR = re.compile(r"(\w+)\s*=\s*('(?:[^'\\]|\\.)*'|\S+)")
 _DOTENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*(.*?)\s*$")
+DEFAULT_MYSQL_PORT = 3306
+# The spellings of a MySQL or MariaDB URL that programs read, such as SQLAlchemy's
+# mysql+pymysql://, JDBC's jdbc:mysql:// and Rails' mysql2:// and trilogy://. pseudogate itself
+# starts from mysql:// or mariadb://.
+_MYSQL_URL = re.compile(r"^(?:jdbc:)?(?P<scheme>mysql2?|mariadb|trilogy)(?:\+\w+)?://", re.IGNORECASE)
+# The option file the mysql and mariadb clients read in the home folder, and the login path file
+# mysql_config_editor writes there. The latter's passwords are scrambled with a key kept in the
+# same file, so whoever reads the file can read them.
+MYSQL_OPTION_FILE = ".my.cnf"
+MYSQL_LOGIN_FILE = ".mylogin.cnf"
+# Option file groups only a server reads: [mysqld] and [mariadbd] with their suffixes, such as
+# [mysqld_safe], and [server], [mariadb], [embedded] and [galera] with a version, such as
+# [mariadb-10.6]. A password in any other group, such as [client], [mysql] or [mariadb-client],
+# is one a client tool sends.
+_MYSQL_SERVER_GROUP = re.compile(r"^(mysqld|mariadbd)([-_].*)?$|^(server|mariadb|embedded|galera)(-\d.*)?$")
 
 
 @dataclass(frozen=True)
@@ -94,6 +114,69 @@ class PostgresRole:
         return f"role {self.user} on {host}:{port}"
 
 
+@dataclass(frozen=True)
+class MySQLUser:
+    """The MySQL or MariaDB user pseudogate signs in as, and its password when pseudogate can see it."""
+
+    user: str
+    server: tuple[str, str]  # (host, port), with every local host spelled localhost
+    password: str | None
+
+    @property
+    def name(self) -> str:
+        return f"user {self.user} on {self.server[0]}:{self.server[1]}"
+
+
+def parse_mysql_url(text: str) -> dict | None:
+    """A MySQL or MariaDB URL's parts, or None for other text.
+
+    The parts are scheme (such as mysql or mariadb), host, port, user, password (None when the
+    URL has none), database (None when it names none) and the names of its options. The user and
+    password come from the options, where Connector/J writes them (?user=...&password=...), when
+    the part before the host lacks them. A ValueError names the part that is wrong and never
+    quotes the URL, which can hold a password.
+    """
+    text = text.strip()
+    found = _MYSQL_URL.match(text)
+    if not found:
+        return None
+    try:
+        parts = urllib.parse.urlsplit("mysql://" + text[found.end():])
+        port = parts.port
+    except ValueError:
+        # urllib's own message quotes the text it read as the port, which can be part of a
+        # password holding a / or ? that was not percent-encoded.
+        raise ValueError(
+            "the MySQL URL could not be read: its port is not a number from 0 to 65535, or a character in "
+            "the password, such as / ? # or @, is not percent-encoded"
+        ) from None
+    options = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+    return {
+        "scheme": found["scheme"].lower(),
+        "host": parts.hostname or "localhost",
+        "port": port or DEFAULT_MYSQL_PORT,
+        "user": unquote(parts.username or "") or options.get("user", ""),
+        "password": options.get("password") if parts.password is None else unquote(parts.password),
+        "database": unquote(parts.path.lstrip("/")) or None,
+        "options": sorted(options),
+    }
+
+
+def mysql_user(url: str | None, environ: Mapping[str, str]) -> MySQLUser:
+    """The user, server and password pseudogate signs in with for ``url`` in ``environ``.
+
+    Like the mysql client, it takes the password from the URL, else MYSQL_PWD, and the user from
+    the URL, else the operating system user.
+    """
+    try:
+        parts = parse_mysql_url(url or "") or {}
+    except ValueError:
+        parts = {}
+    server = (_host(parts.get("host", "")), str(parts.get("port") or DEFAULT_MYSQL_PORT))
+    password = parts.get("password") or environ.get(MYSQL_PWD_ENV)
+    return MySQLUser(parts.get("user") or _login_name(), server, password or None)
+
+
 def check(
     source: str | None,
     target: str | None,
@@ -105,8 +188,8 @@ def check(
 ) -> list[Finding]:
     """Places outside pseudogate that hold the credentials it uses.
 
-    ``source`` is duckdb, postgres or bigquery with ``target`` the path, connection string or
-    project, or None to count every database credential found. ``environ`` is the
+    ``source`` is duckdb, postgres, mysql or bigquery with ``target`` the path, connection string,
+    URL or project, or None to count every database credential found. ``environ`` is the
     environment to read: the agent's shell for ``check-env`` (``agent_shell`` true), or
     pseudogate's own at startup, where the variables pseudogate reads itself are left out.
     """
@@ -131,6 +214,14 @@ def check(
         findings += _postgres_findings(role, variables + file_entries)
         passfile = Path(environ.get("PGPASSFILE") or home / ".pgpass") if agent_shell else home / ".pgpass"
         findings += _passfile_findings(role, passfile, shown)
+    if source in (None, "mysql"):
+        user = mysql_user(target, environ) if source else None
+        findings += _mysql_findings(user, variables + file_entries)
+        findings += _mysql_option_file_findings(user, home / MYSQL_OPTION_FILE, shown)
+        # The mysql client reads the login path file MYSQL_TEST_LOGIN_FILE names instead, which
+        # only the agent's own shell can set for it.
+        login = environ.get("MYSQL_TEST_LOGIN_FILE") if agent_shell else None
+        findings += _mysql_login_file_findings(Path(login) if login else home / MYSQL_LOGIN_FILE, shown)
     if source in (None, "bigquery"):
         findings += _google_findings(environ, file_entries, folder, home, shown, agent_shell)
     if source == "duckdb" and target and _inside(Path(target).resolve(), folder):
@@ -183,6 +274,101 @@ def _passfile_findings(role: PostgresRole | None, passfile: Path, shown) -> list
             continue
         findings.append(Finding(f"{shown(passfile)} line {number}", f"a password for {whose}, which psql reads without asking"))
     return findings
+
+
+def _mysql_findings(user: MySQLUser | None, entries: list[tuple[str, str, str]]) -> list[Finding]:
+    findings = []
+    for where, key, value in entries:
+        if key == MYSQL_PWD_ENV and value:
+            if user is None or user.password is None or value == user.password:
+                findings.append(Finding(where, "a MySQL password that mysql and other MySQL and MariaDB tools send to any server they connect to"))
+            continue
+        try:
+            parts = parse_mysql_url(value)
+        except ValueError:
+            continue
+        if parts is None:
+            if user is not None and user.password and value == user.password:
+                findings.append(Finding(where, f"the password of {user.name}, the user pseudogate signs in as"))
+            continue
+        if not parts["password"]:
+            continue
+        server = (_host(parts["host"]), str(parts["port"]))
+        if user is None:
+            findings.append(Finding(where, f"a MySQL password for user {parts['user'] or '(default)'} on {server[0]}:{server[1]}"))
+        elif parts["password"] == user.password or ((parts["user"] or _login_name()) == user.user and server == user.server):
+            findings.append(Finding(where, f"a password for {user.name}, the user pseudogate signs in as"))
+    return findings
+
+
+def _mysql_option_file_findings(user: MySQLUser | None, path: Path, shown) -> list[Finding]:
+    """Passwords in the client groups of an option file; the mysql client sends one to whatever server it connects to."""
+    findings = []
+    for number, group, entry_user, host, password in _mysql_option_passwords(path):
+        where = f"{shown(path)} line {number} ([{group}])"
+        if user is None or user.password is None:
+            whose = f" for user {entry_user}" if entry_user else ""
+            findings.append(Finding(where, f"a MySQL password{whose} that mysql and other MySQL and MariaDB tools read without asking"))
+        elif password == user.password or (
+            (entry_user or _login_name()) == user.user and (not host or _host(host) == user.server[0])
+        ):
+            findings.append(Finding(where, f"a password for {user.name}, the user pseudogate signs in as, which mysql reads without asking"))
+    return findings
+
+
+def _mysql_option_passwords(path: Path) -> list[tuple[int, str, str, str, str]]:
+    """(line number, group, user, host, password) for each password a client group of an option file sets.
+
+    The user and host are the group's own, else [client]'s, wherever they stand in the group.
+    """
+    settings: dict[str, dict[str, str]] = {}
+    passwords: list[tuple[int, str, str]] = []
+    group = None
+    for number, raw in enumerate(_read(path).splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith(("#", ";", "!")):  # comments, and !include directives
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            group = line[1:-1].strip().lower()
+            continue
+        if group is None or _MYSQL_SERVER_GROUP.match(group):
+            continue
+        key, has_value, value = line.partition("=")
+        key = key.strip().lower().replace("_", "-")
+        value = _option_value(value)
+        if key in ("user", "host"):
+            settings.setdefault(group, {})[key] = value
+        elif key == "password" and has_value and value:
+            passwords.append((number, group, value))
+    found = []
+    for number, group, password in passwords:
+        own, client = settings.get(group, {}), settings.get("client", {})
+        found.append((number, group, own.get("user") or client.get("user", ""), own.get("host") or client.get("host", ""), password))
+    return found
+
+
+def _option_value(text: str) -> str:
+    """An option file value as the mysql client reads it: quotes removed, else cut at a # comment."""
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    return re.split(r"\s#", text, maxsplit=1)[0].strip()
+
+
+def _mysql_login_file_findings(path: Path, shown) -> list[Finding]:
+    try:
+        present = path.is_file() and path.stat().st_size > 0
+    except OSError:
+        present = False
+    if not present:
+        return []
+    return [
+        Finding(
+            f"the login path file {shown(path)}",
+            "it holds MySQL sign-ins that mysql uses without asking, with passwords scrambled by a key kept in the "
+            "same file, so whoever reads it can read them",
+        )
+    ]
 
 
 def _google_findings(environ, file_entries, folder: Path, home: Path, shown, agent_shell: bool) -> list[Finding]:
@@ -433,9 +619,13 @@ def report(findings: list[Finding], folder: Path, source: str | None) -> str:
     if not findings:
         places = {
             "postgres": f"this shell's environment, .env files in {folder} or ~/.pgpass",
+            "mysql": f"this shell's environment, .env files in {folder}, ~/.my.cnf or ~/.mylogin.cnf",
             "bigquery": f"this shell's environment, .env files in {folder} or gcloud's credentials folder",
             "duckdb": f"{folder}",
-        }.get(source, f"this shell's environment, .env files in {folder}, ~/.pgpass or gcloud's credentials folder")
+        }.get(
+            source,
+            f"this shell's environment, .env files in {folder}, ~/.pgpass, ~/.my.cnf, ~/.mylogin.cnf or gcloud's credentials folder",
+        )
         return (
             f"No credentials for the database pseudogate serves were found in {places}.\n"
             "This checks the places tools read by themselves; a program running as you can still read any file you can."

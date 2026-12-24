@@ -2,9 +2,9 @@
 
 Intent: the agent-ready plan asks that the source can come from the environment (demo,
 duckdb:PATH, bigquery:PROJECT or a Postgres URL, and libpq's variables for Postgres), so
-an MCP client keeps it in its secret settings, with command line options winning. Its
-check: the environment and the options give the same tokens. The demo shop's people are
-made up.
+an MCP client keeps it in its secret settings, with command line options winning. The MySQL
+setup work adds a mysql:// or mariadb:// URL with its password in MYSQL_PWD. Its check: the
+environment and the options give the same tokens. The demo shop's people are made up.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 
 import pytest
-from conftest import DETECTED_FILE, TEST_KEY, TOP_CUSTOMER, expected_token, table_rows
+from conftest import DETECTED_FILE, MYSQL_READER, TEST_KEY, TOP_CUSTOMER, expected_token, table_rows
 
 from pseudogate.cli import apply_source, build_gateway, parse_args
 from pseudogate.demo import DEMO_CONFIG
@@ -85,6 +85,18 @@ def test_postgres_from_libpq_variables_gives_the_same_tokens_as_the_option(monke
     assert from_variables[0][1] == expected_token("EMAIL", TOP_CUSTOMER["email"])
 
 
+@pytest.mark.parametrize("scheme", ["mysql", "mariadb"])
+def test_mysql_url_in_the_environment_with_mysql_pwd_gives_the_same_tokens_as_the_option(monkeypatch, mysql_server, scheme):
+    from pseudogate.backends import mysql_connect_args
+
+    args = mysql_connect_args(mysql_server.url(MYSQL_READER))
+    monkeypatch.setenv("MYSQL_PWD", args["password"])
+    from_env = start(monkeypatch, source=f"{scheme}://{MYSQL_READER}@{args['host']}:{args['port']}/{args['database']}")
+    monkeypatch.delenv("MYSQL_PWD")
+    assert from_env == start(monkeypatch, "--mysql", mysql_server.url(MYSQL_READER))
+    assert from_env[0][1] == expected_token("EMAIL", TOP_CUSTOMER["email"])
+
+
 @pytest.mark.parametrize(
     "text, expected",
     [
@@ -94,6 +106,8 @@ def test_postgres_from_libpq_variables_gives_the_same_tokens_as_the_option(monke
         ("postgresql://reader@db.internal:5432/shop", Source("postgres", "postgresql://reader@db.internal:5432/shop")),
         ("postgres", Source("postgres", "")),
         ("host=db.internal dbname=shop user=reader", Source("postgres", "host=db.internal dbname=shop user=reader")),
+        ("mysql://reader@db.internal:3306/shop", Source("mysql", "mysql://reader@db.internal:3306/shop")),
+        ("mariadb://reader@db.internal/shop", Source("mysql", "mariadb://reader@db.internal/shop")),
     ],
 )
 def test_each_documented_form_is_read(text, expected):

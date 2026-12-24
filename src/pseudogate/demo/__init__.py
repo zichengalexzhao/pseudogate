@@ -9,6 +9,7 @@ SHOP_SQL = HERE / "shop.sql"
 SHOP_MYSQL_SQL = HERE / "shop.mysql.sql"  # the same shop for MySQL and MariaDB
 DEMO_CONFIG = HERE / "shop.yaml"
 CLINIC_SQL = HERE / "clinic.sql"
+CLINIC_MYSQL_SQL = HERE / "clinic.mysql.sql"  # the same clinic for MySQL and MariaDB
 CLINIC_CONFIG = HERE / "clinic.yaml"
 DEMO_SQL = {"shop": SHOP_SQL, "clinic": CLINIC_SQL}
 DEMO_CONFIGS = {"shop": DEMO_CONFIG, "clinic": CLINIC_CONFIG}

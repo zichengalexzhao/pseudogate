@@ -7,6 +7,15 @@ the server has it, and creates the roles below, which it drops when the tests en
 gateway refuses a superuser, so it connects as pseudogate_reader, which can only SELECT
 the demo tables, as a deployment would. With the pg_stat_statements extension installed there in a schema other than the default one,
 a test also reads query history; in the default schema the suggest tests would sample it.
+
+MySQL and MariaDB tests run when PSEUDOGATE_TEST_MYSQL_URL or PSEUDOGATE_TEST_MARIADB_URL names a
+throwaway database as root of its server, as mysql://root:password@host:3306/database. The
+fixtures drop and recreate the demo shop's tables in that database from
+src/pseudogate/demo/shop.mysql.sql, drop and recreate a database of the same name with _clinic
+added holding the demo clinic from src/pseudogate/demo/clinic.mysql.sql, and create the users
+below; when the tests end they drop that database and the users, ending their connections. The
+reader can only SELECT the demo tables, as a deployment would; the writer can also write them;
+the other users hold FILE, SUPER, or FILE through a role, which the backend must refuse.
 """
 
 from __future__ import annotations
@@ -18,13 +27,14 @@ import secrets
 import threading
 import time
 from concurrent.futures import Future
+from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
 import pytest
 
 from pseudogate.cli import build_gateway, parse_args
-from pseudogate.demo import CLINIC_SQL, DEMO_CONFIG, SHOP_SQL, build_demo_duckdb
+from pseudogate.demo import CLINIC_MYSQL_SQL, CLINIC_SQL, DEMO_CONFIG, SHOP_MYSQL_SQL, SHOP_SQL, build_demo_duckdb
 
 # Set before any test imports spaCy: BLIS reads them once, and its threaded matrix multiply
 # crashed Python on macOS (see freetext._single_thread_blas).
@@ -78,10 +88,11 @@ def in_background(call, *args) -> Future:
     return done
 
 
-def wait_until_running(backend, timeout: float = 10.0) -> None:
-    """Wait until a query holds the backend's connection, so the next one is sent while it runs."""
+def wait_until_running(backend, timeout: float = 10.0, lock: str = "_lock") -> None:
+    """Wait until a query holds the backend's connection, so the next one is sent while it runs.
+    ``lock`` names the lock of the connection to watch: _hint_lock for schema hint queries."""
     deadline = time.monotonic() + timeout
-    while not backend._lock.locked():
+    while not getattr(backend, lock).locked():
         if time.monotonic() > deadline:
             raise AssertionError("no query took the connection")
         time.sleep(0.01)
@@ -183,6 +194,156 @@ def postgres_clinic(postgres_demo):
     yield postgres_demo
     with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
         conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(CLINIC_SCHEMA)))
+
+
+MYSQL_ADMIN_URLS = {
+    "mysql": os.environ.get("PSEUDOGATE_TEST_MYSQL_URL"),
+    "mariadb": os.environ.get("PSEUDOGATE_TEST_MARIADB_URL"),
+}
+MYSQL_PRODUCTS = {"mysql": "MySQL", "mariadb": "MariaDB"}
+MYSQL_SHOP_TABLES = ("customers", "orders", "support_notes", "newsletter_signups")
+MYSQL_READER = "pseudogate_reader"
+# Can write the demo tables, as a careless deployment's user could; the read-only layers must stop it.
+MYSQL_WRITER = "pseudogate_writer"
+MYSQL_FILE_ROLE = "pseudogate_file_role"
+# The users the backend must refuse, each with the reason its refusal gives.
+MYSQL_POWERFUL_USERS = {
+    "pseudogate_files": "it holds the FILE privilege",
+    "pseudogate_super": "it holds the SUPER privilege",
+    "pseudogate_role_files": f"it holds the FILE privilege through the role {MYSQL_FILE_ROLE}",
+}
+MYSQL_PASSWORD = secrets.token_urlsafe(24)  # made for each run, for the users the fixtures create
+_MYSQL_USERS = [MYSQL_READER, MYSQL_WRITER, *MYSQL_POWERFUL_USERS]
+
+
+@dataclass
+class MySQLServer:
+    product: str  # MySQL or MariaDB, as the backend names it
+    admin_url: str
+    database: str
+
+    def url(self, user: str, database: str | None = None) -> str:
+        from pseudogate.backends import mysql_connect_args
+
+        args = mysql_connect_args(self.admin_url)
+        return f"mysql://{user}:{MYSQL_PASSWORD}@{args['host']}:{args['port']}/{database or self.database}"
+
+    def admin(self):
+        import pymysql
+
+        from pseudogate.backends import mysql_connect_args
+
+        return pymysql.connect(**mysql_connect_args(self.admin_url), autocommit=True)
+
+
+def _mysql_shop(product: str):
+    admin_url = MYSQL_ADMIN_URLS[product]
+    if not admin_url:
+        variable = "PSEUDOGATE_TEST_MYSQL_URL" if product == "mysql" else "PSEUDOGATE_TEST_MARIADB_URL"
+        pytest.skip(f"set {variable} to run the {MYSQL_PRODUCTS[product]} tests")
+    pytest.importorskip("pymysql")
+    from pseudogate.backends import mysql_connect_args
+
+    database = mysql_connect_args(admin_url)["database"]
+    found = MySQLServer(MYSQL_PRODUCTS[product], admin_url, database)
+    conn = found.admin()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(f"DROP TABLE IF EXISTS {', '.join(MYSQL_SHOP_TABLES)}")
+            _run_mysql_file(cursor, SHOP_MYSQL_SQL)
+            _drop_mysql_users(cursor)
+            for user in _MYSQL_USERS:
+                cursor.execute(f"CREATE USER '{user}'@'%%' IDENTIFIED BY %s", [MYSQL_PASSWORD])  # %% for PyMySQL
+                cursor.execute(f"GRANT SELECT ON `{database}`.* TO '{user}'@'%'")
+            cursor.execute(f"GRANT INSERT, CREATE TEMPORARY TABLES ON `{database}`.* TO '{MYSQL_WRITER}'@'%'")
+            cursor.execute("GRANT FILE ON *.* TO 'pseudogate_files'@'%'")
+            cursor.execute("GRANT SUPER ON *.* TO 'pseudogate_super'@'%'")
+            # Granted, not made a default role: the user can turn it on, so it still counts.
+            cursor.execute(f"CREATE ROLE {MYSQL_FILE_ROLE}")
+            cursor.execute(f"GRANT FILE ON *.* TO {MYSQL_FILE_ROLE}")
+            cursor.execute(f"GRANT {MYSQL_FILE_ROLE} TO 'pseudogate_role_files'@'%'")
+    finally:
+        conn.close()
+    yield found
+    conn = found.admin()
+    try:
+        with conn.cursor() as cursor:
+            _end_mysql_connections(cursor)
+            _drop_mysql_users(cursor)
+            cursor.execute(f"DROP TABLE IF EXISTS {', '.join(MYSQL_SHOP_TABLES)}")
+    finally:
+        conn.close()
+
+
+def _mysql_clinic(server: MySQLServer):
+    """The demo clinic in a database of its own, readable by the reader; yields the reader's URL for it."""
+    database = f"{server.database}_clinic"
+    conn = server.admin()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(f"DROP DATABASE IF EXISTS `{database}`")
+            cursor.execute(f"CREATE DATABASE `{database}` DEFAULT CHARACTER SET utf8mb4")
+            cursor.execute(f"USE `{database}`")
+            _run_mysql_file(cursor, CLINIC_MYSQL_SQL)
+            cursor.execute(f"GRANT SELECT ON `{database}`.* TO '{MYSQL_READER}'@'%'")
+    finally:
+        conn.close()
+    yield server.url(MYSQL_READER, database)
+    conn = server.admin()
+    try:
+        with conn.cursor() as cursor:
+            _end_mysql_connections(cursor)
+            cursor.execute(f"DROP DATABASE IF EXISTS `{database}`")
+    finally:
+        conn.close()
+
+
+def _run_mysql_file(cursor, path: Path) -> None:
+    for statement in path.read_text(encoding="utf-8").split(";\n"):
+        if statement.strip():
+            cursor.execute(statement)
+
+
+def _end_mysql_connections(cursor) -> None:
+    # A query the time limit failed to stop still holds the demo tables, and DROP TABLE or DROP
+    # DATABASE would wait for it as long as lock_wait_timeout allows, a year by default.
+    cursor.execute(
+        "SELECT ID FROM information_schema.PROCESSLIST WHERE USER IN (" + ", ".join(["%s"] * len(_MYSQL_USERS)) + ")",
+        _MYSQL_USERS,
+    )
+    for (connection_id,) in cursor.fetchall():
+        cursor.execute(f"KILL {int(connection_id)}")
+
+
+def _drop_mysql_users(cursor) -> None:
+    cursor.execute("DROP USER IF EXISTS " + ", ".join(f"'{user}'@'%'" for user in _MYSQL_USERS))
+    cursor.execute(f"DROP ROLE IF EXISTS {MYSQL_FILE_ROLE}")
+
+
+@pytest.fixture(scope="session")
+def mysql_shop():
+    yield from _mysql_shop("mysql")
+
+
+@pytest.fixture(scope="session")
+def mariadb_shop():
+    yield from _mysql_shop("mariadb")
+
+
+@pytest.fixture(scope="session", params=["mysql", "mariadb"])
+def mysql_server(request) -> MySQLServer:
+    """The demo shop on MySQL, then on MariaDB."""
+    return request.getfixturevalue(f"{request.param}_shop")
+
+
+@pytest.fixture(scope="session")
+def mysql_clinic(mysql_shop):
+    yield from _mysql_clinic(mysql_shop)
+
+
+@pytest.fixture(scope="session")
+def mariadb_clinic(mariadb_shop):
+    yield from _mysql_clinic(mariadb_shop)
 
 
 def role_dsn(role: str) -> str:
