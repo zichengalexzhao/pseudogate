@@ -113,6 +113,9 @@ BIGQUERY_MISSING_COLUMN = (
     re.compile(r"Unrecognized name: (?P<name>[^;\s]+)(?:; Did you mean (?P<match>[^?\s]+)\?)?"),
     re.compile(r"Name (?P<name>\S+) not found inside (?P<qualifier>\S+)"),
 )
+# An integer type as each database's catalog names it, such as integer, BIGINT, int unsigned or
+# UBIGINT: a sequence, identity or AUTO_INCREMENT key of one grows with each insert.
+INTEGER_TYPE = re.compile(r"^U?(TINY|SMALL|MEDIUM|BIG|HUGE)?INT(EGER|[0-9]+)?( UNSIGNED)?(\([0-9]+\))?$", re.IGNORECASE)
 # A Postgres spread sample reads this many pages per row asked: 100 pages, 800 kB, for 20
 # rows. Each page holds at least one row unless its rows were deleted, so it finds enough.
 SAMPLE_PAGES_PER_ROW = 5
@@ -205,11 +208,14 @@ def _mark_keys(catalog: Catalog, keys) -> None:
 
 
 def _row_key(table: Table) -> str | None:
-    """The column of a table's one-column primary key, whose index gives its newest rows."""
-    keys = [c.name for c in table.columns if c.primary]
+    """The column of a table's one-column integer primary key, whose index gives its newest rows."""
+    keys = [c for c in table.columns if c.primary]
     # Which column leads a key of several is not recorded, and ordering by one that does not
-    # lead its index sorts every row.
-    return keys[0] if len(keys) == 1 else None
+    # lead its index sorts every row. A key of another type, such as a random UUID, does not
+    # grow with each insert, so the end of its index holds the same rows at every read.
+    if len(keys) == 1 and INTEGER_TYPE.match(keys[0].type.strip()):
+        return keys[0].name
+    return None
 
 
 def _sample_sql(
@@ -224,7 +230,8 @@ def _sample_sql(
     percent: float | None = None,
 ) -> str:
     """The first ``rows`` rows, with ``spread`` rows picked across the whole table, or with
-    ``newest`` the last rows by a one-column primary key, the first ones in a table without one.
+    ``newest`` the last rows by a one-column integer primary key, the first ones in a table
+    without one.
 
     ``cell_chars`` cuts each cell in the database, so a huge text cell never reaches memory.
     On Postgres, ``percent`` picks the rows from that share of the table's pages
@@ -650,8 +657,8 @@ class PostgresBackend:
         at random with TABLESAMPLE SYSTEM, and takes its rows at random from those pages. A
         view cannot take TABLESAMPLE, and pages of deleted rows can leave the sample short,
         so then every row is sorted by a random number instead, which reads the whole table.
-        A newest sample never does: a table without a one-column primary key gives the rows
-        of its TABLESAMPLE pages, however few, and a view its first rows. ``capped_query``
+        A newest sample never does: a table without a one-column integer primary key gives the
+        rows of its TABLESAMPLE pages, however few, and a view its first rows. ``capped_query``
         matters only on BigQuery.
         """
         keyed = newest and _row_key(table) is not None

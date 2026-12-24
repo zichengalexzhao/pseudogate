@@ -761,12 +761,14 @@ skipped and logged. It checks only unlabelled text columns that you have not lis
   checked: each catalog read checks it again (see `refresh_minutes` under Configuration),
   and so does the next start. A catalog read checks it on the table's newest 20 rows by
   primary key, where such a column gets its first values, and never sorts the whole table:
-  a Postgres table whose primary key is not one column gives the rows of about 100 pages
-  picked at random, a view or such a MySQL or MariaDB table its first 20 rows, and
-  BigQuery reads its first and last 10 as above. The next start samples it spread through
-  the table. A table whose rows could not be read is saved as `unreadable` and skipped on
-  later starts, so the same columns stay raw or tokens every start, until `--rescan`.
-  `--rescan` ignores the file and checks everything again.
+  a Postgres table whose primary key is not one integer column, such as a random UUID,
+  gives the rows of about 100 pages picked at random, a view or such a MySQL or MariaDB
+  table its first 20 rows, and BigQuery reads its first and last 10 as above. The next
+  start samples it spread through the table. A table whose rows could not be read is saved
+  as `unreadable` and skipped on later starts, so the same columns stay raw or tokens
+  every start, until `--rescan`; when only a catalog read's check again cannot read them,
+  the table stays as it was instead, and the next start checks it. `--rescan` ignores the
+  file and checks everything again.
   A server closed while the scan runs stops it after the column it is checking and saves
   the tables already checked; the next start checks the rest.
 - The sampled rows stay in memory and are dropped. They are never printed, logged,
@@ -1854,10 +1856,10 @@ container.
   catalog read checks it again, up to `refresh_minutes` later or at the next start with
   `refresh_minutes: 0`. A read checks only the newest rows by primary key, so such a
   column filled only on older rows, or on new rows of a view or a MySQL or MariaDB table
-  whose primary key is not one column, stays as stored until the next start; on such a
-  Postgres table, each read looks at about 100 pages picked at random, so it can take
-  several reads. `serve-pg`'s catalog copy, which psql's `\dt` and BI tools read, keeps
-  the tables read at startup.
+  whose primary key is not one integer column, such as a random UUID, stays as stored
+  until the next start; on such a Postgres table, each read looks at about 100 pages
+  picked at random, so it can take several reads. `serve-pg`'s catalog copy, which psql's
+  `\dt` and BI tools read, keeps the tables read at startup.
 - `ORDER BY`, `MIN`, `MAX`, `substr`, `length`, `left`, `right`, `byte_length`,
   `bit_length` and `octet_length` on a token column are refused, also through
   a position into `*` and through a name a CTE, subquery or `UNION` gives it.

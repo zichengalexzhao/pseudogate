@@ -150,6 +150,7 @@ class ValueScan:
         self._pending: set[str] = set()
         self._failed: set[str] = set()
         self._stopped = threading.Event()
+        self._skipped: set[str] = set()  # tables whose rows a check again could not read; not saved
         # The table object each pending name waits for. A reload can queue a newer version of a
         # table whose older version is being checked; that older check's end leaves it pending.
         self._queued: dict[str, Table] = {}
@@ -310,8 +311,9 @@ class ValueScan:
             for table in unchanged:
                 name = table.display_name
                 # A table already waiting is checked on every column it lacks; a failed one
-                # stays closed and an unreadable one is skipped, as at startup.
-                if name in self._queued or name in self._failed or name in self._unreadable:
+                # stays closed and an unreadable one is skipped, as at startup, and so is one
+                # whose rows an earlier check again could not read this run.
+                if name in self._queued or name in self._failed or name in self._unreadable or name in self._skipped:
                     continue
                 if columns := self._unchecked(table):
                     todo.append((table, columns, [], True))
@@ -333,6 +335,7 @@ class ValueScan:
         """Stop waiting for a table's older version; a check of it already running ends it. Hold _lock."""
         self._todo = [item for item in self._todo if item[0].display_name != name]
         self._failed.discard(name)
+        self._skipped.discard(name)
         if name != self._current:
             self._queued.pop(name, None)
             self._waits.pop(name, None)
@@ -547,7 +550,21 @@ class ValueScan:
     def _check_text(self, table: Table, columns: list[str], newest: bool = False) -> None:
         name = table.display_name
         if newest:
-            rows = self._backend.sample(table, columns, self._rows, newest=True, cell_chars=CELL_CHARS)
+            try:
+                rows = self._backend.sample(table, columns, self._rows, newest=True, cell_chars=CELL_CHARS)
+            except (QueryTimeout, DatabaseError) as error:
+                # The table was checked and served before. Saving it as unreadable for one failed
+                # read, such as a dropped connection, would also skip the value check of each
+                # column a later migration adds to it; it stays as it was until the next start.
+                # The error's class only: a database error's text may quote data.
+                logger.warning(
+                    "could not read rows from %s to check it again by value (%s), so it stays as it was until the next start",
+                    name,
+                    type(error).__name__,
+                )
+                with self._lock:
+                    self._skipped.add(name)
+                return
         else:
             rows = self._sample(table, columns, self._rows, cell_chars=CELL_CHARS)
         shown = []  # columns whose sampled rows held text

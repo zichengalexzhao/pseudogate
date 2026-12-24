@@ -30,8 +30,9 @@ audit_log path that cannot be opened, leaves no table saved as unreadable, so th
 checks every table by value and cleans what it finds.
 
 Intent (the review of the catalog refresh part): a catalog read checks a column again while its
-samples hold no text, so that check reads a table's newest rows by primary key and never sorts
-a whole table, and on BigQuery a sample reads the end of a table too, where rows added later sit.
+samples hold no text, so that check reads a table's newest rows by an integer primary key and
+never sorts a whole table, and a check again that cannot read the rows leaves the table as it
+was; on BigQuery a sample reads the end of a table too, where rows added later sit.
 """
 
 from __future__ import annotations
@@ -905,6 +906,72 @@ def test_postgres_samples_the_newest_rows_by_primary_key_and_never_sorts_a_whole
     [(query, blocks)] = recorded("sparse")
     assert "TABLESAMPLE SYSTEM" in query and blocks < pages / 4
     assert set(contact for (contact,) in rows) <= set(first_ten)
+
+
+def test_postgres_samples_a_table_keyed_by_a_random_uuid_from_its_pages_not_its_key(sampled_schema):
+    # A random key does not grow with each insert, so the end of its index holds the same rows at
+    # every read, and a column filled on new rows would never be in the sample.
+    import psycopg
+    from psycopg import sql
+
+    backend, _, _, recorded = sampled_schema
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
+        conn.execute("CREATE TABLE scan_sample.badges AS SELECT md5(email)::uuid AS id, email AS contact FROM customers")
+        conn.execute("ALTER TABLE scan_sample.badges ADD PRIMARY KEY (id)")
+        conn.execute(sql.SQL("GRANT SELECT ON scan_sample.badges TO {}").format(sql.Identifier(READER_ROLE)))
+    rows = backend.sample(_sampled_table(backend, "badges"), ["contact"], SAMPLE_ROWS, newest=True, cell_chars=CELL_CHARS)
+    [(query, _)] = recorded("badges")
+    assert "TABLESAMPLE SYSTEM" in query and '"id"' not in query
+    assert len(rows) == SAMPLE_ROWS
+
+
+def test_a_check_again_that_cannot_read_the_rows_leaves_the_table_as_it_was(tmp_path, detector):
+    # A catalog read checks a still-empty column again at every read. One failed read, such as a
+    # dropped connection, saved the table as unreadable until --rescan, so the value check also
+    # skipped every column a later migration added to it.
+    from pseudogate.backends import DatabaseError
+    from pseudogate.catalog import Catalog, Table
+    from pseudogate.valuescan import ValueScan
+
+    path = tmp_path / "shop.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute(SHOP_SQL.read_text(encoding="utf-8"))
+        con.execute(
+            "CREATE TABLE refunds AS SELECT o.id, CAST(NULL AS VARCHAR) AS payee, c.email AS contact "
+            "FROM orders o JOIN customers c ON c.id = o.customer_id"
+        )
+
+    class Disconnected(DuckDBBackend):
+        """Reads rows as DuckDB does, but each check again loses its connection."""
+
+        rereads = 0
+
+        def sample(self, table, columns, rows, *, newest=False, **options):
+            if newest:
+                self.rereads += 1
+                raise DatabaseError("server closed the connection unexpectedly")
+            return super().sample(table, columns, rows, **options)
+
+    backend = Disconnected(str(path))
+    saved = tmp_path / "pseudogate.detected.yaml"
+    try:
+        migrated = next(t for t in backend.load_catalog([]).tables if t.name == "refunds")
+        # The table as startup read it, before a migration added contact.
+        refunds = Table(migrated.schema, migrated.name, [c for c in migrated.columns if c.name != "contact"])
+        scan = ValueScan(backend, Catalog("duckdb", [refunds], search_schemas=["main"]), detector, [], saved)
+        scan.start()
+        scan.join()
+        for _ in range(2):  # two catalog reads that find nothing changed
+            scan.add([], unchanged=[refunds])
+            scan.join()
+        unreadable = read_saved(saved).unreadable
+        scan.add([migrated])
+        scan.join()
+    finally:
+        backend.close()
+    assert backend.rereads == 1  # the next read leaves it alone for the rest of the run
+    assert "main.refunds" not in unreadable
+    assert next(c for c in migrated.columns if c.name == "contact").kind == "EMAIL"
 
 
 def build_postgres(dsn, monkeypatch):
