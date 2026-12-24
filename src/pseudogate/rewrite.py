@@ -169,6 +169,12 @@ def rewrite(
             )
         sources.append((node, table))
 
+    named_columns = frozenset(
+        ascii_lower(node.name) for node in tree.find_all(exp.Column) if not isinstance(node.this, exp.Star)
+    )
+    # PHI mode serves no load time: rows loaded each day, such as visits, would give away their day.
+    pseudo = frozenset() if phi else {ascii_lower(p) for _, t in sources for p in t.pseudo_columns} & named_columns
+
     typed_text = _typed_text(tree)
     swaps: list[tuple[exp.Literal, str]] = []
     typed_tokens: list[Column] = []
@@ -188,20 +194,15 @@ def rewrite(
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
         text_pieces = phi_rules.cut_pieces(tree, phi_rules.check_text(tree, sources))
-        _refuse_token_math(tree, token_column, sources, dialect)
+        _refuse_token_math(tree, token_column, sources, dialect, pseudo)
         text_columns = _text_output_columns(tree, sources)
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
     # After cut_pieces, which leaves a piece's whole column where its start and length were,
     # and before the token subqueries, whose own SQL holds literals the client did not type.
-    built_outputs = _built_outputs(tree, sources, dialect, phi=phi is not None)
+    built_outputs = _built_outputs(tree, sources, dialect, pseudo, phi=phi is not None)
     columns = _read_columns(tree, sources)
     references = _references(sources)
-    named_columns = frozenset(
-        ascii_lower(node.name) for node in tree.find_all(exp.Column) if not isinstance(node.this, exp.Star)
-    )
 
-    # PHI mode serves no load time: rows loaded each day, such as visits, would give away their day.
-    pseudo = frozenset() if phi else {ascii_lower(p) for _, t in sources for p in t.pseudo_columns} & named_columns
     for column in tree.find_all(exp.Column):
         if ascii_lower(column.name) in pseudo:
             column.set("this", exp.to_identifier(pseudo_column_alias(column.name)))
@@ -909,7 +910,9 @@ _STILL_WORKS = "Group by it, count it, or filter on a token already seen."
 _UNKNOWN = object()
 
 
-def _refuse_token_math(tree: exp.Expression, token_column, sources: list[tuple[exp.Table, Table]], dialect: str) -> None:
+def _refuse_token_math(
+    tree: exp.Expression, token_column, sources: list[tuple[exp.Table, Table]], dialect: str, pseudo: frozenset[str]
+) -> None:
     """Refuse ORDER BY, MIN, MAX, substr and length on a token column.
 
     The answer would be about the token, not the value. PHI mode already refuses
@@ -917,7 +920,7 @@ def _refuse_token_math(tree: exp.Expression, token_column, sources: list[tuple[e
     name a CTE or subquery gives the token; a position pseudogate cannot follow is
     refused when the query reads a token column.
     """
-    trace = _TokenTrace(tree, token_column, sources, dialect)
+    trace = _TokenTrace(tree, token_column, sources, dialect, pseudo)
     for node in tree.find_all(*_TOKEN_MATH, exp.Anonymous):
         if isinstance(node, exp.Anonymous):
             operation = _TOKEN_MATH_NAMES.get(ascii_lower(str(node.name)))
@@ -1056,12 +1059,14 @@ def _is_star(node: exp.Expression) -> bool:
 class _OutputTrace:
     """Follows a query's output columns, in order, through stars, CTEs, subqueries and set operations.
 
-    A star over a catalog table, a CTE or a subquery stands for its columns in FROM order. A
-    subclass says what an output's entry is: ``_item`` for a select item, ``_catalog`` for each
-    column of a catalog table, ``_values`` for each column of a VALUES list.
+    A star over a catalog table, a CTE or a subquery stands for its columns in FROM order, a
+    catalog table's as _token_subquery serves them. A subclass says what an output's entry is:
+    ``_item`` for a select item, ``_catalog`` for each column of a catalog table, ``_values``
+    for each column of a VALUES list.
     """
 
-    def __init__(self, sources: list[tuple[exp.Table, Table]], dialect: str):
+    def __init__(self, sources: list[tuple[exp.Table, Table]], dialect: str, pseudo: frozenset[str]):
+        self._pseudo = pseudo  # the pseudo-columns the query names, which _token_subquery lists last
         self._dialect = dialect
         self._tables = {id(node): table for node, table in sources}
         self._open: set[int] = set()  # CTEs being expanded, since a recursive one reads itself
@@ -1104,6 +1109,13 @@ class _OutputTrace:
 
     def _values(self, node: exp.Values) -> list:
         return [_UNKNOWN]
+
+    def _served(self, table: Table) -> list[Column | None]:
+        """The columns _token_subquery serves outside PHI mode, in its order: a position counts
+        what the database sees, not the catalog. None stands for the placeholder of a table
+        with no column left and for each pseudo-column the query names."""
+        served: list[Column | None] = [column for column in table.columns if not column.hidden] or [None]
+        return served + [None for name in table.pseudo_columns if ascii_lower(name) in self._pseudo]
 
     def _star(self, select: exp.Select, star: exp.Expression) -> list:
         from_ = select.args.get("from_")
@@ -1170,13 +1182,19 @@ class _TokenTrace(_OutputTrace):
 
     That is a token column itself, and each name the query gives one further on: an alias of
     the bare column, a column list on a CTE, a subquery or a table, and the output name of a
-    set operation. A catalog table's columns stand in a star as the catalog lists them. Names
-    are matched without following scopes, as _token_column_finder matches them, so a name that
-    carries a token anywhere in the query counts everywhere in it.
+    set operation. Names are matched without following scopes, as _token_column_finder matches
+    them, so a name that carries a token anywhere in the query counts everywhere in it.
     """
 
-    def __init__(self, tree: exp.Expression, token_column, sources: list[tuple[exp.Table, Table]], dialect: str):
-        super().__init__(sources, dialect)
+    def __init__(
+        self,
+        tree: exp.Expression,
+        token_column,
+        sources: list[tuple[exp.Table, Table]],
+        dialect: str,
+        pseudo: frozenset[str],
+    ):
+        super().__init__(sources, dialect, pseudo)
         self.token_column = token_column
         self.reads_tokens = any(table.personal for _, table in sources)
         self._references = {ascii_lower(node.alias_or_name) for node, _ in sources}
@@ -1204,7 +1222,7 @@ class _TokenTrace(_OutputTrace):
         return self.bare(node)
 
     def _catalog(self, table: Table) -> list:
-        return [column if column.kind else None for column in table.columns]
+        return [column if column is not None and column.kind else None for column in self._served(table)]
 
     def _renames(self, tree: exp.Expression):
         for alias in tree.find_all(exp.Alias):
@@ -1271,7 +1289,7 @@ _CARRYING_FUNCTIONS = frozenset({"to_json", "to_jsonb", "row_to_json", "array_to
 
 
 def _built_outputs(
-    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str, *, phi: bool
+    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str, pseudo: frozenset[str], *, phi: bool
 ) -> tuple[bool, ...] | None:
     """For each output column, whether the query can build its value rather than read one stored
     value; empty when it builds none, None when the select list cannot be traced.
@@ -1282,7 +1300,7 @@ def _built_outputs(
     'kenji.bauer' || '@example.com' or written as a struct key, or from letters cut out of
     stored text and joined, as in substr(city, 1, 1) || substr(city, 4, 1) || ...
     """
-    trace = _BuiltTrace(tree, sources, dialect, phi)
+    trace = _BuiltTrace(tree, sources, dialect, pseudo, phi)
     if not trace.built(tree):
         return ()
     outputs = trace.outputs(tree)
@@ -1309,8 +1327,10 @@ class _BuiltTrace(_OutputTrace):
     not count.
     """
 
-    def __init__(self, tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str, phi: bool):
-        super().__init__(sources, dialect)
+    def __init__(
+        self, tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str, pseudo: frozenset[str], phi: bool
+    ):
+        super().__init__(sources, dialect, pseudo)
         self._phi = phi
         # The names of the CTEs, subqueries and VALUES lists a FROM reads: each can be read whole.
         self._derived = {
@@ -1373,8 +1393,7 @@ class _BuiltTrace(_OutputTrace):
         return self.built(node)
 
     def _catalog(self, table: Table) -> list:
-        served = _served_outputs(table) if self._phi else [c for c in table.columns if not c.hidden]
-        return [False] * len(served)
+        return [False] * len(_served_outputs(table) if self._phi else self._served(table))
 
     def _values(self, node: exp.Values) -> list:
         if not node.expressions:
@@ -1393,7 +1412,8 @@ class _BuiltTrace(_OutputTrace):
             return True
         if qualifier in self._catalog_columns:
             return False  # a field of a catalog column, such as a struct's
-        if name in self._catalog_columns or name in self._names:
+        # A load-time column the query names is one of the table's, a date or timestamp with no fields.
+        if name in self._catalog_columns or name in self._names or (not qualifier and name in self._pseudo):
             return False
         return qualifier != "" or name not in self._catalog_tables  # a catalog table read whole is not built
 

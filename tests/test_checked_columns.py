@@ -238,3 +238,60 @@ def test_two_tables_of_one_name_in_separate_selects_still_run():
     sql = "SELECT count(*) FROM main.orders UNION ALL SELECT count(*) FROM archive.orders"
     read = rewrite(sql, two_schemas_catalog(), max_rows=100).tables
     assert [table.display_name for table in read] == ["main.orders", "archive.orders"]
+
+
+# Intent: ORDER BY on a token column is refused, through a position into * too (test_gateway's
+# TOKEN_MATH). A position counts the columns the subquery serves, which the review of this change
+# found it did not: a hidden column the subquery leaves out, or a load-time column it adds, moved
+# the sort onto the wrong column.
+def test_a_position_into_star_skips_a_hidden_column():
+    columns = [
+        Column("id", "INTEGER"),
+        Column("api_key", "VARCHAR", hidden="name"),
+        Column("email", "VARCHAR", kind="EMAIL"),
+    ]
+    catalog = Catalog("duckdb", [Table("main", "customers", columns)], search_schemas=["main"], database="shop")
+    with pytest.raises(Refused) as refused:
+        rewrite("SELECT * FROM customers ORDER BY 2", catalog, max_rows=100)
+    assert refused.value.reason == "token-math"
+
+
+def test_a_position_into_star_counts_a_load_time_column_the_query_names():
+    loads = Table(
+        "shop", "orders", [Column("id", "INT64"), Column("total", "NUMERIC")], database="demo-project",
+        pseudo_columns=("_PARTITIONTIME", "_PARTITIONDATE"),
+    )
+    customers = Table(
+        "shop", "customers", [Column("id", "INT64"), Column("email", "STRING", kind="EMAIL"), Column("city", "STRING")],
+        database="demo-project",
+    )
+    catalog = Catalog("bigquery", [loads, customers], search_schemas=["shop"], database="demo-project")
+    # orders serves id, total and pseudogate_partitiondate, so email is fifth and customers.id fourth.
+    query = "SELECT * FROM orders o JOIN customers c ON c.id = o.id WHERE o._PARTITIONDATE = '2026-01-02' ORDER BY {}"
+    with pytest.raises(Refused) as refused:
+        rewrite(query.format(5), catalog, max_rows=100)
+    assert refused.value.reason == "token-math"
+    assert "ORDER BY 4" in rewrite(query.format(4), catalog, max_rows=100).sql
+
+
+# Intent: the output columns a query builds, from typed text among other ways, are found so a
+# cleaner marks a personal value there instead of giving its token (test_free_text's
+# test_which_output_columns_the_query_builds). Those positions count the columns the subquery
+# serves too: a load-time column the query names is one of the table's, not a built value.
+def load_time_catalog() -> Catalog:
+    orders = Table(
+        "shop", "orders", [Column("id", "INT64"), Column("total", "NUMERIC")], database="demo-project",
+        pseudo_columns=("_PARTITIONTIME", "_PARTITIONDATE"),
+    )
+    return Catalog("bigquery", [orders], search_schemas=["shop"], database="demo-project")
+
+
+def test_typed_text_after_a_star_counts_a_load_time_column_the_query_names():
+    sql = "SELECT *, 'kenji.bauer' || '@example.com' FROM orders WHERE _PARTITIONDATE = '2026-01-02'"
+    # orders serves id, total and pseudogate_partitiondate before the typed text.
+    assert rewrite(sql, load_time_catalog(), max_rows=100).built_outputs == (False, False, False, True)
+
+
+def test_a_load_time_column_the_query_reads_is_not_built():
+    sql = "SELECT id, _PARTITIONDATE FROM orders WHERE _PARTITIONDATE = '2026-01-02'"
+    assert rewrite(sql, load_time_catalog(), max_rows=100).built_outputs == ()
