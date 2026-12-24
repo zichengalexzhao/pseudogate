@@ -80,11 +80,11 @@ def test_registry_entry_starts_without_arguments_and_keeps_passwords_in_secret_v
     assert not any(v.get("isRequired") for v in variables.values())
 
 
-def test_registry_description_names_all_three_databases_within_the_limit():
+def test_registry_description_names_all_five_databases_within_the_limit():
     # The registry schema caps description at 100 characters.
     description = SERVER["description"]
     assert len(description) <= 100
-    assert all(name in description for name in ("Postgres", "BigQuery", "DuckDB"))
+    assert all(name in description for name in ("DuckDB", "Postgres", "MySQL", "MariaDB", "BigQuery"))
 
 
 def test_the_uvx_line_for_the_spacy_model_names_the_model_the_project_installs():

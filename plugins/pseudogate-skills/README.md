@@ -2,7 +2,7 @@
 
 This plugin holds two skills for agents that read a database through
 [pseudogate](https://github.com/zichengalexzhao/pseudogate), an MCP server between an agent
-and a Postgres, BigQuery or DuckDB database. pseudogate returns personal columns such as
+and a DuckDB, Postgres, MySQL, MariaDB or BigQuery database. pseudogate returns personal columns such as
 names, emails and phone numbers as stable tokens that the agent can still join, group and
 count on. This plugin contains no server and runs no code; it holds only the two skills.
 

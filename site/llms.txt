@@ -1,6 +1,6 @@
 # pseudogate
 
-> MCP server for AI agents and LLMs. It gives read-only SQL, with PII masking, on Postgres, BigQuery and DuckDB. Personal columns come back as stable tokens that the database computes with a keyed hash, so the agent can join, group and count on them without seeing raw values.
+> MCP server for AI agents and LLMs. It gives read-only SQL, with PII masking, on DuckDB, Postgres, MySQL, MariaDB and BigQuery. Personal columns come back as stable tokens that the database computes with a keyed hash, so the agent can join, group and count on them without seeing raw values.
 
 `claude mcp add pseudogate -- uvx --python 3.12 pseudogate --demo` serves a made-up demo shop that needs no database and no config. The Python package is `pseudogate` on PyPI, and the MCP registry name is `io.github.zichengalexzhao/pseudogate`. The README is the documentation. Keep `--python 3.12` in every `uvx` command: pseudogate needs Python 3.11 or newer, and an older default uv Python silently runs the old 0.2.1. `uvx --python 3.12 pseudogate --version` shows which version runs.
 

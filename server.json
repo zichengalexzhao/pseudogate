@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.zichengalexzhao/pseudogate",
   "title": "pseudogate",
-  "description": "Read-only SQL MCP server for Postgres, BigQuery, DuckDB: PII columns masked as stable tokens.",
+  "description": "Read-only SQL MCP server for DuckDB, Postgres, MySQL, MariaDB, BigQuery; PII masked as tokens.",
   "websiteUrl": "https://zichengalexzhao.github.io/pseudogate/",
   "repository": {
     "url": "https://github.com/zichengalexzhao/pseudogate",
