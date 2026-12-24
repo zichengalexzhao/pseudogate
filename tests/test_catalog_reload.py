@@ -10,6 +10,9 @@ columns leave the catalog; schema, list_tables and describe_table show the curre
 names what was added and dropped, never a value, and a failed reload keeps the last catalog and
 logs one line.
 
+Intent (asked once PHI mode's number check and same-name stand-in sharing landed): a table or
+column picked up after startup gets that number check and that sharing too.
+
 DuckDB files cannot change while pseudogate holds them, so these tests run on Postgres, and they
 call the reload instead of waiting for it. The data is the made-up demo shop and clinic.
 """
@@ -330,12 +333,22 @@ def test_the_catalog_is_read_again_every_10_minutes_by_default(shop):
     assert shop.refresh.minutes == 10
 
 
-def test_phi_mode_gives_a_phone_column_added_after_startup_stand_ins(postgres_clinic, monkeypatch):
+def open_phi_clinic(source: str, monkeypatch):
+    """PHI mode on the demo clinic without the phi extra, its startup value scan finished."""
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
     monkeypatch.setattr("pseudogate.phitext.available", lambda: False)
     gateway = build_gateway(
-        parse_args(["--postgres", postgres_clinic, "--config", str(CLINIC_CONFIG), "--schema", CLINIC_SCHEMA, "--phi"])
+        parse_args(
+            ["--postgres", source, "--config", str(CLINIC_CONFIG), "--schema", CLINIC_SCHEMA, "--phi"]
+            + ["--detected-file", str(DETECTED_FILE[0])]
+        )
     )
+    gateway.scan.join()
+    return gateway
+
+
+def test_phi_mode_gives_a_phone_column_added_after_startup_stand_ins(postgres_clinic, monkeypatch):
+    gateway = open_phi_clinic(postgres_clinic, monkeypatch)
     # Stand-ins are written 202-555-0147; the stored numbers are written another way, so none
     # can equal one.
     stored = "(202) 555-0147"
@@ -349,3 +362,126 @@ def test_phi_mode_gives_a_phone_column_added_after_startup_stand_ins(postgres_cl
         gateway.backend.close()
     assert phones and all(re.fullmatch(r"[2-9]\d\d-555-01\d\d", phone) for phone in phones)
     assert "emergency_contact_phone (PHONE)" in listed
+
+
+# Made-up chart numbers of five digits: key stand-ins have seven (fakes.py), so none can equal one.
+CHARTS = [41207, 41215, 41228, 41236, 41249, 41253]  # one row each in the charts table
+WARDS = {chart: 1 + i % 2 for i, chart in enumerate(CHARTS)}
+VISIT_CHARTS = [41207, 41207, 41215, 41228, 41228]  # one row per visit, so a chart repeats
+SCAN_CHARTS = [41236, 41236, 41249]
+
+
+def stand_ins(gateway, sql: str) -> list[str]:
+    return [row[0] for row in table_rows(gateway.run_query(sql))]
+
+
+def is_key_stand_in(value: str) -> bool:
+    return re.fullmatch(r"\d{7}", value) is not None
+
+
+def test_phi_mode_checks_the_numbers_of_a_table_added_after_startup_and_shares_its_record_numbers(
+    postgres_clinic, monkeypatch, caplog
+):
+    """A chart number no name rule matches, unique in a table made after startup, comes back as
+    key stand-ins once that table is checked. Its stand-ins reach the chart column of another
+    table made with it and of a table served since startup, where a chart repeats, and the
+    tables still join on them. The served table waits for that check meanwhile."""
+    visits = f"{CLINIC_SCHEMA}.chart_visits"
+    charts = f"{CLINIC_SCHEMA}.charts"
+    scans = f"{CLINIC_SCHEMA}.chart_scans"
+    caplog.set_level(logging.INFO, logger="pseudogate")
+    as_owner(
+        f"CREATE TABLE {visits} (chart INTEGER)",
+        f"INSERT INTO {visits} VALUES " + ", ".join(f"({chart})" for chart in VISIT_CHARTS),
+        GRANT.format(visits),
+    )
+    try:
+        gateway = open_phi_clinic(postgres_clinic, monkeypatch)
+        entered, release = threading.Event(), threading.Event()
+        sample = PostgresBackend.sample
+
+        def held(self, table, columns, rows, **options):
+            if table.name == "charts":
+                entered.set()
+                release.wait(10)
+            return sample(self, table, columns, rows, **options)
+
+        try:
+            served_before = stand_ins(gateway, "SELECT chart FROM chart_visits")
+            monkeypatch.setattr(PostgresBackend, "sample", held)
+            gateway.scan.wait = 0.5
+            as_owner(
+                f"CREATE TABLE {charts} (chart INTEGER, ward INTEGER)",
+                f"INSERT INTO {charts} VALUES " + ", ".join(f"({chart}, {WARDS[chart]})" for chart in CHARTS),
+                GRANT.format(charts),
+                f"CREATE TABLE {scans} (chart INTEGER)",
+                f"INSERT INTO {scans} VALUES " + ", ".join(f"({chart})" for chart in SCAN_CHARTS),
+                GRANT.format(scans),
+            )
+            changes = gateway.refresh.reload()
+            assert entered.wait(10)
+            with pytest.raises(GatewayError) as waiting:
+                gateway.run_query("SELECT chart FROM chart_visits")
+            release.set()
+            gateway.scan.join()
+            found = stand_ins(gateway, "SELECT chart FROM charts")
+            shared = stand_ins(gateway, "SELECT chart FROM chart_scans") + stand_ins(gateway, "SELECT chart FROM chart_visits")
+            by_ward = table_rows(
+                gateway.run_query(
+                    "SELECT c.ward, COUNT(*) FROM chart_visits v JOIN charts c ON v.chart = c.chart GROUP BY c.ward ORDER BY c.ward"
+                )
+            )
+        finally:
+            release.set()
+            if gateway.hints is not None:
+                gateway.hints.join()
+            gateway.backend.close()
+    finally:
+        as_owner(f"DROP TABLE IF EXISTS {visits}, {charts}, {scans}")
+    assert served_before == [str(chart) for chart in VISIT_CHARTS]
+    assert sorted(changes.added_tables) == [scans, charts]
+    assert waiting.value.reason == "still-checking"
+    assert len(set(found)) == len(CHARTS) and all(is_key_stand_in(value) for value in found)
+    assert len(shared) == len(SCAN_CHARTS) + len(VISIT_CHARTS) and set(shared) <= set(found)
+    assert by_ward == [["1", str(sum(WARDS[c] == 1 for c in VISIT_CHARTS))], ["2", str(sum(WARDS[c] == 2 for c in VISIT_CHARTS))]]
+    assert f"{charts}.chart comes back as made-up key stand-ins" in caplog.text
+    for table in (scans, visits):
+        assert f"{table}.chart comes back as made-up key stand-ins, as {charts}.chart does" in caplog.text
+    assert [chart for chart in CHARTS if str(chart) in caplog.text] == []
+
+
+def test_phi_mode_checks_a_number_column_added_empty_again_at_the_next_reload_once_filled(
+    postgres_clinic, monkeypatch, caplog
+):
+    """A number column a migration adds is empty when the reload first checks it, so only a column
+    whose sample held a value counts as checked, and each reload checks the others again, on the
+    table's newest rows. The table is the test's own, so no demo row changes."""
+    requests = f"{CLINIC_SCHEMA}.chart_requests"
+    caplog.set_level(logging.INFO, logger="pseudogate")
+    as_owner(
+        f"CREATE TABLE {requests} (id INTEGER PRIMARY KEY, ward INTEGER)",
+        f"INSERT INTO {requests} SELECT g, 1 + g % 2 FROM generate_series(1, 3000) g",
+        GRANT.format(requests),
+    )
+    try:
+        gateway = open_phi_clinic(postgres_clinic, monkeypatch)
+        try:
+            as_owner(f"ALTER TABLE {requests} ADD COLUMN chart INTEGER")
+            gateway.refresh.reload()
+            gateway.scan.join()
+            as_owner(
+                f"INSERT INTO {requests} VALUES "
+                + ", ".join(f"({3000 + i}, {WARDS[chart]}, {chart})" for i, chart in enumerate(CHARTS, 1))
+            )
+            filled = gateway.refresh.reload()
+            gateway.scan.join()
+            charts = stand_ins(gateway, "SELECT chart FROM chart_requests WHERE chart IS NOT NULL")
+        finally:
+            if gateway.hints is not None:
+                gateway.hints.join()
+            gateway.backend.close()
+    finally:
+        as_owner(f"DROP TABLE {requests}")
+    assert not filled  # filling the column changed no table or column the catalog lists
+    assert len(set(charts)) == len(CHARTS) and all(is_key_stand_in(value) for value in charts)
+    assert f"{requests}.chart comes back as made-up key stand-ins" in caplog.text

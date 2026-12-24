@@ -1033,7 +1033,12 @@ log and `pseudogate check` warn that one value can single out one person. A tabl
 cannot be read, such as a BigQuery view over those byte limits, has its number columns not
 named like a measure withheld until `--rescan`. The decisions are saved in
 `pseudogate.detected.yaml`, measures under `measures`, so a later start reads no rows for
-these columns and logs the same warnings.
+these columns and logs the same warnings. A number column whose sampled rows held no value,
+such as one a migration has just added, is not saved as checked: each catalog read checks it
+again on its table's newest rows (see `refresh_minutes` under Configuration), without a billed
+query on BigQuery, and so does the next start. A table or column a catalog read finds is
+checked as at startup, and a record number in it reaches the columns of its name in the
+tables already served.
 
 The check misses a record number that repeats across one person's rows in every table that
 holds it, under a name no column found elsewhere has, unless the table is large enough that
@@ -1431,16 +1436,19 @@ pseudogate reads the catalog of Postgres, BigQuery, MySQL and MariaDB again ever
 minute, when a query names a table or column it lacks or fails on a column a table lost. A
 new table or column gets what startup gives one: the labels above, dbt meta (the manifest
 is read again when the file changed), BigQuery policy tags, the name rules, `strict`, PHI
-mode's classes and, with Presidio installed, the value check. A query that names it waits
-for that check, as at startup (see Detection by values). Each read also checks again every
-text column whose sampled rows held no text, as a column added empty, on its table's
-newest rows by primary key, and a query on its table waits for that check too. On BigQuery
-a read describes each table with one API call, eight at a time, and a query that starts a
-read waits for it. A dropped table or column leaves `schema`, `list_tables` and
-`describe_table`. The log names each table and column added or dropped, never a value. A
-read that fails logs one line with the error's class and keeps the tables and columns read
-before. A DuckDB file cannot change while pseudogate holds it, so a DuckDB catalog is read
-only at startup.
+mode's classes and number check, and, with Presidio installed, the value check. A query
+that names it waits for that check, as at startup (see Detection by values). In PHI mode a
+record number the check finds in a new table, or one found before, gives its stand-ins to
+the number columns of its name in every table, new or served, and a table with such a
+column waits for that check too. Each read also checks again every text column whose
+sampled rows held no text, and in PHI mode every number column whose sampled rows held no
+value, as a column added empty, on its table's newest rows by primary key, and a query on
+its table waits for that check too. On BigQuery a read describes each table with one API
+call, eight at a time, and a query that starts a read waits for it. A dropped table or
+column leaves `schema`, `list_tables` and `describe_table`. The log names each table and
+column added or dropped, never a value. A read that fails logs one line with the error's
+class and keeps the tables and columns read before. A DuckDB file cannot change while
+pseudogate holds it, so a DuckDB catalog is read only at startup.
 
 Command line options override the file:
 
@@ -1852,14 +1860,17 @@ container.
   not available. `pseudogate.yaml` is read only at startup, and a column already served
   keeps what it comes back as until a restart, even when the dbt manifest relabels it; a
   column whose type changes is checked again as a new one. A text column that held no text
-  when checked is the exception: once filled, it comes back as stored until the next
-  catalog read checks it again, up to `refresh_minutes` later or at the next start with
-  `refresh_minutes: 0`. A read checks only the newest rows by primary key, so such a
-  column filled only on older rows, or on new rows of a view or a MySQL or MariaDB table
-  whose primary key is not one integer column, such as a random UUID, stays as stored
-  until the next start; on such a Postgres table, each read looks at about 100 pages
-  picked at random, so it can take several reads. `serve-pg`'s catalog copy, which psql's
-  `\dt` and BI tools read, keeps the tables read at startup.
+  when checked is the exception, and so is a number column that held no value in PHI mode:
+  once filled, it comes back as stored until the next catalog read checks it again, up to
+  `refresh_minutes` later or at the next start with `refresh_minutes: 0`. In PHI mode a
+  served number column of the name of a record number a new table holds is another: it
+  comes back as key stand-ins once that table is checked. A read checks only the newest
+  rows by primary key, so such a column filled only on older rows, or on new rows of a
+  view or a MySQL or MariaDB table whose primary key is not one integer column, such as a
+  random UUID, stays as stored until the next start; on such a Postgres table, each read
+  looks at about 100 pages picked at random, or about 5,000 for PHI mode's number check,
+  so it can take several reads. `serve-pg`'s catalog copy, which psql's `\dt` and BI tools
+  read, keeps the tables read at startup.
 - `ORDER BY`, `MIN`, `MAX`, `substr`, `length`, `left`, `right`, `byte_length`,
   `bit_length` and `octet_length` on a token column are refused, also through
   a position into `*` and through a name a CTE, subquery or `UNION` gives it.

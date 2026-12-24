@@ -5,13 +5,15 @@ A reload runs every refresh_minutes, and at once, at most once a minute, when a 
 table or column the catalog lacks or reads a column its table lost. It reads every table and
 column as startup did. A table whose columns are unchanged keeps the very objects startup made,
 and so does each column a changed table keeps, so what a served column comes back as changes
-only when the value check finds a text column personal whose earlier samples held no text: each
-reload checks such a column again, on its table's newest rows. Each new column goes through what startup applied: the
-labels in pseudogate.yaml, dbt meta (the manifest is read again when it changed), BigQuery
-policy tags, the name rules, strict mode, keys and, in PHI mode, its classes. Then the value
-check runs on it in the background, and its table waits for that check before it is served, as
-at startup. The new catalog replaces the old one only after all of that is set, so no query
-reads a new column unchecked.
+only when the value check finds a text column personal whose earlier samples held no text, or
+in PHI mode a record number in a number column whose earlier samples held no value or of the
+name of one a new table holds: each reload checks a column whose samples held nothing again,
+on its table's newest rows. Each new column goes through what startup applied: the labels in
+pseudogate.yaml, dbt meta (the manifest is read again when it changed), BigQuery policy tags,
+the name rules, strict mode, keys and, in PHI mode, its classes. Then the value check runs on
+it in the background, with PHI mode's number check, and its table waits for that check before
+it is served, as at startup. The new catalog replaces the old one only after all of that is
+set, so no query reads a new column unchecked.
 
 DuckDB is not reloaded: no other process can change a file pseudogate holds open. The log
 names tables and columns, never a value.
@@ -183,21 +185,26 @@ class Refresh:
         changes.dropped_tables = [t.display_name for t in before.values()]
         if new_parts:
             self._check_new(new_parts, kept_parts, current)
+        # Where unqualified names are looked up stays as at startup: on BigQuery with no datasets
+        # set, a fresh read would take whichever dataset sorts first now, so a dataset made later
+        # could change which table a name like orders reads.
+        catalog = (
+            Catalog(current.dialect, tables, search_schemas=current.search_schemas, database=current.database)
+            if changes
+            else current
+        )
         # Queued for their value check before the catalog serves them: a query reads the catalog
         # before it reads which tables wait, so it never takes a new table as checked. Each
         # reload, whether or not the catalog changed, also queues each unchanged table with a
-        # text column no sample has shown text in, so a column added empty is checked once filled.
+        # column no sample has shown a value in, so a column added empty is checked once filled.
         if gateway.scan is not None:
-            gateway.scan.add(changed, changes.dropped_tables, dropped_columns, unchanged)
+            gateway.scan.add(changed, changes.dropped_tables, dropped_columns, unchanged, catalog=catalog)
         if not changes:
             return changes
         if gateway.hints is not None:
             gateway.hints.forget(changes.dropped_tables)
             gateway.hints.add(changed, gateway.scan)
-        # Where unqualified names are looked up stays as at startup: on BigQuery with no datasets
-        # set, a fresh read would take whichever dataset sorts first now, so a dataset made later
-        # could change which table a name like orders reads.
-        gateway.catalog = Catalog(current.dialect, tables, search_schemas=current.search_schemas, database=current.database)
+        gateway.catalog = catalog
         logger.info("catalog read again: %s", changes.line())
         return changes
 
