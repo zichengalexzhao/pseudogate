@@ -191,6 +191,26 @@ def test_a_token_column_with_three_short_values_still_gets_none(tmp_path, monkey
         gateway.backend.close()
 
 
+def test_a_hidden_column_with_three_short_values_gets_none(tmp_path, monkeypatch):
+    """Intent: never a hint for a hidden column, whose list would show the secrets the owner hid.
+    The keys are made up."""
+    import duckdb
+
+    keys = ["demo-key-1a2b", "demo-key-3c4d", "demo-key-5e6f"]
+    path = tmp_path / "apps.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE apps (id INTEGER, plan VARCHAR, api_key VARCHAR)")
+        con.executemany("INSERT INTO apps VALUES (?, ?, ?)", [(1, "free", keys[0]), (2, "team", keys[1]), (3, "team", keys[2])])
+    gateway = open_gateway("duckdb", str(path), monkeypatch=monkeypatch)
+    try:
+        text = gateway.schema()
+        # plan's values show that the table's hints were read.
+        assert _line(text, "apps") == "main.apps(id integer, plan varchar values:free|team, api_key varchar hidden)"
+        assert not any(key in text for key in keys)
+    finally:
+        gateway.backend.close()
+
+
 def test_a_column_cleaned_as_free_text_is_never_given_a_hint():
     """Intent: never a hint for a column cleaned as free text. Through the gateway the reply's
     cleaning would drop such a list as well, so the rule is checked here on its own."""

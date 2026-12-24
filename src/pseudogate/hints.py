@@ -52,7 +52,7 @@ def shape(column: Column, phi: bool) -> str | None:
 
     In PHI mode that is a column listed as public or one PHI mode leaves unchanged.
     """
-    if column.kind or column.clean_text:
+    if column.kind or column.clean_text or column.hidden:
         return None
     if phi and column.change not in (phi_rules.PUBLIC, phi_rules.VALUE):
         return None

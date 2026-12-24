@@ -400,8 +400,9 @@ lists them, as in `status varchar values:delivered|returned|shipped`, and a date
 timestamp column shows its first and last, as in `ordered_on date range:2023-02-09..2025-11-07`.
 So an agent filters on `'shipped'`, not `'Shipped'`, and sees where the data ends before it
 asks for the last 30 days. These show only for a column that comes back as stored: never
-for a token column or a column cleaned as free text, and in PHI mode only for a column it
-serves unchanged. A list whose values the reply's cleaning would change is left out.
+for a token column, a column the owner hid or a column cleaned as free text, and in PHI
+mode only for a column it serves unchanged. A list whose values the reply's cleaning would
+change is left out.
 pseudogate reads them after startup in the background, one query per column in the
 database, stopped after 5 seconds on DuckDB and Postgres. They run on a connection of their
 own, so the agent's queries do not wait behind them; on Postgres that is one more connection
@@ -415,7 +416,7 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 590 tokens of tool definitions: 2,358 characters of tool names, parameter names and
+- About 596 tokens of tool definitions: 2,383 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
 - About 1040 characters of server instructions.
 
