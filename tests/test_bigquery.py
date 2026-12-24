@@ -473,8 +473,9 @@ def test_live_hints_are_read_only_under_100_mb_and_within_max_bytes(bigquery_dem
     monkeypatch.setattr(backends, "HINT_BYTES", 100)
     over_hint_bytes = live_orders_line(bigquery_demo, max_bytes=GIGABYTE)
 
-    assert f"status string {STATUS_VALUES} " in shown, shown
-    assert f"ordered_on date {ORDER_DATES} " in shown, shown
+    # The sandbox tables carry no column notes, so each hint ends its column's part.
+    assert f"ordered_on date {ORDER_DATES}," in shown, shown
+    assert f"status string {STATUS_VALUES})" in shown, shown
     for held_back in (over_max_bytes, over_hint_bytes):
         assert "values:" not in held_back and "range:" not in held_back, held_back
 
