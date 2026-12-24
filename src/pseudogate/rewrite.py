@@ -83,7 +83,7 @@ COMPARISONS = (
 
 # Table clauses that stay on the raw table inside the token subquery: they choose
 # which rows or which version are read, or how, never which values come out. sqlglot writes
-# no table hint, such as WITH (NOLOCK), in these dialects, so a hint is dropped as it always was.
+# no table hint, such as WITH (NOLOCK), in these dialects, so a kept hint is left out of the SQL sent.
 INNER_TABLE_ARGS = ("version", "system_time", "when", "only", "sample", "partition", "hints")
 # Table clauses that move outside, onto the token subquery.
 OUTER_TABLE_ARGS = ("alias", "pivots", "joins", "laterals")
@@ -200,13 +200,19 @@ def rewrite(
         ascii_lower(node.name) for node in tree.find_all(exp.Column) if not isinstance(node.this, exp.Star)
     )
 
+    # PHI mode serves no load time: rows loaded each day, such as visits, would give away their day.
+    pseudo = frozenset() if phi else {ascii_lower(p) for _, t in sources for p in t.pseudo_columns} & named_columns
+    for column in tree.find_all(exp.Column):
+        if ascii_lower(column.name) in pseudo:
+            column.set("this", exp.to_identifier(pseudo_column_alias(column.name)))
+
     # Every table is replaced, not only those with personal columns: the subquery's column list
     # is what keeps a column the catalog does not hold away from the agent.
     _refuse_shared_names(tree, sources, dialect)
     uses_key = False
     for node, table in sources:
         _unqualify_columns(tree, node, table, catalog)
-        node.replace(_token_subquery(node, table, catalog, phi.cutoff() if phi else None))
+        node.replace(_token_subquery(node, table, catalog, phi.cutoff() if phi else None, pseudo))
         if phi:
             uses_key = uses_key or any(c.change == phi_rules.FAKE for c in table.columns)
         else:
@@ -709,9 +715,20 @@ def _refuse_owner_hidden(tree: exp.Expression, sources: list[tuple[exp.Table, Ta
         )
 
 
-def _token_subquery(node: exp.Table, table: Table, catalog: Catalog, birth_cutoff: int | None = None) -> exp.Subquery:
+def pseudo_column_alias(name: str) -> str:
+    """The name the token subquery gives a pseudo-column such as _PARTITIONTIME. BigQuery reserves
+    the pseudo-column's own name and selects it only under an alias, so the agent's references to
+    it are renamed to this one."""
+    return "pseudogate" + ascii_lower(name)
+
+
+def _token_subquery(
+    node: exp.Table, table: Table, catalog: Catalog, birth_cutoff: int | None = None, pseudo: frozenset[str] = frozenset()
+) -> exp.Subquery:
     """The subquery that stands in for a table, listing the catalog's columns and no other: tokens
-    for personal columns, or with ``birth_cutoff`` set, every column's PHI mode change (phi.py)."""
+    for personal columns, or with ``birth_cutoff`` set, every column's PHI mode change (phi.py).
+    The table's pseudo-columns whose lowercase names are in ``pseudo`` are listed too, only when
+    the query names them, so SELECT * reads what it reads on the table itself."""
     dialect = catalog.dialect
     unsupported = [
         key for key, value in node.args.items()
@@ -747,6 +764,9 @@ def _token_subquery(node: exp.Table, table: Table, catalog: Catalog, birth_cutof
     if not projection:
         # Every column is removed or withheld: the table still answers COUNT(*).
         projection.append(exp.alias_(exp.Literal.number(1), "pseudogate_no_columns", quoted=True))
+    for name in table.pseudo_columns:
+        if ascii_lower(name) in pseudo:
+            projection.append(exp.alias_(exp.column(name), pseudo_column_alias(name), quoted=True))
     subquery = exp.Subquery(this=exp.select(*projection).from_(inner))
     alias = node.args.get("alias") or exp.TableAlias(this=node.this.copy())
     subquery.set("alias", alias)

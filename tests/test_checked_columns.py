@@ -38,15 +38,20 @@ def read_late_column(gateway, whole_row: str) -> tuple:
     return star, whole, str(named.value)
 
 
-def test_a_duckdb_column_added_after_startup_does_not_come_back(tmp_path, monkeypatch):
-    path = build_demo_duckdb(tmp_path / "shop.duckdb")
-    gateway = open_gateway("duckdb", str(path), monkeypatch=monkeypatch)
-    # The server holds the file open read-only, so the column is added between two openings
-    # of it, under the catalog loaded from the first.
+def altered_after_startup(path, alter: str, monkeypatch, *options: str):
+    """A gateway on a DuckDB file whose table changed after the catalog loaded."""
+    gateway = open_gateway("duckdb", str(path), *options, monkeypatch=monkeypatch)
+    # The server holds the file open read-only, so the table changes between two openings of
+    # it, under the catalog loaded from the first.
     gateway.backend.close()
     with duckdb.connect(str(path)) as con:
-        con.execute(ADD_LATE_COLUMN)
+        con.execute(alter)
     gateway.backend = DuckDBBackend(str(path))
+    return gateway
+
+
+def test_a_duckdb_column_added_after_startup_does_not_come_back(tmp_path, monkeypatch):
+    gateway = altered_after_startup(build_demo_duckdb(tmp_path / "shop.duckdb"), ADD_LATE_COLUMN, monkeypatch)
     try:
         star, whole, named = read_late_column(gateway, "to_json")
     finally:
@@ -93,17 +98,32 @@ def test_phi_mode_leaves_out_a_column_added_after_startup(tmp_path, monkeypatch)
     path = build_demo_duckdb(tmp_path / "clinic.duckdb", "clinic")
     with duckdb.connect(str(path)) as con:
         con.execute("CREATE TABLE stay_lengths AS SELECT length_of_stay_days, count(*) AS visits FROM visits GROUP BY 1")
-    gateway = open_gateway("duckdb", str(path), "--phi", monkeypatch=monkeypatch)
-    gateway.backend.close()
-    with duckdb.connect(str(path)) as con:
-        con.execute("ALTER TABLE stay_lengths ADD COLUMN patient_ssn VARCHAR DEFAULT '000-12-3456'")
-    gateway.backend = DuckDBBackend(str(path))
+    add_ssn = "ALTER TABLE stay_lengths ADD COLUMN patient_ssn VARCHAR DEFAULT '000-12-3456'"
+    gateway = altered_after_startup(path, add_ssn, monkeypatch, "--phi")
     try:
         result = gateway.query("SELECT * FROM stay_lengths", "run_query")
     finally:
         gateway.backend.close()
     assert result.columns == ["length_of_stay_days", "visits"]
     assert "000-12-3456" not in str(result.rows)
+
+
+def test_a_column_renamed_after_startup_is_answered_as_a_changed_table(tmp_path, monkeypatch):
+    # From the review of this change: the subquery still lists a column the table has lost, so
+    # every query on the table fails until a restart, and the database's own error named the
+    # column's unchecked new name with no cause or remedy.
+    path = build_demo_duckdb(tmp_path / "shop.duckdb")
+    gateway = altered_after_startup(path, "ALTER TABLE orders RENAME COLUMN status TO state", monkeypatch)
+    try:
+        with pytest.raises(GatewayError) as changed:
+            gateway.run_query("SELECT count(*) FROM orders")
+    finally:
+        gateway.backend.close()
+    assert str(changed.value) == (
+        "The database rejected the query. Column status of main.orders is no longer in the database: the table "
+        "changed after pseudogate started, and pseudogate reads only the columns it checked then. Restart "
+        "pseudogate to read the table again."
+    )
 
 
 # Each answer is typed from the demo shop: 146 orders; order 1000 is customer 1's, returned,

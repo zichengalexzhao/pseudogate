@@ -504,9 +504,15 @@ started and turns the personal ones into tokens, so everything above it (joins,
 functions, `SELECT *`, whole-row references, error messages) sees only tokens. A
 column the table gains later, such as one a migration adds, is not in that list: the
 agent cannot read it by name, through `*` or in a whole row until pseudogate restarts
-and checks it. Nor can it read columns the database adds to every table, such as
-DuckDB's `rowid`, Postgres's `ctid` or BigQuery's `_PARTITIONTIME`. Table clauses
-that choose rows or a version stay on the table inside the subquery: `TABLESAMPLE`,
+and checks it. A column the table loses or renames after startup makes each query on
+that table fail, with an answer that says so, until a restart. Nor can the agent read
+columns the database adds to every table, such as DuckDB's `rowid` or Postgres's
+`ctid`. The exception is a BigQuery table partitioned by load time: outside PHI mode
+the agent can filter on and select its `_PARTITIONTIME` and `_PARTITIONDATE`, so a
+query reads only the partitions it filters on, and `list_tables` and `schema` name
+them. A query that names one also gets it through `*`, as `pseudogate_partitiontime`
+or `pseudogate_partitiondate`, since BigQuery reserves the names. Table clauses that
+choose rows or a version stay on the table inside the subquery: `TABLESAMPLE`,
 Postgres's `ONLY` and BigQuery's `FOR SYSTEM_TIME AS OF`.
 
 The agent can:

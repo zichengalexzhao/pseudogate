@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 from sqlglot import exp
 
-from .catalog import Catalog, Column, Table
+from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table
 from .config import DEFAULT_QUERY_TIMEOUT
 from .extras import MissingExtra
 from .labels import GENERIC_KIND
@@ -756,7 +756,14 @@ class BigQueryBackend:
                         )
                     )
                 tables.append(
-                    Table(dataset, table.table_id, columns, table.description or "", database=project)
+                    Table(
+                        dataset,
+                        table.table_id,
+                        columns,
+                        table.description or "",
+                        database=project,
+                        pseudo_columns=_load_time_columns(table.time_partitioning),
+                    )
                 )
                 self._constraints[(dataset, table.table_id)] = getattr(table, "table_constraints", None)
         return Catalog("bigquery", tables, search_schemas=datasets[:1], database=project)
@@ -958,6 +965,13 @@ def _postgres_missing_column(error) -> MissingColumn | None:
             matches = POSTGRES_HINTED.findall(error.diag.message_hint or "")
             return MissingColumn(found.group("name"), found.groupdict().get("qualifier"), tuple(matches))
     return None
+
+
+def _load_time_columns(partitioning) -> tuple[str, ...]:
+    """The pseudo-columns of a table BigQuery partitions by load time: one split with no partition column named."""
+    if partitioning is None or partitioning.field:
+        return ()
+    return LOAD_TIME_COLUMNS if partitioning.type_ == "DAY" else LOAD_TIME_COLUMNS[:1]
 
 
 def _bigquery_missing_column(message: str) -> MissingColumn | None:

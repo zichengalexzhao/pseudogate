@@ -896,10 +896,11 @@ def _refuse_text_fields(tree: exp.Expression, sources: list, names: dict[str, se
     otherwise it falls back to a column's field, in that SELECT before any outer one, as
     v.intake.zip is the field zip of v's column intake. So a qualifier named like a cleaned
     column passes only as the first part, naming a catalog table in the column's own SELECT
-    that has the next part. (A schema before a table's name does not resolve once rewrite.py
-    has put a subquery in the table's place.) A subquery, CTE or table function with that name
-    is refused rather than having its columns worked out, and a SELECT cannot hold two
-    relations of one name; column alias lists are refused earlier, in _refuse_shapes.
+    that has the next part. (A schema before a table's name is refused too, though rewrite.py
+    drops one that matches an unaliased table's, so the database would find the table.) A
+    subquery, CTE or table function with that name is refused rather than having its columns
+    worked out, and a SELECT cannot hold two relations of one name; column alias lists are
+    refused earlier, in _refuse_shapes.
     """
     text = {name for name, kinds in names.items() if TEXT_KIND in kinds}
     if not text:

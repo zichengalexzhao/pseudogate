@@ -12,6 +12,7 @@ access token instead of Application Default Credentials.
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import threading
@@ -38,11 +39,12 @@ from conftest import (
 
 from pseudogate import backends, phi
 from pseudogate.audit import AuditLog
-from pseudogate.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend
+from pseudogate.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend, MissingColumn
 from pseudogate.catalog import Catalog, Table
 from pseudogate.config import load_settings
 from pseudogate.demo import DEMO_CONFIG
-from pseudogate.gateway import Gateway, GatewayError
+from pseudogate.fakes import Fakes
+from pseudogate.gateway import Gateway, GatewayError, missing_column_answer
 from pseudogate.hints import ValueHints
 from pseudogate.labels import apply_labels, labels_from_config
 from pseudogate.reveal import look_up
@@ -238,6 +240,78 @@ def test_phi_mode_follows_bigquery_foreign_keys():
     }
 
 
+def load_time_backend() -> BigQueryBackend:
+    """Three tables split three ways: by load time per day and per hour, and by a date column."""
+    from google.cloud import bigquery
+
+    schema = [bigquery.SchemaField("id", "INT64"), bigquery.SchemaField("ordered_on", "DATE")]
+    partitioning = {
+        "loads": bigquery.TimePartitioning(type_="DAY"),
+        "hourly_loads": bigquery.TimePartitioning(type_="HOUR"),
+        "orders_by_day": bigquery.TimePartitioning(field="ordered_on"),
+    }
+    tables = []
+    for name, split in partitioning.items():
+        table = bigquery.Table(f"demo-project.shop.{name}", schema=schema)
+        table.time_partitioning = split
+        tables.append(table)
+    settings = BigQuerySettings(project="demo-project", datasets=["shop"], max_bytes=GIGABYTE)
+    return BigQueryBackend(settings, client=Listing(tables))
+
+
+def subquery_columns(sql: str) -> list[str]:
+    return [item.alias_or_name for item in sqlglot.parse_one(sql, read="bigquery").args["from_"].this.this.expressions]
+
+
+# From the review of the checked-columns change: a table BigQuery partitions by load time skips
+# partitions only on a filter on _PARTITIONTIME or _PARTITIONDATE, columns BigQuery adds that no
+# column list holds, so the subquery must still let the agent filter on them.
+def test_bigquery_catalog_records_the_load_time_columns_of_each_table():
+    tables = load_time_backend().load_catalog([]).tables
+    assert {table.name: table.pseudo_columns for table in tables} == {
+        "loads": ("_PARTITIONTIME", "_PARTITIONDATE"),
+        "hourly_loads": ("_PARTITIONTIME",),
+        "orders_by_day": (),
+    }
+
+
+def test_a_filter_on_load_time_reaches_the_table_inside_the_subquery():
+    catalog = load_time_backend().load_catalog([])
+    sent = rewrite("SELECT count(*) FROM loads WHERE _PARTITIONDATE = '2026-01-02'", catalog, max_rows=100).sql
+    read = sqlglot.parse_one(sent, read="bigquery")
+    listed = read.args["from_"].this.this.expressions[-1]
+    # BigQuery reserves the name and selects it only under another.
+    assert (listed.this.name, listed.alias) == ("_PARTITIONDATE", "pseudogate_partitiondate")
+    assert read.args["where"].this.left.name == "pseudogate_partitiondate"
+    assert subquery_columns(rewrite("SELECT * FROM loads", catalog, max_rows=100).sql) == ["id", "ordered_on"]
+
+
+def test_phi_mode_serves_no_load_time():
+    catalog = load_time_backend().load_catalog([])
+    phi.classify(catalog.tables, [])
+    mode = phi.Mode(Fakes(TokenKey(TEST_KEY.encode())))
+    sent = rewrite("SELECT count(*) FROM loads WHERE _PARTITIONDATE = '2026-01-02'", catalog, max_rows=100, phi=mode).sql
+    assert subquery_columns(sent) == ["id", "ordered_on"]
+    assert sqlglot.parse_one(sent, read="bigquery").args["where"].this.left.name == "_PARTITIONDATE"
+
+
+def test_list_tables_and_schema_name_the_load_time_columns():
+    backend = load_time_backend()
+    gateway = Gateway(backend, backend.load_catalog([]), TokenKey(TEST_KEY.encode()))
+    note = "partitioned by load time: filter on _PARTITIONTIME or _PARTITIONDATE to read fewer partitions"
+    assert f"- shop.loads (2 columns); {note}" in gateway.list_tables().splitlines()
+    assert f"shop.loads(id int64, ordered_on date) ({note})" in gateway.schema().splitlines()
+
+
+def test_a_load_time_column_named_on_another_table_is_answered_by_the_name_written():
+    # The query reads loads, so o._PARTITIONDATE is sent under the subquery's name for it, and
+    # BigQuery reports that name missing from o.
+    catalog = load_time_backend().load_catalog([])
+    query = rewrite("SELECT o._PARTITIONDATE FROM orders_by_day o JOIN loads l ON l.id = o.id", catalog, max_rows=100)
+    answer = missing_column_answer(MissingColumn("pseudogate_partitiondate", "o"), query, phi=False)
+    assert answer == "The database rejected the query. Column _PARTITIONDATE is not in shop.orders_by_day. Its columns: id, ordered_on."
+
+
 @pytest.mark.parametrize(
     "sql",
     [
@@ -380,6 +454,12 @@ def bigquery_client():
 BIGQUERY_TYPES = {"INTEGER": "INT64", "VARCHAR": "STRING", "DATE": "DATE", "DECIMAL(10,2)": "NUMERIC"}
 
 
+# The days the copy of orders split by load time is loaded on: recent ones, since a BigQuery
+# sandbox project drops partitions older than 60 days.
+_TODAY = datetime.datetime.now(datetime.timezone.utc).date()
+LOAD_DAYS = (_TODAY - datetime.timedelta(days=1), _TODAY)
+
+
 @pytest.fixture(scope="module")
 def bigquery_demo(bigquery_client, tmp_path_factory):
     """Copy the demo shop's three tables into the dataset with free load jobs (a sandbox allows no DML)."""
@@ -387,8 +467,13 @@ def bigquery_demo(bigquery_client, tmp_path_factory):
 
     from pseudogate.demo import build_demo_duckdb
 
+    def load(name: str, rows: list, config) -> None:
+        config.write_disposition = "WRITE_TRUNCATE"
+        bigquery_client.load_table_from_json(rows, f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.{name}", job_config=config).result()
+
     source = build_demo_duckdb(tmp_path_factory.mktemp("bq") / "shop.duckdb")
     bigquery_client.create_dataset(f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}", exists_ok=True)
+    loaded = {}
     with duckdb.connect(str(source), read_only=True) as con:
         for table in ("customers", "orders", "newsletter_signups"):
             described = con.execute(f"DESCRIBE {table}").fetchall()
@@ -396,17 +481,22 @@ def bigquery_demo(bigquery_client, tmp_path_factory):
             cursor = con.execute(f"SELECT * FROM {table}")
             names = [d[0] for d in cursor.description]
             rows = [{n: (v if isinstance(v, (int, str)) or v is None else str(v)) for n, v in zip(names, row)} for row in cursor.fetchall()]
-            copies = [(table, None)]
-            if table == "orders":
-                # A copy split by order date, for partition pruning through the subquery.
-                copies.append(("orders_by_day", bigquery.TimePartitioning(field="ordered_on")))
-            for name, partitioning in copies:
-                config = bigquery.LoadJobConfig(
-                    schema=schema, write_disposition="WRITE_TRUNCATE", time_partitioning=partitioning
-                )
-                bigquery_client.load_table_from_json(
-                    rows, f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.{name}", job_config=config
-                ).result()
+            load(table, rows, bigquery.LoadJobConfig(schema=schema))
+            loaded[table] = schema, rows
+    # Two copies of orders BigQuery can skip parts of, to read partition pruning through the
+    # subquery: one split by ranges of customer_id, whose partitions never expire, and one split
+    # by load time that requires a partition filter, with the even order ids loaded on the first
+    # of LOAD_DAYS and the odd ones on the second.
+    schema, rows = loaded["orders"]
+    ranges = bigquery.RangePartitioning(field="customer_id", range_=bigquery.PartitionRange(start=0, end=50, interval=5))
+    load("orders_by_customer", rows, bigquery.LoadJobConfig(schema=schema, range_partitioning=ranges))
+    by_load_day = bigquery.Table(f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.orders_by_load_day", schema=schema)
+    by_load_day.time_partitioning = bigquery.TimePartitioning(type_="DAY")
+    by_load_day.require_partition_filter = True
+    bigquery_client.create_table(by_load_day, exists_ok=True)
+    for day, parity in zip(LOAD_DAYS, (0, 1)):
+        day_rows = [row for row in rows if row["id"] % 2 == parity]
+        load(f"orders_by_load_day${day:%Y%m%d}", day_rows, bigquery.LoadJobConfig(schema=schema))
     return bigquery_client
 
 
@@ -596,7 +686,6 @@ def dry_run_bytes(client, sql: str, uses_key: bool) -> int:
         "SELECT * FROM {orders}",
         "SELECT email FROM {customers}",
         "SELECT c.city, count(*) FROM {customers} c JOIN {orders} o ON o.customer_id = c.id GROUP BY 1",
-        "SELECT count(*), sum(total) FROM {orders_by_day} WHERE ordered_on = '2025-04-28'",
         "SELECT total FROM {orders} FOR SYSTEM_TIME AS OF CURRENT_TIMESTAMP()",
     ],
 )
@@ -604,7 +693,36 @@ def test_live_reading_through_the_checked_columns_scans_no_more_bytes(bigquery_d
     # BigQuery bills the columns and partitions a query reads; its planner must still leave out
     # the ones the subquery lists but the query never uses.
     gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
-    tables = ("orders", "customers", "orders_by_day")
+    tables = ("orders", "customers")
     sent = rewrite(sql.format(**{t: t for t in tables}), gateway.catalog, max_rows=gateway.max_rows)
     direct = sql.format(**{t: f"`{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.{t}`" for t in tables})
     assert dry_run_bytes(bigquery_demo, sent.sql, sent.uses_key) == dry_run_bytes(bigquery_demo, direct, False)
+
+
+@pytest.mark.parametrize(
+    ("table", "where"),
+    [
+        ("orders_by_customer", "customer_id = 7"),
+        ("orders_by_load_day", "_PARTITIONDATE = '{day}'"),
+        ("orders_by_load_day", "_PARTITIONTIME = TIMESTAMP '{day}'"),
+    ],
+)
+def test_live_a_partition_filter_through_the_checked_columns_skips_the_same_partitions(bigquery_demo, table, where):
+    gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
+    sql = "SELECT count(*), sum(total) FROM {table} WHERE " + where.format(day=LOAD_DAYS[0])
+    sent = rewrite(sql.format(table=table), gateway.catalog, max_rows=gateway.max_rows)
+    skipped = dry_run_bytes(bigquery_demo, sql.format(table=f"`{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.{table}`"), False)
+    whole = dry_run_bytes(bigquery_demo, f"SELECT count(*), sum(total) FROM `{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.orders`", False)
+    # The table read directly skips partitions, so an equal count below means the subquery did too.
+    assert 0 < skipped < whole
+    assert dry_run_bytes(bigquery_demo, sent.sql, sent.uses_key) == skipped
+
+
+def test_live_an_agent_reads_one_load_day_of_a_table_that_requires_a_partition_filter(bigquery_demo):
+    gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
+    day = LOAD_DAYS[0]
+    rows = gateway.run_query(
+        f"SELECT count(*), sum(total), min(_PARTITIONDATE) FROM orders_by_load_day WHERE _PARTITIONDATE = '{day}'"
+    )
+    # The demo shop's 73 orders with an even id, worth 9459.97, were loaded on that day.
+    assert table_rows(rows) == [["73", "9459.97", day.isoformat()]]

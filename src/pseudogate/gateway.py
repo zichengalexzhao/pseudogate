@@ -13,13 +13,13 @@ from dataclasses import replace
 from . import phi as phi_rules
 from .audit import AuditLog, Entry, token_kinds
 from .backends import DatabaseError, MissingColumn, QueryTimeout, Result, human_bytes
-from .catalog import Catalog, Column, Table, ascii_lower
+from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table, ascii_lower
 from .config import DEFAULT_MAX_ROWS
 from .fakes import has_token
 from .freetext import WITHHELD as TEXT_WITHHELD
 from .hints import shape as hint_shape
 from .refusal import Refused
-from .rewrite import DIALECT_NAMES, Rewritten, rewrite
+from .rewrite import DIALECT_NAMES, Rewritten, pseudo_column_alias, rewrite
 from .tokens import RANDOM_KEY_NOTE, TokenKey
 
 logger = logging.getLogger("pseudogate")
@@ -127,6 +127,8 @@ class Gateway:
                 line += "; personal data inside text is replaced by tokens in: " + ", ".join(
                     f"{name} (detected by values)" for name in cleaned
                 )
+            if table.pseudo_columns:
+                line += "; " + _load_time_note(table)
             if waiting and table.display_name in waiting:
                 line += "; " + self.scan.status(table)
             if table.description:
@@ -527,11 +529,18 @@ def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda t
     hints = hints or {}
     columns = ", ".join(_schema_column(column, gateway, note, hints.get(column.name, "")) for column in table.columns)
     line = f"{table.display_name}({columns})"
+    if table.pseudo_columns and not gateway.phi:
+        line += f" ({_load_time_note(table)})"
     if waiting and table.display_name in waiting:
         line += " (still checking)"
     if table.description:
         line += " -- " + " ".join(table.description.split())
     return line
+
+
+def _load_time_note(table: Table) -> str:
+    # The pseudo-columns are in no column list, so only this says the table can skip partitions.
+    return "partitioned by load time: filter on " + " or ".join(table.pseudo_columns) + " to read fewer partitions"
 
 
 def _schema_note(text: str) -> str:
@@ -615,15 +624,19 @@ def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool
     that table's columns, and the database's own close matches, or when it names none, the
     columns spelled most like the name.
 
+    A name the client did not write is one pseudogate listed for a table, which the table has
+    lost since the catalog loaded (_changed_table_answer).
+
     None when the facts are not certain, and the database's own words are passed on instead:
-    the name is not one the client wrote, its qualifier names no catalog table (a CTE or a
-    subquery), or a table it could be in has a column of that name, so the reference failed for
-    another reason, such as scope. Every word but the client's own name comes from the catalog,
-    so the answer needs no cleaning.
+    its qualifier names no catalog table (a CTE or a subquery), or a table it could be in has a
+    column of that name, so the reference failed for another reason, such as scope. Every word
+    but the client's own name comes from the catalog, so the answer needs no cleaning.
     """
     name = missing.name.strip("`")
+    # The database reports a pseudo-column, such as _PARTITIONTIME, by the name the subquery gave it.
+    name = next((p for p in LOAD_TIME_COLUMNS if pseudo_column_alias(p) == ascii_lower(name)), name)
     if ascii_lower(name) not in query.named_columns:
-        return None
+        return _changed_table_answer(name, query, phi=phi)
     if missing.qualifier:
         table = query.references.get(ascii_lower(missing.qualifier.strip("`").rsplit(".", 1)[-1]))
         tables = [table] if table is not None else []
@@ -651,6 +664,28 @@ def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool
         # every table is read through one.
         answer += " The closest matches: " + ", ".join(near) + "."
     return answer
+
+
+def _changed_table_answer(name: str, query: Rewritten, *, phi: bool) -> str | None:
+    """The answer when the database lacks a column only pseudogate wrote: a table the query reads
+    dropped or renamed it after the catalog loaded, and every query on that table fails until a
+    restart checks it again. None when no table the query reads lists a column of that name."""
+    folded = ascii_lower(name)
+    found = [
+        (table, column)
+        for table in query.tables
+        for column in _selectable(table, phi)
+        if not column.hidden and ascii_lower(column.name) == folded
+    ]
+    if not found:
+        return None
+    names = [table.display_name for table, _ in found]
+    where = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1]
+    return (
+        f"The database rejected the query. Column {found[0][1].name} of {where} is no longer in the database: "
+        "the table changed after pseudogate started, and pseudogate reads only the columns it checked then. "
+        "Restart pseudogate to read the table again."
+    )
 
 
 def _near_names(name: str, columns: list[str]) -> list[str]:
