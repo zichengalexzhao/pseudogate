@@ -1,7 +1,8 @@
 # Instructions for agents working on pseudogate
 
-pseudogate is an MCP server between an AI agent and DuckDB, Postgres or BigQuery. Read
-[CONTRIBUTING.md](CONTRIBUTING.md) first; it holds the pull request and design rules.
+pseudogate is an MCP server between an AI agent and DuckDB, Postgres, MySQL, MariaDB or
+BigQuery. Read [CONTRIBUTING.md](CONTRIBUTING.md) first; it holds the pull request and design
+rules.
 
 ## Set up and test
 

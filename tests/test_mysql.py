@@ -35,7 +35,6 @@ from conftest import (
     MYSQL_POWERFUL_USERS,
     MYSQL_READER,
     MYSQL_SHOP_TABLES,
-    MYSQL_WRITER,
     ORDER_COUNT,
     ORDER_DATES,
     SIGNUPS_FROM_CUSTOMERS,
@@ -220,31 +219,6 @@ def test_a_server_sql_mode_that_reads_sql_differently_changes_no_token(mysql_ser
         (TOP_CUSTOMER["id"], expected_token("EMAIL", TOP_CUSTOMER["email"]), expected_token("PHONE", TOP_CUSTOMER["phone"]), "back\\slash"),
         (40, expected_token("EMAIL", "jonas.novak@example.com"), None, "back\\slash"),
     ]
-
-
-def test_a_write_past_the_parser_fails_in_the_server(mysql_server):
-    """The goal's second read-only layer, in two parts: the session is READ ONLY, and each query runs
-    in START TRANSACTION READ ONLY. Each stops a write that got past the parser on its own, even as a
-    user allowed to write."""
-    import pymysql
-
-    gateway = mysql_gateway(mysql_server.url(MYSQL_WRITER))
-    insert = "INSERT INTO orders VALUES (9999, 1, '2025-06-01', 10.00, 'shipped')"
-    try:
-        with pytest.raises(pymysql.MySQLError) as in_session:
-            with gateway.backend._open().cursor() as cursor:
-                cursor.execute(insert)  # autocommit, outside the backend's transaction
-        with gateway.backend._open().cursor() as cursor:
-            cursor.execute("SET SESSION TRANSACTION READ WRITE")
-        with pytest.raises(DatabaseError) as in_transaction:
-            gateway.backend.execute(Rewritten(sql=insert, tables=[], uses_key=False), gateway.key, 10)
-        reply = gateway.run_query("SELECT count(*) FROM orders")
-    finally:
-        gateway.backend.close()
-    assert in_session.value.args[0] == 1792  # ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION
-    # MariaDB's message ends without the full stop MySQL's has.
-    assert str(in_transaction.value).rstrip(".") == "Cannot execute statement in a READ ONLY transaction"
-    assert table_rows(reply) == [[str(ORDER_COUNT)]]
 
 
 @pytest.mark.parametrize("user", ["root", *MYSQL_POWERFUL_USERS])

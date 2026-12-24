@@ -95,10 +95,22 @@ _BIGQUERY = {
     "RECORD": 114, "STRUCT": 114,
 }
 _NESTED = ("STRUCT", "MAP", "UNION")  # DuckDB types sent as JSON text
+# MySQL and MariaDB results carry no column types, so the endpoint announces each column by its
+# values as PyMySQL reads them: every integer, YEAR and the catalog's boolean (TINYINT(1)) as
+# bigint, TIME as interval (a timedelta) and JSON as text. information_schema's DATA_TYPE drops
+# UNSIGNED, which bigint holds for every width but BIGINT itself.
+_MYSQL = {
+    "BOOLEAN": 20, "TINYINT": 20, "SMALLINT": 20, "MEDIUMINT": 20, "INT": 20, "INTEGER": 20,
+    "BIGINT": 20, "YEAR": 20, "DECIMAL": 1700, "NUMERIC": 1700, "FLOAT": 701, "DOUBLE": 701,
+    "REAL": 701, "DATE": 1082, "DATETIME": 1114, "TIMESTAMP": 1114, "TIME": 1186,
+    "CHAR": TEXT, "VARCHAR": TEXT, "TINYTEXT": TEXT, "TEXT": TEXT, "MEDIUMTEXT": TEXT,
+    "LONGTEXT": TEXT, "ENUM": TEXT, "SET": TEXT, "JSON": TEXT, "BINARY": 17, "VARBINARY": 17,
+    "TINYBLOB": 17, "BLOB": 17, "MEDIUMBLOB": 17, "LONGBLOB": 17, "BIT": 17,
+}
 
 
 def database_oid(dialect: str, database_type) -> int | None:
-    """The PostgreSQL type for a result column's type as its database named it, or None.
+    """The PostgreSQL type for a column's type as its database named it, or None.
 
     Postgres gives an oid already; a type outside the built-in set, such as an enum or a
     domain, becomes None so the values decide.
@@ -127,6 +139,8 @@ def database_oid(dialect: str, database_type) -> int | None:
         if oid is None:
             return None
         return SCALARS[oid].array if repeated else oid
+    if dialect == "mysql":
+        return _MYSQL.get(name)
     return None
 
 

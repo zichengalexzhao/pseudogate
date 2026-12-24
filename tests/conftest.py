@@ -336,6 +336,19 @@ def mysql_server(request) -> MySQLServer:
     return request.getfixturevalue(f"{request.param}_shop")
 
 
+@pytest.fixture(params=["duckdb", "postgres", "mysql", "mariadb"])
+def shop_source(request, demo_duckdb):
+    """The demo shop on each database the tests can start, as (option, source) for open_gateway.
+
+    MySQL and MariaDB serve shop.mysql.sql through --mysql, signed in as the reader user.
+    """
+    if request.param == "duckdb":
+        return "duckdb", str(demo_duckdb)
+    if request.param == "postgres":
+        return "postgres", request.getfixturevalue("postgres_demo")
+    return "mysql", request.getfixturevalue(f"{request.param}_shop").url(MYSQL_READER)
+
+
 @pytest.fixture(scope="session")
 def mysql_clinic(mysql_shop):
     yield from _mysql_clinic(mysql_shop)
