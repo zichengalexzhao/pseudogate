@@ -26,6 +26,7 @@ import pytest
 import yaml
 from conftest import TEST_KEY, TOP_CUSTOMER, expected_token
 
+from pseudogate.cli import _cached_detected_file, parse_reveal_args
 from pseudogate.demo import DEMO_CONFIG, build_demo_duckdb
 
 KENJI_EMAIL_TOKEN = expected_token("EMAIL", TOP_CUSTOMER["email"])
@@ -171,20 +172,45 @@ def test_each_lookup_writes_an_audit_line_with_the_token_and_never_the_value(tmp
     assert [value for value in raw_personal_values if value in text] == []
 
 
-def test_a_column_found_by_values_is_searched_as_the_server_saved_it(tmp_path):
-    # The server tokenizes a column its value scan found, and saves it in pseudogate.detected.yaml;
-    # its name, handle, matches no name rule.
-    database = build_demo_duckdb(tmp_path / "shop.duckdb")
+def shop_with_contacts(folder: Path) -> Path:
+    """The demo shop with a view whose column, handle, holds emails but matches no name rule."""
+    database = build_demo_duckdb(folder / "shop.duckdb")
     with duckdb.connect(str(database)) as con:
         con.execute("CREATE VIEW contacts AS SELECT email AS handle FROM customers")
-    detected = tmp_path / "pseudogate.detected.yaml"
+    return database
+
+
+def save_handle_as_email(detected: Path) -> None:
+    """What the server saves once its value scan finds that handle holds emails."""
+    detected.parent.mkdir(parents=True, exist_ok=True)
     detected.write_text(
         yaml.safe_dump(
             {"scanned": {"main.contacts": ["handle"]}, "detected": [{"table": "main.contacts", "column": "handle", "kind": "EMAIL"}]}
         ),
         encoding="utf-8",
     )
+
+
+def test_a_column_found_by_values_is_searched_as_the_server_saved_it(tmp_path):
+    database = shop_with_contacts(tmp_path)
+    detected = tmp_path / "pseudogate.detected.yaml"
+    save_handle_as_email(detected)
     code, output, _ = reveal([KENJI_EMAIL_TOKEN, "--duckdb", str(database), "--detected-file", str(detected)], tmp_path)
+    assert (code, output) == (0, f"{KENJI_EMAIL_TOKEN} = kenji.bauer@example.com (main.contacts.handle)\n")
+
+
+def test_a_column_found_by_values_is_read_from_the_cache_folder_the_server_saved_to(tmp_path, monkeypatch):
+    # A server started in a folder it cannot write, as Claude Desktop starts it in /, saves what
+    # its value scan found in the user's cache folder, while the person runs reveal in a folder of
+    # their own with no saved file.
+    database = shop_with_contacts(tmp_path)
+    home = {"HOME": str(tmp_path / "home"), "XDG_CACHE_HOME": str(tmp_path / "home" / "cache")}
+    for name, value in home.items():
+        monkeypatch.setenv(name, value)
+    save_handle_as_email(_cached_detected_file(parse_reveal_args([KENJI_EMAIL_TOKEN, "--duckdb", str(database)])))
+    own_folder = tmp_path / "own"
+    own_folder.mkdir()
+    code, output, _ = reveal([KENJI_EMAIL_TOKEN, "--duckdb", str(database)], own_folder, env=environment(**home))
     assert (code, output) == (0, f"{KENJI_EMAIL_TOKEN} = kenji.bauer@example.com (main.contacts.handle)\n")
 
 

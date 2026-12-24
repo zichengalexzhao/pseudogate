@@ -261,6 +261,24 @@ def test_the_audit_log_names_the_signed_in_caller(idp, duckdb_server):
     assert (query["tool"], described["tool"]) == ("run_query", "describe_table")
 
 
+def test_over_http_the_agent_is_told_whoever_runs_the_server_can_reveal_a_token(idp, duckdb_server):
+    # Intent, from the review answer on the token lookup part: people who sign in over HTTP have no
+    # terminal holding the server's key, so the agent tells them to ask whoever runs the server,
+    # not to run pseudogate reveal themselves.
+    token = idp.sign(idp.claims("reveal-note-test", duckdb_server.url, SCOPE))
+
+    async def run():
+        async with Client(streamable_http_client(duckdb_server.url, http_client=bearer(token))) as client:
+            return client.instructions
+
+    instructions = anyio.run(run)
+    assert (
+        "Whoever runs this server can see the value behind a token by running pseudogate reveal TOKEN in their "
+        "own terminal, with its settings; when the user asks who a token is, tell them to ask that person."
+    ) in instructions
+    assert "in their own terminal, with this server's settings; when they ask" not in instructions
+
+
 def hmac_signed(claims: dict, secret: bytes) -> str:
     """An HS256 token whose secret is the provider's public key, which anyone can read."""
 

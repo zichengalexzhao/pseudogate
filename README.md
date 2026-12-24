@@ -84,7 +84,7 @@ Every way to connect, each with an install form and the one setting that names t
 
 - **When to use it.** Your user wants answers from a Postgres, BigQuery or DuckDB database, and names, emails or phone numbers must not reach the model. You send one read-only `SELECT` at a time; personal columns come back as tokens you can still join, group and count on.
 - **A masked, SELECT-only database role** fits when the database itself should enforce the masking for every client. To combine both, connect pseudogate as that role: the role limits what the database returns, and pseudogate limits what you can send.
-- **Tokens are made in the database** by a keyed hash (`PSEUDOGATE_TOKEN_KEY`). Raw values of tokenized columns never reach the agent. Columns tokenized by name or label never leave the database; value detection and free-text cleaning, with the presidio extra, and PHI mode's cleaning of text, JSON and binary columns, with the phi extra, read raw values inside pseudogate's own process.
+- **Tokens are made in the database** by a keyed hash (`PSEUDOGATE_TOKEN_KEY`). Raw values of tokenized columns never reach the agent. Columns tokenized by name or label never leave the database; value detection and free-text cleaning, with the presidio extra, and PHI mode's cleaning of text, JSON and binary columns, with the phi extra, read raw values inside pseudogate's own process. `pseudogate reveal` reads the value behind a token and prints it to a person in their own terminal.
 - **Read-only is tested:** [35 bypass cases](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/read-only-bypass-tests.md), each refused before the database is called.
 - **Install** (the made-up demo shop; the table above has the other databases):
 
@@ -1244,6 +1244,7 @@ pseudogate serve-http <same options> --issuer URL --public-url URL
 pseudogate serve-pg <same options> [--host ADDRESS] [--port N]
         [--tls-cert FILE --tls-key FILE]
 pseudogate check <same options as the server> [--json]
+pseudogate reveal TOKEN [TOKEN ...] <same options as the server>
 pseudogate install --client claude-code|codex|gemini
         (--demo | --duckdb PATH | --postgres DSN) [--name NAME] [--config FILE]
 pseudogate suggest <same source options> [--rows N]
@@ -1366,12 +1367,15 @@ For a real key, read it into the terminal without echo or history, such as with
 `read -rs PSEUDOGATE_TOKEN_KEY && export PSEUDOGATE_TOKEN_KEY`.
 
 - For each token it searches the columns served as the token's kind: labelled, matched by
-  name, or found by values as the server saved them in `pseudogate.detected.yaml`. It goes
-  in table order and stops at the first column that holds the token. The database computes
-  each value's token as a query does, with the key's pads as bind parameters, and returns at
-  most two distinct values; two would mean two values share the token. It prints
-  `TOKEN = value (schema.table.column)`, or that no column holds it. A token free-text
-  cleaning made from text inside a cell is not found, since no column holds that text whole.
+  name, or found by values as the server saved them in `pseudogate.detected.yaml`. Run it in
+  the folder the server starts in, or give it the server's `--config` or `--detected-file`;
+  otherwise, when the current folder has no saved file, it reads the one the server saved in
+  the user cache folder. It goes in table order and stops at the first column that holds the
+  token. The database computes each value's token as a query does, with the key's pads as
+  bind parameters, and returns at most two distinct values; two would mean two values share
+  the token. It prints `TOKEN = value (schema.table.column)`, or that no column holds it. A
+  token free-text cleaning made from text inside a cell is not found, since no column holds
+  that text whole.
 - It runs only when its input and output are a terminal, and otherwise tells you to run it
   yourself in a terminal. An agent's shell tool has no terminal, so the agent cannot run it.
   This is no boundary against someone who holds the key and the database password: they can
@@ -1387,7 +1391,9 @@ For a real key, read it into the terminal without echo or history, such as with
   exits with 0 when every token was found, 1 when one was not, and 2 on a refusal or an error.
 
 The server's instructions tell the agent that you can run it, so the agent gives you the
-command rather than looking for the value.
+command rather than looking for the value. Over `serve-http`, where people sign in from a
+client that has no terminal holding the key, they say instead that whoever runs the server
+can look the value up, so the agent tells the person to ask them.
 
 ## Serving over HTTP
 

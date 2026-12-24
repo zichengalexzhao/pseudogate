@@ -126,6 +126,7 @@ def server_texts() -> dict[str, str]:
     texts["server instructions for the demo clinic in PHI mode"] = instructions("duckdb", demo="clinic", phi=True)
     texts["server instructions with no database"] = instructions(None)
     texts["server instructions without PSEUDOGATE_TOKEN_KEY"] = instructions("duckdb", random_key=True)
+    texts["server instructions over HTTP"] = instructions("postgres", http=True)
     texts["tool answer with no database"] = NO_DATABASE
     texts["server instructions when the database could not be served"] = instructions(None, failed=True)
     texts["tool answer when the database could not be served"] = not_serving(

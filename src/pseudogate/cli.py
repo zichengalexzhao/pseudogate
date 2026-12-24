@@ -927,12 +927,22 @@ def _default_detected_file(args: argparse.Namespace) -> Path:
     """The current folder's file, else a per-database file in the user's cache folder.
 
     Claude Desktop on macOS starts servers in /, which cannot be written, so the file would
-    never be saved and every start would scan again. The cache name is a hash of the source,
-    so a DSN's password never appears in a path.
+    never be saved and every start would scan again.
     """
     here = Path.cwd() / SAVED_FILE
     if here.exists() or os.access(here.parent, os.W_OK):
         return here
+    cached = _cached_detected_file(args)
+    try:
+        cached.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return here
+    return cached
+
+
+def _cached_detected_file(args: argparse.Namespace) -> Path:
+    """The database's file in the user's cache folder. Its name is a hash of the source, so a
+    DSN's password never appears in a path."""
     if args.duckdb is not None:
         source = str(Path(args.duckdb).resolve())
     elif args.postgres is not None:
@@ -941,12 +951,23 @@ def _default_detected_file(args: argparse.Namespace) -> Path:
         source = args.postgres or f"postgres:{target.user}@{target.server}/{target.dbname}"
     else:
         source = f"bigquery:{args.bigquery}"
-    folder = _cache_folder()
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-    except OSError:
+    return _cache_folder() / f"{hashlib.sha256(source.encode()).hexdigest()[:16]}.detected.yaml"
+
+
+def _reveal_detected_file(args: argparse.Namespace) -> Path:
+    """Where the server saved the columns it found by values.
+
+    Without --detected-file or --config, a person runs reveal in their own folder, while a
+    server started in an unwritable folder, as Claude Desktop starts it in /, saved to the cache
+    folder; so reveal reads the cache folder's file when its own folder has none.
+    """
+    if args.detected_file or args.demo or args.config:
+        return _detected_path(args)
+    here = Path.cwd() / SAVED_FILE
+    if here.exists():
         return here
-    return folder / f"{hashlib.sha256(source.encode()).hexdigest()[:16]}.detected.yaml"
+    cached = _cached_detected_file(args)
+    return cached if cached.exists() else here
 
 
 def _log_detected(catalog: Catalog) -> None:
@@ -1065,7 +1086,7 @@ def run_reveal(args: argparse.Namespace, environ, stdin, stdout) -> int:
     try:
         if settings.detect not in ("off", "names"):
             # The columns the server found by values, as it saved them; reveal samples nothing.
-            ValueScan(backend, catalog, None, _public_labels(settings), _detected_path(args), save=False).apply_saved()
+            ValueScan(backend, catalog, None, _public_labels(settings), _reveal_detected_file(args), save=False).apply_saved()
         audit = _open_audit(args, settings)
         missing = False
         for token in tokens:
