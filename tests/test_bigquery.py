@@ -135,11 +135,12 @@ def test_phi_mode_follows_bigquery_foreign_keys():
         "SELECT DATE_BUCKET(ordered_on, INTERVAL 7 DAY) AS week, COUNT(*) FROM orders GROUP BY week",
         "SELECT DATETIME_BUCKET(DATETIME(ordered_on), INTERVAL 1 DAY) FROM orders",
         "SELECT TIMESTAMP_BUCKET(TIMESTAMP(ordered_on), INTERVAL 1 HOUR) FROM orders",
+        "SELECT IFERROR(total / 0, 0) FROM orders",
     ],
 )
-def test_time_bucket_functions_reach_the_dry_run(stand_in_gateway, sql):
-    # From the SQL-errors work: BigQuery functions agents use in analytics that pseudogate refused as unknown,
-    # though each reads only its arguments. The dry run is BigQuery's first look at the query.
+def test_bigquery_functions_allowed_by_name_reach_the_dry_run(stand_in_gateway, sql):
+    # From the SQL-errors work: BigQuery functions sqlglot does not know, which pseudogate allows by name
+    # because each reads only its arguments. The dry run is BigQuery's first look at the query.
     client = DryRunOnly(scanned=5 * GIGABYTE)
     with pytest.raises(GatewayError, match="Refused before running: this query would scan 5.0 GB"):
         stand_in_gateway(client).run_query(sql)
@@ -296,3 +297,10 @@ def test_live_time_bucket_functions_run(bigquery_demo):
         "TIMESTAMP_BUCKET(TIMESTAMP '2025-01-08 10:30:00 UTC', INTERVAL 1 HOUR)"
     )
     assert table_rows(rows) == [["2025-01-05", "2025-01-08T10:00:00", "2025-01-08T10:00:00+00:00"]]
+
+
+def test_live_iferror_runs(bigquery_demo):
+    # IFERROR is on the BigQuery allow-list, while ISERROR and NULLIFERROR were not found on a live project.
+    gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
+    rows = gateway.run_query("SELECT IFERROR(CAST('abc' AS INT64), 0) AS n")
+    assert table_rows(rows) == [["0"]]
