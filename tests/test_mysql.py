@@ -394,7 +394,7 @@ def test_a_misspelled_column_is_answered_with_the_tables_columns(server, gateway
         gateway.run_query("SELECT c.emial FROM customers c")
     assert str(answer.value) == (
         f"The database rejected the query. Column emial is not in {server.database}.customers. "
-        "Its columns: id, full_name, email, phone, birth_date, city, signed_up_on."
+        "Its columns: id, full_name, email, phone, birth_date, city, signed_up_on. The closest matches: email."
     )
 
 
@@ -473,4 +473,4 @@ def test_mysql_calls_that_reach_files_time_or_state_are_refused(sql, reason, mes
 def test_an_executable_comment_is_not_passed_on():
     """MySQL runs SQL written inside /*! ... */, which would get past every check."""
     query = rewrite("SELECT id /*!, SLEEP(5) */ FROM orders", SHOP, max_rows=10)
-    assert query.sql == "SELECT id FROM `shop`.`orders` LIMIT 11"
+    assert query.sql == "SELECT id FROM (SELECT `id`, `total` FROM `shop`.`orders`) AS orders LIMIT 11"
