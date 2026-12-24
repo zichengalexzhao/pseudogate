@@ -22,6 +22,7 @@ from .tokens import RANDOM_KEY_NOTE, TokenKey
 logger = logging.getLogger("pseudogate")
 
 MAX_CELL_CHARS = 200
+SCHEMA_NOTE_CHARS = 120
 SAMPLE_ROWS = 3
 FREE_TEXT_USES = (
     "Text columns marked detected by values are cleaned after the query runs; SQL can select, group, count "
@@ -109,7 +110,7 @@ class Gateway:
         if not self.catalog.tables:
             return "No tables you can read."
         waiting = self.scan.waiting() if self.scan else frozenset()
-        lines = [_schema_line(table, self, waiting) for table in self.catalog.tables]
+        lines = [_schema_line(table, self, waiting, self._note) for table in self.catalog.tables]
         logger.info("schema ok tables=%d", len(self.catalog.tables))
         return self._checked("\n".join(lines))
 
@@ -127,7 +128,7 @@ class Gateway:
                 shown = phi_rules.describe(column, cutoff)
             else:
                 shown = f"token {column.kind}_..." if column.kind else "text, personal data replaced" if column.clean_text else "value"
-            lines.append(f"| {column.name} | {column.type} | {shown} | {_cell(column.description)} |")
+            lines.append(f"| {column.name} | {column.type} | {shown} | {_cell(self._note(column.description))} |")
         ref = self.catalog.table_ref(found).sql(dialect=self.catalog.dialect)
         result = self._run(f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}", "describe_table", client, user)
         if self.phi:
@@ -346,6 +347,27 @@ class Gateway:
                 "value out of the select list.",
             )
 
+    def _note(self, text: str) -> str:
+        """A description from the database, cleaned as a reply is: a comment can hold personal data.
+
+        PHI mode finds it with its own cleaner and swaps identifiers for stand-ins; otherwise the
+        free-text cleaner runs when there is one.
+        """
+        if not text:
+            return text
+        cleaner = self.phi_cleaner if self.phi else self.cleaner or self.column_cleaner
+        try:
+            if cleaner:
+                if self.phi:
+                    self.phi.fakes.note_tokens([text])
+                text = cleaner.clean_text(text)
+            if self.phi:
+                text = self.phi.fakes.swap_text(text)
+        except Exception as error:
+            logger.error("free-text cleaning failed error=%s", type(error).__name__)
+            return "(note withheld because pseudogate could not clean it)"
+        return text
+
     def _clean_error(self, message: str, cleaner) -> str:
         # A conversion error quotes the cell it failed on, so it is cleaned like a cell.
         # With the scoped cleaner it is always cleaned: the failing query may not have named the column.
@@ -396,17 +418,25 @@ _PHI_MARK = {
 }
 
 
-def _schema_line(table, gateway: Gateway, waiting: frozenset[str]) -> str:
-    columns = ", ".join(_schema_column(column, gateway) for column in table.columns)
+def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda text: text) -> str:
+    columns = ", ".join(_schema_column(column, gateway, note) for column in table.columns)
     line = f"{table.display_name}({columns})"
     if waiting and table.display_name in waiting:
         line += " (still checking)"
     if table.description:
-        line += f" -- {table.description}"
+        line += " -- " + " ".join(table.description.split())
     return line
 
 
-def _schema_column(column: Column, gateway: Gateway) -> str:
+def _schema_note(text: str) -> str:
+    """A column's note on one line, cut at SCHEMA_NOTE_CHARS, in double quotes that the note cannot close."""
+    text = " ".join(text.replace('"', "'").split())
+    if len(text) > SCHEMA_NOTE_CHARS:
+        text = text[: SCHEMA_NOTE_CHARS - 3] + "..."
+    return f'"{text}"' if text else ""
+
+
+def _schema_column(column: Column, gateway: Gateway, note=lambda text: text) -> str:
     parts = [column.name, column.type.lower().replace(" ", "")]
     if column.kind:
         parts.append(f"token:{column.kind}")
@@ -421,6 +451,9 @@ def _schema_column(column: Column, gateway: Gateway) -> str:
             parts.append(mark)
     elif column.clean_text and not column.kind:
         parts.append("tokens-inside")
+    shown = _schema_note(note(column.description))
+    if shown:
+        parts.append(shown)
     return " ".join(parts)
 
 

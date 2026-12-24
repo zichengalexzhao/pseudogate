@@ -81,6 +81,20 @@ def _group_tables(rows, database: str = "") -> list[Table]:
     return list(tables.values())
 
 
+def _set_comments(tables: list[Table], table_comments, column_comments) -> None:
+    """Set descriptions from the database's own comments: (schema, table, comment) and
+    (schema, table, column, comment) rows. An empty comment leaves the description empty, so a
+    dbt description can still fill it."""
+    by_name = {(t.schema, t.name): t for t in tables}
+    columns = {(t.schema, t.name, c.name): c for t in tables for c in t.columns}
+    for schema, table, comment in table_comments:
+        if comment and (schema, table) in by_name:
+            by_name[(schema, table)].description = comment
+    for schema, table, column, comment in column_comments:
+        if comment and (schema, table, column) in columns:
+            columns[(schema, table, column)].description = comment
+
+
 def _mark_keys(catalog: Catalog, keys) -> None:
     """Mark primary and foreign key columns from (schema, table, column, schema, table, column) rows.
 
@@ -152,7 +166,24 @@ class DuckDBBackend:
                 """,
                 [wanted],
             ).fetchall()
-        return Catalog("duckdb", _group_tables(rows), search_schemas=wanted, database=database)
+            table_comments = self._con.execute(
+                """
+                SELECT schema_name, table_name, comment FROM duckdb_tables()
+                WHERE database_name = current_database() AND comment IS NOT NULL
+                UNION ALL
+                SELECT schema_name, view_name, comment FROM duckdb_views()
+                WHERE database_name = current_database() AND NOT internal AND comment IS NOT NULL
+                """
+            ).fetchall()
+            column_comments = self._con.execute(
+                """
+                SELECT schema_name, table_name, column_name, comment FROM duckdb_columns()
+                WHERE database_name = current_database() AND NOT internal AND comment IS NOT NULL
+                """
+            ).fetchall()
+        tables = _group_tables(rows)
+        _set_comments(tables, table_comments, column_comments)
+        return Catalog("duckdb", tables, search_schemas=wanted, database=database)
 
     def load_keys(self, catalog: Catalog) -> None:
         """Mark primary and foreign keys; PHI mode treats them as identifiers."""
@@ -297,9 +328,32 @@ class PostgresBackend:
                         [wanted],
                     )
                     rows = cursor.fetchall()
+                    # pg_class and pg_description, not information_schema, which has no comments.
+                    cursor.execute(
+                        """
+                        SELECT n.nspname, c.relname, obj_description(c.oid, 'pg_class')
+                        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = ANY(%s) AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
+                        """,
+                        [wanted],
+                    )
+                    table_comments = cursor.fetchall()
+                    cursor.execute(
+                        """
+                        SELECT n.nspname, c.relname, a.attname, col_description(c.oid, a.attnum)
+                        FROM pg_class c
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                        WHERE n.nspname = ANY(%s) AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
+                        """,
+                        [wanted],
+                    )
+                    column_comments = cursor.fetchall()
             finally:
                 self._end_transaction()
-        return Catalog("postgres", _group_tables(rows), search_schemas=wanted, database=database)
+        tables = _group_tables(rows)
+        _set_comments(tables, table_comments, column_comments)
+        return Catalog("postgres", tables, search_schemas=wanted, database=database)
 
     def load_keys(self, catalog: Catalog) -> None:
         """Mark primary and foreign keys; PHI mode treats them as identifiers."""

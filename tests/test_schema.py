@@ -69,3 +69,56 @@ def test_instructions_tell_the_agent_to_start_with_schema():
     assert shop.startswith("pseudogate gives read-only SQL access to its demo shop on DuckDB. The data is made up. Start with schema.")
     assert "Start with schema." in shop[:SELF_CONTAINED_CHARS]
     assert "Start with schema." in clinic[:SELF_CONTAINED_CHARS]
+
+
+# Comments on shop.sql columns, typed from that file. customers.email has none.
+CITY_COMMENT = "City from the shipping address, as the shopper typed it."
+SIGNUP_COMMENT = "Day the shopper created an account."
+DBT_EMAIL_NOTE = "Email address the customer signed up with."  # src/pseudogate/demo/manifest.json
+
+
+def test_a_column_comment_from_the_database_appears_in_schema(gateway):
+    """Intent: descriptions raise SQL agents' accuracy, so schema shows each column's comment (DuckDB and Postgres)."""
+    line = next(l for l in gateway.schema().splitlines() if ".customers(" in l)
+
+    assert f'"{CITY_COMMENT}"' in line
+    assert f'"{SIGNUP_COMMENT}"' in line
+    assert "\n" not in line
+
+
+def test_a_dbt_description_does_not_replace_a_database_comment(backend_source, monkeypatch, tmp_path):
+    """Intent: precedence as BigQuery descriptions have it: a dbt description fills only an empty one."""
+    from conftest import open_gateway
+    from pseudogate.demo import DEMO_CONFIG
+
+    manifest = DEMO_CONFIG.parent / "manifest.json"
+    gateway = open_gateway(*backend_source, "--dbt-manifest", str(manifest), monkeypatch=monkeypatch)
+    try:
+        line = next(l for l in gateway.schema().splitlines() if ".customers(" in l)
+        assert f'"{CITY_COMMENT}"' in line
+        assert "City of the shipping address." not in line
+        assert f'"{DBT_EMAIL_NOTE}"' in line
+    finally:
+        gateway.backend.close()
+
+
+def test_a_column_note_is_cut_at_120_characters_on_one_line():
+    long_note = "word " * 60 + "\nsecond line"
+    table = Table("main", "t", [Column("a", "VARCHAR", description=long_note), Column("b", "INTEGER")])
+    text = Gateway(None, Catalog("duckdb", [table], ["main"]), TokenKey(b"k" * 32)).schema()
+
+    assert len(text.splitlines()) == 1
+    note = text.split('"')[1]
+    assert len(note) == 120 and note.endswith("...")
+    assert '..., b integer)' not in text and '...", b integer)' in text
+
+
+def test_a_column_note_goes_through_the_free_text_cleaner():
+    class Masker:
+        def clean_text(self, text):
+            return text.replace("jo@example.com", "EMAIL_0123456789abcdef")
+
+    table = Table("main", "t", [Column("a", "VARCHAR", description="Ask jo@example.com first.")])
+    gateway = Gateway(None, Catalog("duckdb", [table], ["main"]), TokenKey(b"k" * 32), cleaner=Masker())
+
+    assert 'a varchar "Ask EMAIL_0123456789abcdef first."' in gateway.schema()

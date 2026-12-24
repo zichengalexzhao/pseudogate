@@ -33,6 +33,11 @@ CREATE TABLE newsletter_signups (
     source VARCHAR NOT NULL
 );
 
+COMMENT ON COLUMN customers.signed_up_on IS 'Day the shopper created an account.';
+COMMENT ON COLUMN customers.city IS 'City from the shipping address, as the shopper typed it.';
+COMMENT ON COLUMN orders.total IS 'Order total in dollars.';
+COMMENT ON COLUMN support_notes.note IS 'Free text a support agent wrote about the shopper.';
+
 INSERT INTO customers VALUES
     (1, 'Ana Farah', 'ana.farah@example.com', '+1-202-555-0100', '1977-10-13', 'Lakeview', '2024-11-05'),
     (2, 'Raj Rossi', 'raj.rossi@example.org', '+1-202-555-0101', '1956-05-09', 'Fairview', '2024-10-19'),

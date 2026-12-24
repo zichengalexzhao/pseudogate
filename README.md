@@ -385,7 +385,7 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 
 | Tool | What it does |
 | --- | --- |
-| `schema` | Every table in one reply: names, column names and types, token kinds, primary keys, foreign keys and any table note. No sample values. The server instructions tell the agent to start here |
+| `schema` | Every table in one reply: names, column names and types, token kinds, primary keys, foreign keys, any table note and each column's note cut at 120 characters. No sample values. The server instructions tell the agent to start here |
 | `list_tables` | Tables the agent can read, their descriptions, and which columns come back as tokens (in PHI mode, what each column becomes) |
 | `describe_table` | Columns, types, descriptions and three sample rows, already tokenized |
 | `run_query` | One read-only `SELECT`, returned as a short table, cut at the row cap with a note |
@@ -1152,8 +1152,11 @@ says so (columns still unlabelled are then checked by name, see Unlabelled colum
 
 - `personal` in the config file; the most specific entry sets the kind
 - dbt column meta in `manifest.json`: `pii: EMAIL` sets that kind and `pii: true`
-  sets `PII`; table and column descriptions show in `list_tables` and
-  `describe_table`
+  sets `PII`; table and column descriptions show in `list_tables`,
+  `describe_table` and, for columns, `schema`. Table and column comments in Postgres
+  (`COMMENT ON`) and DuckDB are read when the catalog loads, and a dbt description fills only
+  a description the database left empty. A column note is cleaned like a reply before it
+  is shown.
 - BigQuery policy tags: a tagged column is personal, with the kind from
   `bigquery.policy_tags` or `PII`; a `RECORD` with a tagged field is personal as a whole
 
