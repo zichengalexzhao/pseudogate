@@ -40,7 +40,7 @@ class MissingColumn:
 
 
 class DatabaseError(Exception):
-    """The database rejected a query; the message is the database's own.
+    """The database rejected a query; the message is the database's own, except a QueryTimeout's.
 
     ``type_error`` is True when the database could not apply a function, operator,
     comparison or cast to a value of the type it was given, such as year() on text.
@@ -56,7 +56,7 @@ class DatabaseError(Exception):
         missing_column: MissingColumn | None = None,
     ):
         super().__init__(message)
-        self.sqlstate = sqlstate  # Postgres's error code, passed on by the Postgres endpoint
+        self.sqlstate = sqlstate  # Postgres's error code, or a QueryTimeout's; the Postgres endpoint passes it on
         self.type_error = type_error
         self.missing_column = missing_column
 

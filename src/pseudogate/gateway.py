@@ -45,7 +45,8 @@ class GatewayError(Exception):
 
     ``reason`` names the check that refused the query before the database saw it, such as
     ``read-only``; it is None when the database rejected it or a result was withheld.
-    ``sqlstate`` is the error code a Postgres database gave, when it gave one.
+    ``sqlstate`` is the error code a Postgres database gave, when it gave one, or 57014 for a
+    query stopped at query_timeout on any database.
     """
 
     def __init__(self, message: str, reason: str | None = None, sqlstate: str | None = None):

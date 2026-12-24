@@ -22,7 +22,7 @@ import time
 
 import duckdb
 import pytest
-from conftest import DETECTED_FILE, ORDER_COUNT, TEST_KEY, expected_token, table_rows
+from conftest import DETECTED_FILE, ORDER_COUNT, TEST_KEY, expected_token, stopped_after, table_rows
 
 from pseudogate.backends import DuckDBBackend
 from pseudogate.cli import build_gateway, parse_args
@@ -412,6 +412,24 @@ def test_bigquerys_row_read_is_bounded_by_the_time_limit():
     backend = BigQueryBackend(BigQuerySettings(project="p", query_timeout=7), client=Client())
     backend.sample(Table("shop", "customers", [], database="p"), ["who"], SAMPLE_ROWS)
     assert bounds == [(7, 7)]
+
+
+def test_bigquerys_row_read_past_its_deadline_is_stopped_at_the_time_limit():
+    from google.api_core.exceptions import RetryError
+    from pseudogate.backends import BigQueryBackend, BigQuerySettings, QueryTimeout
+    from pseudogate.catalog import Table
+
+    class Client:
+        def list_rows(self, reference, selected_fields, max_results, timeout, retry):
+            # Rows are fetched as the result is read; the retry gives up with this error once
+            # its deadline passes while the requests keep timing out.
+            yield from ()
+            raise RetryError("Timeout of 7.0s exceeded", TimeoutError("read timed out"))
+
+    backend = BigQueryBackend(BigQuerySettings(project="p", query_timeout=7), client=Client())
+    with pytest.raises(QueryTimeout) as stopped:
+        backend.sample(Table("shop", "customers", [], database="p"), ["who"], SAMPLE_ROWS)
+    assert str(stopped.value) == stopped_after(7)
 
 
 def test_a_table_whose_rows_cannot_be_read_is_saved_as_unreadable_and_skipped_next_start(shop, monkeypatch):

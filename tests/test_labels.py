@@ -88,6 +88,7 @@ def test_unknown_config_key_names_the_known_keys(tmp_path):
         ("query_timeout: '30'\n", "query_timeout must be a number of seconds above 0"),
         ("query_timeout: true\n", "query_timeout must be a number of seconds above 0"),
         ("query_timeout: .inf\n", "query_timeout must be a number of seconds above 0"),
+        ("query_timeout: 86401\n", "query_timeout must be a number of seconds above 0 and at most 86400"),
     ],
 )
 def test_config_value_of_the_wrong_shape_says_how_to_fix_it(tmp_path, config, message):

@@ -32,8 +32,8 @@ class Entry:
     sql: str
     client: str | None = None
     user: dict | None = None  # who signed in over HTTP: subject, name and client_id; None over stdio
-    outcome: str = "error"  # ok, refused (before the database), error (by the database) or withheld
-    reason: str | None = None  # why pseudogate refused it
+    outcome: str = "error"  # ok, refused (before the database), error (by the database or query_timeout) or withheld
+    reason: str | None = None  # why pseudogate refused it, or timeout for an error at query_timeout
     query: Rewritten | None = None  # set once the query is sent to the database
     result: Result | None = None  # the rows the agent receives
     phi: bool = False  # PHI mode was on
