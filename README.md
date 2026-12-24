@@ -1417,17 +1417,17 @@ says so (columns still unlabelled are then checked by name, see Unlabelled colum
 - BigQuery policy tags: a tagged column is personal, with the kind from
   `bigquery.policy_tags` or `PII`; a `RECORD` with a tagged field is personal as a whole
 
-pseudogate reads the catalog of Postgres and BigQuery again every `refresh_minutes` (10 by
-default; 0 reads it only at startup), and at once, at most once a minute, when a query names
-a table or column it lacks or fails on a column a table lost. A new table or column gets what
-startup gives one: the labels above, dbt meta (the manifest is read again when the file
-changed), BigQuery policy tags, the name rules, `strict`, PHI mode's classes and, with
-Presidio installed, the value check. A query that names it waits for that check, as at
-startup (see Detection by values). A dropped table or column leaves `schema`, `list_tables`
-and `describe_table`. The log names each table and column added or dropped, never a value. A
-read that fails logs one line with the error's class and keeps the tables and columns read
-before. A DuckDB file cannot change while pseudogate holds it, so a DuckDB catalog is read
-only at startup.
+pseudogate reads the catalog of Postgres, BigQuery, MySQL and MariaDB again every
+`refresh_minutes` (10 by default; 0 reads it only at startup), and at once, at most once a
+minute, when a query names a table or column it lacks or fails on a column a table lost. A
+new table or column gets what startup gives one: the labels above, dbt meta (the manifest is
+read again when the file changed), BigQuery policy tags, the name rules, `strict`, PHI
+mode's classes and, with Presidio installed, the value check. A query that names it waits
+for that check, as at startup (see Detection by values). A dropped table or column leaves
+`schema`, `list_tables` and `describe_table`. The log names each table and column added or
+dropped, never a value. A read that fails logs one line with the error's class and keeps the
+tables and columns read before. A DuckDB file cannot change while pseudogate holds it, so a
+DuckDB catalog is read only at startup.
 
 Command line options override the file:
 
@@ -1903,8 +1903,9 @@ those are installed, and skip those checks when not. Optional suites:
   PHI mode's tests load the demo clinic from `src/pseudogate/demo/clinic.mysql.sql`, a MySQL
   copy of `clinic.sql`, into a database named like the test database with `_clinic` after it,
   and drop it when they end. One test sets the server's global `sql_mode` and puts it back,
-  and two create and drop the tables `pseudogate_badges` and `pseudogate_deaths`. CI runs them
-  against MySQL 8.4 and MariaDB 10.6 services.
+  two create and drop the tables `pseudogate_badges` and `pseudogate_deaths`, and one adds a
+  column `email` to `orders` and drops it. CI runs them against MySQL 8.4 and MariaDB 10.6
+  services.
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
   works). The tests load the demo tables, and two copies of `orders` partitioned by
   `customer_id` ranges and by load day, into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
