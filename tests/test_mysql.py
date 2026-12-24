@@ -328,6 +328,16 @@ def test_a_column_added_to_orders_after_startup_is_served_as_tokens_after_a_relo
     assert TOP_CUSTOMER["email"] not in caplog.text
 
 
+def test_a_newest_sample_reads_the_last_orders_by_primary_key(gateway):
+    """From the review of the catalog refresh part: a catalog read checks a column again while its
+    samples hold no text, on the newest rows by primary key, where a column a migration added gets
+    its first values; the spread sample sorts the whole table by RAND(), at every read."""
+    orders = next(table for table in gateway.catalog.tables if table.name == "orders")
+    rows = gateway.backend.sample(orders, ["id"], 5, newest=True)
+    last = 1000 + ORDER_COUNT - 1  # shop.mysql.sql numbers the orders from 1000
+    assert [number for (number,) in rows] == list(range(last, last - 5, -1))
+
+
 def test_a_syntax_error_never_quotes_the_sql_that_holds_the_pads(gateway):
     """A MySQL syntax error quotes the statement after the mistake, where PyMySQL wrote the pads; the
     key must never reach a reply."""

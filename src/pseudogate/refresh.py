@@ -6,7 +6,7 @@ table or column the catalog lacks or reads a column its table lost. It reads eve
 column as startup did. A table whose columns are unchanged keeps the very objects startup made,
 and so does each column a changed table keeps, so what a served column comes back as changes
 only when the value check finds a text column personal whose earlier samples held no text: each
-reload checks such a column again. Each new column goes through what startup applied: the
+reload checks such a column again, on its table's newest rows. Each new column goes through what startup applied: the
 labels in pseudogate.yaml, dbt meta (the manifest is read again when it changed), BigQuery
 policy tags, the name rules, strict mode, keys and, in PHI mode, its classes. Then the value
 check runs on it in the background, and its table waits for that check before it is served, as

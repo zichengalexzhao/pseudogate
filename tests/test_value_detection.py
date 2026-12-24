@@ -28,6 +28,10 @@ checks only the rest.
 Intent (a reported bug): a start that fails after the value scan could begin, such as on an
 audit_log path that cannot be opened, leaves no table saved as unreadable, so the next start
 checks every table by value and cleans what it finds.
+
+Intent (the review of the catalog refresh part): a catalog read checks a column again while its
+samples hold no text, so that check reads a table's newest rows by primary key and never sorts
+a whole table, and on BigQuery a sample reads the end of a table too, where rows added later sit.
 """
 
 from __future__ import annotations
@@ -639,31 +643,42 @@ def test_detect_names_does_not_read_rows(shop, monkeypatch):
     assert not first_row(gateway, "SELECT who FROM contacts LIMIT 1")[0].startswith("PERSON_")
 
 
-def test_bigquery_reads_the_first_rows_through_list_rows_which_bills_no_bytes():
+class Page(list):
+    """A page of rows as the BigQuery client's list_rows returns it, with the table's row count."""
+
+    def __init__(self, rows, total_rows):
+        super().__init__(rows)
+        self.total_rows = total_rows
+
+
+class Row:
+    def __init__(self, *values):
+        self._values = values
+
+    def values(self):
+        return self._values
+
+
+def test_bigquery_samples_the_first_and_last_rows_through_list_rows_which_bills_no_bytes():
     from pseudogate.backends import BigQueryBackend, BigQuerySettings
     from pseudogate.catalog import Table
 
     calls = []
-
-    class Row:
-        def __init__(self, *values):
-            self._values = values
-
-        def values(self):
-            return self._values
+    names = [f"customer {number}" for number in range(100)]
 
     class Client:
-        def list_rows(self, reference, selected_fields, max_results, **bounds):
-            calls.append((str(reference), [f.name for f in selected_fields], max_results))
-            return [Row("Ana Farah")]
+        def list_rows(self, reference, selected_fields, max_results, start_index=0, **bounds):
+            calls.append((str(reference), [f.name for f in selected_fields], max_results, start_index))
+            return Page([Row(name) for name in names[start_index : start_index + max_results]], len(names))
 
         def query(self, *a, **k):
             pytest.fail("a scan must not run a billed query")
 
     backend = BigQueryBackend(BigQuerySettings(project="p"), client=Client())
     table = Table("shop", "customers", [], database="p")
-    assert backend.sample(table, ["who"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS) == [("Ana Farah",)]
-    assert calls == [("p.shop.customers", ["who"], 20)]
+    rows = backend.sample(table, ["who"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS)
+    assert rows == [(name,) for name in names[:10] + names[90:]]
+    assert calls == [("p.shop.customers", ["who"], 10, 0), ("p.shop.customers", ["who"], 10, 90)]
 
 
 def test_bigquerys_row_read_is_bounded_by_the_time_limit():
@@ -673,13 +688,17 @@ def test_bigquerys_row_read_is_bounded_by_the_time_limit():
     bounds = []
 
     class Client:
-        def list_rows(self, reference, selected_fields, max_results, timeout, retry):
+        def list_rows(self, reference, selected_fields, max_results, timeout, retry, start_index=0):
             bounds.append((timeout, retry.deadline))
-            return []
+            return Page([], 100)
 
     backend = BigQueryBackend(BigQuerySettings(project="p", query_timeout=7), client=Client())
     backend.sample(Table("shop", "customers", [], database="p"), ["who"], SAMPLE_ROWS)
     assert bounds == [(7, 7)]
+    # A spread sample's read of the table's end gets what is left of the same limit.
+    backend.sample(Table("shop", "customers", [], database="p"), ["who"], SAMPLE_ROWS, spread=True)
+    (first, _), (end, deadline) = bounds[1:]
+    assert first == 7 and 0 < end == deadline < 7
 
 
 def test_bigquerys_row_read_past_its_deadline_is_stopped_at_the_time_limit():
@@ -789,8 +808,8 @@ def test_postgres_value_scan_samples_spread_rows_and_finds_columns(postgres_demo
 
 @pytest.fixture
 def sampled_schema(postgres_demo):
-    """A schema of the demo shop's customers repeated 5,000 times: a table, a view of it, and a
-    table of as many pages whose rows are all deleted but customers 1 to 10's first copies.
+    """A schema of the demo shop's customers repeated 5,000 times: a table keyed by id, a view of
+    it, and a table of as many pages whose rows are all deleted but customers 1 to 10's first copies.
 
     Yields the reader's backend, the table's size in pages, those 10 emails, and a function
     listing what pg_stat_statements recorded for statements naming a table of the schema.
@@ -812,6 +831,7 @@ def sampled_schema(postgres_demo):
             "CREATE TABLE scan_sample.events AS SELECT g * 100 + c.id AS id, c.email AS contact, c.city AS place "
             "FROM customers c, generate_series(1, 5000) g"
         )
+        conn.execute("ALTER TABLE scan_sample.events ADD PRIMARY KEY (id)")
         conn.execute("CREATE VIEW scan_sample.events_view AS SELECT id, contact FROM scan_sample.events")
         # Autovacuum would give the pages of deleted rows back; without it they stay, empty.
         conn.execute("CREATE TABLE scan_sample.sparse WITH (autovacuum_enabled = false) AS SELECT * FROM scan_sample.events")
@@ -838,7 +858,9 @@ def sampled_schema(postgres_demo):
 
 
 def _sampled_table(backend, name: str):
-    return next(t for t in backend.load_catalog(["scan_sample"]).tables if t.name == name)
+    catalog = backend.load_catalog(["scan_sample"])
+    backend.load_keys(catalog)  # as at startup, so events has its primary key
+    return next(t for t in catalog.tables if t.name == name)
 
 
 def test_postgres_samples_a_table_with_tablesample_from_a_small_share_of_its_pages(sampled_schema):
@@ -860,6 +882,29 @@ def test_postgres_samples_a_view_and_a_short_sample_by_sorting_every_row(sampled
     rows = backend.sample(_sampled_table(backend, "sparse"), ["contact"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS)
     assert sorted("TABLESAMPLE" in query for query, _ in recorded("sparse")) == [False, True]
     assert sorted(contact for (contact,) in rows) == first_ten
+
+
+def test_postgres_samples_the_newest_rows_by_primary_key_and_never_sorts_a_whole_table(sampled_schema):
+    import psycopg
+
+    backend, pages, first_ten, recorded = sampled_schema
+    with psycopg.connect(POSTGRES_DSN) as conn:
+        # The last copy of customers 21 to 40 holds the 20 highest ids.
+        newest = sorted(r[0] for r in conn.execute("SELECT email FROM customers WHERE id > 20"))
+    rows = backend.sample(_sampled_table(backend, "events"), ["contact"], SAMPLE_ROWS, newest=True, cell_chars=CELL_CHARS)
+    [(query, blocks)] = recorded("events")
+    assert sorted(contact for (contact,) in rows) == newest
+    assert "ORDER BY" in query and "DESC" in query and "RANDOM()" not in query
+    assert blocks < pages / 4  # the end of the key's index and the pages it points to
+    # A view and a table with no primary key: their first rows, and the rows of the table's
+    # sampled pages even when they are short of 20, but no sort of every row.
+    backend.sample(_sampled_table(backend, "events_view"), ["contact"], SAMPLE_ROWS, newest=True, cell_chars=CELL_CHARS)
+    [(query, blocks)] = recorded("events_view")
+    assert "RANDOM()" not in query and blocks < pages / 4
+    rows = backend.sample(_sampled_table(backend, "sparse"), ["contact"], SAMPLE_ROWS, newest=True, cell_chars=CELL_CHARS)
+    [(query, blocks)] = recorded("sparse")
+    assert "TABLESAMPLE SYSTEM" in query and blocks < pages / 4
+    assert set(contact for (contact,) in rows) <= set(first_ten)
 
 
 def build_postgres(dsn, monkeypatch):

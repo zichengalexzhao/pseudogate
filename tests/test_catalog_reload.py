@@ -131,19 +131,35 @@ def test_a_new_table_is_served_only_after_its_value_check(postgres_demo, monkeyp
 def test_a_column_added_empty_is_checked_again_at_the_next_reload_once_filled(postgres_demo, monkeypatch, detector):
     """From the review of this part: a column a migration adds is usually empty when the reload
     first checks it, so only a column whose sample held text counts as checked, and each reload
-    checks the others again. The table is the test's own, so filling it rewrites no demo rows."""
+    checks the others again. The application then fills it on the rows it adds, so that check
+    reads the newest rows by primary key: 20 rows picked across these 73,000 hold one of the
+    new ones about one time in a hundred. The table is the test's own, so no demo row changes."""
     monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
-    as_owner("CREATE TABLE refunds AS SELECT id, customer_id, total AS amount FROM orders", GRANT.format("refunds"))
+    as_owner(
+        "CREATE TABLE refunds AS SELECT g * 10000 + o.id AS id, o.customer_id, o.total AS amount "
+        "FROM orders o, generate_series(1, 500) g",
+        "ALTER TABLE refunds ADD PRIMARY KEY (id)",
+        GRANT.format("refunds"),
+    )
     try:
         gateway = open_gateway("postgres", postgres_demo, monkeypatch=monkeypatch)
         try:
             as_owner("ALTER TABLE refunds ADD COLUMN payee VARCHAR")
             gateway.refresh.reload()
             gateway.scan.join()
-            as_owner("UPDATE refunds r SET payee = c.full_name FROM customers c WHERE c.id = r.customer_id")
+            # The refunds of the 20 newest orders and of the top customer's, after the migration.
+            as_owner(
+                "INSERT INTO refunds SELECT 10000000 + o.id, o.customer_id, o.total, c.full_name "
+                "FROM orders o JOIN customers c ON c.id = o.customer_id "
+                f"WHERE o.id > (SELECT max(id) - 20 FROM orders) OR o.customer_id = {TOP_CUSTOMER['id']}"
+            )
             filled = gateway.refresh.reload()
             gateway.scan.join()
-            payees = table_rows(gateway.run_query(f"SELECT DISTINCT payee FROM refunds WHERE customer_id = {TOP_CUSTOMER['id']}"))
+            payees = table_rows(
+                gateway.run_query(
+                    f"SELECT DISTINCT payee FROM refunds WHERE customer_id = {TOP_CUSTOMER['id']} AND payee IS NOT NULL"
+                )
+            )
             listed = gateway.list_tables()
         finally:
             gateway.backend.close()

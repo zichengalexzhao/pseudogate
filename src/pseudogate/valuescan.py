@@ -1,12 +1,15 @@
 """Find personal columns by their values, in the background: at startup, and for each table a
 catalog reload finds new or changed or with a text column no sample has shown text in yet.
 
-For each table, a sample of rows is read into memory, checked with the rule
-``pseudogate suggest`` uses, and dropped. Only table names, column names and token kinds
-are logged or saved. Nothing is served from a table before its check: a query that touches
-an unchecked table moves it to the front of the scan and waits for its check, up to
-QUERY_WAIT seconds, and is refused after that. A table whose rows cannot be read is never
-checked: it is served on name rules alone until --rescan.
+For each table, a sample of rows is read into memory, checked with the rule ``pseudogate
+suggest`` uses, and dropped. The sample is spread across the table, except for an unchanged
+table a reload queues only for its columns no sample has shown text in: that sample is its
+newest rows by primary key, or without one a few pages or its first rows, and never sorts the
+whole table. Only table names, column names and token kinds are logged or saved. Nothing is
+served from a table before its check: a query that touches an unchecked table moves it to the
+front of the scan and waits for its check, up to QUERY_WAIT seconds, and is refused after that.
+A table whose rows cannot be read is never checked: it is served on name rules alone until
+--rescan.
 
 In PHI mode the scan also reads the number columns no rule names and tells record numbers
 from measures (phi.judge_numbers). A record number becomes key stand-ins, and so does every
@@ -161,7 +164,9 @@ class ValueScan:
         self.singling: list[singling.Finding] = []  # PHI mode's warnings about singling out one person, once counted
         self._thread: threading.Thread | None = None
         self._running = False  # a thread is checking tables; set and cleared under _lock
-        self._todo: list[tuple[Table, list[str], list[str]]] = []  # tables not started yet, with text and number columns, in check order
+        # Tables not started yet, in the order they are checked: each with its text and number
+        # columns, and True when only its newest rows are read.
+        self._todo: list[tuple[Table, list[str], list[str], bool]] = []
         self._waits: dict[str, set[str]] = {}  # table -> tables whose check it waits for, itself among them until checked
         self._current: str | None = None  # the table being checked now
         self._started = 0.0  # when its check began, by time.monotonic()
@@ -229,7 +234,7 @@ class ValueScan:
         """
         if self._numbers:
             then = self._singling_after(then)
-        self._todo = self.apply_saved()
+        self._todo = [(table, text, numbers, False) for table, text, numbers in self.apply_saved()]
         self._waits = self._waits_for(self._todo)
         self._pending.update(self._waits)
         self._queued.update((table.display_name, table) for table, *_ in self._todo)
@@ -255,11 +260,11 @@ class ValueScan:
 
         return run
 
-    def _waits_for(self, todo: list[tuple[Table, list[str], list[str]]]) -> dict[str, set[str]]:
+    def _waits_for(self, todo: list[tuple[Table, list[str], list[str], bool]]) -> dict[str, set[str]]:
         # A record number a check finds reaches every number column of its name (_share), so a
         # table that serves a number column waits for each check that could change it.
-        fresh = {table.display_name: {ascii_lower(c) for c in numbers} for table, _, numbers in todo}
-        waits = {table.display_name: {table.display_name} for table, _, _ in todo}
+        fresh = {table.display_name: {ascii_lower(c) for c in numbers} for table, _, numbers, _ in todo}
+        waits = {table.display_name: {table.display_name} for table, *_ in todo}
         for table in self._catalog.tables:
             names = {ascii_lower(c.name) for c in phi.number_columns(table)} if self._numbers else set()
             others = {other for other, found in fresh.items() if other != table.display_name and found & names}
@@ -281,7 +286,9 @@ class ValueScan:
         What was known of a table or (table, column) the database no longer has is forgotten,
         so one made again later is checked again. Of the ``unchanged`` tables, each with a
         column no sample has shown text in is checked again on that column, and waits for it:
-        a column a migration added is often empty when first checked and filled later.
+        a column a migration added is often empty when first checked and filled later. That
+        check reads the table's newest rows by primary key, where such a column gets its first
+        values, since a spread sample can sort a whole table and would do so at every reload.
         """
         start = False
         with self._lock:
@@ -299,7 +306,7 @@ class ValueScan:
                 self._measures.discard((name, column))
             for table in tables:
                 self._forget(table.display_name)
-            todo = self._plan(tables)
+            todo = [(table, text, numbers, False) for table, text, numbers in self._plan(tables)]
             for table in unchanged:
                 name = table.display_name
                 # A table already waiting is checked on every column it lacks; a failed one
@@ -307,10 +314,10 @@ class ValueScan:
                 if name in self._queued or name in self._failed or name in self._unreadable:
                     continue
                 if columns := self._unchecked(table):
-                    todo.append((table, columns, []))
-            for table, text, numbers in todo:
+                    todo.append((table, columns, [], True))
+            for table, text, numbers, newest in todo:
                 name = table.display_name
-                self._todo.append((table, text, numbers))
+                self._todo.append((table, text, numbers, newest))
                 self._waits.setdefault(name, set()).add(name)
                 self._pending.add(name)
                 self._queued[name] = table
@@ -462,7 +469,7 @@ class ValueScan:
 
     def _scan_all(self, startup: bool) -> None:
         while (item := self._next()) is not None:
-            table, text, numbers = item
+            table, text, numbers, newest = item
             name = table.display_name
             failed = False
             unchecked = "columns" if numbers else "text columns"
@@ -474,7 +481,7 @@ class ValueScan:
                 # A close during the number check ends the table here: its text sample is a
                 # query of its own, which could hold the close up to query_timeout.
                 if text and not self._stopped.is_set():
-                    self._check_text(table, text)
+                    self._check_text(table, text, newest)
             except QueryTimeout as stopped:
                 logger.warning(
                     "could not read rows from %s within query_timeout (%g s), so its %s were not checked by value",
@@ -515,7 +522,7 @@ class ValueScan:
         if startup and not self._numbers and not any(c.kind or c.clean_text for t in self._catalog.tables for c in t.columns):
             logger.warning(NO_PERSONAL_WARNING)
 
-    def _next(self) -> tuple[Table, list[str], list[str]] | None:
+    def _next(self) -> tuple[Table, list[str], list[str], bool] | None:
         with self._lock:
             if not self._todo:
                 # Cleared under the lock, so a table add() queues from now on starts a new thread.
@@ -531,15 +538,18 @@ class ValueScan:
         except QueryTimeout:
             # Rows spread across a table are picked from all of it, while the first rows of a
             # large table, or of a view over a join, often read at once. Checking those beats
-            # serving the table on name rules alone. BigQuery reads first rows both times.
+            # serving the table on name rules alone.
             logger.info(
                 "value scan table=%s ran past query_timeout picking rows, so its first rows are checked", table.display_name
             )
             return self._backend.sample(table, columns, rows, **options)
 
-    def _check_text(self, table: Table, columns: list[str]) -> None:
+    def _check_text(self, table: Table, columns: list[str], newest: bool = False) -> None:
         name = table.display_name
-        rows = self._sample(table, columns, self._rows, cell_chars=CELL_CHARS)
+        if newest:
+            rows = self._backend.sample(table, columns, self._rows, newest=True, cell_chars=CELL_CHARS)
+        else:
+            rows = self._sample(table, columns, self._rows, cell_chars=CELL_CHARS)
         shown = []  # columns whose sampled rows held text
         for index, column in enumerate(columns):
             if self._stopped.is_set():

@@ -711,17 +711,16 @@ rule `pseudogate suggest` uses, and `detect` defaults to `values`. Without them 
 names only. `detect: values` without them keeps pseudogate from serving the database, and
 it says what to install.
 
-For each table it samples 20 rows into memory, spread through the table. On DuckDB it
-uses `USING SAMPLE`. On Postgres it picks about 100 pages of a table with
-`TABLESAMPLE SYSTEM` and takes 20 rows from them at random; a view, or a table whose
-sample comes back short because most of its rows were deleted, is sampled with
-`ORDER BY random() LIMIT 20`, which reads all of it. MySQL and MariaDB have no
-`TABLESAMPLE`, so there every table is sampled with `ORDER BY RAND() LIMIT 20`, which also
-reads all of it. On BigQuery it reads the first 20 rows
-through the table data API, which bills no bytes. A table whose rows cannot be
-read, such as a BigQuery view, is skipped and logged. It checks only unlabelled text
-columns that you have not listed under `public:`, and only the first 1,000 characters of
-each cell.
+For each table it samples 20 rows into memory, spread through the table. On DuckDB it uses
+`USING SAMPLE`. On Postgres it picks about 100 pages of a table with `TABLESAMPLE SYSTEM`
+and takes 20 rows from them at random; a view, or a table whose sample comes back short
+because most of its rows were deleted, is sampled with `ORDER BY random() LIMIT 20`, which
+reads all of it. MySQL and MariaDB have no `TABLESAMPLE`, so there every table is sampled
+with `ORDER BY RAND() LIMIT 20`, which also reads all of it. On BigQuery it reads the first
+10 rows and the last 10 through the table data API, which bills no bytes; rows added later
+usually sit at the end. A table whose rows cannot be read, such as a BigQuery view, is
+skipped and logged. It checks only unlabelled text columns that you have not listed under
+`public:`, and only the first 1,000 characters of each cell.
 
 - If at least half of a column's sampled values are wholly one Presidio kind (`PERSON`,
   `EMAIL_ADDRESS` or `PHONE_NUMBER`, score 0.35 or more), the column becomes a token of
@@ -760,9 +759,14 @@ each cell.
   read it and do not scan. A table or column that is new since is checked alone. A column
   whose sampled rows held no text, such as one a migration has just added, is not saved as
   checked: each catalog read checks it again (see `refresh_minutes` under Configuration),
-  and so does the next start. A table whose rows could not be read is saved as `unreadable`
-  and skipped on later starts, so the same columns stay raw or tokens every start, until
-  `--rescan`. `--rescan` ignores the file and checks everything again.
+  and so does the next start. A catalog read checks it on the table's newest 20 rows by
+  primary key, where such a column gets its first values, and never sorts the whole table:
+  a Postgres table whose primary key is not one column gives the rows of about 100 pages
+  picked at random, a view or such a MySQL or MariaDB table its first 20 rows, and
+  BigQuery reads its first and last 10 as above. The next start samples it spread through
+  the table. A table whose rows could not be read is saved as `unreadable` and skipped on
+  later starts, so the same columns stay raw or tokens every start, until `--rescan`.
+  `--rescan` ignores the file and checks everything again.
   A server closed while the scan runs stops it after the column it is checking and saves
   the tables already checked; the next start checks the rest.
 - The sampled rows stay in memory and are dropped. They are never printed, logged,
@@ -1005,8 +1009,8 @@ up to 15 seconds for its check, and for the check of any other table with an unc
 column of a name it shares. The check reads up to 1,000 rows of each table that has such
 columns, spread across the table, counts how many of each column's values are different, and
 drops the rows; a table too slow to sample across is checked from its first rows. On BigQuery
-it reads a table's first rows through the table data API, which bills no bytes. That API
-cannot read a view, so a view is read with a `SELECT ... LIMIT 1000` query, billed for what
+it reads a table's first 500 rows and its last 500 through the table data API, which bills no
+bytes. That API cannot read a view, so a view is read with a `SELECT ... LIMIT 1000` query, billed for what
 it reads, only when its dry run reads under 100 MB and no more than `max_bytes`.
 
 A column whose values are whole numbers and at least 4 in 5 different comes back as made-up
@@ -1033,8 +1037,8 @@ The check misses a record number that repeats across one person's rows in every 
 holds it, under a name no column found elsewhere has, unless the table is large enough that
 few of the 1,000 rows read share a person. Below about 2,500 rows for each extra row a person
 has, such as 10,000 rows when each person has 5 or 100,000 when each has 50, its values fall
-under the 4-in-5 line and it stays as stored. On BigQuery, which reads the first rows, a table
-of any size that stores each person's rows together is missed the same way. A copy under
+under the 4-in-5 line and it stays as stored. On BigQuery, which reads the first and last rows,
+a table of any size that stores each person's rows together is missed the same way. A copy under
 another name, such as `patient_chart` beside `chart`, stays as stored, and so does a copy of a
 column withheld because its table could not be read.
 
@@ -1423,17 +1427,18 @@ says so (columns still unlabelled are then checked by name, see Unlabelled colum
 pseudogate reads the catalog of Postgres, BigQuery, MySQL and MariaDB again every
 `refresh_minutes` (10 by default; 0 reads it only at startup), and at once, at most once a
 minute, when a query names a table or column it lacks or fails on a column a table lost. A
-new table or column gets what startup gives one: the labels above, dbt meta (the manifest is
-read again when the file changed), BigQuery policy tags, the name rules, `strict`, PHI
+new table or column gets what startup gives one: the labels above, dbt meta (the manifest
+is read again when the file changed), BigQuery policy tags, the name rules, `strict`, PHI
 mode's classes and, with Presidio installed, the value check. A query that names it waits
 for that check, as at startup (see Detection by values). Each read also checks again every
-text column whose sampled rows held no text, as a column added empty, and a query on its
-table waits for that check too. On BigQuery a read describes each table with one API call,
-eight at a time, and a query that starts a read waits for it. A dropped table or column
-leaves `schema`, `list_tables` and `describe_table`. The log names each table and column
-added or dropped, never a value. A read that fails logs one line with the error's class and
-keeps the tables and columns read before. A DuckDB file cannot change while pseudogate holds
-it, so a DuckDB catalog is read only at startup.
+text column whose sampled rows held no text, as a column added empty, on its table's
+newest rows by primary key, and a query on its table waits for that check too. On BigQuery
+a read describes each table with one API call, eight at a time, and a query that starts a
+read waits for it. A dropped table or column leaves `schema`, `list_tables` and
+`describe_table`. The log names each table and column added or dropped, never a value. A
+read that fails logs one line with the error's class and keeps the tables and columns read
+before. A DuckDB file cannot change while pseudogate holds it, so a DuckDB catalog is read
+only at startup.
 
 Command line options override the file:
 
@@ -1839,16 +1844,20 @@ container.
   those logs off or readable only by them. A server error that quotes the SQL holding them
   comes back without its details. `pseudogate check` names this limit and does not change it.
 - A table or column added while pseudogate runs is served only once the catalog is read
-  again and it is checked: until then `SELECT *` and whole rows leave a new column out, and
-  `schema` lacks what no query has named, for up to `refresh_minutes`. A query that names a
-  second new table within a minute of the last read is refused as a table that is not
-  available. `pseudogate.yaml` is read only at startup, and a column already served keeps
-  what it comes back as until a restart, even when the dbt manifest relabels it; a column
-  whose type changes is checked again as a new one. A text column that held no text when
-  checked is the exception: once filled, it comes back as stored until the next catalog read
-  checks it again, up to `refresh_minutes` later or at the next start with
-  `refresh_minutes: 0`. `serve-pg`'s catalog copy, which psql's `\dt` and BI tools read,
-  keeps the tables read at startup.
+  again and it is checked: until then `SELECT *` and whole rows leave a new column out,
+  and `schema` lacks what no query has named, for up to `refresh_minutes`. A query that
+  names a second new table within a minute of the last read is refused as a table that is
+  not available. `pseudogate.yaml` is read only at startup, and a column already served
+  keeps what it comes back as until a restart, even when the dbt manifest relabels it; a
+  column whose type changes is checked again as a new one. A text column that held no text
+  when checked is the exception: once filled, it comes back as stored until the next
+  catalog read checks it again, up to `refresh_minutes` later or at the next start with
+  `refresh_minutes: 0`. A read checks only the newest rows by primary key, so such a
+  column filled only on older rows, or on new rows of a view or a MySQL or MariaDB table
+  whose primary key is not one column, stays as stored until the next start; on such a
+  Postgres table, each read looks at about 100 pages picked at random, so it can take
+  several reads. `serve-pg`'s catalog copy, which psql's `\dt` and BI tools read, keeps
+  the tables read at startup.
 - `ORDER BY`, `MIN`, `MAX`, `substr`, `length`, `left`, `right`, `byte_length`,
   `bit_length` and `octet_length` on a token column are refused, also through
   a position into `*` and through a name a CTE, subquery or `UNION` gives it.

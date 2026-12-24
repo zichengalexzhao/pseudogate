@@ -1,16 +1,17 @@
 """BigQuery: the dry-run byte cap and tokens computed by BigQuery itself.
 
 Intent: a BigQuery query over the byte cap is refused before it runs, and so is a pseudogate
-reveal lookup, PHI mode reads BigQuery's keys, (the plan's query time limit) a job that runs past
-query_timeout is answered at the limit, carries BigQuery's own job timeout and is cancelled, and
-reading every table through the subquery of its checked columns scans no more bytes than reading
-the table directly, and (the plan's catalog refresh part) a catalog reload gives a column added
-after startup its policy tag's kind and a new table its keys, keeps unqualified names in the
-startup dataset, and reads the tables' descriptions several at a time. The
-stand-in tests show the order of jobs the gateway sends; the live tests
-run against a real BigQuery project and are skipped unless PSEUDOGATE_TEST_BIGQUERY_PROJECT names
-one (a free sandbox project is enough). Set PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an
-access token instead of Application Default Credentials.
+reveal lookup, PHI mode reads BigQuery's keys, (the plan's query time limit) a job that runs
+past query_timeout is answered at the limit, carries BigQuery's own job timeout and is
+cancelled, and reading every table through the subquery of its checked columns scans no more
+bytes than reading the table directly, and (the plan's catalog refresh part) a catalog reload
+gives a column added after startup its policy tag's kind and a new table its keys, keeps
+unqualified names in the startup dataset, and reads the tables' descriptions several at a time,
+and (its review) the value check reads the last rows of a table too. The stand-in tests show
+the order of jobs the gateway sends; the live tests run against a real BigQuery project and are
+skipped unless PSEUDOGATE_TEST_BIGQUERY_PROJECT names one (a free sandbox project is enough).
+Set PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an access token instead of Application Default
+Credentials.
 """
 
 from __future__ import annotations
@@ -345,6 +346,43 @@ def test_the_catalog_reads_bigquery_tables_several_at_a_time_in_the_listed_order
     assert client.most > 1
     assert [(t.schema, t.name) for t in catalog.tables] == names
     assert catalog.search_schemas == ["shop"]
+
+
+def test_a_bigquery_column_filled_only_on_its_last_rows_is_found_when_a_read_checks_it_again(
+    demo_duckdb, detector, tmp_path
+):
+    # From the review of the catalog refresh part: an application fills a column a migration added
+    # on the rows it adds next, which the table data API reads last, and the value check read only
+    # a table's first rows, so checking the column again at each catalog read never saw a value.
+    from google.cloud.bigquery.table import Row
+
+    from pseudogate.catalog import Column
+    from pseudogate.valuescan import ValueScan
+
+    with duckdb.connect(str(demo_duckdb), read_only=True) as con:
+        emails = [email for (email,) in con.execute("SELECT email FROM customers ORDER BY id LIMIT 10").fetchall()]
+    payees = [None] * 200  # the refunds made before the migration
+
+    class Page(list):
+        total_rows = 0
+
+    class Client:
+        def list_rows(self, reference, selected_fields, max_results, start_index=0, **bounds):
+            page = Page(Row((payee,), {"payee": 0}) for payee in payees[start_index : start_index + max_results])
+            page.total_rows = len(payees)
+            return page
+
+    backend = BigQueryBackend(BigQuerySettings(project="demo-project", max_bytes=GIGABYTE), client=Client())
+    refunds = Table("shop", "refunds", [Column("id", "INT64"), Column("payee", "STRING")], database="demo-project")
+    catalog = Catalog("bigquery", [refunds], search_schemas=["shop"], database="demo-project")
+    scan = ValueScan(backend, catalog, detector, [], tmp_path / "pseudogate.detected.yaml")
+    scan.start()
+    scan.join()
+    empty = refunds.columns[1].kind
+    payees.extend(emails)  # the refunds made since
+    scan.add([], unchanged=[refunds])
+    scan.join()
+    assert (empty, refunds.columns[1].kind) == (None, "EMAIL")
 
 
 def load_time_backend() -> BigQueryBackend:
