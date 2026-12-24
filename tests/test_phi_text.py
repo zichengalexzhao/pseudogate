@@ -9,8 +9,9 @@ identifier columns get that column's change. LangGraph
 msgpack checkpoint blobs are decoded without importing classes; pickle, unknown bytes and base64
 pictures and sounds are removed. SQL may not compute on a text column, because the database holds
 its raw text. Without the extra, text stays withheld and the reply says what to install. Each
-rule's test fails with that rule off. A value found in an output column that text typed in the
-query reaches, even only once typed pieces are joined, shows [personal data] instead of a fake.
+rule's test fails with that rule off. A value found in an output column the query builds, from
+typed pieces or from letters cut out of a public column and joined, shows [personal data]
+instead of a fake.
 
 The model is not loaded here: stub finders stand in for it, and the rules run themselves.
 """
@@ -1070,6 +1071,29 @@ def test_a_value_built_in_the_select_list_never_gets_its_stand_in(notes_db, tmp_
     # The text column beside a typed label is not reached by it, so it keeps its stand-in.
     assert table_rows(kept)[0][2].startswith(f"Patient {stand_in}, MRN ")
     assert PERSONAL_MARK not in kept
+
+
+def test_a_name_cut_letter_by_letter_from_a_public_column_never_gets_its_stand_in(notes_db, tmp_path, monkeypatch):
+    # Source: a value whose letters were cut out of other stored text and joined came back as
+    # its stand-in, as typed pieces did. Here each letter of "Ada Lovelace" comes from a public
+    # column of made-up ward names, which comes back as stored in PHI mode.
+    db, config = notes_db
+    con = duckdb.connect(str(db))
+    con.execute("CREATE TABLE wards (id INTEGER, name VARCHAR)")
+    con.execute("INSERT INTO wards VALUES (1, 'Adler'), (2, 'Cove'), (3, 'Lark'), (4, 'Mace')")
+    con.close()
+    config.write_text(config.read_text() + "  - wards.name\n  - wards.id\n")
+    letters = [(1, 1), (1, 2), (3, 2), None, (3, 1), (2, 2), (2, 3), (2, 4), (1, 3), (3, 2), (4, 3), (4, 4)]
+    pieces = ["' '" if at is None else f"(SELECT substr(name, {at[1]}, 1) FROM wards WHERE id = {at[0]})" for at in letters]
+    gateway = _phi_gateway(db, config, Marks(**{"Ada Lovelace": "PERSON"}), tmp_path / "none.yaml", monkeypatch)
+    try:
+        spelled = gateway.run_query("SELECT " + " || ".join(pieces) + " AS n")
+        stand_in = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Ada Lovelace"))
+        noted = gateway.run_query("SELECT body FROM notes")
+    finally:
+        gateway.backend.close()
+    assert table_rows(spelled) == [[PERSONAL_MARK]]
+    assert stand_in in noted  # the stand-in the spelled name would have matched
 
 
 def test_a_database_error_never_gives_a_typed_value_its_stand_in(notes_db, tmp_path, monkeypatch):
