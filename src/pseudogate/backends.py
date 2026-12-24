@@ -755,6 +755,11 @@ MYSQL_MISSING_COLUMN = re.compile(r"^Unknown column '(?:(?P<qualifier>.+)\.)?(?P
 # A syntax error quotes the SQL that follows the mistake, which can hold a pad PyMySQL wrote
 # into the statement, so that part of the message is cut.
 MYSQL_QUOTED_SQL = re.compile(r" near '.*' at line \d+$", re.DOTALL)
+# Other errors, such as an out-of-range value, quote the expression that failed, and a token's
+# expression holds the pads: as PyMySQL wrote them (_binary'...'), or as the server prints bytes
+# (0x... on MySQL, X'... on MariaDB), always inside sha2(concat(...)). The server cuts a message
+# at 511 characters, so a pad can show only in part, which TokenKey.appears_in cannot see.
+MYSQL_PAD_TEXT = re.compile(r"_binary|\b0x[0-9a-f]|\bx'[0-9a-f]|sha2\(", re.IGNORECASE)
 # sql_mode flags that change how the server reads SQL text: quotes, ||, backslashes, NOT, a space
 # after a function name, another database's syntax, or '' read as NULL. pseudogate writes SQL for
 # the default reading. MariaDB's ORACLE mode would also make CONCAT skip a NULL, so a NULL would
@@ -1007,7 +1012,13 @@ class MySQLBackend:
         missing = None
         if code == MYSQL_BAD_FIELD and (found := MYSQL_MISSING_COLUMN.match(message)):
             missing = MissingColumn(found["name"], found["qualifier"])
-        return DatabaseError(MYSQL_QUOTED_SQL.sub("", message).strip(), missing_column=missing)
+        message = MYSQL_QUOTED_SQL.sub("", message).strip()
+        if MYSQL_PAD_TEXT.search(message):
+            message = (
+                f"{self.product} error {code} (details withheld because they quote the SQL that computes "
+                "tokens). Token columns hold text, so a cast or arithmetic on one is a likely cause."
+            )
+        return DatabaseError(message, missing_column=missing)
 
     def close(self) -> None:
         self._conn.close()

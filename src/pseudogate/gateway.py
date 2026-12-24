@@ -499,8 +499,9 @@ class Gateway:
         return cleaned
 
     def _checked(self, text: str) -> str:
-        # The key never reaches the SQL text, so it cannot be in a result or error.
-        # This stops a future bug from sending it anyway.
+        # DuckDB, Postgres and BigQuery get the pads as bind parameters, outside the SQL text, so
+        # there this stops a future bug from sending the key. PyMySQL writes them into MySQL's
+        # statement text, which a server message can quote, so there it is a guard in use.
         if self.key.appears_in(text):
             logger.error("withheld a reply that contained the token key")
             raise GatewayError("The reply was withheld because it contained the server's token key.")

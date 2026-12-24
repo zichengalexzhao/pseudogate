@@ -559,7 +559,9 @@ def _check_nodes(tree: exp.Expression, catalog: Catalog, allowed: frozenset[str]
             raise Refused("read-only", READ_ONLY_MESSAGE)
         if isinstance(node, PARAMETER_NODES):
             raise _parameter_refusal(node, dialect)
-        if isinstance(node, exp.Hint):
+        # Only the MySQL dialect keeps a hint: for the others sqlglot reads /*+ ... */ as a comment
+        # and writes it back as /* + ... */, which no server reads as a hint.
+        if dialect == "mysql" and isinstance(node, exp.Hint):
             raise Refused(
                 "hint",
                 "Optimizer hints (/*+ ... */) are not accepted: a hint can change a server setting for the "

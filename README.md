@@ -1668,7 +1668,8 @@ container.
   sends. The process list (`SHOW PROCESSLIST`, which shows every session to a user with
   `PROCESS`), the statement history in `performance_schema`, and the general and slow
   query logs can show them. Grant `PROCESS` only to people who may hold the key, and keep
-  those logs off or readable only by them.
+  those logs off or readable only by them. A server error that quotes the SQL holding them
+  comes back without its details.
 - `ORDER BY`, `MIN`, `MAX`, `substr`, `length`, `left`, `right`, `byte_length`,
   `bit_length` and `octet_length` on a token column are refused, also through
   a position into `*` and through a name a CTE, subquery or `UNION` gives it.

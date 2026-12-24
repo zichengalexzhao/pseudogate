@@ -403,6 +403,27 @@ def test_a_syntax_error_never_quotes_the_sql_that_holds_the_pads(gateway):
     assert "_binary" not in message and "near" not in message
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT CAST(email AS UNSIGNED) - 1 FROM customers",
+        "SELECT (email + 1e308) * 10 FROM customers",
+        # The server cuts its message at 511 characters. 350 characters in front of the token's
+        # expression put the cut inside the first pad, where TokenKey.appears_in cannot see it.
+        f"SELECT CAST(CONCAT('{'a' * 350}', email) AS UNSIGNED) - 1 FROM customers",
+    ],
+)
+def test_an_error_that_quotes_the_token_sql_never_shows_a_pad(server, gateway, sql):
+    """An out-of-range error, BIGINT UNSIGNED or DOUBLE, quotes the expression that failed, and over a
+    token column that expression holds the pads in hex. The key must never reach a reply."""
+    with pytest.raises(GatewayError) as rejected:
+        gateway.run_query(sql)
+    assert str(rejected.value) == (
+        f"The database rejected the query: {server.product} error 1690 (details withheld because they quote "
+        "the SQL that computes tokens). Token columns hold text, so a cast or arithmetic on one is a likely cause."
+    )
+
+
 # No server from here on: the parser refuses these before any database sees them.
 
 SHOP = Catalog(
