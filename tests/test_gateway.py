@@ -5,7 +5,10 @@ only as stable tokens computed in the database; joins and counts still work; typ
 filters on personal columns are refused; the gateway is read-only with a row cap;
 no raw value or token key reaches output, logs or query text. From the first-use
 research: a date function on a token column is answered with that the column holds
-tokens and what works instead, not the database's error.
+tokens and what works instead, not the database's error. From the SQL-errors work: a
+misspelled column is answered with the table's columns, no database error quotes the
+rewritten SQL, schema statements are answered with the tools that list the schema, and
+pure functions agents use in analytics run.
 """
 
 from __future__ import annotations
@@ -30,6 +33,11 @@ from conftest import (
 
 from pseudogate.gateway import GatewayError
 from pseudogate.rewrite import rewrite
+
+SCHEMA = {"duckdb": "main", "postgres": "public"}  # where each database keeps the demo tables
+# Lines in which a database quotes the SQL it ran, which is the rewritten query with its token
+# subqueries and key pads, and the caret marking the error's place in it.
+QUOTED_SQL = ("LINE ", "^", "$1", "$2", "SHA256", "PERSON_")
 
 TOP = TOP_CUSTOMER
 TOP_EMAIL_TOKEN = expected_token("EMAIL", TOP["email"])
@@ -322,6 +330,156 @@ def test_a_type_error_on_a_column_that_is_not_a_token_keeps_the_database_message
     assert "comes back as a token" not in str(rejected.value)
 
 
+def test_a_misspelled_column_is_answered_with_the_table_and_its_columns(gateway, backend_source):
+    # From the SQL-errors work: SELECT emial FROM customers came back as the database's error quoting the
+    # rewritten SQL, its token subqueries and the $1 and $2 key pads. The agent is told which
+    # table lacks the column, that table's columns, and the database's own close matches.
+    with pytest.raises(GatewayError) as rejected:
+        gateway.run_query("SELECT emial FROM customers")
+    message = str(rejected.value)
+    head, _, matches = message.partition(" The database's closest matches: ")
+    assert head == (
+        f"The database rejected the query. Column emial is not in {SCHEMA[backend_source[0]]}.customers. "
+        "Its columns: id, full_name, email, phone, birth_date, city, signed_up_on."
+    )
+    assert "email" in matches
+    assert [quoted for quoted in QUOTED_SQL if quoted in message] == []
+    assert not gateway.key.appears_in(message)
+
+
+def test_a_misspelled_column_after_a_table_alias_names_that_table(gateway, backend_source):
+    with pytest.raises(GatewayError) as rejected:
+        gateway.run_query("SELECT c.city, o.totl FROM customers c JOIN orders o ON o.customer_id = c.id")
+    head, _, matches = str(rejected.value).partition(" The database's closest matches: ")
+    assert head == (
+        f"The database rejected the query. Column totl is not in {SCHEMA[backend_source[0]]}.orders. "
+        "Its columns: id, customer_id, ordered_on, total, status."
+    )
+    assert "total" in matches
+
+
+def test_other_database_errors_keep_their_words_without_the_rewritten_sql(gateway):
+    # From the SQL-errors work: every database error passed on keeps its first sentence and loses the
+    # lines quoting the SQL, which is the rewritten query rather than the one the agent wrote.
+    with pytest.raises(GatewayError) as rejected:
+        gateway.run_query("SELECT city, email FROM customers GROUP BY city")
+    message = str(rejected.value)
+    assert message.startswith("The database rejected the query: ")
+    assert "must appear in the GROUP BY clause" in message
+    assert [quoted for quoted in QUOTED_SQL if quoted in message] == []
+
+
+def test_select_now_runs(gateway):
+    # From the SQL-errors work: SELECT now() was refused as an unknown function, though it reads only the clock.
+    assert table_rows(gateway.run_query("SELECT now() > TIMESTAMP '2025-01-01'")) == [["True"]]
+
+
+# From the SQL-errors work: functions agents use in analytics, probed on each database through the demo,
+# that were refused as unknown though each reads only its arguments or the clock. Each expected
+# row is worked out by hand from the arguments.
+PURE_FUNCTIONS = {
+    "duckdb": {
+        "SELECT get_current_timestamp() > TIMESTAMP '2025-01-01', transaction_timestamp() = now(), "
+        "current_localtime() IS NOT NULL": [["True", "True", "True"]],
+        # 1 January 2021 is a Friday, so it falls in ISO week 53 of 2020.
+        "SELECT isoyear(DATE '2021-01-01'), century(DATE '2025-06-01'), datepart('day', DATE '2025-01-03')": [
+            ["2020", "21", "3"]
+        ],
+        "SELECT epoch_us(TIMESTAMP '1970-01-01 00:00:01'), epoch_ns(TIMESTAMP '1970-01-01 00:00:01')": [
+            ["1000000", "1000000000"]
+        ],
+        "SELECT date_sub('day', DATE '2025-01-01', DATE '2025-01-09'), "
+        "datesub('day', DATE '2025-01-01', DATE '2025-01-09')": [["8", "8"]],
+        "SELECT try_strptime('not a date', '%Y-%m-%d') IS NULL": [["True"]],
+        "SELECT DATE '2025-01-31' + to_years(1), DATE '2025-01-31' + to_months(1), DATE '2025-01-01' + to_weeks(2)": [
+            ["2026-01-31T00:00:00", "2025-02-28T00:00:00", "2025-01-15T00:00:00"]
+        ],
+        "SELECT TIMESTAMP '2025-01-01 00:00:00' + to_hours(36), TIMESTAMP '2025-01-01 00:00:00' + to_minutes(90), "
+        "TIMESTAMP '2025-01-01 00:00:00' + to_seconds(30)": [
+            ["2025-01-02T12:00:00", "2025-01-01T01:30:00", "2025-01-01T00:00:30"]
+        ],
+        # 2025-01-01 00:00 UTC is 1735689600 seconds after the epoch; noon is 43200 later.
+        "SELECT epoch(timezone('UTC', TIMESTAMP '2025-01-01 12:00:00'))": [["1735732800.0"]],
+        # Over 1, 2 and 6: the mean is 3, the median distance from the median 2 is 1, and DuckDB's
+        # sem is the population deviation over the root of the count, sqrt(14/3) / sqrt(3).
+        "SELECT mean(x), mad(x), round(sem(x), 4), kahan_sum(x), sumkahan(x), count_star() "
+        "FROM (VALUES (1), (2), (6)) v(x)": [["3.0", "1.0", "1.2472", "9.0", "9.0", "3"]],
+        "SELECT geomean(x), geometric_mean(x) FROM (VALUES (2), (8)) v(x)": [["4.0", "4.0"]],
+        "SELECT weighted_avg(x, w) FROM (VALUES (2, 1), (6, 3)) v(x, w)": [["5.0"]],
+        "SELECT arbitrary(x) FROM (VALUES (5)) v(x)": [["5"]],
+        "SELECT round_even(2.5, 0), round_even(3.5, 0), format_bytes(1536)": [["2", "4", "1.5 KiB"]],
+        "SELECT json_value('{\"a\": 5}', '$.a'), json_array_length('[1, 2, 3]'), json_valid('{')": [
+            ["5", "3", "False"]
+        ],
+        "SELECT json_group_array(x), json_group_object(k, x) FROM (VALUES ('a', 1)) v(k, x)": [
+            ["[1]", '{"a":1}']
+        ],
+        "SELECT element_at(MAP {'a': 1}, 'a'), map_extract(MAP {'a': 1}, 'a')": [["[1]", "[1]"]],
+        "SELECT regexp_split_to_array('a,b,c', ','), strip_accents('Café')": [["['a', 'b', 'c']", "Cafe"]],
+    },
+    "postgres": {
+        "SELECT now() = transaction_timestamp(), statement_timestamp() >= transaction_timestamp(), "
+        "clock_timestamp() >= statement_timestamp(), timeofday()::timestamptz >= transaction_timestamp()": [
+            ["True", "True", "True", "True"]
+        ],
+        "SELECT make_timestamptz(2025, 1, 31, 12, 0, 0, 'UTC') = TIMESTAMPTZ '2025-01-31 12:00:00+00', "
+        "date_subtract(TIMESTAMPTZ '2025-03-01 00:00:00+00', INTERVAL '1 day', 'UTC') "
+        "= TIMESTAMPTZ '2025-02-28 00:00:00+00'": [["True", "True"]],
+        "SELECT regexp_match('order 42', '\\d+'), array_lower(ARRAY[1, 2, 3], 1), array_upper(ARRAY[1, 2, 3], 1)": [
+            ["['42']", "1", "3"]
+        ],
+        "SELECT array_positions(ARRAY[1, 2, 1], 1), array_replace(ARRAY[1, 2, 1], 1, 9), "
+        "trim_array(ARRAY[1, 2, 3], 1)": [["[1, 3]", "[9, 2, 9]", "[1, 2]"]],
+        "SELECT scale(12.345), trim_scale(12.3400), gcd(12, 18), lcm(4, 6)": [["3", "12.34", "6", "12"]],
+        "SELECT json_build_array(1, 'a'), jsonb_build_array(1, 'a'), array_to_json(ARRAY[1, 2])": [
+            ["[1, 'a']", "[1, 'a']", "[1, 2]"]
+        ],
+        "SELECT json_array_length('[1, 2, 3]'), json_typeof('[1]'), jsonb_strip_nulls('{\"a\": null, \"b\": 1}')": [
+            ["3", "array", "{'b': 1}"]
+        ],
+        "SELECT jsonb_path_query_first('{\"a\": [5, 6]}', '$.a[1]'), jsonb_path_exists('{\"a\": 1}', '$.b')": [
+            ["6", "False"]
+        ],
+        "SELECT json_object_keys('{\"a\": 1}'), jsonb_object_keys('{\"b\": 2}')": [["a", "b"]],
+        "SELECT jsonb_each('{\"a\": 1}')": [["('a', '1')"]],
+        "SELECT jsonb_array_elements('[1, 2]')": [["1"], ["2"]],
+        "SELECT jsonb_array_elements_text('[\"x\", \"y\"]')": [["x"], ["y"]],
+        "SELECT regexp_split_to_table('a,b', ',')": [["a"], ["b"]],
+        "SELECT string_to_table('a,b', ',')": [["a"], ["b"]],
+    },
+}
+
+
+def test_pure_functions_agents_use_in_analytics_run(gateway, backend_source):
+    def answer(sql):
+        try:
+            return table_rows(gateway.run_query(sql))
+        except GatewayError as error:
+            return str(error)
+
+    cases = PURE_FUNCTIONS[backend_source[0]]
+    assert {sql: answer(sql) for sql in cases} == cases
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT current_setting('search_path')",
+        "SELECT set_config('search_path', 'other', false)",
+        "SELECT getenv('HOME')",
+        "SELECT nextval('orders_id_seq')",
+        "SELECT txid_current()",
+        "SELECT current_query()",
+        "SELECT query('SELECT * FROM customers')",
+    ],
+)
+def test_functions_that_read_settings_sequences_or_other_tables_stay_refused(gateway, sql):
+    # From the SQL-errors work: no allowed function reads a file, a setting, another table, a sequence or the network.
+    with pytest.raises(GatewayError) as refused:
+        gateway.run_query(sql)
+    assert refused.value.reason == "function"
+
+
 def test_filter_on_a_token_follows_one_customer(gateway):
     rows = table_rows(
         gateway.run_query(
@@ -470,6 +628,41 @@ def test_writes_are_refused_before_the_database(gateway, sql):
     with pytest.raises(GatewayError, match="read-only|one SELECT statement"):
         gateway.run_query(sql)
     assert table_rows(gateway.run_query("SELECT count(*) FROM orders")) == [[str(ORDER_COUNT)]]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "DESCRIBE orders",
+        "SHOW TABLES",
+        "SHOW COLUMNS FROM orders",
+        "SUMMARIZE orders",
+        "SELECT * FROM (SUMMARIZE customers)",
+        "PRAGMA table_info('orders')",
+    ],
+)
+def test_schema_statements_are_refused_with_the_tools_that_answer_them(gateway, backend_source, sql, monkeypatch):
+    # From the SQL-errors work: DESCRIBE orders and the like were refused as if they wrote, which left the
+    # agent guessing. They stay refused, since SUMMARIZE reads raw values, with reason use-schema
+    # and the tools that list the columns.
+    if sql.startswith("SELECT") and backend_source[0] != "duckdb":
+        pytest.skip("only DuckDB reads SUMMARIZE inside a query; elsewhere it names a table")
+    sent = []
+    execute = gateway.backend.execute
+    monkeypatch.setattr(gateway.backend, "execute", lambda query, *rest: sent.append(query.sql) or execute(query, *rest))
+    with pytest.raises(GatewayError) as refused:
+        gateway.run_query(sql)
+    assert refused.value.reason == "use-schema"
+    assert "Call schema for every table's columns and types, or describe_table for one table's columns" in str(refused.value)
+    assert sent == []
+
+
+@pytest.mark.parametrize("sql", ["PRAGMA threads = 4", "SHOW search_path"])
+def test_setting_statements_are_still_refused_as_read_only(gateway, sql):
+    # A setting is no question about the schema, so it is not answered with the schema tools.
+    with pytest.raises(GatewayError) as refused:
+        gateway.run_query(sql)
+    assert refused.value.reason == "read-only"
 
 
 def test_row_cap_cuts_results_with_a_note(backend_source, monkeypatch):

@@ -5,6 +5,7 @@ Each driver is an optional extra and is imported only when its backend is used.
 
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass, field
 
@@ -18,17 +19,35 @@ from .rewrite import Rewritten
 from .tokens import BIGQUERY_PARAM_NAMES, TokenKey
 
 
+@dataclass(frozen=True)
+class MissingColumn:
+    """A column a query names that the database found in no table it could see there."""
+
+    name: str  # as the database reports it
+    qualifier: str | None = None  # the table name or alias written before it, as c in c.emial
+    matches: tuple[str, ...] = ()  # the database's own close matches, as it wrote them
+
+
 class DatabaseError(Exception):
     """The database rejected a query; the message is the database's own.
 
     ``type_error`` is True when the database could not apply a function, operator,
     comparison or cast to a value of the type it was given, such as year() on text.
+    ``missing_column`` is set when the database reported a column that does not exist.
     """
 
-    def __init__(self, message: str, sqlstate: str | None = None, *, type_error: bool = False):
+    def __init__(
+        self,
+        message: str,
+        sqlstate: str | None = None,
+        *,
+        type_error: bool = False,
+        missing_column: MissingColumn | None = None,
+    ):
         super().__init__(message)
         self.sqlstate = sqlstate  # Postgres's error code, passed on by the Postgres endpoint
         self.type_error = type_error
+        self.missing_column = missing_column
 
 
 # DuckDB raises BinderException for unknown columns too, so its type errors are told apart
@@ -43,6 +62,24 @@ DUCKDB_TYPE_ERRORS = (
 # type mismatch (42804), a cast that cannot be made (42846, 22018), and text that is not a
 # valid date, time or number (22007, 22008, 22P02).
 POSTGRES_TYPE_ERRORS = frozenset({"42883", "42804", "42846", "22018", "22007", "22008", "22P02"})
+# Each database's words for a column no table in scope has. DuckDB names a qualified one's
+# table "Values list" when that table is a subquery, as every token subquery is.
+DUCKDB_MISSING_COLUMN = (
+    re.compile(r'Referenced column "(?P<name>[^"]+)" not found in FROM clause!'),
+    re.compile(r'(?:Table|Values list) "(?P<qualifier>[^"]+)" does not have a column named "(?P<name>[^"]+)"'),
+)
+DUCKDB_CANDIDATES = re.compile(r"^Candidate bindings:(?P<names>.*)$", re.MULTILINE)
+POSTGRES_UNDEFINED_COLUMN = "42703"
+POSTGRES_MISSING_COLUMN = (
+    re.compile(r'^column "(?P<name>[^"]+)" does not exist$'),
+    # Postgres writes a qualified name unquoted: column c.emial does not exist.
+    re.compile(r"^column (?P<qualifier>.+)\.(?P<name>[^.]+) does not exist$"),
+)
+POSTGRES_HINTED = re.compile(r'the column "(?P<name>[^"]+)"')
+BIGQUERY_MISSING_COLUMN = (
+    re.compile(r"Unrecognized name: (?P<name>[^;\s]+)(?:; Did you mean (?P<match>[^?\s]+)\?)?"),
+    re.compile(r"Name (?P<name>\S+) not found inside (?P<qualifier>\S+)"),
+)
 BIGQUERY_TYPE_ERRORS = (
     "No matching signature for",
     "Invalid date",
@@ -213,8 +250,22 @@ class DuckDBBackend:
                 types = [str(d[1]) for d in cursor.description]
                 rows = cursor.fetchmany(max_rows + 1)
             except self._duckdb.Error as error:
-                raise DatabaseError(str(error), type_error=self._type_error(error)) from None
+                raise DatabaseError(
+                    str(error), type_error=self._type_error(error), missing_column=self._missing_column(error)
+                ) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
+
+    def _missing_column(self, error) -> MissingColumn | None:
+        if not isinstance(error, self._duckdb.BinderException):
+            return None
+        message = str(error)
+        for pattern in DUCKDB_MISSING_COLUMN:
+            found = pattern.search(message)
+            if found:
+                candidates = DUCKDB_CANDIDATES.search(message)
+                matches = re.findall(r'"([^"]+)"', candidates.group("names")) if candidates else []
+                return MissingColumn(found.group("name"), found.groupdict().get("qualifier"), tuple(matches))
+        return None
 
     def _type_error(self, error) -> bool:
         if isinstance(error, self._duckdb.ConversionException):
@@ -396,7 +447,10 @@ class PostgresBackend:
                     rows = cursor.fetchmany(max_rows + 1)
             except self._psycopg.Error as error:
                 raise DatabaseError(
-                    str(error).strip(), error.sqlstate, type_error=error.sqlstate in POSTGRES_TYPE_ERRORS
+                    str(error).strip(),
+                    error.sqlstate,
+                    type_error=error.sqlstate in POSTGRES_TYPE_ERRORS,
+                    missing_column=_postgres_missing_column(error),
                 ) from None
             finally:
                 self._end_transaction()
@@ -549,7 +603,11 @@ class BigQueryBackend:
             rows = [tuple(row.values()) for row in rows_iter]
         except GoogleAPICallError as error:
             message = getattr(error, "message", None) or str(error)
-            raise DatabaseError(message, type_error=any(w in message for w in BIGQUERY_TYPE_ERRORS)) from None
+            raise DatabaseError(
+                message,
+                type_error=any(w in message for w in BIGQUERY_TYPE_ERRORS),
+                missing_column=_bigquery_missing_column(message),
+            ) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, bytes_scanned=scanned, types=types)
 
     def sample(
@@ -570,3 +628,26 @@ class BigQueryBackend:
 
     def close(self) -> None:
         self._client.close()
+
+
+def _postgres_missing_column(error) -> MissingColumn | None:
+    if error.sqlstate != POSTGRES_UNDEFINED_COLUMN:
+        return None
+    primary = error.diag.message_primary or ""
+    for pattern in POSTGRES_MISSING_COLUMN:
+        found = pattern.match(primary)
+        if found:
+            matches = POSTGRES_HINTED.findall(error.diag.message_hint or "")
+            return MissingColumn(found.group("name"), found.groupdict().get("qualifier"), tuple(matches))
+    return None
+
+
+def _bigquery_missing_column(message: str) -> MissingColumn | None:
+    for pattern in BIGQUERY_MISSING_COLUMN:
+        found = pattern.search(message)
+        if found:
+            groups = found.groupdict()
+            return MissingColumn(
+                found.group("name"), groups.get("qualifier"), (groups["match"],) if groups.get("match") else ()
+            )
+    return None

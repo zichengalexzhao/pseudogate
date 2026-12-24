@@ -33,7 +33,8 @@ The answer columns name the check that refused the query:
 | Reason | What pseudogate refused |
 | --- | --- |
 | `statements` | more than one statement; pseudogate runs exactly one |
-| `read-only` | a statement other than `SELECT`, or a `SELECT` with a write, `SET`, `COPY`, a command, a row lock or `SELECT INTO` anywhere inside it |
+| `read-only` | a statement other than `SELECT` that does not ask for the schema, or a `SELECT` with a write, `SET`, `COPY`, a command, a row lock or `SELECT INTO` anywhere inside it |
+| `use-schema` | a statement that asks for the schema, such as `DESCRIBE`, `SHOW TABLES`, `SUMMARIZE` or `PRAGMA table_info`; the answer names the tools that list it |
 | `function` | a function that is not on pseudogate's list of known pure functions, or one that reads files |
 | `table-function` | a function used as a table, such as `read_csv(...)` or `dblink(...)` |
 | `unknown-table` | a name that is not one of the tables pseudogate serves, such as a system table or a file path |

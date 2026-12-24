@@ -31,7 +31,7 @@ from .gateway import Gateway, GatewayError
 from .phi import HIDDEN_COLUMN_HINT
 from .pgcatalog import CatalogCopy, CatalogError, catalog_query, parse_postgres, served_column_oid
 from .pgtypes import ARRAYS, SCALARS, TEXT, BadParameter, column_oid, parameter_literal, type_name
-from .rewrite import TABLE_FUNCTION_HINT, UNKNOWN_TABLE_HINT
+from .rewrite import TABLE_FUNCTION_HINT, UNKNOWN_TABLE_HINT, USE_SCHEMA_HINT
 
 logger = logging.getLogger("pseudogate")
 
@@ -50,6 +50,7 @@ UTF8_NAMES = {"utf8", "utf-8", "unicode"}
 # The SQLSTATE each gateway refusal is reported with.
 REFUSAL_CODES = {
     "read-only": "25006",
+    "use-schema": "0A000",
     "unknown-table": "42P01",
     "parse": "42601",
     "statements": "42601",
@@ -86,6 +87,7 @@ ENDPOINT_REFUSALS = {
 ENDPOINT_HINTS = {
     UNKNOWN_TABLE_HINT: "Run \\dt or read information_schema.tables to see the tables you can read.",
     TABLE_FUNCTION_HINT: "query the tables that \\dt lists.",
+    USE_SCHEMA_HINT: "Run \\dt to list the tables, or \\d+ with a table's name for its columns.",
     HIDDEN_COLUMN_HINT: "Run \\d+ with the table's name to see what each column comes back as.",
 }
 

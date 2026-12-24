@@ -259,6 +259,27 @@ def test_a_read_write_transaction_is_refused(endpoint):
         conn.execute("BEGIN READ WRITE")
 
 
+def test_describe_is_refused_with_the_psql_commands_that_answer_it(endpoint, sent_to_database):
+    # From the SQL-errors work: DESCRIBE is answered with the tools that list the columns; a Postgres client
+    # has \dt and \d+ for that, not the MCP tools, and gets the feature-not-supported code.
+    with endpoint.connect() as conn, pytest.raises(psycopg.errors.FeatureNotSupported) as refused:
+        conn.execute("DESCRIBE orders")
+    message = refused.value.diag.message_primary
+    assert message.startswith("DESCRIBE is not run: pseudogate runs only SELECT queries.")
+    assert "Run \\dt to list the tables, or \\d+ with a table's name for its columns." in message
+    assert "describe_table" not in message
+    assert sent_to_database == []
+
+
+def test_a_misspelled_column_keeps_the_databases_error_code(endpoint, backend_source):
+    # Intent as for date functions above: the gateway's answer replaces the database's message,
+    # not the code clients tell errors apart by. Postgres gives 42703 for a missing column.
+    if backend_source[0] != "postgres":
+        pytest.skip("DuckDB errors carry no SQLSTATE")
+    with endpoint.connect() as conn, pytest.raises(psycopg.errors.UndefinedColumn, match="Its columns: id, full_name"):
+        conn.execute("SELECT emial FROM customers")
+
+
 def test_a_transaction_block_fails_and_recovers_as_in_postgres(endpoint, sent_to_database):
     with endpoint.connect(autocommit=False) as conn:
         conn.execute("SELECT 1")
