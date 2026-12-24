@@ -363,7 +363,7 @@ def test_identifiers_come_back_as_realistic_stand_ins(clinic, clinic_values):
     for full, first, last, employer, *numbers in rows:
         assert full.split(" ")[0] in firsts and full.split(" ")[1] in lasts
         assert first in firsts and last in lasts
-        assert employer == "NULL" or employer.rsplit(" ", 2)[0] in lasts  # a surname, a trade and an ending
+        assert employer == "NULL" or employer.rsplit(" ", 2)[0] in lasts  # a surname, a firm word and an ending
         for (column, shape), value in zip(SHAPES.items(), numbers):
             assert value == "NULL" or shape.fullmatch(value), column
     for ip, url in logins:
