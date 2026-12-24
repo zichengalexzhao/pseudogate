@@ -56,6 +56,7 @@ REFUSAL_CODES = {
     "statements": "42601",
     "parameter": "0A000",
     "table-clause": "0A000",
+    "table-alias": "42712",
     "typed-filter": "42804",
     "token-math": "0A000",
     "still-checking": "55000",

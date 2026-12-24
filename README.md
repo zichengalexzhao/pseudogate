@@ -499,9 +499,21 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
 ## What the agent can and cannot do
 
 Every query is parsed with [sqlglot](https://github.com/tobymao/sqlglot). Each
-table with personal columns is replaced by a subquery that turns those columns
-into tokens, so everything above it (joins, functions, `SELECT *`, whole-row
-references, error messages) sees only tokens.
+table is replaced by a subquery that lists the columns pseudogate checked when it
+started and turns the personal ones into tokens, so everything above it (joins,
+functions, `SELECT *`, whole-row references, error messages) sees only tokens. A
+column the table gains later, such as one a migration adds, is not in that list: the
+agent cannot read it by name, through `*` or in a whole row until pseudogate restarts
+and checks it. A column the table loses or renames after startup makes each query on
+that table fail, with an answer that says so, until a restart. Nor can the agent read
+columns the database adds to every table, such as DuckDB's `rowid` or Postgres's
+`ctid`. The exception is a BigQuery table partitioned by load time: outside PHI mode
+the agent can filter on and select its `_PARTITIONTIME` and `_PARTITIONDATE`, so a
+query reads only the partitions it filters on, and `list_tables` and `schema` name
+them. A query that names one also gets it through `*`, as `pseudogate_partitiontime`
+or `pseudogate_partitiondate`, since BigQuery reserves the names. Table clauses that
+choose rows or a version stay on the table inside the subquery: `TABLESAMPLE`,
+Postgres's `ONLY` and BigQuery's `FOR SYSTEM_TIME AS OF`.
 
 The agent can:
 
@@ -546,6 +558,10 @@ pseudogate refuses, with a message saying what to do instead:
   `getenv`, `current_setting`, `nextval` and the like); add more with `allow_functions`
 - query parameters (the Postgres endpoint puts a client's bound parameters into the
   query as typed values)
+- two different tables of one name read without aliases in one query, such as
+  `main.orders` and `archive.orders`, since each subquery is named after its table alone
+  (reason `table-alias`); give each an alias. `WITH ORDINALITY` on a table is refused too
+  (reason `table-clause`)
 
 When the database rejects a query because it hands a token column to a function, cast,
 arithmetic or comparison that needs the column's stored type, such as `year(birth_date)`
@@ -554,7 +570,8 @@ do with it instead, not the database's error.
 
 When the database reports a column that does not exist, such as `SELECT emial FROM
 customers`, pseudogate answers with the table that lacks it, that table's columns and the
-database's own close matches:
+database's own close matches. When the database names none, as DuckDB does for `o.totl`
+after an alias, pseudogate names the table's columns spelled most like it:
 
 ```text
 The database rejected the query. Column emial is not in main.customers. Its columns: id,
@@ -1689,9 +1706,10 @@ those are installed, and skip those checks when not. Optional suites:
   load the demo clinic into a `clinic` schema there and drop it when they end. CI
   runs them against a Postgres on the runner.
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
-  works). The tests load the demo tables into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
-  (default `pseudogate_demo`). They use Application Default Credentials, or an access
-  token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
+  works). The tests load the demo tables, and two copies of `orders` partitioned by
+  `customer_id` ranges and by load day, into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
+  (default `pseudogate_demo`), and leave the dataset in place for the next run. They use
+  Application Default Credentials, or an access token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
 
 The PHI accuracy bench measures, for each of the 18 Safe Harbor identifier kinds, how many
 identifiers free-text cleaning leaves raw in text and JSON, on public synthetic health records

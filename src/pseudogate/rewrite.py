@@ -1,11 +1,13 @@
 """Rewrite an agent's SQL so personal columns can only be read as tokens, and secret-named columns are left out.
 
-Every reference to a table with personal or hidden columns is replaced by a subquery over that
-table which already returns tokens in the personal columns and omits the hidden ones. Whatever
+Every reference to a served table is replaced by a subquery over that table which lists exactly
+the columns the catalog holds: tokens in the personal columns, the hidden ones left out. Whatever
 the agent's SQL does next (joins, filters, functions, whole-row references, error messages), it
-only ever sees tokens, because the raw values are hidden below the subquery. The other checks
-here keep the agent away from paths around that subquery: other statements, table
-functions, functions that read data by name, and tables outside the catalog.
+only ever sees tokens, because the raw values are hidden below the subquery. A column the table
+gained after the catalog loaded, which no rule has checked, is not in the list, so the agent
+cannot read it by name, through ``*`` or in a whole row. The other checks here keep the agent
+away from paths around that subquery: other statements, table functions, functions that read
+data by name, and tables outside the catalog.
 """
 
 from __future__ import annotations
@@ -80,10 +82,14 @@ COMPARISONS = (
 )
 
 # Table clauses that stay on the raw table inside the token subquery: they choose
-# which rows or which version are read, never which values come out.
-INNER_TABLE_ARGS = ("version", "system_time", "when", "only", "sample", "partition")
+# which rows or which version are read, or how, never which values come out. sqlglot writes
+# no table hint, such as WITH (NOLOCK), in these dialects, so a kept hint is left out of the SQL sent.
+INNER_TABLE_ARGS = ("version", "system_time", "when", "only", "sample", "partition", "hints")
 # Table clauses that move outside, onto the token subquery.
 OUTER_TABLE_ARGS = ("alias", "pivots", "joins", "laterals")
+# How a refusal names a table clause the subquery cannot keep. None runs on a table in DuckDB,
+# Postgres or BigQuery either: WITH ORDINALITY is for table functions.
+UNKEPT_CLAUSE_NAMES = {"ordinality": "WITH ORDINALITY"}
 
 
 # The endpoint for Postgres clients swaps these for hints that name its own commands.
@@ -163,6 +169,12 @@ def rewrite(
             )
         sources.append((node, table))
 
+    named_columns = frozenset(
+        ascii_lower(node.name) for node in tree.find_all(exp.Column) if not isinstance(node.this, exp.Star)
+    )
+    # PHI mode serves no load time: rows loaded each day, such as visits, would give away their day.
+    pseudo = frozenset() if phi else {ascii_lower(p) for _, t in sources for p in t.pseudo_columns} & named_columns
+
     typed_text = _typed_text(tree)
     swaps: list[tuple[exp.Literal, str]] = []
     typed_tokens: list[Column] = []
@@ -182,35 +194,30 @@ def rewrite(
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
         text_pieces = phi_rules.cut_pieces(tree, phi_rules.check_text(tree, sources))
-        _refuse_token_math(tree, token_column, sources, dialect)
+        _refuse_token_math(tree, token_column, sources, dialect, pseudo)
         text_columns = _text_output_columns(tree, sources)
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
     # After cut_pieces, which leaves a piece's whole column where its start and length were,
     # and before the token subqueries, whose own SQL holds literals the client did not type.
-    built_outputs = _built_outputs(tree, sources, dialect, phi=phi is not None)
+    built_outputs = _built_outputs(tree, sources, dialect, pseudo, phi=phi is not None)
     columns = _read_columns(tree, sources)
     references = _references(sources)
-    named_columns = frozenset(
-        ascii_lower(node.name) for node in tree.find_all(exp.Column) if not isinstance(node.this, exp.Star)
-    )
 
+    for column in tree.find_all(exp.Column):
+        if ascii_lower(column.name) in pseudo:
+            column.set("this", exp.to_identifier(pseudo_column_alias(column.name)))
+
+    # Every table is replaced, not only those with personal columns: the subquery's column list
+    # is what keeps a column the catalog does not hold away from the agent.
+    _refuse_shared_names(tree, sources, dialect)
     uses_key = False
     for node, table in sources:
-        hidden = any(c.hidden for c in table.columns)
-        if phi and any(c.change not in (phi_rules.VALUE, phi_rules.PUBLIC) for c in table.columns):
-            _unqualify_columns(tree, node)
-            node.replace(_token_subquery(node, table, catalog, phi.cutoff()))
+        _unqualify_columns(tree, node, table, catalog)
+        node.replace(_token_subquery(node, table, catalog, phi.cutoff() if phi else None, pseudo))
+        if phi:
             uses_key = uses_key or any(c.change == phi_rules.FAKE for c in table.columns)
-        elif not phi and (table.personal or hidden):
-            _unqualify_columns(tree, node)
-            node.replace(_token_subquery(node, table, catalog))
-            uses_key = uses_key or bool(table.personal)
         else:
-            ref = catalog.table_ref(table)
-            for key, value in node.args.items():
-                if key not in ("this", "db", "catalog") and value is not None:
-                    ref.set(key, value)
-            node.replace(ref)
+            uses_key = uses_key or bool(table.personal)
 
     _cap_rows(tree, max_rows + 1)
     unique = list({id(t): t for _, t in sources}.values())
@@ -634,22 +641,64 @@ def _in_recursive_term(table: exp.Table, body: exp.Expression) -> bool:
     return False
 
 
-def _unqualify_columns(tree: exp.Expression, node: exp.Table) -> None:
+def _unqualify_columns(tree: exp.Expression, node: exp.Table, table: Table, catalog: Catalog) -> None:
     """Drop the schema from columns that name it with an unaliased table: main.customers.id.
 
     The table becomes a subquery named after the table alone, which a column naming the
-    schema too no longer finds. BI tools such as Metabase write every column this way.
+    schema too no longer finds. BI tools such as Metabase write every column this way, and
+    DuckDB and Postgres also find ``public.orders.id`` when the FROM item is plain ``orders``,
+    so the column is matched against the schema the table resolved to, not the one written.
     """
-    if node.args.get("alias") is not None or not node.db:
+    if node.args.get("alias") is not None:
         return
-    names = [ascii_lower(node.catalog), ascii_lower(node.db), ascii_lower(node.name)]
+    dialect = catalog.dialect
+    name = normalize(node.this, dialect)
     for column in tree.find_all(exp.Column):
-        if not column.args.get("db"):
+        qualifier, db, written = (column.args.get(key) for key in ("table", "db", "catalog"))
+        if not isinstance(qualifier, exp.Identifier) or not isinstance(db, exp.Identifier):
             continue
-        written = [ascii_lower(column.catalog), ascii_lower(column.db), ascii_lower(column.table)]
-        if written[1:] == names[1:] and written[0] in ("", names[0]):
-            column.set("db", None)
-            column.set("catalog", None)
+        if normalize(qualifier, dialect) != name or not catalog.same_name(db, table.schema):
+            continue
+        if written is not None and not (
+            isinstance(written, exp.Identifier) and catalog.same_name(written, table.database or catalog.database)
+        ):
+            continue
+        column.set("db", None)
+        column.set("catalog", None)
+
+
+def _refuse_shared_names(tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str) -> None:
+    """Refuse two different tables read under one name with no alias, such as main.orders and other.orders.
+
+    Each becomes a subquery named after the table alone. In one FROM clause the database would
+    refuse the two equal names, and a column that tells them apart by its schema, as
+    ``other.orders.id`` does, loses the schema and could find the other table.
+    """
+    unaliased: dict[str, list[tuple[exp.Table, Table]]] = {}
+    for node, table in sources:
+        if node.args.get("alias") is None:
+            unaliased.setdefault(normalize(node.this, dialect), []).append((node, table))
+    qualified = {
+        normalize(column.args["table"], dialect)
+        for column in tree.find_all(exp.Column)
+        if isinstance(column.args.get("db"), exp.Identifier) and isinstance(column.args.get("table"), exp.Identifier)
+    }
+    for name, found in unaliased.items():
+        tables = list({id(table): table for _, table in found}.values())
+        if len(tables) < 2:
+            continue
+        # The SELECT whose FROM clause each one sits in.
+        scopes = {}
+        for node, table in found:
+            scopes.setdefault(id(node.find_ancestor(exp.Select)), set()).add(id(table))
+        if name in qualified or any(len(ids) > 1 for ids in scopes.values()):
+            listed = " and ".join(sorted(t.display_name for t in tables))
+            raise Refused(
+                "table-alias",
+                f"{listed} are both read without an alias, and pseudogate names each table it reads by its "
+                "name alone, so the two would share one name. Give each its own alias, such as "
+                f"{tables[0].display_name} AS a, and name their columns through the aliases.",
+            )
 
 
 def _refuse_owner_hidden(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> None:
@@ -667,9 +716,20 @@ def _refuse_owner_hidden(tree: exp.Expression, sources: list[tuple[exp.Table, Ta
         )
 
 
-def _token_subquery(node: exp.Table, table: Table, catalog: Catalog, birth_cutoff: int | None = None) -> exp.Subquery:
-    """The subquery that stands in for a table: tokens for personal columns, or with
-    ``birth_cutoff`` set, every column's PHI mode change (phi.py)."""
+def pseudo_column_alias(name: str) -> str:
+    """The name the token subquery gives a pseudo-column such as _PARTITIONTIME. BigQuery reserves
+    the pseudo-column's own name and selects it only under an alias, so the agent's references to
+    it are renamed to this one."""
+    return "pseudogate" + ascii_lower(name)
+
+
+def _token_subquery(
+    node: exp.Table, table: Table, catalog: Catalog, birth_cutoff: int | None = None, pseudo: frozenset[str] = frozenset()
+) -> exp.Subquery:
+    """The subquery that stands in for a table, listing the catalog's columns and no other: tokens
+    for personal columns, or with ``birth_cutoff`` set, every column's PHI mode change (phi.py).
+    The table's pseudo-columns whose lowercase names are in ``pseudo`` are listed too, only when
+    the query names them, so SELECT * reads what it reads on the table itself."""
     dialect = catalog.dialect
     unsupported = [
         key for key, value in node.args.items()
@@ -677,10 +737,11 @@ def _token_subquery(node: exp.Table, table: Table, catalog: Catalog, birth_cutof
         and key not in ("this", "db", "catalog", *INNER_TABLE_ARGS, *OUTER_TABLE_ARGS)
     ]
     if unsupported:
+        clause = UNKEPT_CLAUSE_NAMES.get(unsupported[0], "That table clause")
         raise Refused(
             "table-clause",
-            f"That table clause is not supported on {table.display_name}, "
-            + ("which PHI mode changes." if birth_cutoff is not None else "which has personal or hidden columns."),
+            f"{clause} is not supported on {table.display_name}: pseudogate reads every table through a "
+            "subquery of the columns it serves, and the clause cannot be kept there. Leave it out.",
         )
     inner = catalog.table_ref(table)
     for key in INNER_TABLE_ARGS:
@@ -704,6 +765,9 @@ def _token_subquery(node: exp.Table, table: Table, catalog: Catalog, birth_cutof
     if not projection:
         # Every column is removed or withheld: the table still answers COUNT(*).
         projection.append(exp.alias_(exp.Literal.number(1), "pseudogate_no_columns", quoted=True))
+    for name in table.pseudo_columns:
+        if ascii_lower(name) in pseudo:
+            projection.append(exp.alias_(exp.column(name), pseudo_column_alias(name), quoted=True))
     subquery = exp.Subquery(this=exp.select(*projection).from_(inner))
     alias = node.args.get("alias") or exp.TableAlias(this=node.this.copy())
     subquery.set("alias", alias)
@@ -846,7 +910,9 @@ _STILL_WORKS = "Group by it, count it, or filter on a token already seen."
 _UNKNOWN = object()
 
 
-def _refuse_token_math(tree: exp.Expression, token_column, sources: list[tuple[exp.Table, Table]], dialect: str) -> None:
+def _refuse_token_math(
+    tree: exp.Expression, token_column, sources: list[tuple[exp.Table, Table]], dialect: str, pseudo: frozenset[str]
+) -> None:
     """Refuse ORDER BY, MIN, MAX, substr and length on a token column.
 
     The answer would be about the token, not the value. PHI mode already refuses
@@ -854,7 +920,7 @@ def _refuse_token_math(tree: exp.Expression, token_column, sources: list[tuple[e
     name a CTE or subquery gives the token; a position pseudogate cannot follow is
     refused when the query reads a token column.
     """
-    trace = _TokenTrace(tree, token_column, sources, dialect)
+    trace = _TokenTrace(tree, token_column, sources, dialect, pseudo)
     for node in tree.find_all(*_TOKEN_MATH, exp.Anonymous):
         if isinstance(node, exp.Anonymous):
             operation = _TOKEN_MATH_NAMES.get(ascii_lower(str(node.name)))
@@ -993,12 +1059,14 @@ def _is_star(node: exp.Expression) -> bool:
 class _OutputTrace:
     """Follows a query's output columns, in order, through stars, CTEs, subqueries and set operations.
 
-    A star over a catalog table, a CTE or a subquery stands for its columns in FROM order. A
-    subclass says what an output's entry is: ``_item`` for a select item, ``_catalog`` for each
-    column of a catalog table, ``_values`` for each column of a VALUES list.
+    A star over a catalog table, a CTE or a subquery stands for its columns in FROM order, a
+    catalog table's as _token_subquery serves them. A subclass says what an output's entry is:
+    ``_item`` for a select item, ``_catalog`` for each column of a catalog table, ``_values``
+    for each column of a VALUES list.
     """
 
-    def __init__(self, sources: list[tuple[exp.Table, Table]], dialect: str):
+    def __init__(self, sources: list[tuple[exp.Table, Table]], dialect: str, pseudo: frozenset[str]):
+        self._pseudo = pseudo  # the pseudo-columns the query names, which _token_subquery lists last
         self._dialect = dialect
         self._tables = {id(node): table for node, table in sources}
         self._open: set[int] = set()  # CTEs being expanded, since a recursive one reads itself
@@ -1041,6 +1109,13 @@ class _OutputTrace:
 
     def _values(self, node: exp.Values) -> list:
         return [_UNKNOWN]
+
+    def _served(self, table: Table) -> list[Column | None]:
+        """The columns _token_subquery serves outside PHI mode, in its order: a position counts
+        what the database sees, not the catalog. None stands for the placeholder of a table
+        with no column left and for each pseudo-column the query names."""
+        served: list[Column | None] = [column for column in table.columns if not column.hidden] or [None]
+        return served + [None for name in table.pseudo_columns if ascii_lower(name) in self._pseudo]
 
     def _star(self, select: exp.Select, star: exp.Expression) -> list:
         from_ = select.args.get("from_")
@@ -1107,13 +1182,19 @@ class _TokenTrace(_OutputTrace):
 
     That is a token column itself, and each name the query gives one further on: an alias of
     the bare column, a column list on a CTE, a subquery or a table, and the output name of a
-    set operation. A catalog table's columns stand in a star as the catalog lists them. Names
-    are matched without following scopes, as _token_column_finder matches them, so a name that
-    carries a token anywhere in the query counts everywhere in it.
+    set operation. Names are matched without following scopes, as _token_column_finder matches
+    them, so a name that carries a token anywhere in the query counts everywhere in it.
     """
 
-    def __init__(self, tree: exp.Expression, token_column, sources: list[tuple[exp.Table, Table]], dialect: str):
-        super().__init__(sources, dialect)
+    def __init__(
+        self,
+        tree: exp.Expression,
+        token_column,
+        sources: list[tuple[exp.Table, Table]],
+        dialect: str,
+        pseudo: frozenset[str],
+    ):
+        super().__init__(sources, dialect, pseudo)
         self.token_column = token_column
         self.reads_tokens = any(table.personal for _, table in sources)
         self._references = {ascii_lower(node.alias_or_name) for node, _ in sources}
@@ -1141,7 +1222,7 @@ class _TokenTrace(_OutputTrace):
         return self.bare(node)
 
     def _catalog(self, table: Table) -> list:
-        return [column if column.kind else None for column in table.columns]
+        return [column if column is not None and column.kind else None for column in self._served(table)]
 
     def _renames(self, tree: exp.Expression):
         for alias in tree.find_all(exp.Alias):
@@ -1208,7 +1289,7 @@ _CARRYING_FUNCTIONS = frozenset({"to_json", "to_jsonb", "row_to_json", "array_to
 
 
 def _built_outputs(
-    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str, *, phi: bool
+    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str, pseudo: frozenset[str], *, phi: bool
 ) -> tuple[bool, ...] | None:
     """For each output column, whether the query can build its value rather than read one stored
     value; empty when it builds none, None when the select list cannot be traced.
@@ -1219,7 +1300,7 @@ def _built_outputs(
     'kenji.bauer' || '@example.com' or written as a struct key, or from letters cut out of
     stored text and joined, as in substr(city, 1, 1) || substr(city, 4, 1) || ...
     """
-    trace = _BuiltTrace(tree, sources, dialect, phi)
+    trace = _BuiltTrace(tree, sources, dialect, pseudo, phi)
     if not trace.built(tree):
         return ()
     outputs = trace.outputs(tree)
@@ -1246,8 +1327,10 @@ class _BuiltTrace(_OutputTrace):
     not count.
     """
 
-    def __init__(self, tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str, phi: bool):
-        super().__init__(sources, dialect)
+    def __init__(
+        self, tree: exp.Expression, sources: list[tuple[exp.Table, Table]], dialect: str, pseudo: frozenset[str], phi: bool
+    ):
+        super().__init__(sources, dialect, pseudo)
         self._phi = phi
         # The names of the CTEs, subqueries and VALUES lists a FROM reads: each can be read whole.
         self._derived = {
@@ -1310,8 +1393,7 @@ class _BuiltTrace(_OutputTrace):
         return self.built(node)
 
     def _catalog(self, table: Table) -> list:
-        served = _served_outputs(table) if self._phi else [c for c in table.columns if not c.hidden]
-        return [False] * len(served)
+        return [False] * len(_served_outputs(table) if self._phi else self._served(table))
 
     def _values(self, node: exp.Values) -> list:
         if not node.expressions:
@@ -1330,7 +1412,8 @@ class _BuiltTrace(_OutputTrace):
             return True
         if qualifier in self._catalog_columns:
             return False  # a field of a catalog column, such as a struct's
-        if name in self._catalog_columns or name in self._names:
+        # A load-time column the query names is one of the table's, a date or timestamp with no fields.
+        if name in self._catalog_columns or name in self._names or (not qualifier and name in self._pseudo):
             return False
         return qualifier != "" or name not in self._catalog_tables  # a catalog table read whole is not built
 

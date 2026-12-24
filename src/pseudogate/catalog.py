@@ -7,6 +7,11 @@ from dataclasses import dataclass, field
 from sqlglot import exp
 
 
+# The pseudo-columns of a BigQuery table partitioned by load time, which hold when each row was
+# loaded; only a table split by day has _PARTITIONDATE.
+LOAD_TIME_COLUMNS = ("_PARTITIONTIME", "_PARTITIONDATE")
+
+
 @dataclass
 class Column:
     name: str
@@ -31,6 +36,10 @@ class Table:
     columns: list[Column]
     description: str = ""
     database: str = ""  # BigQuery project; empty for DuckDB and Postgres
+    # Columns the database adds that a query may still read, though no rule checked them: the
+    # LOAD_TIME_COLUMNS of a BigQuery table partitioned by load time. Without them such a table
+    # cannot skip partitions.
+    pseudo_columns: tuple[str, ...] = ()
 
     @property
     def display_name(self) -> str:
@@ -100,6 +109,10 @@ class Catalog:
             if found is not None:
                 return found
         return None
+
+    def same_name(self, identifier: exp.Identifier, stored_name: str) -> bool:
+        """Whether a name written in SQL finds a schema or database name stored from the database."""
+        return normalize(identifier, self.dialect) == self._fold(stored_name)
 
     def find(self, display_name: str) -> Table | None:
         """Look a table up by the name list_tables shows, or by its bare name when unique."""

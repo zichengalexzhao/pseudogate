@@ -357,10 +357,12 @@ def test_a_misspelled_column_is_answered_with_the_table_and_its_columns(gateway,
 
 
 def test_a_misspelled_column_after_a_table_alias_names_that_table(gateway, backend_source):
+    # DuckDB names no close match for o.totl once orders is read through a subquery, so there
+    # pseudogate names the column spelled most like it instead of the database.
     with pytest.raises(GatewayError) as rejected:
         gateway.run_query("SELECT c.city, o.totl FROM customers c JOIN orders o ON o.customer_id = c.id")
-    head, _, matches = str(rejected.value).partition(" The database's closest matches: ")
-    assert head == (
+    head, _, matches = str(rejected.value).partition(" closest matches: ")
+    assert head.rsplit(" The", 1)[0] == (
         f"The database rejected the query. Column totl is not in {SCHEMA[backend_source[0]]}.orders. "
         "Its columns: id, customer_id, ordered_on, total, status."
     )
