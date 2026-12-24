@@ -135,7 +135,6 @@ def test_phi_mode_follows_bigquery_foreign_keys():
         "SELECT DATE_BUCKET(ordered_on, INTERVAL 7 DAY) AS week, COUNT(*) FROM orders GROUP BY week",
         "SELECT DATETIME_BUCKET(DATETIME(ordered_on), INTERVAL 1 DAY) FROM orders",
         "SELECT TIMESTAMP_BUCKET(TIMESTAMP(ordered_on), INTERVAL 1 HOUR) FROM orders",
-        "SELECT IFERROR(total / 0, 0) FROM orders",
     ],
 )
 def test_bigquery_functions_allowed_by_name_reach_the_dry_run(stand_in_gateway, sql):
@@ -145,6 +144,16 @@ def test_bigquery_functions_allowed_by_name_reach_the_dry_run(stand_in_gateway, 
     with pytest.raises(GatewayError, match="Refused before running: this query would scan 5.0 GB"):
         stand_in_gateway(client).run_query(sql)
     assert [job.dry_run for job in client.jobs] == [True]
+
+
+@pytest.mark.parametrize("sql", ["SELECT ISERROR(total / 0) FROM orders", "SELECT IFERROR(total / 0, 0) FROM orders"])
+def test_functions_bigquery_lacks_are_refused_before_the_dry_run(stand_in_gateway, sql):
+    # A live BigQuery project answered Function not found for ISERROR and for IFERROR.
+    client = DryRunOnly(scanned=1)
+    with pytest.raises(GatewayError) as refusal:
+        stand_in_gateway(client).run_query(sql)
+    assert refusal.value.reason == "function"
+    assert client.jobs == []
 
 
 def test_dry_run_that_is_not_a_select_is_refused(stand_in_gateway):
@@ -297,11 +306,3 @@ def test_live_time_bucket_functions_run(bigquery_demo):
         "TIMESTAMP_BUCKET(TIMESTAMP '2025-01-08 10:30:00 UTC', INTERVAL 1 HOUR)"
     )
     assert table_rows(rows) == [["2025-01-05", "2025-01-08T10:00:00", "2025-01-08T10:00:00+00:00"]]
-
-
-def test_live_iferror_runs(bigquery_demo):
-    # IFERROR is on the BigQuery allow-list. A live project answered Function not found for ISERROR, and
-    # NULLIFERROR, from the same family, left the list with it without being tried.
-    gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
-    rows = gateway.run_query("SELECT IFERROR(CAST('abc' AS INT64), 0) AS n")
-    assert table_rows(rows) == [["0"]]
