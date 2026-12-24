@@ -603,7 +603,7 @@ def test_a_misspelled_column_lists_only_the_columns_phi_mode_serves(clinic, clin
     assert head == (
         f"The database rejected the query. Column nmae is not in {schema}.patients. Its columns: id, mrn, "
         "first_name, last_name, full_name, ssn, drivers_license, birth_date, age, state, zip, email, phone, "
-        "fax, primary_provider_id, deceased, death_date."
+        "fax, primary_provider_id, deceased, death_date, employer."
     )
     assert [name for name in HIDDEN["patients"] if name in matches] == []
 
