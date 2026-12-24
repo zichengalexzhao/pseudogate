@@ -466,7 +466,7 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   notice handlers are added after the connection opens. Removed and withheld columns are
   not listed. Each other column is typed as it comes back:
   stand-ins, birth-year and age groups, 3-digit ZIP codes and cleaned text, JSON and
-  checkpoint blobs are `text`, and years are `integer` (`bigint` on BigQuery). `\d+` with
+  checkpoint blobs are `text`, and years, which come back as text such as `'2024'` or `'1936 or earlier'`, are `text` too, so a filter compares them with a quoted year. `\d+` with
   a table's name says what each column comes back as, and naming a removed or withheld
   column is refused as a column that does not exist. PHI mode was tried with psql 16 and
   18, psycopg 3 and pgjdbc 42.7, on DuckDB and Postgres.
@@ -789,8 +789,7 @@ legal advice. Use it under a business associate agreement or an expert's review.
 PHI mode gives many columns one change drawn from the HIPAA Safe Harbor list
 ([45 CFR 164.514(b)(2)](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-E/section-164.514)).
 It does not apply that method in full. A number whose name matches no rule stays
-as stored, a non-birth date keeps its year even when that year shows an age over
-89, and employer names are not covered. It can miss identifiers.
+as stored, and employer names are not covered. It can miss identifiers.
 A column's change is made inside the database, so its raw value never leaves it, except for
 text, JSON and binary columns: with the phi extra, pseudogate reads those raw and cleans them
 in its own process before any reply. Without it, text and JSON are withheld with the command
@@ -811,7 +810,7 @@ pseudogate logs the limit once at every start in PHI mode.
 | Column | Comes back as |
 | --- | --- |
 | Names, `id`, `*_id`, primary and foreign keys, and the identifiers Safe Harbor lists (phone, fax, email, SSN, medical record, health plan, account, license, vehicle, device, URL and IP numbers) | a made-up stand-in, see below |
-| `DATE` and `TIMESTAMP` | the year |
+| `DATE` and `TIMESTAMP` | the year; a year 90 or more years back becomes one value, such as `1936 or earlier` |
 | a birth date or birth year | the year; years 90 or more years back become one value, such as `1936 or earlier` |
 | an age | the age; over 89 becomes `90 or older` |
 | a ZIP code, text or number | its first 3 digits, or `000` where that 3-digit area had 20,000 people or fewer in the 2020 Census |
@@ -922,7 +921,7 @@ The finder is [OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1](https://huggingfa
 (Apache-2.0), pinned to revision `a2360d3f42526fc660ac3b2b2301e1c2d94eba61`, run on the CPU
 through transformers as a Presidio recognizer, plus Presidio's pattern recognizers, plus four
 rules: a word with 5 or more digits, or 3 or more digits and a letter, except a year or a unit;
-a date kept as its year; an age over 89 kept as `90 or older`; a cell or JSON string that is a
+a date kept as its year, and a year 90 or more years back kept as one group such as `1936 or earlier`; an age over 89 kept as `90 or older`; a cell or JSON string that is a
 short code alone, kept as it is. A short code is one letter, such as a sex code `F`; two
 letters in one case, such as a state code `DC` or `wa` or a blood type `AB`; or three ASCII
 letters in one case, such as a currency `USD`, an airport `SFO` or a unit `mcg`, unless they
@@ -945,14 +944,14 @@ uvx install PyTorch built for CUDA, several GB more; for the CPU build, run
 `pip install 'pseudogate[phi]'`.
 
 Stand-ins look like real values, so an agent cannot tell from real ones an identifier the
-finder missed, and that miss is hard to spot. Years, 3-digit ZIP codes, sex, clinical values
-and unmatched numbers come back as stored. It is not a promise that none is missed.
+finder missed, and that miss is hard to spot. A year 90 or more years back comes back grouped. Other years, 3-digit ZIP codes, sex,
+clinical values and unmatched numbers come back as stored. It is not a promise that none is missed.
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
 Nemotron-PII and on 200 made-up agent traces. PHI mode left 47 of 5,960 identifiers raw on the
-health records (0.8%) and 0 of 6,002 on the traces. Of the 47, 7 are years alone, which Safe
-Harbor and the date rule keep; 35 are labels in the test set that are not identifiers in the
-text, such as `Date of Service`, `Dr.` or a blank string; 5 are identifiers the finder missed. The
+health records (0.8%) and 0 of 6,002 on the traces. Of the 47, 7 are years alone (a year 90 or more years back is grouped, a later year is kept), 35 are labels in the test set that are not
+identifiers in the text, such as `Date of Service`, `Dr.` or a blank string, and 5 are
+identifiers the finder missed. The
 bench fails when a change leaves more raw than that (`bench/phi/phi-ceiling.json`). Per kind,
 the share removed on the health records by free-text cleaning (`clean_free_text`), then by PHI
 mode:
@@ -961,7 +960,7 @@ mode:
 | --- | --- | --- | --- |
 | Names | stand-in | model | 89% → 99.5% |
 | Places smaller than a state | street, city and county removed; ZIP to 3 digits | model | 49% → 99% |
-| Dates other than the year, ages over 89 | year; age over 89 grouped | model; year kept | 1% → 97% |
+| Dates other than the year, ages over 89 | year; a year 90 or more years back grouped; age over 89 grouped | model; a year 90 or more years back grouped | 1% → 97% |
 | Phone | stand-in | pattern, model | 99.5% → 100% |
 | Fax | stand-in | pattern, model | 100% → 100% |
 | Email | stand-in | pattern, model | 100% → 100% |

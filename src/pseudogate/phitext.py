@@ -2,8 +2,9 @@
 
 The finder is OpenMed's clinical token classifier, pinned and run on the CPU as a Presidio
 recognizer, plus Presidio's pattern recognizers. Our rules sit on top: a catch-all code
-rule, dates kept as their year, ages over 89 shown as "90 or older", and a text that is a
-short code alone (one letter, two letters in one case, or three letters in one case that are
+rule, dates kept as their year, a year 90 or more years back shown as one group, ages over 89
+shown as "90 or older", and a text that is a short code alone (one letter, two letters in one
+case, or three letters in one case that are
 not a Census name) kept as it is. Each find is swapped for a fake from the run's shared table
 (fakes.py). Without the phi extra the columns stay withheld and the startup line names what to
 install.
@@ -119,14 +120,21 @@ _PATTERN_KIND = {
     "CRYPTO": "SECRET",
 }
 # Where spans overlap, the joined span takes the kind listed first: a removal or a date's year
-# wins, a code span loses to a specific kind the model or a pattern named, and an age loses to
-# everything, because an age of 89 or under is kept as it is and would keep the rest with it.
-_PRIORITY = {"REMOVE": 0, "DATE": 1, "ZIP": 2, "ID": 8, "AGE": 9}
-_RULE_KINDS = frozenset({"DATE", "AGE", "ZIP", "REMOVE"})
+# wins, a code span loses to a specific kind the model or a pattern named, and an age, then a year alone, rank last: an age of 89 or under is kept as it is and would
+# keep the rest with it.
+_PRIORITY = {"REMOVE": 0, "DATE": 1, "ZIP": 2, "ID": 8, "AGE": 9, "YEAR": 10}
+_RULE_KINDS = frozenset({"DATE", "AGE", "ZIP", "REMOVE", "YEAR"})
+# A year the finder already marked keeps that mark. This span only groups a year the finder left,
+# so a recent year the finder replaced is not put back as a year.
+# A number inside a decimal, or before a multi-letter time or dose unit, is not a year: "1920 mL".
+_YEAR_ALONE = re.compile(
+    r"(?<![\d.])\b(?:19|20)\d\d\b(?!\.\d)(?!\s?(?i:hrs?|hours?|mg|mcg|ml|units?|kcal|mmhg|bpm|min|mins|sec|secs)\b)"
+)
 _SPACE_BETWEEN = re.compile(r"[ \t]{1,3}")
 
 _WORD = re.compile(r"[A-Za-z0-9#_-]+")
-# A year alone is not an identifier. A dose, a time unit or an ordinal is not one either.
+# The code rule skips a year, which year_spans groups when it is 90 or more years back, and a dose,
+# a time unit or an ordinal.
 _YEAR_WORD = re.compile(r"(19|20)\d\d")
 _UNIT = re.compile(
     r"(?i)^\d+(mg|mcg|ml|l|g|kg|lb|lbs|cm|mm|mmhg|bpm|iu|units?|hrs?|min|mins|sec|y|yr|yrs|yo|st|nd|rd|th|k|m|am|pm)$"
@@ -140,6 +148,8 @@ _DATES = (
     re.compile(rf"\b{_MONTH}\.?\s+\d{{1,2}},?\s+(?:19|20)\d\d\b"),
     re.compile(rf"\b\d{{1,2}}\s+{_MONTH}\.?\s+(?:19|20)\d\d\b"),
     re.compile(r"\b\d{1,2}[/-]\d{1,2}[/-](?:19|20)\d\d\b"),
+    re.compile(r"\b\d{1,2}\.\d{1,2}\.(?:19|20)\d\d\b"),
+    re.compile(r"\b(?:19|20)\d\d\.\d{1,2}\.\d{1,2}\b"),
 )
 # "94 years old", "94-year-old", "94 y/o", "age 94", "aged: 94". The whole phrase is the span, so an
 # age over 89 becomes "90 or older" and the words around it do not repeat the age.
@@ -191,8 +201,13 @@ def code_spans(text: str) -> list[Span]:
 
 
 def date_spans(text: str) -> list[Span]:
-    """Dates the year rule keeps as their year. A year alone is not a date span."""
+    """Dates the year rule keeps as their year. A year alone is a year span, not a date span."""
     return [Span(m.start(), m.end(), "DATE") for pattern in _DATES for m in pattern.finditer(text)]
+
+
+def year_spans(text: str) -> list[Span]:
+    """Years standing alone. The replacement groups one that is 90 or more years back."""
+    return [Span(m.start(), m.end(), "YEAR") for m in _YEAR_ALONE.finditer(text)]
 
 
 def age_spans(text: str) -> list[Span]:
@@ -320,7 +335,7 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     """
     if _is_short_code(text):
         return []
-    spans = list(found) + code_spans(text) + date_spans(text) + age_spans(text)
+    spans = list(found) + code_spans(text) + date_spans(text) + year_spans(text) + age_spans(text)
     return _join_names(text, _merge(spans))
 
 
@@ -425,7 +440,7 @@ class Cleaner:
         self.fakes = fakes
         self.finder = finder
         # A callable is read for every value, so a server running across January 1 groups
-        # birth years like the SQL path does on the day of each query.
+        # years like the SQL path does on the day of each query.
         self._cutoff = birth_cutoff if cutoff is None else cutoff
 
     @property
@@ -536,9 +551,7 @@ class Cleaner:
             return value
         if action == ZIP3:
             return zip3_text(value)
-        if action == YEAR:
-            return year_of(value) or None
-        if action == BIRTH_YEAR:
+        if action in (YEAR, BIRTH_YEAR):
             return birth_year_text(value, self.cutoff) or None
         if action == AGE:
             return age_value(value)
@@ -555,8 +568,8 @@ class Cleaner:
         return "".join(out)
 
     def _replacement(self, text: str, kind: str) -> str:
-        if kind == "DATE":
-            return year_of(text)
+        if kind in ("DATE", "YEAR"):
+            return birth_year_text(text, self.cutoff)
         if kind == "AGE":
             return age_value(text)
         if kind == "ZIP":

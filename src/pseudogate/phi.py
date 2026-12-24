@@ -8,7 +8,7 @@ them before any reply (phitext.py), and SQL cannot compute on them meanwhile:
 
 - identifiers become made-up stand-ins (fakes.py); the database computes their keyed token
   so joins and counts still work, and the gateway swaps each token for its fake;
-- dates and timestamps become the year; birth years 90 or more years back are grouped;
+- dates and timestamps become the year; years 90 or more years back are grouped;
 - ages over 89 become "90 or older";
 - ZIP codes keep their first 3 digits where that area held more than 20,000 people in the
   2020 Census, else become 000;
@@ -364,7 +364,7 @@ def log_changes(tables: list[Table]) -> None:
     """One startup line per change, naming columns and never a value."""
     for change, text in (
         (FAKE, "made-up stand-ins"),
-        (YEAR, "year only"),
+        (YEAR, "year, oldest grouped"),
         (BIRTH_YEAR, "birth year, oldest grouped"),
         (AGE, "age, over 89 grouped"),
         (ZIP3, "ZIP first 3 digits"),
@@ -392,7 +392,7 @@ def log_changes(tables: list[Table]) -> None:
 
 
 def birth_cutoff(today: datetime.date | None = None) -> int:
-    """The latest birth year that is 90 or more years back: those years are shown as one group."""
+    """The latest year that is 90 or more years back: those years are shown as one group."""
     return (today or datetime.date.today()).year - (OLDEST_AGE + 1)
 
 
@@ -405,8 +405,8 @@ def describe(column: Column, cutoff: int) -> str:
         return f"cleaned after the query by a finder that can miss identifiers; {uses}"
     return {
         FAKE: f"made-up {column.kind} stand-in, not the real value",
-        YEAR: "year only",
-        BIRTH_YEAR: f"birth year; {cutoff} or earlier shown as '{cutoff} or earlier'",
+        YEAR: f"year, returned as text: compare with a quoted year such as '2024'; {cutoff} or earlier shown as '{cutoff} or earlier'",
+        BIRTH_YEAR: f"birth year, returned as text: compare with a quoted year such as '1980'; {cutoff} or earlier shown as '{cutoff} or earlier'",
         AGE: "age; over 89 shown as '90 or older'",
         ZIP3: "first 3 ZIP digits; 000 where that area has 20,000 people or fewer",
         REMOVED: f"removed: {column.why}",
@@ -479,7 +479,7 @@ def column_sql(column: Column, value: exp.Expression, cutoff: int) -> exp.Expres
         return value
     numeric = type_class(column.type) == "number"
     if change == YEAR:
-        return _cast(_year(value), "INT")
+        return _grouped(_year(value), cutoff)
     if change == BIRTH_YEAR:
         year = _fn("LEAST", value, exp.Literal.number(9999)) if numeric else _year(value)
         return _grouped(year, cutoff)
@@ -496,7 +496,7 @@ def column_sql(column: Column, value: exp.Expression, cutoff: int) -> exp.Expres
 
 @dataclass
 class Mode:
-    """PHI mode for one server run: its stand-in table and the clock birth years are grouped by."""
+    """PHI mode for one server run: its stand-in table and the clock years are grouped by."""
 
     fakes: Fakes
     today: Callable[[], datetime.date] = datetime.date.today

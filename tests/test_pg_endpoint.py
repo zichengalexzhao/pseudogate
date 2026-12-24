@@ -761,14 +761,14 @@ def test_with_a_certificate_clients_must_use_tls(gateway, certificate):
 # as, so psql's \d, pgjdbc and Metabase describe what a query returns.
 
 # The demo clinic's patients as PHI mode serves them without the phi extra, read from the rules
-# in test_phi.py: stand-ins, birth-year groups, age groups and 3-digit ZIP codes are text, years
-# are integers, and a yes or no or a public code keeps its type. sex, street_address, city,
+# in test_phi.py: stand-ins, year groups, age groups and 3-digit ZIP codes are text, and a yes
+# or no or a public code keeps its type. sex, street_address, city,
 # county, photo, intake and notes never come back.
 PATIENTS_AS_SERVED = [
     ("id", "text"), ("mrn", "text"), ("first_name", "text"), ("last_name", "text"), ("full_name", "text"),
     ("ssn", "text"), ("drivers_license", "text"), ("birth_date", "text"), ("age", "text"), ("state", "VARCHAR"),
     ("zip", "text"), ("email", "text"), ("phone", "text"), ("fax", "text"), ("primary_provider_id", "text"),
-    ("deceased", "boolean"), ("death_date", "integer"),
+    ("deceased", "boolean"), ("death_date", "text"),
 ]
 # How each backend's catalog names the clinic's VARCHAR: DuckDB's VARCHAR has no length, as text.
 VARCHAR = {"duckdb": "text", "postgres": "character varying"}
@@ -947,7 +947,8 @@ def test_with_the_phi_extra_cleaned_text_and_json_are_listed_and_described_as_te
         notes = {row[2] for row in conn.cursor(binary=True).execute(sql).fetchall()}
     assert listed == [("sex", "text"), ("intake", "text"), ("notes", "text")]
     assert described_types(served, sql) == [("sex", 25), ("intake", 25), ("notes", 25)]
-    assert f"Lives with nephew {nephew}; prefers morning calls" in notes
+    # This test checks that the stand-in reached the client; test_phi_text.py owns the grouped year.
+    assert any(note and note.startswith(f"Lives with nephew {nephew}; prefers morning calls") for note in notes)
 
 
 @pytest.fixture

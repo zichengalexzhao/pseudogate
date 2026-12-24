@@ -679,20 +679,18 @@ def _type_rows():
         yield t.array, "_" + t.name, t.sql + "[]"
 
 
-# PHI mode's changes that come back as text: phi.column_sql writes birth years, ages and ZIP
-# codes as text, a stand-in replaces a keyed token, and the cleaner writes text, JSON and bytes
-# as text.
-_PHI_TEXT = {phi_rules.FAKE, phi_rules.BIRTH_YEAR, phi_rules.AGE, phi_rules.ZIP3, phi_rules.CLEAN}
+# PHI mode's changes that come back as text: phi.column_sql writes years, ages and ZIP codes as
+# text, a stand-in replaces a keyed token, and the cleaner writes text, JSON and bytes as text.
+# A year is text, not an integer, because a year 90 or more years back is a group label
+# such as "1936 or earlier", which one column cannot mix with an integer year.
+_PHI_TEXT = {phi_rules.FAKE, phi_rules.YEAR, phi_rules.BIRTH_YEAR, phi_rules.AGE, phi_rules.ZIP3, phi_rules.CLEAN}
 
 
 def served_column_oid(dialect: str, column: Column) -> int:
     """The PostgreSQL type a served column is listed with: the type its values come back as.
 
-    A personal column's tokens are text, and so are most of PHI mode's changes; PHI mode's year
-    is the INT phi.column_sql casts it to, which BigQuery reads as INT64.
+    A personal column's tokens are text, and so are PHI mode's changes.
     """
-    if column.change == phi_rules.YEAR:
-        return 20 if dialect == "bigquery" else 23
     if column.kind or column.change in _PHI_TEXT:
         return TEXT
     return _pg_type_oid(dialect, column.type)

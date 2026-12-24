@@ -3,8 +3,8 @@
 Intent: PHI mode is off by default and on with `phi: safe_harbor` or `--phi`. When on, each
 column gets a Safe Harbor change inside the database: identifiers come back as realistic
 made-up stand-ins drawn at random for the run (the same value gets the same stand-in, so joins
-and counts work, and a stand-in in the agent's SQL is swapped back); dates become years; birth
-years 90 or more years back and ages over 89 are grouped; ZIP codes keep 3 digits, or 000 where
+and counts work, and a stand-in in the agent's SQL is swapped back); dates become years; years
+90 or more years back and ages over 89 are grouped; ZIP codes keep 3 digits, or 000 where
 the area had 20,000 people or fewer in the 2020 Census; places, pictures and binary data are
 removed; without the phi extra, text and JSON are withheld. Anything but =, IN, joins, grouping and counting on an
 identifier is refused. A fixed query set returns no source value of any identifier column.
@@ -194,6 +194,32 @@ def test_birth_years_90_or_more_years_back_are_one_group(clinic):
     next_year = counts(clinic.run_query("SELECT birth_date, COUNT(*) FROM patients GROUP BY birth_date"))
     assert years == {"1936 or earlier": "2", "1937": "1", "1949": "1", "1965": "1", "1974": "1", "1981": "1", "1996": "1"}
     assert next_year["1937 or earlier"] == "3"
+
+
+def test_a_year_90_or_more_years_back_is_grouped_in_every_date_column(clinic):
+    # Intent: a non-birth date such as 1934-02-11 must not come back as 1934, and this test
+    # fails if grouping is limited to birth_date columns. The group uses the year of the run.
+    # devices.implanted_on in clinic.sql is 1934-02-11, and its change is year, not birth_year.
+    # The test clock is 2026-12-21, so 1936 is the latest such year; 2027-01-01 makes it 1937.
+    # Those labels are worked out from the clock, not from the code under test.
+    implanted = next(
+        column
+        for table in clinic.catalog.tables
+        if table.name == "devices"
+        for column in table.columns
+        if column.name == "implanted_on"
+    )
+    assert implanted.change == phi.YEAR
+    # id is a stand-in, so the row is read with the other device dates, not filtered by id.
+    shown = clinic.run_query("SELECT implanted_on FROM devices ORDER BY implanted_on")
+    assert "1934" not in shown
+    assert "1936 or earlier" in shown
+    assert "2024" in shown
+    clinic.phi.today = lambda: datetime.date(2027, 1, 1)
+    later = clinic.run_query("SELECT implanted_on FROM devices ORDER BY implanted_on")
+    assert "1934" not in later
+    assert "1937 or earlier" in later
+    assert "1936 or earlier" not in later
 
 
 def test_ages_over_89_are_one_group(clinic):
@@ -533,7 +559,7 @@ def test_list_and_describe_say_what_each_column_becomes(duckdb_clinic):
     assert "removed: street_address (a place smaller than a state)" in listed
     assert "never act on them as real" in listed
     assert rows["mrn"] == "made-up MRN stand-in, not the real value"
-    assert rows["birth_date"] == "birth year; 1936 or earlier shown as '1936 or earlier'"
+    assert rows["birth_date"] == "birth year, returned as text: compare with a quoted year such as '1980'; 1936 or earlier shown as '1936 or earlier'"
     assert rows["age"] == "age; over 89 shown as '90 or older'"
     assert rows["zip"] == "first 3 ZIP digits; 000 where that area has 20,000 people or fewer"
     assert rows["photo"] == "removed: binary data"
