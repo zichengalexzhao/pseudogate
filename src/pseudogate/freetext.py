@@ -12,6 +12,7 @@ import bisect
 import dataclasses
 import hashlib
 import json
+import os
 import re
 import threading
 from collections import OrderedDict
@@ -88,6 +89,17 @@ class Detector:
         return [self.find(text) for text in texts]
 
 
+def _single_thread_blas() -> None:
+    """Pin BLIS and OpenMP to one thread before spaCy's thinc loads BLIS.
+
+    On macOS with Homebrew Python 3.11, thinc's matrix multiply (bli_gemmsup) segfaulted and
+    BLIS aborted in bli_memsys_finalize at exit. BLIS reads these variables once, when it
+    loads, so setting them later does nothing; a value the user already set is kept.
+    """
+    os.environ.setdefault("BLIS_NUM_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+
 def _load_analyzer():
     try:
         from presidio_analyzer import AnalyzerEngine
@@ -96,6 +108,7 @@ def _load_analyzer():
         raise MissingExtra(
             "presidio", f"checking values and cleaning free text need the presidio extra and the spaCy model {NLP_MODEL}"
         ) from None
+    _single_thread_blas()
     import spacy.util
 
     if not spacy.util.is_package(NLP_MODEL):
