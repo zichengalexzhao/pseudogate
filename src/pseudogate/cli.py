@@ -540,6 +540,9 @@ def _check_scan(
             report.add("warn", "tables", f"{name}'s rows could not be read, so it is served on column names alone", table=name)
     for name in scan.measures:
         report.add("warn", "phi", phi.measure_warning(name), column=name)
+    for finding in scan.singling:
+        where = {"column": finding.column} if finding.column else {"tables": list(finding.tables)}
+        report.add("warn", "phi", finding.text, **where)
 
 
 def _check_phi_extra(report: Report, args) -> bool:

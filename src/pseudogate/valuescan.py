@@ -12,7 +12,9 @@ from measures (phi.judge_numbers). A record number becomes key stand-ins, and so
 number column of the same name, so a table waits for the check of each other table that has
 an unchecked number column of a name it shares. A table's declared primary key of one number
 column, which already comes back as key stand-ins, shares them the same way at start. A table whose rows cannot be read has those
-number columns withheld until --rescan, unless they are named like a measure.
+number columns withheld until --rescan, unless they are named like a measure. Once the checks
+end, at every start, PHI mode also counts which tables and public: columns can single out one
+person (singling.py), in the scan's thread, after ``then``.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ import yaml
 
 from .backends import DatabaseError, QueryTimeout
 from .catalog import Catalog, Table, ascii_lower
-from . import phi
+from . import phi, singling
 from .detect import NO_PERSONAL_WARNING, is_nested_type, is_text_type
 from .freetext import Detector
 from .labels import Label
@@ -148,6 +150,7 @@ class ValueScan:
         self._scanned = dict(self._saved.scanned)
         self._detected = dict(self._saved.detected)
         self._measures = set(self._saved.measures)
+        self.singling: list[singling.Finding] = []  # PHI mode's warnings about singling out one person, once counted
         self._thread: threading.Thread | None = None
         self._todo: list[tuple[Table, list[str], list[str]]] = []  # tables not started yet, with text and number columns, in check order
         self._waits: dict[str, set[str]] = {}  # table -> tables whose check it waits for, itself among them until checked
@@ -200,8 +203,11 @@ class ValueScan:
         """Apply the saved decisions, then check the other tables in a background thread.
 
         ``then`` runs in that thread once every table is checked, or in a thread of its own when
-        none needs checking; join() waits for it either way.
+        none needs checking; join() waits for it either way. In PHI mode the singling counts run
+        just after it, so the schema hints it reads never wait behind them.
         """
+        if self._numbers:
+            then = self._singling_after(then)
         self._todo = self.apply_saved()
         self._waits = self._waits_for(self._todo)
         self._pending.update(self._waits)
@@ -212,8 +218,19 @@ class ValueScan:
         else:
             logger.info("values were checked on an earlier start: read %s", self._path.name)
             if then is not None:
-                self._thread = threading.Thread(target=then, name="pseudogate-value-hints", daemon=True)
+                name = "pseudogate-singling" if self._numbers else "pseudogate-value-hints"
+                self._thread = threading.Thread(target=then, name=name, daemon=True)
                 self._thread.start()
+
+    def _singling_after(self, then):
+        def run() -> None:
+            if then is not None:
+                then()
+            # A scan stopped as the server closes starts no count.
+            if not self._stopped.is_set():
+                self.singling = singling.check(self._backend, self._catalog, self._stopped.is_set)
+
+        return run
 
     def _waits_for(self, todo: list[tuple[Table, list[str], list[str]]]) -> dict[str, set[str]]:
         # A record number a check finds reaches every number column of its name (_share), so a

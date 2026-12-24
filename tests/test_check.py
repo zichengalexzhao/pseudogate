@@ -21,12 +21,15 @@ import duckdb
 import pytest
 from conftest import MYSQL_POWERFUL_USERS, MYSQL_READER, READER_PASSWORD, READER_ROLE, TEST_KEY, role_dsn
 
+from pseudogate import singling
 from pseudogate.cli import main
 from pseudogate.demo import DEMO_CONFIG, SHOP_SQL
 from pseudogate.extras import NLP_MODEL_URL
 from pseudogate.tokens import TokenKey
 
 KEPT_VARIABLES = ("PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP")  # what Python and the databases need to run
+# Typed from src/pseudogate/demo/clinic.sql: every clinic table holds fewer than 11 rows.
+CLINIC_TABLES = ["coverage", "devices", "patients", "portal_logins", "providers", "transport", "visits"]
 DEMO_TABLES = ["main.customers", "main.newsletter_signups", "main.orders", "main.support_notes"]
 # The demo's labels, typed from src/pseudogate/demo/shop.yaml and its dbt manifest.
 DEMO_TOKENS = [
@@ -202,12 +205,15 @@ def test_phi_mode_says_what_each_column_comes_back_as_and_needs_no_presidio_or_k
         # Seven visits, seven different charges: a measure is served, with a warning.
         ["warn", "phi: main.visits.charge is a measure served as stored, and its sampled values differ in nearly every row, "
          "so one value can single out one person"],
+        # The startup warnings about singling out one person, worded as tests/test_phi.py types them.
+        ["warn", "phi: " + singling.small_tables_warning([f"main.{name}" for name in CLINIC_TABLES])],
+        ["warn", "phi: " + singling.public_warning("main.patients.state", every=False)],
     ):
         assert expected in lines
     assert not [line for line in lines if line[1].startswith("token: ")]
-    assert {"status": "ok", "item": "phi", "column": "main.patients.mrn", "change": "fake", "kind": "MRN", "how": "name"} in [
-        {key: value for key, value in line.items() if key != "text"} for line in json.loads("\n".join(as_json))["lines"]
-    ]
+    data = [{key: value for key, value in line.items() if key != "text"} for line in json.loads("\n".join(as_json))["lines"]]
+    assert {"status": "ok", "item": "phi", "column": "main.patients.mrn", "change": "fake", "kind": "MRN", "how": "name"} in data
+    assert {"status": "warn", "item": "phi", "tables": [f"main.{name}" for name in CLINIC_TABLES]} in data
     # Typed from src/pseudogate/demo/clinic.sql: a source value of each identifier column.
     shown = "\n".join(out + as_json)
     assert [v for v in ("Zephyrine Quillfeather", "CLN-48213", "666-00-4821", "(503) 555-0142", "zephyrine.q@example.org", "1931-05-09", "97405") if v in shown] == []

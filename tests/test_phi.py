@@ -703,7 +703,7 @@ def test_startup_says_once_what_phi_mode_cannot_do_and_logs_no_value(clinic_duck
     gateway.run_query("SELECT * FROM patients")
     gateway.backend.close()
     notices = [r.getMessage() for r in caplog.records if "PHI mode is on" in r.getMessage()]
-    public = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "listed under public:" in r.getMessage()]
+    public = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "so its values reach the agent unchanged" in r.getMessage()]
     logged = caplog.text
     real = source_values(clinic_values, IDENTIFIERS, OTHER_SOURCE_COLUMNS)
     assert len(notices) == 1
@@ -1097,6 +1097,100 @@ def test_bigquery_never_queries_a_view_for_text():
     with pytest.raises(DatabaseError, match="Cannot list a table of type VIEW"):
         bigquery_view(5_000, queries).sample(VIEW, ["note"], 20)
     assert queries == []
+
+
+# --- singling out one person -----------------------------------------------------------------
+#
+# The ask: PHI mode changes each column on its own and has no small-cell suppression, so on the
+# 8-patient clinic a filter on state returned one patient's profile with diagnosis and charge.
+# At startup PHI mode warns, naming singling out, when a served table has few rows (fewer than
+# 11, the smallest count CMS's cell size suppression policy shows) or a column listed under
+# public: is unique or near-unique. It names tables and columns, never a value, and refuses
+# nothing.
+
+# Typed from src/pseudogate/demo/clinic.sql: every clinic table holds 2 to 8 rows.
+CLINIC_TABLES = ["coverage", "devices", "patients", "portal_logins", "providers", "transport", "visits"]
+# Typed from clinic.sql and clinic.yaml. patients.state holds 7 states, 6 of them different;
+# providers.specialty 3 specialties, all different; visits.reason_code 7 codes, 5 different,
+# under 4 in 5, so it gets no warning.
+CLINIC_PUBLIC_VALUES = ["OR", "WY", "VT", "DC", "NY", "MA", "cardiology", "family medicine", "pulmonology",
+                        "I50.9", "J44.9", "Z00.00", "R07.9", "J45.909"]
+
+
+def singling_warnings(caplog) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.WARNING and "single out one person" in r.getMessage() and "is a measure" not in r.getMessage()
+    ]
+
+
+def test_startup_warns_that_the_clinic_can_single_out_one_person_and_still_answers(clinic_source, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="pseudogate")
+    gateway = open_clinic(*clinic_source, monkeypatch=monkeypatch)
+    rows = table_rows(gateway.run_query("SELECT state, age FROM patients WHERE state = 'DC'"))
+    schema = gateway.catalog.tables[0].schema
+    gateway.backend.close()
+    small = ", ".join(f"{schema}.{name}" for name in CLINIC_TABLES)
+    assert singling_warnings(caplog) == [
+        f"PHI mode: {small} each have fewer than 11 rows, so a query that filters on one or two columns of one of them "
+        "can single out one person and read the rest of that person's row; PHI mode changes each column on its own "
+        "and sets no minimum group size",
+        f"PHI mode: {schema}.patients.state is listed under public:, and nearly every value read from it is different, "
+        "so one value can single out one person",
+        f"PHI mode: {schema}.providers.specialty is listed under public:, and every value read from it is different, "
+        "so one value can single out one person",
+    ]
+    assert rows == [["DC", "45"]]  # warned, not refused
+    shown = " ".join(singling_warnings(caplog))
+    assert [v for v in CLINIC_PUBLIC_VALUES if re.search(rf"(?<![\w.]){re.escape(v)}(?![\w.])", shown)] == []
+
+
+def test_a_table_of_11_rows_or_more_whose_public_columns_repeat_gets_no_singling_warning(tmp_path, monkeypatch, caplog):
+    # Made-up wards: 4 ward names over 40 beds, and a bed code different in every row.
+    path = tmp_path / "wards.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE beds (ward VARCHAR, bed_code VARCHAR, occupied BOOLEAN)")
+        con.executemany(
+            "INSERT INTO beds VALUES (?, ?, ?)",
+            [(("north", "south", "east", "west")[i % 4], f"B-{100 + i}", i % 3 == 0) for i in range(40)],
+        )
+    settings = tmp_path / "pseudogate.yaml"
+    settings.write_text("phi: safe_harbor\npublic: [beds.ward, beds.bed_code]\n", encoding="utf-8")
+    gateway = open_clinic("duckdb", str(path), monkeypatch=monkeypatch, config=settings)
+    gateway.backend.close()
+    assert singling_warnings(caplog) == [
+        "PHI mode: main.beds.bed_code is listed under public:, and every value read from it is different, "
+        "so one value can single out one person",
+    ]
+
+
+def test_schema_hints_are_read_before_the_singling_counts_and_a_close_starts_no_further_count(clinic_duckdb, monkeypatch):
+    # Review finding: the counts ran before the hints, so an agent's schema hints waited behind
+    # one count per table and per public: column.
+    release, started = threading.Event(), threading.Event()
+    counts = []
+    read, join = DuckDBBackend.hint_rows, ValueScan.join
+
+    def held(self, sql, rows):
+        if "first_rows" in sql:  # a singling count, not a schema hint
+            counts.append(sql)
+            started.set()
+            assert release.wait(10)
+        return read(self, sql, rows)
+
+    def release_then_join(self, timeout=None):
+        # stop() marks the scan stopped before it waits for the scan's thread.
+        release.set()
+        join(self, timeout)
+
+    monkeypatch.setattr(DuckDBBackend, "hint_rows", held)
+    monkeypatch.setattr(ValueScan, "join", release_then_join)
+    gateway = open_clinic("duckdb", str(clinic_duckdb), monkeypatch=monkeypatch, join=False)
+    assert started.wait(10)
+    hints_read = gateway.hints.join(0)
+    _close(gateway)
+    assert hints_read
+    assert len(counts) == 1  # of 10: one per clinic table and one per public: column
 
 
 # --- the leak scan ---------------------------------------------------------------------------

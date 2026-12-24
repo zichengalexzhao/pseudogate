@@ -1030,6 +1030,38 @@ of any size that stores each person's rows together is missed the same way. A co
 another name, such as `patient_chart` beside `chart`, stays as stored, and so does a copy of a
 column withheld because its table could not be read.
 
+### Singling out one person
+
+PHI mode changes each column on its own and sets no minimum group size. A query that filters
+on one or two columns served with their values can narrow to one person and read the rest of
+that person's row: on the demo clinic, `WHERE state = 'DC'` returns one patient, and a join
+reads that patient's diagnosis code and charge. pseudogate does not refuse such a query.
+
+At every start in PHI mode, once the value scan's checks end and schema's value hints are
+read, the startup log warns about what can single out one person, and `pseudogate check`
+reports the same, naming tables and columns and never a value:
+
+- tables with fewer than 11 rows, since the
+  [CMS cell size suppression policy](https://www.hhs.gov/guidance/document/cms-cell-suppression-policy)
+  shows no count from 1 to 10;
+- a column listed under `public:` whose values in the table's first 1,000 rows are at least
+  4 in 5 different, said as every value when all of them are.
+
+```
+pseudogate: PHI mode: main.coverage, main.devices, main.patients, main.portal_logins, main.providers, main.transport, main.visits each have fewer than 11 rows, so a query that filters on one or two columns of one of them can single out one person and read the rest of that person's row; PHI mode changes each column on its own and sets no minimum group size
+pseudogate: PHI mode: main.patients.state is listed under public:, and nearly every value read from it is different, so one value can single out one person
+```
+
+Each count is one query in the database, one per table and one per `public:` column, on the
+connection schema hints use, so the agent's queries do not wait behind them. It stops after
+5 seconds on DuckDB, Postgres, MySQL and MariaDB and 30 seconds on BigQuery, and never later
+than `query_timeout`. On BigQuery a count runs only when its dry run reads under 100 MB and no
+more than `max_bytes`, and it is billed like any query. Only the counts leave the database.
+They are read again at each start and never saved. A table or column whose count fails gets
+no warning. A number column served as stored has its own warning, above. No warning does not
+mean no one can be singled out: two or three columns together, such as a birth year, a 3-digit
+ZIP code and a `public:` column, can single someone out in a table of any size.
+
 ### Made-up stand-ins
 
 An identifier comes back as a realistic made-up value of its kind instead of a token, so an
@@ -1478,7 +1510,8 @@ ready: an MCP client can start pseudogate with these settings
 exits with 0 when ready, 1 when a line says `problem`, and 2 on a usage error. It does not
 save what value detection finds, so `pseudogate.detected.yaml` stays as the server wrote it.
 In PHI mode (`--phi`, `phi: safe_harbor` or `--demo clinic`), a `phi` line for each column
-says what it comes back as, and columns listed under `public:` are warnings; PHI mode draws
+says what it comes back as, and columns listed under `public:` are warnings, as are the tables
+and `public:` columns that can [single out one person](#singling-out-one-person); PHI mode draws
 its own key for each run, so the key line says `PSEUDOGATE_TOKEN_KEY` is not used. The
 extras line says whether the phi extra is installed; with it, check loads the finder and
 runs value detection on text columns as the server would.
