@@ -1577,7 +1577,10 @@ those are installed, and skip those checks when not. Optional suites:
   `pseudogate_reader`, which the gateway signs in as, and `pseudogate_program_runner`,
   with a password made for the run, dropping them when they end; with the
   `pg_stat_statements` extension installed in a schema of its own (CI uses `monitor`) they also
-  read query history; in the default schema it would be sampled by the `suggest` tests. PHI mode's tests
+  read query history; in the default schema it would be sampled by the `suggest` tests. The
+  value scan's sampling tests also create a `scan_sample` schema there, with two tables of
+  200,000 rows copied from the demo customers (one with autovacuum off) and a view, and drop
+  it when they end. PHI mode's tests
   load the demo clinic into a `clinic` schema there and drop it when they end. CI
   runs them against a Postgres on the runner.
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
