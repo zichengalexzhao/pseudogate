@@ -14,8 +14,10 @@ states the rules and so names the banned words; it and this file are left out.
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
+import tomllib
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -282,3 +284,72 @@ def test_phi_help_does_not_claim_every_column_is_changed():
     help_text = re.sub(r"\s+", " ", parser.format_help())
     assert "every column a Safe Harbor change" not in help_text
     assert "columns it classifies" in help_text
+
+
+# Intent: agents searching by need missed pseudogate because these phrases were absent
+# from every one-line text. The registry description is the prescribed sentence, which
+# fits 100 characters and so does not also carry every phrase.
+NEED_PHRASES = (
+    "MCP server",
+    "PII masking",
+    "read-only SQL",
+    "AI agents",
+    "LLMs",
+    "Postgres",
+    "BigQuery",
+    "DuckDB",
+    "stable tokens",
+)
+HEALTH_WORDS = re.compile(r"\b(?:PHI|HIPAA|patient)\b", re.IGNORECASE)
+
+
+def _meta(html: str, key: str) -> str:
+    found = re.search(rf'<meta [^>]*(?:name|property)="{re.escape(key)}" content="([^"]*)"', html)
+    assert found, key
+    return found.group(1)
+
+
+def published_one_liners() -> dict[str, str]:
+    html = (ROOT / "site" / "index.html").read_text(encoding="utf-8")
+    title = re.search(r"<title>(.*?)</title>", html, re.S).group(1)
+    llms = (ROOT / "site" / "llms.txt").read_text(encoding="utf-8")
+    opening = next(line[2:] for line in llms.splitlines() if line.startswith("> "))
+    claude = json.loads((ROOT / "plugins" / "pseudogate" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    codex = json.loads((ROOT / "plugins" / "pseudogate" / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    skills = json.loads((ROOT / "plugins" / "pseudogate-skills" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    gemini = json.loads((ROOT / "gemini-extension.json").read_text(encoding="utf-8"))
+    market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    plugins = {item["name"]: item["description"] for item in market["plugins"]}
+    return {
+        "PyPI summary": tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["description"],
+        "server.json": json.loads((ROOT / "server.json").read_text(encoding="utf-8"))["description"],
+        "site title": title,
+        "site meta description": _meta(html, "description"),
+        "og:title": _meta(html, "og:title"),
+        "og:description": _meta(html, "og:description"),
+        "Claude plugin": claude["description"],
+        "Codex plugin": codex["description"],
+        "Codex long description": codex["interface"]["longDescription"],
+        "skills plugin": skills["description"],
+        "Gemini extension": gemini["description"],
+        "llms.txt opening": opening,
+        "marketplace": market["description"],
+        "marketplace pseudogate": plugins["pseudogate"],
+        "marketplace skills": plugins["pseudogate-skills"],
+    }
+
+
+def test_named_one_liners_carry_the_need_words_and_not_healthcare_words():
+    lines = published_one_liners()
+    assert lines["server.json"] == (
+        "Read-only SQL MCP server for Postgres, BigQuery, DuckDB: PII columns masked as stable tokens."
+    )
+    assert lines["og:title"] == lines["site title"]
+    assert lines["og:description"] == lines["site meta description"]
+    for name, text in lines.items():
+        assert HEALTH_WORDS.search(text) is None, name
+        assert "Aware Health" not in text, name
+        if name == "server.json":
+            continue
+        missing = [phrase for phrase in NEED_PHRASES if phrase not in text]
+        assert missing == [], f"{name} missing {missing}"
