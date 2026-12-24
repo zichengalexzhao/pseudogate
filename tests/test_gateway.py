@@ -86,14 +86,85 @@ def test_select_star_returns_tokens_for_personal_columns_only(gateway):
 
 def test_expressions_over_personal_columns_stay_tokens(gateway, backend_source):
     rows = table_rows(
-        gateway.run_query(
-            f"SELECT upper(email), substr(email, 1, 3), length(email) FROM customers WHERE id = {TOP['id']}"
-        )
+        gateway.run_query(f"SELECT upper(email) FROM customers WHERE id = {TOP['id']}")
     )
-    assert rows == [[TOP_EMAIL_TOKEN.upper(), "EMA", str(len(TOP_EMAIL_TOKEN))]]
+    assert rows == [[TOP_EMAIL_TOKEN.upper()]]
     whole_row = "row_to_json(c)" if backend_source[0] == "postgres" else "c"
     text = gateway.run_query(f"SELECT {whole_row} FROM customers c WHERE id = {TOP['id']}")
     assert TOP_EMAIL_TOKEN in text and TOP["email"] not in text
+
+
+# Intent: a token sort, or the letters of the token, is a wrong answer, so normal mode
+# refuses ORDER BY, MIN, MAX, substr and length on a token column. The test fails if
+# ORDER BY email returns rows.
+TOKEN_MATH = [
+    ("SELECT id FROM customers ORDER BY email", "ORDER BY"),
+    ("SELECT c.id FROM customers c ORDER BY c.email", "ORDER BY"),
+    ("SELECT email AS e FROM customers ORDER BY e", "ORDER BY"),
+    ("SELECT email FROM customers ORDER BY 1", "ORDER BY"),
+    ("SELECT row_number() OVER (ORDER BY email) FROM customers", "ORDER BY"),
+    ("SELECT min(email) FROM customers", "MIN"),
+    ("SELECT max(email) FROM customers", "MAX"),
+    ("SELECT substr(email, 1, 5) FROM customers", "substr"),
+    ("SELECT substring(email, 1, 5) FROM customers", "substr"),
+    ("SELECT length(email) FROM customers", "length"),
+    ("SELECT char_length(email) FROM customers", "length"),
+    ("SELECT left(email, 5) FROM customers", "left"),
+    ("SELECT right(email, 5) FROM customers", "right"),
+    ("SELECT octet_length(email) FROM customers", "octet_length"),  # Postgres only
+    ("SELECT bit_length(email) FROM customers", "bit_length"),
+    ("SELECT min(CASE WHEN id > 0 THEN email END) FROM customers", "MIN"),
+]
+STILL_WORKS = "Group by it, count it, or filter on a token already seen."
+
+
+@pytest.mark.parametrize(("sql", "operation"), TOKEN_MATH)
+def test_order_by_and_string_math_on_a_token_column_are_refused(gateway, backend_source, sql, operation):
+    if "octet_length" in sql and backend_source[0] != "postgres":
+        pytest.skip("octet_length is on the allow list only for Postgres")
+    with pytest.raises(GatewayError, match="email is a token") as rejected:
+        gateway.run_query(sql)
+    message = str(rejected.value)
+    assert operation in message
+    assert STILL_WORKS in message
+    assert rejected.value.reason == "token-math"
+    assert "EMAIL_" not in message
+
+
+def test_group_count_and_a_seen_token_still_run(gateway):
+    grouped = table_rows(
+        gateway.run_query(
+            f"SELECT email, count(*) AS n FROM customers WHERE id = {TOP['id']} GROUP BY email"
+        )
+    )
+    counted = table_rows(gateway.run_query("SELECT count(DISTINCT email) FROM customers"))
+    by_count = table_rows(
+        gateway.run_query(
+            "SELECT email, count(*) AS n FROM customers GROUP BY email ORDER BY 2 DESC LIMIT 1"
+        )
+    )
+    followed = table_rows(
+        gateway.run_query(
+            f"SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.email = '{TOP_EMAIL_TOKEN}'"
+        )
+    )
+    by_id = table_rows(gateway.run_query("SELECT id FROM customers ORDER BY id LIMIT 1"))
+    conditional = table_rows(
+        gateway.run_query(
+            f"SELECT max(CASE WHEN c.email = '{TOP_EMAIL_TOKEN}' THEN o.id END), "
+            "max(CASE WHEN email IS NULL THEN 1 ELSE 0 END) FROM orders o JOIN customers c ON c.id = o.customer_id"
+        )
+    )
+    city = table_rows(
+        gateway.run_query(f"SELECT length(city), substr(city, 1, 4) FROM customers WHERE id = {TOP['id']}")
+    )
+    assert grouped == [[TOP_EMAIL_TOKEN, "1"]]
+    assert counted == [[str(CUSTOMER_COUNT)]]
+    assert by_count[0][1] == "1" and by_count[0][0].startswith("EMAIL_")
+    assert len(followed) == TOP["orders"]
+    assert len(conditional) == 1 and conditional[0][1] == "0" and conditional[0][0] not in ("", "None", "NULL", None)
+    assert by_id == [["1"]]
+    assert city == [[str(len(TOP["city"])), TOP["city"][:4]]]
 
 
 @pytest.mark.parametrize(

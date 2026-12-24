@@ -56,6 +56,7 @@ REFUSAL_CODES = {
     "parameter": "0A000",
     "table-clause": "0A000",
     "typed-filter": "42804",
+    "token-math": "0A000",
     "still-checking": "55000",
     "byte-cap": "54000",
     # The catalog copy does not list a column PHI mode removes or withholds, so naming one is

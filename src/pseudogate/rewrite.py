@@ -140,6 +140,7 @@ def rewrite(
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
         text_pieces = phi_rules.cut_pieces(tree, phi_rules.check_text(tree, sources))
+        _refuse_token_math(tree, token_column)
         text_columns = _text_output_columns(tree, sources)
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
     columns = _read_columns(tree, sources)
@@ -617,11 +618,144 @@ def _refuse_typed_filters(tree: exp.Expression, token_column) -> None:
 
 
 # Functions that take a token as readily as the value it stands for, so a token column
-# inside one is never the cause of a type error the database reports.
-TOKEN_SAFE = (exp.Count, exp.Min, exp.Max, exp.AnyValue, exp.Coalesce, exp.ArrayAgg, exp.GroupConcat)
+# inside one is never the cause of a type error the database reports. MIN and MAX are
+# not here: they are refused, because their answer would be about the token.
+TOKEN_SAFE = (exp.Count, exp.AnyValue, exp.Coalesce, exp.ArrayAgg, exp.GroupConcat)
 # Functions, casts, arithmetic (including unary minus) and comparisons. AND, OR and || are
 # left out: they never need a date or number.
 TYPED_USES = (exp.Func, exp.Binary, exp.Between, exp.In, exp.Neg)
+
+
+# A sort or a string measure of a token answers about the token, not the value: a token
+# sort, or the letters of the token. Refusing is the point; a wrong answer is worse.
+_TOKEN_MATH = {
+    exp.Min: "MIN",
+    exp.Max: "MAX",
+    exp.Substring: "substr",
+    exp.Length: "length",
+    exp.Left: "left",
+    exp.Right: "right",
+    exp.ByteLength: "byte_length",
+    exp.BitLength: "bit_length",
+}
+# octet_length parses as an unknown function on DuckDB and Postgres, so it goes by name.
+_TOKEN_MATH_NAMES = {"octet_length": "octet_length"}
+_STILL_WORKS = "Group by it, count it, or filter on a token already seen."
+
+
+def _refuse_token_math(tree: exp.Expression, token_column) -> None:
+    """Refuse ORDER BY, MIN, MAX, substr and length on a token column.
+
+    The answer would be about the token, not the value. PHI mode already refuses
+    the same shapes.
+    """
+    for node in tree.find_all(*_TOKEN_MATH, exp.Anonymous):
+        if isinstance(node, exp.Anonymous):
+            operation = _TOKEN_MATH_NAMES.get(ascii_lower(str(node.name)))
+            argument = node.expressions[0] if node.expressions else None
+        else:
+            operation = _TOKEN_MATH[type(node)]
+            argument = node.this
+        if operation is None:
+            continue
+        found = _token_inside(argument, token_column)
+        if found:
+            raise Refused("token-math", _token_math_message(found.name, operation))
+    for order in tree.find_all(exp.Order):
+        parent = order.parent
+        if isinstance(parent, exp.Window):
+            for ordered in order.expressions:
+                found = _bare_token(ordered.this, token_column)
+                if found:
+                    raise Refused("token-math", _token_math_message(found.name, "ORDER BY"))
+            continue
+        lists = _output_lists(parent)
+        aliases: dict[str, exp.Expression] = {}
+        for items in lists:
+            for item in items:
+                if isinstance(item, exp.Alias):
+                    aliases.setdefault(ascii_lower(item.alias), item.this)
+        for ordered in order.expressions:
+            found = _ordered_token(ordered.this, token_column, lists, aliases)
+            if found:
+                raise Refused("token-math", _token_math_message(found.name, "ORDER BY"))
+
+
+def _token_math_message(name: str, operation: str) -> str:
+    return f"{name} is a token, so {operation} is not run on it. {_STILL_WORKS}"
+
+
+def _token_inside(node: exp.Expression | None, token_column) -> Column | None:
+    """The token column whose value reaches the function, if any.
+
+    A column that only feeds a condition (a comparison, IS NULL, a CASE test)
+    never returns its value, so a filter on a token already seen still works there.
+    Subqueries are not followed: a scalar subquery that returns a token is not refused.
+    """
+    if node is None:
+        return None
+    if isinstance(node, exp.Column):
+        return token_column(node)
+    if isinstance(node, (exp.Predicate, exp.Connector, exp.Not, exp.Subquery)):
+        return None
+    for key, child in node.args.items():
+        if isinstance(node, exp.Case) and key == "this":
+            continue
+        if isinstance(node, exp.If) and key == "this":
+            continue
+        for item in child if isinstance(child, list) else [child]:
+            if isinstance(item, exp.Expression):
+                found = _token_inside(item, token_column)
+                if found:
+                    return found
+    return None
+
+
+def _bare_token(node: exp.Expression | None, token_column) -> Column | None:
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.Column):
+        return token_column(node)
+    return None
+
+
+def _ordered_token(key, token_column, lists, aliases) -> Column | None:
+    found = _bare_token(key, token_column)
+    if found:
+        return found
+    while isinstance(key, exp.Paren):
+        key = key.this
+    if isinstance(key, exp.Column) and not key.table:
+        target = aliases.get(ascii_lower(key.name))
+        if target is not None:
+            return _bare_token(target, token_column)
+    if isinstance(key, exp.Literal) and not key.is_string and str(key.this).isdigit():
+        position = int(key.this) - 1
+        for items in lists:
+            if 0 <= position < len(items):
+                item = items[position]
+                target = item.this if isinstance(item, exp.Alias) else item
+                found = _bare_token(target, token_column)
+                if found:
+                    return found
+    if isinstance(key, exp.Var) and key.name.upper() == "ALL":
+        for items in lists:
+            for item in items:
+                target = item.this if isinstance(item, exp.Alias) else item
+                found = _bare_token(target, token_column)
+                if found:
+                    return found
+    return None
+
+
+def _output_lists(query: exp.Expression | None) -> list[list[exp.Expression]]:
+    if isinstance(query, exp.Subquery):
+        return _output_lists(query.this)
+    if isinstance(query, exp.Select):
+        return [list(query.expressions or [])]
+    if isinstance(query, exp.SetOperation):
+        return _output_lists(query.this) + _output_lists(query.expression)
+    return []
 
 
 def _typed_token_uses(tree: exp.Expression, token_column, dialect: str) -> list[Column]:
