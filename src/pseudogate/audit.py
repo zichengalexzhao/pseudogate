@@ -1,4 +1,5 @@
-"""The audit log: one JSON line for each query an agent or a Postgres client sends.
+"""The audit log: one JSON line for each query an agent or a Postgres client sends, and for
+each lookup ``pseudogate reveal`` makes.
 
 A line says who asked (the MCP client and, over HTTP, the person signed in), what they
 sent, what pseudogate sent to the database, which tables and columns that reads, and how
@@ -29,7 +30,7 @@ class Entry:
     """One query, filled in as the gateway handles it."""
 
     tool: str
-    sql: str
+    sql: str | None  # None for a reveal lookup, which takes a token, not SQL
     client: str | None = None
     user: dict | None = None  # who signed in over HTTP: subject, name and client_id; None over stdio
     outcome: str = "error"  # ok, refused (before the database), error (by the database or query_timeout) or withheld
@@ -39,6 +40,7 @@ class Entry:
     phi: bool = False  # PHI mode was on
     stored_text: bool = False  # the reply holds text cells the gateway marks as stored data
     kinds: set[str] | None = None  # in PHI mode, the token kinds of the result, read before stand-ins replace them
+    token: str | None = None  # the token a reveal lookup looks for; never the value it finds
     at: datetime.datetime = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
     started: float = field(default_factory=time.monotonic)
 
@@ -72,6 +74,8 @@ class Entry:
         }
         if self.phi:
             fields["phi"] = "safe_harbor"
+        if self.token is not None:
+            fields["token"] = self.token
         return fields
 
 
