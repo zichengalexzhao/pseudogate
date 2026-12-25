@@ -157,7 +157,7 @@ def check(
         )
     if tree.args.get("group") is None and not _aggregates(tree):
         raise refuse("The outermost SELECT reads rows without grouping them.")
-    names = [node.alias_or_name for node in _from_relations(tree)]
+    names = [node.alias_or_name for node in _from_relations(tree, parenthesized=True)]
     names += [lateral.alias_or_name for lateral in tree.args.get("laterals") or []]
     for index, name in enumerate(names):
         twin = next((other for other in names[:index] if other != name and _fold(other) == _fold(name)), None)
@@ -404,8 +404,8 @@ def _fold(name: str) -> str:
 
 def _relations(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> list[frozenset[str] | None]:
     """The column names each relation in this SELECT's own FROM, JOIN and LATERAL can hold, folded;
-    None for one that could hold any name, as a subquery, a CTE, a table function, a LATERAL or a
-    table renamed with a column list can."""
+    None for one that could hold any name, as a subquery, a parenthesized join, a CTE, a table
+    function, a LATERAL or a table renamed with a column list can."""
     tables = {id(node): table for node, table in sources}
     relations: list[frozenset[str] | None] = []
     for relation in _from_relations(select):
@@ -418,8 +418,9 @@ def _relations(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> li
     return relations + [None] * len(select.args.get("laterals") or [])
 
 
-def _from_relations(select: exp.Select) -> list[exp.Expression]:
-    """The tables and subqueries in this SELECT's own FROM and JOIN, joins inside joins included."""
+def _from_relations(select: exp.Select, *, parenthesized: bool = False) -> list[exp.Expression]:
+    """The tables and subqueries in this SELECT's own FROM and JOIN, joins inside joins included, and
+    with parenthesized those inside a parenthesized join at any depth too."""
     from_ = select.args.get("from_")
     pending = [from_.this] if from_ else []
     pending += [join.this for join in select.args.get("joins") or []]
@@ -429,6 +430,11 @@ def _from_relations(select: exp.Select) -> list[exp.Expression]:
         found.append(relation)
         # sqlglot hangs c of a JOIN b JOIN c ON x ON y on b's own joins.
         pending += [join.this for join in relation.args.get("joins") or []]
+        query = isinstance(relation.this, (exp.Select, exp.SetOperation))
+        if parenthesized and isinstance(relation, exp.Subquery) and not query:
+            # sqlglot reads (orders o JOIN newsletter_signups C ON TRUE) as an unnamed subquery around o,
+            # and the outer SELECT sees o and C.
+            pending.append(relation.this)
     return found
 
 

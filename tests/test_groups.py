@@ -440,13 +440,29 @@ def test_a_column_name_more_than_one_relation_can_hold_is_refused(shop, sql, pla
             "SELECT c.city, count(*) FROM customers c JOIN (SELECT 1 AS city) C ON TRUE GROUP BY C.city",
             id="table-and-subquery",
         ),
+        pytest.param(
+            "SELECT c.signed_up_on AS joined, count(*) FROM customers c "
+            "JOIN (orders o JOIN newsletter_signups C ON TRUE) ON o.customer_id = c.id GROUP BY C.signed_up_on",
+            id="table-inside-a-parenthesized-join",
+        ),
+        pytest.param(
+            "SELECT c.city, count(*) FROM customers c "
+            "JOIN (orders o JOIN (SELECT 1 AS city) C ON TRUE) ON o.customer_id = c.id GROUP BY C.city",
+            id="subquery-inside-a-parenthesized-join",
+        ),
+        pytest.param(
+            "SELECT c.city, count(*) FROM customers c "
+            "JOIN ((orders o JOIN (SELECT 1 AS city) C ON TRUE)) ON o.customer_id = c.id GROUP BY C.city",
+            id="subquery-inside-double-parentheses",
+        ),
     ],
 )
 def test_table_names_that_differ_only_in_case_are_refused(shop, sql):
     # MySQL without ONLY_FULL_GROUP_BY and MariaDB, which keep the names c and C apart on Unix,
     # answered the first with one customer's signup date beside each newsletter date and the second
-    # with one customer's city, each in groups holding every customer they read. DuckDB and Postgres
-    # refused both as naming one table twice.
+    # with one customer's city, each in groups holding every customer they read, and answered so
+    # with C inside a parenthesized join too. DuckDB and Postgres refused every one as naming one
+    # table twice.
     mark(shop, customers=Rule("id", 2))
     with pytest.raises(GatewayError) as refused:
         shop.run_query(sql)
