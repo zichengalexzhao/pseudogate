@@ -162,6 +162,8 @@ class Result:
     # Output positions PHI mode's cleaner rewrote, None for every position. It writes bytes,
     # JSON, arrays and structs there as JSON text, so ``types`` no longer says what they hold.
     cleaned: frozenset[int] | None = frozenset()
+    # The columns whose cleaned text keyword searches matched to choose the rows; a reply says so.
+    searched: tuple[str, ...] = ()
 
 
 def _missing_driver(extra: str, database: str) -> MissingExtra:

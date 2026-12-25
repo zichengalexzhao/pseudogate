@@ -7,8 +7,9 @@ refused whatever the term. Each text is cleaned as a reply cleans it, every word
 list does not take is masked, and the term is matched there by ILIKE's or LIKE's rule. The
 second query is the agent's, with each search replaced by a test of the md5 digests of the
 matching texts, so NULL notes behave as SQL's ILIKE. The database never receives the term or a
-LIKE, ILIKE or regex on the column; digests never reach a reply or the audit log; the reply says
-the column was matched after cleaning. A text too long to clean refuses the search and a cleaning
+LIKE, ILIKE or regex on the column; digests never reach a reply or the audit log; the reply, and a
+Postgres client in a notice, is told the column was matched after cleaning. A word never matches
+inside a token. A text too long to clean refuses the search and a cleaning
 failure withholds the result. search: false or a list of columns in pseudogate.yaml turns search
 off or limits it, and what the agent reads about the columns says which take one.
 
@@ -26,8 +27,11 @@ import duckdb
 import pytest
 from conftest import POSTGRES_DSN, READER_ROLE, open_gateway, table_rows
 from test_free_text import KENJI, KENJI_PHONE
+from test_pg_endpoint import described_types
+from test_pg_endpoint import serve as serve_pg
 from test_search_checks import ACCEPTED, HELD, SEARCHABLE
 
+from pseudogate.backends import QueryTimeout
 from pseudogate.cli import _close, build_gateway, parse_args
 from pseudogate.demo import DEMO_CONFIG
 from pseudogate.gateway import GatewayError
@@ -193,6 +197,13 @@ def test_a_listed_word_inside_a_name_left_in_the_text_counts_0(shop):
     assert count(shop, "SELECT count(*) FROM support_notes WHERE note ILIKE '%far%'") == 0
 
 
+def test_a_listed_word_that_is_a_tokens_kind_counts_0(shop):
+    # The plan: only listed words and whole tokens can match. No demo note holds the word phone or
+    # email, though notes 1 to 3 hold PHONE_ and EMAIL_ tokens where the numbers and addresses were.
+    for search in ("note ILIKE '%phone%'", "note ILIKE '%email%'", "note LIKE '%PHONE%'"):
+        assert count(shop, f"SELECT count(*) FROM support_notes WHERE {search}") == 0, search
+
+
 def test_kenjis_phone_token_counts_2_on_a_plain_install(shop):
     # Notes 1 and 3 both hold his phone number.
     assert count(shop, f"SELECT count(*) FROM support_notes WHERE note LIKE '%{KENJI_PHONE}%'") == 2
@@ -334,6 +345,61 @@ def test_a_search_still_cleaning_at_query_timeout_is_stopped(shop, monkeypatch):
     assert stopped.value.sqlstate == "57014"
     assert str(stopped.value).startswith("The search on note was stopped after 0 s: it had cleaned 0 of the 5 ")
     assert len(sent) == 1
+
+
+def test_a_first_query_stopped_at_query_timeout_says_what_would_answer(shop, monkeypatch):
+    # From the review: filters, aggregating or a smaller LIMIT would not change that read.
+    execute = shop.backend.execute
+
+    def stops_the_read(query, *rest):
+        if query.sql.startswith("SELECT DISTINCT"):
+            raise QueryTimeout(shop.backend.timeout)
+        return execute(query, *rest)
+
+    monkeypatch.setattr(shop.backend, "execute", stops_the_read)
+    with pytest.raises(GatewayError) as stopped:
+        shop.run_query("SELECT count(*) FROM support_notes WHERE note ILIKE '%refund%'")
+    assert stopped.value.sqlstate == "57014"
+    assert str(stopped.value) == (
+        f"The search on note was stopped after {shop.backend.timeout:g} s while it read the different texts in note, "
+        "which a search cleans before it matches. Answer without the search, or ask the person running pseudogate "
+        "to raise query_timeout."
+    )
+
+
+# ---- A Postgres client ------------------------------------------------------------------------
+
+
+def test_a_postgres_client_is_told_the_note_was_matched_after_cleaning(backend_source, monkeypatch):
+    gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
+    endpoint = serve_pg(gateway)
+    notices = []
+    try:
+        with endpoint.connect() as conn:
+            conn.add_notice_handler(lambda diag: notices.append((diag.severity, diag.sqlstate, diag.message_primary)))
+            found = conn.execute("SELECT count(*) FROM support_notes WHERE note ILIKE '%refund%'").fetchall()
+            conn.execute("SELECT count(*) FROM support_notes").fetchall()  # no search, so no notice
+    finally:
+        endpoint.server.close()
+        gateway.backend.close()
+    assert found == [(1,)]
+    assert notices == [("NOTICE", "00000", REPLY_LINE)]
+
+
+def test_a_describe_of_a_search_statement_reads_no_text(backend_source, monkeypatch):
+    gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
+    endpoint = serve_pg(gateway)
+    sent = watch(gateway, monkeypatch)
+    try:
+        fields = described_types(endpoint, "SELECT id, note FROM support_notes WHERE note ILIKE '%refund%'")
+    finally:
+        endpoint.server.close()
+        gateway.backend.close()
+    assert [name for name, _ in fields] == ["id", "note"]
+    # The statement alone, with LIMIT 0 and only the digest no text has: no first query read the notes.
+    [(statement, digests)] = sent
+    assert not statement.startswith("SELECT DISTINCT")
+    assert digests == (("",),)
 
 
 # ---- Turning search off -----------------------------------------------------------------------

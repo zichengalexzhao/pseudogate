@@ -350,8 +350,8 @@ class Gateway:
             lines.append(f"{len(result.rows)} row{'s' if len(result.rows) != 1 else ''}.")
         if entry.built_marks:
             lines.append(BUILT_MARK_NOTE)
-        if entry.searched:
-            lines.append(search_note(entry.searched))
+        if result.searched:
+            lines.append(search_note(result.searched))
         if result.bytes_scanned is not None:
             lines.append(f"Scanned {human_bytes(result.bytes_scanned)}.")
         return self._checked("\n".join(lines))
@@ -462,7 +462,7 @@ class Gateway:
             # error shows PERSONAL_MARK, never a token or stand-in.
             self._refuse_typed_personal_data(query, self.phi_cleaner if self.phi else cleaner)
             if query.searches:
-                query = entry.query = self._match_searches(query, catalog, entry)
+                query = entry.query = self._match_searches(query, catalog, entry, max_rows)
             result = self.backend.execute(query, self.key, max_rows)
             built = _built_positions(query.built_outputs, result.columns)
             if self.phi:
@@ -529,6 +529,8 @@ class Gateway:
             raise GatewayError(
                 self._checked(f"The database rejected the query: {message}"), sqlstate=error.sqlstate
             ) from None
+        if query.searches:
+            result = replace(result, searched=tuple(dict.fromkeys(search.column.name for search in query.searches)))
         logger.info(
             "%s ok rows=%d cut=%s tables=%s ms=%d",
             tool,
@@ -554,16 +556,20 @@ class Gateway:
                     f"pseudogate turned keyword search off for it. {phi_rules.TEXT_USES}",
                 )
 
-    def _match_searches(self, query: Rewritten, catalog: Catalog, entry: Entry) -> Rewritten:
+    def _match_searches(self, query: Rewritten, catalog: Catalog, entry: Entry, max_rows: int) -> Rewritten:
         """``query`` with the digests of the cells each of its keyword searches matches.
 
         Each searched column is read by a query of its own that holds no term and no LIKE, as
         SELECT DISTINCT note, md5(note) FROM support_notes WHERE NOT note IS NULL LIMIT
         search_rows + 1. Each text is cleaned as a reply cleans it, every word a term may not hold
-        is masked, and the term is matched there as the search's LIKE or ILIKE would. What reaches
-        the database, how long the cleaning takes and each refusal depend on the column alone,
-        never on the term.
+        is masked, and the term is matched there as the search's LIKE or ILIKE would, a word never
+        inside a token (SearchWords.matches). What reaches the database, how long the cleaning
+        takes and each refusal depend on the column alone, never on the term.
         """
+        # The empty string first in every list, which no digest equals: see rewrite._DIGEST_TESTS.
+        if max_rows == 0:
+            # Columns alone, as a Postgres client's Describe asks: no row is read, so no text is either.
+            return replace(query, digests=tuple(("",) for _ in query.searches))
         cleaner = self.cleaner or self.column_cleaner
         deadline = time.monotonic() + self.backend.timeout
         entry.search_sql = []
@@ -582,8 +588,8 @@ class Gateway:
                         self._checked(
                             f"The search on {first.name} was stopped after {self.backend.timeout:g} s: it had cleaned "
                             f"{done:,} of the {len(texts):,} different texts in {first.column.name}, and a search "
-                            "cleans them all before it matches. Ask the person running pseudogate to raise "
-                            "query_timeout."
+                            "cleans them all before it matches. Answer without the search, or ask the person "
+                            "running pseudogate to raise query_timeout."
                         ),
                         sqlstate=QUERY_CANCELED,
                     )
@@ -598,13 +604,10 @@ class Gateway:
                         "reads. Ask the person running pseudogate to check it."
                     ) from None
                 masked = self.search.mask(cleaned)
-                folded = masked.lower()
                 for index in indexes:
                     search = query.searches[index]
-                    if (search.term.lower() in folded) if search.ilike else (search.term in masked):
+                    if self.search.matches(search.term, masked, ilike=search.ilike):
                         found[index].add(digest)
-        entry.searched = tuple(dict.fromkeys(search.column.name for search in query.searches))
-        # The empty string first, which no digest equals: see rewrite._DIGEST_TESTS.
         return replace(query, digests=tuple(("", *sorted(digests)) for digests in found))
 
     def _search_texts(self, search: phi_rules.Search, catalog: Catalog, entry: Entry) -> list[tuple[str, str]]:
@@ -621,7 +624,20 @@ class Gateway:
         )
         entry.search_sql.append(sql)
         read = Rewritten(sql=sql, tables=[search.table], uses_key=False, log_sql=sql)
-        rows = self.backend.execute(read, self.key, self.search_rows + 1).rows
+        try:
+            rows = self.backend.execute(read, self.key, self.search_rows + 1).rows
+        except QueryTimeout as stopped:
+            # The general advice, to filter or aggregate, changes nothing about this read.
+            entry.outcome, entry.reason = "error", "timeout"
+            logger.info("%s timeout seconds=%g reading a search", entry.tool, stopped.seconds)
+            raise GatewayError(
+                self._checked(
+                    f"The search on {search.name} was stopped after {stopped.seconds:g} s while it read the different "
+                    f"texts in {search.column.name}, which a search cleans before it matches. Answer without the "
+                    "search, or ask the person running pseudogate to raise query_timeout."
+                ),
+                sqlstate=stopped.sqlstate,
+            ) from None
         if len(rows) > self.search_rows:
             raise Refused(
                 "search-rows",

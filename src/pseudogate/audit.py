@@ -33,7 +33,9 @@ class Entry:
     sql: str | None  # None for a reveal lookup or a token run, which take a token or values, not SQL
     client: str | None = None
     user: dict | None = None  # who signed in over HTTP: subject, name and client_id; None over stdio
-    outcome: str = "error"  # ok, refused (before the database), error (by the database or query_timeout) or withheld
+    # ok; refused, before the database except for a keyword search refused after its first query;
+    # error, by the database or query_timeout; or withheld
+    outcome: str = "error"
     reason: str | None = None  # why pseudogate refused it, or timeout for an error at query_timeout
     query: Rewritten | None = None  # set once the query is sent to the database
     result: Result | None = None  # the rows the agent receives
@@ -46,7 +48,6 @@ class Entry:
     token: str | None = None  # the token a reveal lookup looks for; never the value it finds
     # The query that read each searched column whole before a keyword search on cleaned text.
     search_sql: list[str] = field(default_factory=list)
-    searched: tuple[str, ...] = ()  # the columns whose cleaned text keyword searches matched
     at: datetime.datetime = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
     started: float = field(default_factory=time.monotonic)
 
