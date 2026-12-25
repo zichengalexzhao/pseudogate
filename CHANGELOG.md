@@ -5,6 +5,10 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `pseudogate flow --graph FILE` writes a dbt project's whole lineage as JSON, for a lineage view or other tools, where the check reported only the leaks. It lists every source, seed, snapshot and model with its name, kind, file and whether it is AI-facing and why; every edge between them; for each node the personal columns it carries, each with the labelled column it came from, the path and whether it arrives masked; and the nodes that could not be followed, with the reason. A personal column that arrives unmasked in an AI-facing node is marked as a leak, and the leaks are the check's findings. The file holds names, kinds and file paths only, never SQL, a description or a value, and carries `"version": 1`. dbt Core's manifest gives table-level lineage only, so the per-column paths are pseudogate's own, read from the compiled SQL. On `examples/shop_dbt`, `ai_customer_spend.customer_key` carries `customers.email` hashed and `ai_customer_contacts.sample_email` carries it unmasked. `pseudogate.flow.graph` gives the same object from Python. A model whose SQL could not be read is now reported with the line and column of its compiled SQL where reading stopped, in the terminal, the comment and the graph, instead of sqlglot's message, which can quote the SQL, literals included, and a table dbt does not list is named by its dotted name alone, without a `PIVOT`, `TABLESAMPLE` or alias written after it. See the README's Checking dbt models section.
+
 ## [0.4.0] - 2026-12-25
 
 ### Upgrading

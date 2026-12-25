@@ -1426,14 +1426,17 @@ leaking AI-facing models (`dbt compile` there needs a `shop.duckdb` made with
 
 - **AI-facing** means a model tagged `ai` (change it with `--ai-tag`) or with
   `meta: {ai_facing: true}`, or a model an exposure with such a tag or flag depends on.
-- **Cleared** by a hash or masking function (`sha256`, `md5`, `hash`, `mask`, ...; add
-  your own with `--mask-function`), by `COUNT`, and by tests such as `IS NULL` or
-  `=` that return no value. **Not cleared**: `MIN`, `MAX`, `ANY_VALUE`, `SUM`,
-  `COALESCE`, string functions and anything else that can return the value.
-- Lineage is followed per column through CTEs, subqueries, joins, unions, window
-  functions and `SELECT *`, by reading each model's compiled SQL. Run `dbt compile`,
-  not `dbt parse`, so the manifest has it. A Python model, a model without compiled SQL
-  and SQL sqlglot cannot read are listed as `WARN`; `--strict` makes them fail.
+- **Masked** by a hash or masking function (`sha256`, `md5`, `hash`, `mask`, ...; add
+  your own with `--mask-function`): not reported, and listed as masked in the graph
+  below. **Cleared** by `COUNT` and by tests such as `IS NULL` or `=` that return no
+  value. **Neither**: `MIN`, `MAX`, `ANY_VALUE`, `SUM`, `COALESCE`, string functions and
+  anything else that can return the value.
+- dbt Core's manifest gives table-level lineage only: each node lists the nodes it reads,
+  not which column comes from which. The per-column paths are pseudogate's own, followed
+  through CTEs, subqueries, joins, unions, window functions and `SELECT *` by reading each
+  model's compiled SQL. Run `dbt compile`, not `dbt parse`, so the manifest has it. A
+  Python model, a model without compiled SQL and SQL sqlglot cannot read are listed as
+  `WARN`; `--strict` makes them fail.
 - Exit code 0 means clean, 1 means a column was found, 2 means a usage or file error.
 
 **Diff mode.** `--base-manifest BASE.json` (the base branch's manifest) reports only
@@ -1442,6 +1445,42 @@ columns that are new compared with it, so an old leak does not block an unrelate
 **Reports.** `--sarif FILE` writes SARIF 2.1.0 for code scanning and `--comment FILE`
 a markdown pull request comment. `--path-prefix DIR` puts the dbt project's folder
 before file paths when it is not the repository root.
+
+**The whole graph.** `--graph FILE` writes the project's lineage as JSON, for a lineage
+view or other tools, with the leaks marked:
+
+- `nodes`: every source, seed, snapshot and model, upstream first, with its `id` (the dbt
+  unique id, which names the node everywhere else in the file), `name`, `kind`, `file`,
+  and `ai_facing` with `why_ai_facing`.
+- `personal_columns` on each node: every column carrying a labelled column, with the
+  labelled column it came `from` (node, column and kind), the `path` of node ids it took,
+  and whether it arrives `masked`, through a hash or masking function. A column made only
+  by `COUNT` or a test carries nothing and is not listed.
+- `leak` is true for an unmasked personal column in an AI-facing node. The leaks are the
+  check's findings, the ones diff mode leaves out included: the graph always covers the
+  whole `--manifest`.
+- `edges` from each node to the nodes that read it, and `not_followed`, each node that
+  could not be followed with the `reason`.
+
+It holds names, kinds and file paths only: no SQL, description or value. `version` is 1,
+and goes up when a field changes meaning. On `examples/shop_dbt`, `ai_customer_spend`
+carries the email hashed and `ai_customer_contacts` carries it unmasked:
+
+```json
+{"column": "customer_key", "from": {"node": "source.shop_demo.shop.customers", "column": "email", "kind": "EMAIL"},
+ "path": ["source.shop_demo.shop.customers", "model.shop_demo.stg_customers", "model.shop_demo.ai_customer_spend"],
+ "masked": true, "leak": false}
+{"column": "sample_email", "from": {"node": "source.shop_demo.shop.customers", "column": "email", "kind": "EMAIL"},
+ "path": ["source.shop_demo.shop.customers", "model.shop_demo.stg_customers", "model.shop_demo.ai_customer_contacts"],
+ "masked": false, "leak": true}
+```
+
+From Python, `flow.graph(flow.follow(manifest, labels))` in `pseudogate.flow` gives the same
+object, with file paths as the manifest has them (no `--path-prefix`). Pass the labels the
+command uses: `read_dbt_manifest(path).labels` for the dbt `pii` meta, plus
+`labels_from_config(load_settings(file).personal)` when you have a `pseudogate.yaml`.
+`read_dbt_manifest` and `labels_from_config` are in `pseudogate.labels`, `load_settings` in
+`pseudogate.config`. Without the dbt labels, no column labelled in dbt meta is followed.
 
 **GitHub Action.** This repository is also an action:
 

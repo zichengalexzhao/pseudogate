@@ -7,23 +7,27 @@ arrives unmasked in a table an AI agent reads. A table is AI-facing when the mod
 carries an AI tag (``ai`` by default) or ``meta.ai_facing: true``, or when an exposure
 with such a tag or flag depends on it.
 
-What clears a label: a hash or masking function (``sha256``, ``md5``, ``hash``, ...),
-``COUNT``, and a comparison or ``IS NULL`` test, because none of them returns the
-value. Everything else carries it, including ``MIN``, ``MAX``, ``SUM``, ``COALESCE``
-and string functions: ``min(email)`` returns an email.
+What clears a label: ``COUNT`` and a comparison or ``IS NULL`` test, because none of
+them returns the value. A hash or masking function (``sha256``, ``md5``, ``hash``, ...)
+masks it: the column still carries the label, marked masked, which the graph shows and
+the check does not report. Everything else carries it unmasked, including ``MIN``,
+``MAX``, ``SUM``, ``COALESCE`` and string functions: ``min(email)`` returns an email.
+
+dbt Core's manifest lists the tables each node reads, not the columns, so the column
+paths here come from reading each model's compiled SQL.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
-from sqlglot.errors import SqlglotError
+from sqlglot.errors import ParseError, SqlglotError
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, build_scope
 
@@ -32,17 +36,18 @@ from .labels import Label, table_name
 from .rewrite import COMPARISONS, _is_cte_reference
 
 DEFAULT_AI_TAGS = ("ai",)
+GRAPH_VERSION = 1
 
-# Recognised functions that return a digest, a count or a truth value, never the input.
-CLEARING_NODES = (
-    exp.Count, exp.ApproxDistinct, exp.MD5, exp.MD5Digest, exp.SHA, exp.SHA1Digest,
-    exp.SHA2, exp.SHA2Digest, exp.FarmFingerprint, exp.Is, exp.Exists, *COMPARISONS,
-)
+# Recognised functions that return a count or a truth value, never the input.
+CLEARING_NODES = (exp.Count, exp.ApproxDistinct, exp.Is, exp.Exists, *COMPARISONS)
+CLEARING_FUNCTIONS = frozenset({"count_if", "countif"})  # read as Anonymous in some dialects
+# Recognised functions that return a digest of the input.
+MASKING_NODES = (exp.MD5, exp.MD5Digest, exp.SHA, exp.SHA1Digest, exp.SHA2, exp.SHA2Digest, exp.FarmFingerprint)
 # Functions sqlglot reads as Anonymous, and the names of common masking macros' output.
 DEFAULT_MASKING_FUNCTIONS = frozenset({
     "hash", "sha", "sha1", "sha2", "sha224", "sha256", "sha384", "sha512", "md5",
     "xxhash32", "xxhash64", "murmur_hash3", "crc32", "mask", "masked", "redact",
-    "anonymize", "pseudonymize", "tokenize", "count_if", "countif",
+    "anonymize", "pseudonymize", "tokenize",
 })
 
 
@@ -56,9 +61,11 @@ class Origin:
     column: str
     kind: str
     path: tuple[str, ...]  # table names from the labeled column to where it is now
+    ids: tuple[str, ...]  # the same tables' dbt unique ids
+    masked: bool = False  # a hash or masking function stands between the label and here
 
 
-Taint = dict[tuple[str, str], Origin]
+Taint = dict[tuple[str, str], Origin]  # (unique id, lower-case column) of the label -> origin
 
 
 @dataclass(frozen=True)
@@ -92,11 +99,34 @@ class Node:
 
 
 @dataclass
+class Lineage:
+    """Every node, upstream first, and the personal columns each one carries."""
+
+    nodes: list[Node]
+    ai: dict[str, str]  # unique id -> why it is AI-facing
+    carried: dict[str, list[tuple[str, Origin]]]  # unique id -> (its column, the label that column carries)
+    not_followed: list[tuple[Node, str]]  # (node, reason)
+
+    def is_leak(self, unique_id: str, origin: Origin) -> bool:
+        return unique_id in self.ai and not origin.masked
+
+
+@dataclass
 class Result:
     findings: list[Finding]
-    ai_tables: list[str]
-    node_count: int
-    not_followed: list[str] = field(default_factory=list)  # "model: reason"
+    lineage: Lineage
+
+    @property
+    def ai_tables(self) -> list[str]:
+        return sorted(node.name for node in self.lineage.nodes if node.unique_id in self.lineage.ai)
+
+    @property
+    def node_count(self) -> int:
+        return len(self.lineage.nodes)
+
+    @property
+    def not_followed(self) -> list[str]:
+        return [f"{node.name}: {reason}" for node, reason in self.lineage.not_followed]
 
 
 def read_manifest(path: str | Path) -> dict:
@@ -189,7 +219,7 @@ class _Analysis:
         self.dialect = dialect
         # Per table: column name (lower case) -> (name, taint), in column order.
         self.outputs: dict[str, dict[str, tuple[str, Taint]]] = {}
-        self.not_followed: list[str] = []
+        self.not_followed: list[tuple[Node, str]] = []
 
     def own_label(self, node: Node, column: str) -> Origin | None:
         table = Table(node.schema, node.name, [])
@@ -197,10 +227,10 @@ class _Analysis:
         if not matching:
             return None
         label = max(matching, key=lambda m: m.specificity)
-        return Origin(node.name, column, label.kind, (node.name,))
+        return Origin(node.name, column, label.kind, (node.name,), (node.unique_id,))
 
-    def run(self) -> None:
-        for node in _order(self.nodes):
+    def run(self, order: list[Node]) -> None:
+        for node in order:
             computed: dict[str, tuple[str, Taint]] = {}
             if node.resource_type == "model":
                 computed = self._model_outputs(node)
@@ -208,39 +238,60 @@ class _Analysis:
                 computed.setdefault(ascii_lower(column), (column, {}))
             outputs: dict[str, tuple[str, Taint]] = {}
             for key, (name, taint) in computed.items():
-                taint = {k: _through(o, node.name) for k, o in taint.items()}
+                taint = {k: _through(o, node) for k, o in taint.items()}
                 label = self.own_label(node, name)
                 if label:
-                    taint.setdefault((label.node, ascii_lower(label.column)), label)
+                    taint.setdefault((node.unique_id, ascii_lower(label.column)), label)
                 outputs[key] = (name, taint)
             self.outputs[node.unique_id] = outputs
 
     def _model_outputs(self, node: Node) -> dict[str, tuple[str, Taint]]:
         if node.language != "sql":
-            self.not_followed.append(f"{node.name}: {node.language} models cannot be followed")
+            self.not_followed.append((node, f"{node.language} models cannot be followed"))
             return {}
         if node.sql is None:
-            self.not_followed.append(f"{node.name}: no compiled SQL; run `dbt compile` and use its manifest.json")
+            self.not_followed.append((node, "no compiled SQL; run `dbt compile` and use its manifest.json"))
             return {}
         try:
             return _ModelAnalysis(self, node).outputs()
+        except _NotSelect:
+            self.not_followed.append((node, "could not read its SQL (the model is not a SELECT)"))
         except SqlglotError as error:
-            self.not_followed.append(f"{node.name}: could not read its SQL ({str(error).splitlines()[0]})")
-            return {}
+            self.not_followed.append((node, _unreadable(error)))
+        return {}
 
 
-def _through(origin: Origin, name: str) -> Origin:
-    if origin.path[-1] == name:
+class _NotSelect(Exception):
+    pass
+
+
+def _unreadable(error: SqlglotError) -> str:
+    # sqlglot's message can quote the SQL, literals included, and a reason goes into the
+    # reports and the graph, which hold names only, so it gives where reading stopped instead.
+    where = error.errors[0] if isinstance(error, ParseError) and error.errors else {}
+    if where.get("line"):
+        return f"could not read its SQL (stopped at line {where['line']}, column {where['col']} of its compiled SQL)"
+    return "could not read its SQL"
+
+
+def _through(origin: Origin, node: Node) -> Origin:
+    if origin.ids[-1] == node.unique_id:
         return origin
-    return Origin(origin.node, origin.column, origin.kind, origin.path + (name,))
+    return replace(origin, path=origin.path + (node.name,), ids=origin.ids + (node.unique_id,))
 
 
 def _merge(*taints: Taint) -> Taint:
+    """The first origin of each label, except that an unmasked one replaces a masked one."""
     merged: Taint = {}
     for taint in taints:
         for key, origin in taint.items():
-            merged.setdefault(key, origin)
+            if key not in merged or (merged[key].masked and not origin.masked):
+                merged[key] = origin
     return merged
+
+
+def _masked(taint: Taint) -> Taint:
+    return {key: replace(origin, masked=True) for key, origin in taint.items()}
 
 
 class _ModelAnalysis:
@@ -262,7 +313,7 @@ class _ModelAnalysis:
         tree = qualify(tree, schema=schema, dialect=self.dialect, validate_qualify_columns=False)
         scope = build_scope(tree)
         if scope is None:
-            raise SqlglotError("the model is not a SELECT")
+            raise _NotSelect
         return {ascii_lower(name): (name, taint) for name, taint in self._scope_outputs(scope)}
 
     def _replace_tables(self, tree: exp.Expression) -> None:
@@ -283,7 +334,7 @@ class _ModelAnalysis:
                 matches = [n for n in matches if ascii_lower(n.schema) == ascii_lower(schema.name)] or matches
             if not matches:
                 self.analysis.not_followed.append(
-                    f"{self.node.name}: reads {table.sql(dialect=self.dialect)}, which dbt does not list as a dependency"
+                    (self.node, f"reads {exp.table_name(table, dialect=self.dialect)}, which dbt does not list as a dependency")
                 )
                 continue
             placeholder = f"__t{len(self.sources)}"
@@ -354,18 +405,23 @@ class _ModelAnalysis:
             current = current.parent
         return {}
 
-    def _is_masking(self, node: exp.Expression) -> bool:
+    def _clears(self, node: exp.Expression) -> bool:
         if isinstance(node, CLEARING_NODES):
             return True
-        if isinstance(node, (exp.Anonymous, exp.AnonymousAggFunc)):
-            return ascii_lower(node.name) in self.analysis.masking
-        return False
+        return isinstance(node, (exp.Anonymous, exp.AnonymousAggFunc)) and ascii_lower(node.name) in CLEARING_FUNCTIONS
+
+    def _masks(self, node: exp.Expression) -> bool:
+        if isinstance(node, MASKING_NODES):
+            return True
+        return isinstance(node, (exp.Anonymous, exp.AnonymousAggFunc)) and ascii_lower(node.name) in self.analysis.masking
 
     def _taint(self, node: exp.Expression, scope: Scope) -> Taint:
         if isinstance(node, exp.Column):
             return {} if isinstance(node.this, exp.Star) else self._column_taint(node, scope)
-        if self._is_masking(node):
+        if self._clears(node):
             return {}
+        if self._masks(node):
+            return _masked(_merge(*(self._taint(child, scope) for child in node.iter_expressions())))
         if isinstance(node, exp.Select) or isinstance(node, exp.SetOperation):
             inner = next((s for s in scope.subquery_scopes if s.expression is node), None)
             return _merge(*(t for _, t in self._scope_outputs(inner))) if inner else {}
@@ -379,6 +435,31 @@ class _ModelAnalysis:
         return _merge(*(self._taint(child, scope) for child in node.iter_expressions()))
 
 
+def follow(
+    manifest: dict,
+    labels: list[Label],
+    *,
+    ai_tags: tuple[str, ...] = DEFAULT_AI_TAGS,
+    masking_functions: frozenset[str] = frozenset(),
+) -> Lineage:
+    """Every node and the personal columns it carries, masked or not."""
+    nodes = _nodes(manifest)
+    analysis = _Analysis(
+        nodes, labels, DEFAULT_MASKING_FUNCTIONS | {f.lower() for f in masking_functions}, _dialect(manifest)
+    )
+    order = _order(nodes)
+    analysis.run(order)
+    carried = {
+        node.unique_id: [
+            (name, origin)
+            for name, taint in analysis.outputs[node.unique_id].values()
+            for origin in taint.values()
+        ]
+        for node in order
+    }
+    return Lineage(order, _ai_facing(manifest, nodes, set(ai_tags)), carried, analysis.not_followed)
+
+
 def check(
     manifest: dict,
     labels: list[Label],
@@ -387,20 +468,55 @@ def check(
     masking_functions: frozenset[str] = frozenset(),
 ) -> Result:
     """Every personal column that reaches an AI-facing table without being masked."""
-    nodes = _nodes(manifest)
-    analysis = _Analysis(
-        nodes, labels, DEFAULT_MASKING_FUNCTIONS | {f.lower() for f in masking_functions}, _dialect(manifest)
-    )
-    analysis.run()
-    ai = _ai_facing(manifest, nodes, set(ai_tags))
-    findings = []
-    for unique_id, why in ai.items():
-        node = nodes[unique_id]
-        for name, taint in analysis.outputs.get(unique_id, {}).values():
-            for origin in taint.values():
-                findings.append(Finding(node.name, name, origin, why, node.file, _line(node, name)))
+    lineage = follow(manifest, labels, ai_tags=ai_tags, masking_functions=masking_functions)
+    findings = [
+        Finding(node.name, name, origin, lineage.ai[node.unique_id], node.file, _line(node, name))
+        for node in lineage.nodes
+        for name, origin in lineage.carried[node.unique_id]
+        if lineage.is_leak(node.unique_id, origin)
+    ]
     findings.sort(key=lambda f: (f.table, f.column, f.origin.node, f.origin.column))
-    return Result(findings, sorted(nodes[u].name for u in ai), len(nodes), analysis.not_followed)
+    return Result(findings, lineage)
+
+
+def graph(lineage: Lineage) -> dict:
+    """The whole picture as a JSON object: nodes, edges, personal columns and nodes not followed.
+
+    It holds names, kinds and file paths only: no SQL, no description and no value. Nodes
+    come upstream first, and every other mention of a node is its dbt unique id.
+    """
+    known = {node.unique_id for node in lineage.nodes}
+    return {
+        "version": GRAPH_VERSION,
+        "nodes": [
+            {
+                "id": node.unique_id,
+                "name": node.name,
+                "kind": node.resource_type,
+                "file": node.file,
+                "ai_facing": node.unique_id in lineage.ai,
+                "why_ai_facing": lineage.ai.get(node.unique_id),
+                "personal_columns": [
+                    {
+                        "column": name,
+                        "from": {"node": origin.ids[0], "column": origin.column, "kind": origin.kind},
+                        "path": list(origin.ids),
+                        "masked": origin.masked,
+                        "leak": lineage.is_leak(node.unique_id, origin),
+                    }
+                    for name, origin in lineage.carried[node.unique_id]
+                ],
+            }
+            for node in lineage.nodes
+        ],
+        "edges": [
+            {"from": parent, "to": node.unique_id}
+            for node in lineage.nodes
+            for parent in node.depends_on
+            if parent in known
+        ],
+        "not_followed": [{"node": node.unique_id, "reason": reason} for node, reason in lineage.not_followed],
+    }
 
 
 def _line(node: Node, column: str) -> int:
