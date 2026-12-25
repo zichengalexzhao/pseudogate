@@ -1994,11 +1994,11 @@ One run:
 
 | Class | DuckDB | Postgres |
 | --- | ---: | ---: |
-| Same | 157 | 211 |
-| Same through tokens | 21 | 26 |
-| Refused with a way forward | 215 | 253 |
-| Refused bare | 31 | 8 |
-| Changed | 0 | 2 |
+| Same | 155 | 196 |
+| Same through tokens | 24 | 25 |
+| Refused with a way forward | 213 | 270 |
+| Refused bare | 32 | 8 |
+| Changed | 0 | 1 |
 | Not measured | 76 | 0 |
 
 Not measured means the database itself rejected the gold SQL, as written and as sqlglot

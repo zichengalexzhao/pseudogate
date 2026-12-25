@@ -265,7 +265,7 @@ def _result(question, cls: str, detail: str, reason: str | None, form: str | Non
     }
 
 
-_SUBJECT = re.compile(r"^(.+?) (?:is text that|comes back as)")
+_SUBJECT = re.compile(r"^(.+?) (?:is text\b|is JSON\b|comes back as)")
 _SOURCE_COLUMN = re.compile(r"(source column) .+$")
 # A row as the classifier shows it, such as ('<token>', 3) or ('Emb... cut at 60 characters.
 _ROW = re.compile(r"\((?:'|\"|-?\d|None|True|False|<).*?(?:\.\.\.|\))(?= through| with| direct|$)")
@@ -281,7 +281,7 @@ def pattern(text: str) -> str:
     subject = _SUBJECT.match(text)
     if subject:
         # The column comes again where the message writes SQL with it, never inside its own
-        # words: a column named text must not turn "is text that" into "is <column> that".
+        # words: a column named text must not turn "is text or JSON" into "is <column> or JSON".
         name = re.escape(subject.group(1))
         text = re.sub(rf"^{name}|(?<![\w.]){name}(?= =|,|\)| as it is| is text| comes back| only as)", "<column>", text)
     text = _SOURCE_COLUMN.sub(r"\1 <column>", text)

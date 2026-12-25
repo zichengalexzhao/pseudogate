@@ -8,3 +8,5 @@
 {"question_id": 7, "db_id": "pottery_club", "question": "What is the highest studio key?", "evidence": "", "SQL": "SELECT MAX(studio_key) FROM member", "difficulty": "simple"}
 {"question_id": 8, "db_id": "pottery_club", "question": "List the members' join dates, ordered by first name.", "evidence": "", "SQL": "SELECT \"Join Date\" FROM member ORDER BY first_name", "difficulty": "simple"}
 {"question_id": 9, "db_id": "pottery_club", "question": "List the members' join dates, ordered by last name.", "evidence": "", "SQL": "SELECT \"Join Date\" FROM member ORDER BY last_name", "difficulty": "simple"}
+{"question_id": 10, "db_id": "pottery_club", "question": "Which events ask people to bring an apron?", "evidence": "The event's notes say so.", "SQL": "SELECT event_name FROM event WHERE notes LIKE '%apron%'", "difficulty": "simple"}
+{"question_id": 11, "db_id": "pottery_club", "question": "When did each member whose bio mentions glaze join?", "evidence": "", "SQL": "SELECT \"Join Date\" FROM member WHERE bio LIKE '%glaze%'", "difficulty": "simple"}

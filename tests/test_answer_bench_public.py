@@ -53,7 +53,7 @@ def source(tmp_path_factory) -> bird.Source:
 
 def test_each_question_carries_its_sqlite_and_postgresql_gold_sql(source):
     questions = bird.load_questions(source.questions)
-    assert [q.id for q in questions] == list(range(10))
+    assert [q.id for q in questions] == list(range(12))
     assert {q.db_id for q in questions} == {"pottery_club"}
     assert questions[3].sql == {
         "sqlite": """SELECT STRFTIME('%Y', "Event Date") FROM event ORDER BY "Event Date" DESC LIMIT 1""",
@@ -111,6 +111,8 @@ def test_each_gold_query_is_put_in_an_answer_bench_class(source, tmp_path, detec
         7: SAME,  # the largest studio key, past 2**40
         8: REFUSED_WAY_FORWARD,  # sorted by first name
         9: REFUSED_WAY_FORWARD,  # sorted by last name
+        10: REFUSED_WAY_FORWARD,  # a filter on an event's notes, free text
+        11: REFUSED_WAY_FORWARD,  # a filter on a member's bio, free text
         **expected,  # question 4 casts 'open' to an integer, which only SQLite reads as 0
     }
     if database == "duckdb":
@@ -120,7 +122,9 @@ def test_each_gold_query_is_put_in_an_answer_bench_class(source, tmp_path, detec
     groups = public.reasons(found["results"], {q.id: q for q in questions})
     refusals = {g["reason"]: g for g in groups if g["class"] == REFUSED_WAY_FORWARD}
     # One group per reason, though each pair of questions names two columns.
-    assert {reason: g["questions"] for reason, g in refusals.items()} == {"typed-filter": [2, 6], "token-math": [8, 9]}
+    assert {reason: g["questions"] for reason, g in refusals.items()} == {
+        "typed-filter": [2, 6], "token-math": [8, 9], "free-text": [10, 11],
+    }
     assert refusals["typed-filter"]["example"]["question"] == 2
 
 
