@@ -797,6 +797,17 @@ def test_subprocess_store_holds_values_without_a_credential_file(tmp_path):
         hold(path, {"shop/database-password": "made-up-db-password-x53"})
         store = RemoteKeyring(endpoint(path))
         assert store.get_password("pseudogate", "shop/database-password") == "made-up-db-password-x53"
+        hold(path, {"shop/database-password": "made-up-db-password-x53"}, locked=True)
+        import socket
+        from keyring.errors import KeyringLocked
+
+        with socket.create_connection(("127.0.0.1", int(endpoint(path))), timeout=5) as connection:
+            with connection.makefile("rwb") as stream:
+                stream.write(b'["pseudogate", "shop/database-password"]\n')
+                stream.flush()
+                assert json.loads(stream.readline()) == {"locked": True, "value": None}
+        with pytest.raises(KeyringLocked):
+            store.get_password("pseudogate", "shop/database-password")
         assert list(tmp_path.iterdir()) == []
     finally:
         close_all()

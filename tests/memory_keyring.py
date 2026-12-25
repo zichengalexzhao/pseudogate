@@ -59,7 +59,7 @@ class _Handler(socketserver.StreamRequestHandler):
     def handle(self):
         service, username = json.loads(self.rfile.readline())
         held = self.server.held
-        value = held["entries"].get(f"{service}/{username}")
+        value = None if held["locked"] else held["entries"].get(f"{service}/{username}")
         self.wfile.write((json.dumps({"locked": held["locked"], "value": value}) + "\n").encode())
 
 

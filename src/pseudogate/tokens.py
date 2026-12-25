@@ -15,6 +15,8 @@ import re
 
 from sqlglot import exp
 
+from .diagnostics import ValidationError
+
 KEY_ENV = "PSEUDOGATE_TOKEN_KEY"
 # What the server instructions and list_tables say when the key was drawn at random. The
 # startup log says it too, but an agent never sees the log.
@@ -71,7 +73,7 @@ class TokenKey:
 
     def __init__(self, secret: bytes):
         if len(secret) < 16:
-            raise ValueError(f"{KEY_ENV} must be at least 16 bytes long")
+            raise ValidationError(f"{KEY_ENV} must be at least 16 bytes long")
         block_key = hashlib.sha256(secret).digest() if len(secret) > _BLOCK else secret
         block_key = block_key.ljust(_BLOCK, b"\0")
         self.ipad = bytes(b ^ 0x36 for b in block_key)

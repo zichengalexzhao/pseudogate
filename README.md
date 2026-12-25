@@ -1844,7 +1844,9 @@ its own key for each run, so the key line says `PSEUDOGATE_TOKEN_KEY` is not use
 extras line says whether the phi extra is installed; with it, check loads the finder and
 runs value detection on text columns as the server would.
 
-When the server cannot open its database, it logs one line with the cause and the fix:
+When the server cannot open its database, it logs one line with the cause and fix when it recognizes them.
+For an unclassified failure it gives general troubleshooting advice without repeating external error details.
+For example, a recognized connection failure says:
 
 ```
 pseudogate: cannot reach Postgres at localhost:5432 (connection refused); start the database server, or fix the host and port in PSEUDOGATE_SOURCE

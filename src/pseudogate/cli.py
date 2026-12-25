@@ -20,18 +20,18 @@ from .audit import AuditLog
 from .backends import UnsafeRoleError
 from .check import HOW, Report, tables_text
 from .config import (
-    DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, DETECT_MODES, MAX_QUERY_TIMEOUT, MAX_REFRESH_MINUTES,
-    Settings, load_settings, positive_int, query_seconds,
+    DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, ConfigSyntaxError, Settings, load_settings, positive_int, query_seconds,
 )
+from .diagnostics import ValidationError
 from .detect import NO_PERSONAL_WARNING, detect_columns, log_detected
 from .extras import NLP_MODEL, MissingExtra, install_fix
 from .fakes import Fakes
-from .freetext import PATTERN_FINDS, Cleaner, Detector, PatternDetector, finds_names
+from .freetext import PATTERN_FINDS, Cleaner, DetectionError, Detector, PatternDetector, finds_names
 from .gateway import Gateway
 from .hints import ValueHints
 from .catalog import Catalog
 from .labels import GENERIC_KIND, apply_labels, labels_from_config, read_dbt_manifest
-from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, PgServer, open_tls
+from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, ListenError, PgServer, TLSConfigError, open_tls
 from .refresh import Refresh, Rules
 from .search import OWNER_NAMES_WARNING, names_among
 from .source import (
@@ -402,26 +402,6 @@ def apply_source(args: argparse.Namespace, environ) -> Source | None:
     return source
 
 
-def _known_validation(error: BaseException) -> str | None:
-    """Only fixed validation advice may cross the startup diagnostic boundary."""
-    if not isinstance(error, ValueError):
-        return None
-    choices = [
-        *(f"{name} must be a positive whole number" for name in
-          ("--rows", "--max-rows", "--max-bytes", "max_rows", "max_bytes", "search_rows")),
-        *(f"{name} must be a number of seconds above 0 and at most {MAX_QUERY_TIMEOUT}" for name in
-          ("--query-timeout", "query_timeout")),
-        *(f"{name} must be true or false" for name in ("clean_free_text", "strict", "value_hints")),
-        f"refresh_minutes must be a whole number of minutes from 0 to {MAX_REFRESH_MINUTES}; 0 turns it off",
-        f"detect must be one of {', '.join(DETECT_MODES)}",
-        "phi must be safe_harbor or off",
-        "audit_log must be a file path",
-        "search must be true, false or a list of columns, such as [support_notes.note]",
-    ]
-    text = str(error)
-    return next((choice for choice in choices if text == choice or text.endswith(": " + choice)), None)
-
-
 def startup_failure(error: BaseException, source: Source, args: argparse.Namespace, environ=os.environ) -> str | None:
     """The one line to print for an error found while opening the source, or None for an unexpected one."""
     if isinstance(error, MissingExtra):
@@ -429,8 +409,10 @@ def startup_failure(error: BaseException, source: Source, args: argparse.Namespa
     name = getattr(args, "connection", None)
     if isinstance(error, keystore.StoreError):
         message = connection.unreadable(name, error)
-    elif isinstance(error, UnsafeRoleError):
+    elif isinstance(error, (UnsafeRoleError, TLSConfigError, ListenError, ConfigSyntaxError, DetectionError, ValidationError, AuditOpenError)):
         message = error.diagnostic()
+    elif isinstance(error, FileNotFoundError) and getattr(args, "config", None) and str(error.filename) == str(args.config):
+        message = f"could not read configuration file {args.config}; check that it exists and is readable"
     elif isinstance(error, connection.InvalidStoredKey):
         message = (
             f"the token-key saved for connection {name} is shorter than 16 bytes; save another with "
@@ -439,7 +421,7 @@ def startup_failure(error: BaseException, source: Source, args: argparse.Namespa
     else:
         message = explain(error, source, environ, name)
     if message is None and isinstance(error, Exception):
-        message = _known_validation(error) or "pseudogate could not start; check the database connection and configuration settings"
+        message = "pseudogate could not start; check the database connection and configuration settings"
     return None if message is None else redact_diagnostic(message, source, environ, getattr(args, "database_password", None), name)
 
 
@@ -549,17 +531,17 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
             else:
                 report.add("problem", "config", message)
     try:
+        readable = settings if settings is not None else _readable_settings(args)
         if catalog is not None:
             _check_tables(report, args, settings, backend, catalog)
         else:
             # No database means no settings from _prepare, but the config still says whether
             # the server would stop without presidio.
-            readable = _readable_settings(args)
             if _phi_mode(args, readable):
                 _check_phi_extra(report, args)
             else:
                 _check_value_extras(report, args, readable, args.clean_free_text or bool(readable and readable.clean_free_text))
-        phi_mode = _phi_mode(args, settings if settings is not None else _readable_settings(args))
+        phi_mode = _phi_mode(args, readable)
         if phi_mode:
             report.add("ok", "key", f"PHI mode draws a key of its own for each run, so {KEY_ENV} is not used",
                        set=bool(environ.get(KEY_ENV)))
@@ -1185,14 +1167,25 @@ def _refresh(
     return Refresh(gateway, rules, settings.refresh_minutes)
 
 
+class AuditOpenError(OSError):
+    """The requested audit log could not be opened."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        super().__init__(self.diagnostic())
+
+    def diagnostic(self) -> str:
+        return f"audit_log: could not open {self.path}; give a path in a folder pseudogate can write"
+
+
 def _open_audit(args: argparse.Namespace, settings: Settings) -> AuditLog | None:
     audit_path = Path(args.audit_log) if args.audit_log else settings.audit_log
     if not audit_path:
         return None
     try:
         audit = AuditLog(audit_path)
-    except OSError as error:
-        raise OSError(f"audit_log: could not open {audit_path}: {error.strerror}") from None
+    except OSError:
+        raise AuditOpenError(audit_path) from None
     logger.info("writing one audit line per query to %s", audit_path)
     return audit
 
@@ -1335,7 +1328,7 @@ def _reveal_detected_file(args: argparse.Namespace) -> Path:
 def endpoint_password(environ=os.environ) -> str:
     password = environ.get(PASSWORD_ENV, "")
     if len(password) < MIN_PASSWORD_CHARS:
-        raise ValueError(
+        raise ValidationError(
             f"set {PASSWORD_ENV} to the password Postgres clients will sign in with, "
             f"at least {MIN_PASSWORD_CHARS} characters" + (" (it is shorter)" if password else "")
         )
@@ -1346,7 +1339,7 @@ def build_endpoint(args: argparse.Namespace) -> PgServer:
     """The Postgres endpoint for the arguments, listening but not yet serving."""
     password = endpoint_password()
     if bool(args.tls_cert) != bool(args.tls_key):
-        raise ValueError("give --tls-cert and --tls-key together")
+        raise ValidationError("give --tls-cert and --tls-key together")
     tls = open_tls(args.tls_cert, args.tls_key) if args.tls_cert else None
     gateway = build_gateway(args, value_hints=False)
     try:

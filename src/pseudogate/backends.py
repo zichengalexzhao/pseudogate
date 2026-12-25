@@ -22,6 +22,7 @@ from sqlglot.tokens import TokenType
 from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table
 from .config import DEFAULT_QUERY_TIMEOUT
 from .credentials import MYSQL_PWD_ENV, parse_mysql_url
+from .diagnostics import ValidationError
 from .detect import is_json_type
 from .extras import MissingExtra
 from .labels import GENERIC_KIND
@@ -816,9 +817,10 @@ def mysql_connect_args(url: str, environ=os.environ, password: str | None = None
     scheme = url.strip().partition("://")[0].lower()
     parts = parse_mysql_url(url) if scheme in ("mysql", "mariadb") else None
     if parts is None:
-        raise ValueError("a MySQL URL starts with mysql:// or mariadb://")
+        raise ValidationError("a MySQL URL starts with mysql:// or mariadb://")
     if parts["options"]:
-        raise ValueError(f"the MySQL URL has options pseudogate does not read: {', '.join(parts['options'])}")
+        raise ValidationError(f"the MySQL URL has options pseudogate does not read: {', '.join(parts['options'])}",
+                              safe="the MySQL URL has unsupported options; remove those options")
     return {
         "host": parts["host"],
         "port": parts["port"],
@@ -1053,7 +1055,7 @@ class MySQLBackend:
                 (current,) = cursor.fetchone()
                 wanted = list(schemas) or ([current] if current else [])
                 if not wanted:
-                    raise ValueError("name a database in the MySQL URL, or the databases to serve as schemas")
+                    raise ValidationError("name a database in the MySQL URL, or the databases to serve as schemas")
                 marks = ", ".join(["%s"] * len(wanted))
                 # MySQL and MariaDB keep BOOLEAN as TINYINT(1), the width connectors read as a yes
                 # or no, so the catalog names it boolean, as the other databases do. PHI mode then

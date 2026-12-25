@@ -343,3 +343,77 @@ def test_role_refusal_uses_structured_fields_not_arbitrary_exception_text():
     assert "MADEUP-DB-PASSWORD-ZX85" not in message
     assert "member of pg_execute_server_program" in message
     assert "only SELECT" in message
+
+
+@pytest.mark.parametrize("kind", ["certificate", "listener", "detector", "configuration"])
+def test_controlled_startup_failures_keep_advice_without_external_detail(kind):
+    """The setup-page plan requires safe diagnostics and actionable startup recovery."""
+    from argparse import Namespace
+    from pseudogate.freetext import DetectionError
+    from pseudogate.pgwire import ListenError, TLSConfigError
+
+    sentinel = "MADEUP-DB-PASSWORD-ZX85"
+    if kind == "certificate":
+        error, expected = TLSConfigError("server-cert.pem", "server-key.pem"), "check that both files are readable"
+    elif kind == "listener":
+        error, expected = ListenError("127.0.0.1", 5433), "check the address"
+    elif kind == "detector":
+        error, expected = DetectionError(ValueError()), "Presidio failed"
+    else:
+        error, expected = FileNotFoundError(2, sentinel, "shop.yaml"), "check that it exists and is readable"
+    if kind != "configuration":
+        error.args = (f"external detail: {sentinel}",)
+    args = Namespace(connection="shop", config="shop.yaml")
+    source = Source("demo", "shop", "--demo")
+    message = cli.startup_failure(error, source, args, {"PGPASSWORD": sentinel.lower()})
+    assert sentinel not in message
+    assert expected in message
+
+
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_check_reports_malformed_config_without_quoting_its_contents(output_format, monkeypatch, tmp_path, capsys):
+    """The setup-page plan prohibits secrets in check text and JSON, even for invalid configuration."""
+    sentinel = "made-up-config-password-qz86"
+    config = tmp_path / "shop.yaml"
+    config.write_text(f'personal: "{sentinel}\n', encoding="utf-8")
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "made-up-demo-key-0123456789")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    args = ["check", "--demo", "--config", str(config)]
+    if output_format == "json":
+        args.append("--json")
+    with pytest.raises(SystemExit) as result:
+        cli.main(args)
+    output = capsys.readouterr()
+    assert result.value.code == 1
+    assert sentinel not in output.out + output.err
+    assert "could not parse configuration file" in output.out
+    assert "line" in output.out and "column" in output.out
+
+
+@pytest.mark.parametrize("case", ["short-key", "mysql-options", "audit-path", "endpoint-password"])
+def test_first_party_validation_retains_actionable_safe_advice(case, tmp_path):
+    """The startup-error plan keeps first-party fixes useful without printing credentials."""
+    from argparse import Namespace
+    from pseudogate.backends import mysql_connect_args
+    from pseudogate.config import Settings
+    from pseudogate.diagnostics import ValidationError
+    from pseudogate.tokens import TokenKey
+
+    args = Namespace(connection="shop", audit_log=str(tmp_path / "missing" / "audit.log"))
+    source = Source("mysql", "mysql://reader@localhost/shop", "--mysql")
+    if case == "audit-path":
+        with pytest.raises(OSError) as failure:
+            cli._open_audit(args, Settings())
+        expected = "audit_log: could not open"
+    else:
+        with pytest.raises(ValidationError) as failure:
+            if case == "short-key":
+                TokenKey(b"short")
+            elif case == "mysql-options":
+                mysql_connect_args("mysql://reader@localhost/shop?unrecognized=made-up-value")
+            else:
+                cli.endpoint_password({})
+        expected = {"short-key": "at least 16 bytes", "mysql-options": "unsupported options", "endpoint-password": "set PSEUDOGATE_PG_PASSWORD"}[case]
+    message = cli.startup_failure(failure.value, source, args, {})
+    assert expected in message
+    assert "made-up-value" not in message
