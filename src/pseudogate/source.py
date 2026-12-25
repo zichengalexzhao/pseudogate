@@ -222,17 +222,17 @@ def _is_duckdb_error(error: BaseException) -> bool:
     return isinstance(error, duckdb.Error)
 
 
-def hide_secrets(text: str, source: Source, environ: Mapping[str, str], stored: str | None = None) -> str:
+def hide_secrets(text: str, source: Source | None, environ: Mapping[str, str], stored: str | None = None) -> str:
     """``text`` with the token key, source connection string and passwords replaced by [hidden].
 
     A driver's error can quote the string it was given, so a line built from an error passes
     through here before it is logged. ``stored`` is a password read from the system's secret store.
     """
     secrets = [environ.get(KEY_ENV), environ.get("PGPASSWORD"), environ.get(MYSQL_PWD_ENV), stored]
-    if source.kind == "postgres":
+    if source is not None and source.kind == "postgres":
         params = postgres_parameters(source.target) or parse_conninfo(source.target) or {}
         secrets += [source.target, params.get("password")]
-    if source.kind == "mysql":
+    if source is not None and source.kind == "mysql":
         secrets.append(source.target)
         if _readable_mysql_url(source.target):
             secrets.append(parse_mysql_url(source.target)["password"])

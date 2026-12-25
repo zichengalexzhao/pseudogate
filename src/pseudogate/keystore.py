@@ -126,7 +126,7 @@ def _backend():
         chosen = keyring.get_keyring()
         candidates = list(chosen.backends) if isinstance(chosen, ChainerBackend) else [chosen]
     except Exception as error:  # a PYTHON_KEYRING_BACKEND or keyringrc.cfg naming a backend that does not load
-        raise StoreError(f"keyring could not load the backend it is set to use ({_detail(error)}). {_INSTEAD}") from None
+        raise StoreError(f"keyring could not load the backend it is set to use ({type(error).__name__}). {_INSTEAD}") from None
     for candidate in candidates:
         if _qualified(candidate) in SYSTEM_STORES:
             return candidate

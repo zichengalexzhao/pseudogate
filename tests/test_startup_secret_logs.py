@@ -76,3 +76,48 @@ def test_store_read_failure_does_not_echo_a_saved_secret(command, monkeypatch, c
             assert exit_code.value.code == 2
     assert "could not read" in caplog.text
     assert key not in caplog.text and password not in caplog.text
+
+
+@pytest.mark.parametrize("key_set, expected_status", [(False, "problem"), (True, "warn")])
+def test_check_hides_backend_initialization_error(key_set, expected_status, monkeypatch, tmp_path):
+    import keyring
+
+    secret = "made-up-initialization-secret-Rq92"
+
+    def fail_initialization():
+        raise RuntimeError(f"backend could not load {secret}")
+
+    monkeypatch.setattr(keyring, "get_keyring", fail_initialization)
+    environ = {"PSEUDOGATE_TOKEN_KEY": "made-up-demo-key-3848abcd"} if key_set else {}
+    args = cli.parse_args(["--demo", "--connection", "shop"], check=True)
+    report = cli.run_check(args, environ, tmp_path, tmp_path)
+    lines = [line for line in report.lines if line.item == "secrets"]
+    assert [(line.status, line.text) for line in lines] == [
+        (expected_status, "could not read the secrets of connection shop: keyring could not load the backend "
+         "it is set to use (RuntimeError). " + keystore._INSTEAD)
+    ]
+    assert secret not in report.text() and secret not in report.json()
+
+
+@pytest.mark.parametrize("source, key_set, expected_status", [
+    (["--demo"], False, "problem"),
+    (["--demo"], True, "warn"),
+    ([], False, "problem"),
+])
+def test_check_uses_one_redacted_store_diagnostic(source, key_set, expected_status, monkeypatch, tmp_path):
+    secret = "made-up-password-inside-error-Zf82"
+
+    def fail_store():
+        raise keystore.ReadRefused(f"the store refused {secret}")
+
+    monkeypatch.setattr(keystore, "_backend", fail_store)
+    environ = {"PGPASSWORD": secret}
+    if key_set:
+        environ["PSEUDOGATE_TOKEN_KEY"] = "made-up-demo-key-3848abcd"
+    args = cli.parse_args([*source, "--connection", "shop"], check=True)
+    report = cli.run_check(args, environ, tmp_path, tmp_path)
+    lines = [line for line in report.lines if line.item == "secrets"]
+    assert [(line.status, line.text) for line in lines] == [
+        (expected_status, "could not read the secrets of connection shop: the store refused [hidden]")
+    ]
+    assert secret not in report.text() and secret not in report.json()

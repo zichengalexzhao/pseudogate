@@ -534,7 +534,7 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
             report.add("ok", "key", f"PHI mode draws a key of its own for each run, so {KEY_ENV} is not used",
                        set=bool(environ.get(KEY_ENV)))
         else:
-            _check_key(report, environ, args.connection)
+            _check_key(report, args, source, environ)
         plain = credentials.plain_client_secrets(home)
         named_key_paths = {found.path for found in plain if found.variable == KEY_ENV}
         for finding in credentials.key_exposure(folder, home):
@@ -738,14 +738,15 @@ def _patterns_only(args: argparse.Namespace) -> str:
     )
 
 
-def _check_key(report: Report, environ, name: str | None) -> None:
+def _check_key(report: Report, args, source: Source | None, environ) -> None:
+    name = args.connection
     try:
         _, generated = connection.token_key(environ, name)
     except ValueError as error:
         report.add("problem", "key", str(error), set=True)
         return
     except keystore.StoreError as error:
-        text = connection.unreadable(name, error)
+        text = hide_secrets(connection.unreadable(name, error), source, environ, getattr(args, "database_password", None))
         if not any(line.item == "secrets" and line.text == text for line in report.lines):
             report.add("problem", "secrets", text, connection=name)
         return
@@ -780,7 +781,7 @@ def _check_secrets(
             store = keystore.store_name()
             saved = keystore.status(name)
         except keystore.StoreError as error:
-            text = connection.unreadable(name, error)
+            text = hide_secrets(connection.unreadable(name, error), source, environ, getattr(args, "database_password", None))
             # The startup checks already report failures to read items the server actually needs.
             if not any(line.item == "secrets" and line.text == text for line in report.lines):
                 report.add("warn", "secrets", text, connection=name)
