@@ -148,7 +148,8 @@ def could_take(column: Column) -> str:
 
 def unlisted(column: Column) -> str:
     """The name of the part a token column could serve that the owner has not listed under
-    ``parts:``, such as birth_date_year, for schema's part-off: mark; empty for any other column."""
+    ``parts:``, such as birth_date_year, for schema's part-off: mark; empty for any other column.
+    PHI mode serves a date or ZIP column as its year or 3 digits, never as a token, so it marks none."""
     if not column.kind or column.hidden or column.part:
         return ""
     part = could_take(column)
