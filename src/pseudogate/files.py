@@ -10,7 +10,7 @@ import os
 import re
 import stat
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -143,12 +143,21 @@ class _ExportFile(io.FileIO):
 
 class _ExportReader(AbstractFileSystem):
     protocol = "pseudogate-export"
-    cachable = False  # Each locked connection owns a different set of file identities.
+    cachable = False  # Each connection has a separate active statement deadline.
 
     def __init__(self, exports: dict[str, _Export]):
         super().__init__()
         self._exports = exports
         self.deadline: _Deadline | None = None
+
+    @contextmanager
+    def query_scope(self, deadline: _Deadline):
+        self.deadline = deadline
+        try:
+            with deadline:
+                yield deadline
+        finally:
+            self.deadline = None
 
     def _check_deadline(self) -> None:
         # DuckDB's interrupt flag cannot stop the Python filesystem callback.
@@ -193,27 +202,27 @@ class FilesBackend(DuckDBBackend):
                 column.sample_as_json = is_nested_type(column.type) and not is_json_type(column.type)
         return catalog
 
-    @contextmanager
     def _query_scope(self, deadline: _Deadline):
-        self._reader.deadline = deadline
-        try:
-            with deadline:
-                yield deadline
-        finally:
-            self._reader.deadline = None
+        return self._reader.query_scope(deadline)
 
     def hint_rows(self, sql: str, rows: int) -> list[tuple]:
-        # The registered reader has one active deadline, so hints use the same connection and lock.
         seconds = min(HINT_SECONDS, self.timeout)
-        deadline = _Deadline(self._con, seconds)
-        with self._hint_lock, self._lock:
+        deadline = _Deadline(self._hint_con, seconds)
+        with self._hint_lock:
             try:
-                with self._query_scope(deadline):
-                    return self._con.execute(sql).fetchmany(rows)
+                with self._hint_reader.query_scope(deadline):
+                    return self._hint_con.execute(sql).fetchmany(rows)
             except self._duckdb.Error as error:
                 if deadline.fired:
                     raise QueryTimeout(seconds) from None
                 raise self._database_error(error) from None
+
+    def close(self) -> None:
+        with self._hint_lock:
+            try:
+                self._hint_con.close()
+            finally:
+                self._con.close()
 
     def _database_error(self, error, *, query: bool = False) -> DatabaseError:
         if _CHANGED in str(error):
@@ -223,6 +232,17 @@ class FilesBackend(DuckDBBackend):
             "File query details were withheld. Check the query and the served files.",
             type_error=query and isinstance(error, self._duckdb.BinderException) and self._type_error(error),
         )
+
+    def _add_lane(self, stack: ExitStack, exports: dict[str, _Export]):
+        con = stack.enter_context(closing(self._duckdb.connect(
+            ":memory:",
+            config={"autoinstall_known_extensions": False, "autoload_known_extensions": False, "temp_directory": ""},
+        )))
+        reader = _ExportReader(exports)
+        con.register_filesystem(reader)
+        if con.execute("SELECT 1 FROM duckdb_settings() WHERE name = 'enable_external_file_cache'").fetchone():
+            con.execute("SET enable_external_file_cache = false")
+        return con, reader
 
     def _connect(self, path: str):
         folder = Path(path).resolve()
@@ -245,16 +265,11 @@ class FilesBackend(DuckDBBackend):
                 raise ValueError(f"Files {candidates[table].path.name!r} and {file.name!r} both map to table {table!r}")
             candidates[table] = _Export(file, _identity(status))
 
-        con = self._duckdb.connect(
-            ":memory:",
-            config={"autoinstall_known_extensions": False, "autoload_known_extensions": False, "temp_directory": ""},
-        )
-        try:
+        with ExitStack() as stack:
+            # Each in-memory database owns its filesystem, but both consult the same startup checks and refusal state.
             exports: dict[str, _Export] = {}
-            self._reader = _ExportReader(exports)
-            con.register_filesystem(self._reader)
-            if con.execute("SELECT 1 FROM duckdb_settings() WHERE name = 'enable_external_file_cache'").fetchone():
-                con.execute("SET enable_external_file_cache = false")
+            con, self._reader = self._add_lane(stack, exports)
+            self._hint_con, self._hint_reader = self._add_lane(stack, exports)
             self.served_files: dict[str, Path] = {}
             for index, (table, export) in enumerate(candidates.items()):
                 suffix = export.path.suffix.lower()
@@ -268,17 +283,19 @@ class FilesBackend(DuckDBBackend):
                     exports[address] = export
                     # Count each column so binding alone does not accept an export whose later rows fail.
                     con.execute(f"SELECT count(COLUMNS(*)) FROM {source}")
-                    con.execute(f'CREATE VIEW "{table}" AS SELECT * FROM {source}')
+                    view = f'CREATE VIEW "{table}" AS SELECT * FROM {source}'
+                    con.execute(view)
+                    self._hint_con.execute(view)
                 except (OSError, self._duckdb.Error) as error:
                     exports.pop(address, None)
+                    con.execute(f'DROP VIEW IF EXISTS "{table}"')
                     # Reader errors can quote rows from the file; only log the filename and error class.
                     logger.warning("Skipping %r: DuckDB could not read it (%s)", export.path.name, type(error).__name__)
                 else:
                     self.served_files[table] = export.path
-            con.execute("SET allowed_paths = $1", [list(exports)])
-            con.execute("SET enable_external_access = false")
-            con.execute("SET lock_configuration = true")
-        except BaseException:
-            con.close()
-            raise
+            for lane in (con, self._hint_con):
+                lane.execute("SET allowed_paths = $1", [list(exports)])
+                lane.execute("SET enable_external_access = false")
+                lane.execute("SET lock_configuration = true")
+            stack.pop_all()
         return con

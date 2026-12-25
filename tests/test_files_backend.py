@@ -3,13 +3,14 @@
 import json
 import weakref
 from contextlib import closing
+from threading import Event, current_thread
 
 import duckdb
 import pytest
-from conftest import ORDER_COUNT, TEST_KEY, expected_token, stopped_after
+from conftest import CUSTOMER_COUNT, ORDER_COUNT, TEST_KEY, expected_token, in_background, stopped_after
 
 from pseudogate import files
-from pseudogate.backends import DuckDBBackend
+from pseudogate.backends import DatabaseError, DuckDBBackend, QueryTimeout
 from pseudogate.detect import detect_columns
 from pseudogate.files import FilesBackend
 from pseudogate.freetext import Cleaner, PatternDetector
@@ -76,8 +77,9 @@ def test_files_backend_rejects_colliding_table_names(tmp_path, export_shop):
     print(error.value)
 
 
-def test_files_backend_locks_external_access_to_served_paths(tmp_path, export_shop):
-    """Intent (files-backend): the DuckDB engine itself locks I/O to the served files."""
+@pytest.mark.parametrize("lane", ["agent", "hints"])
+def test_files_backend_locks_external_access_to_served_paths(tmp_path, export_shop, lane):
+    """Intent (files-backend): the DuckDB engine locks I/O to the served files in both lanes."""
     folder = tmp_path / "served"
     served = export_shop("customers", folder / "customers.csv")
     unserved = export_shop("customers", folder / "customers.bak", "(FORMAT CSV)")
@@ -87,13 +89,13 @@ def test_files_backend_locks_external_access_to_served_paths(tmp_path, export_sh
     attachment = folder / "attached.duckdb"
 
     with closing(FilesBackend(str(folder))) as backend:
-        conn = backend._con
+        conn = backend._con if lane == "agent" else backend._hint_con
         settings = conn.execute(
             "SELECT current_setting('allowed_paths'), current_setting('enable_external_access'), "
             "current_setting('lock_configuration')"
         ).fetchone()
         assert settings == (["pseudogate-export://0.csv"], False, True)
-        print("DuckDB", duckdb.__version__, "allows only the reader address for customers.csv; external access off; settings locked")
+        print("DuckDB", duckdb.__version__, lane, "allows only customers.csv's reader address; external access off; settings locked")
         for label, sql in (
             ("native read of a served path", f"SELECT * FROM read_csv('{served.resolve()}')"),
             ("unserved file", f"SELECT * FROM read_csv('{unserved.resolve()}')"),
@@ -260,14 +262,16 @@ def test_files_backend_checks_data_pages_for_a_metadata_only_count(tmp_path, exp
         print("A count that only needs the Parquet footer refused the changed data page:", error.value)
 
 
-def test_files_backend_stops_verifying_at_the_query_deadline(tmp_path, export_shop, monkeypatch):
-    """Intent (query_timeout, files-backend review): verification stops between blocks and leaves the export usable."""
+@pytest.mark.parametrize("lane", ["agent", "hints"])
+def test_files_backend_stops_verifying_at_the_query_deadline(tmp_path, export_shop, monkeypatch, lane):
+    """Intent (query_timeout, files-backend review): each deadline stops verification without disabling the export."""
     export = export_shop("customers", tmp_path / "customers.csv")
     block_size = 128
     assert export.stat().st_size > block_size
     monkeypatch.setattr(files, "_BLOCK_SIZE", block_size)
-    with closing(FilesBackend(str(tmp_path), timeout=5)) as backend:
+    with closing(FilesBackend(str(tmp_path), timeout=30)) as backend:
         gateway = Gateway(backend, backend.load_catalog([]), TokenKey(TEST_KEY.encode()))
+        reader = backend._reader if lane == "agent" else backend._hint_reader
         read_exact = files._read_exact
         reads = []
 
@@ -276,18 +280,71 @@ def test_files_backend_stops_verifying_at_the_query_deadline(tmp_path, export_sh
             reads.append(len(data))
             if len(reads) == 1:
                 # Fire the real interrupt at a known block boundary without depending on disk speed.
-                backend._reader.deadline._stop()
+                reader.deadline._stop()
             return data
 
         sql = "SELECT city FROM customers WHERE id = 1"
         with monkeypatch.context() as patch:
             patch.setattr(files, "_read_exact", expire_after_first_block)
-            with pytest.raises(GatewayError) as error:
-                gateway.run_query(sql)
-        assert str(error.value) == stopped_after(5)
+            if lane == "agent":
+                with pytest.raises(GatewayError) as error:
+                    gateway.run_query(sql)
+                assert str(error.value) == stopped_after(30)
+            else:
+                with pytest.raises(QueryTimeout) as error:
+                    backend.hint_rows(sql, 1)
+                assert str(error.value) == stopped_after(5)
         assert reads == [block_size]
         assert gateway.query(sql, "run_query").rows == [("Lakeview",)]
-        print("Verified one block before stopping at the deadline. The next query returned Lakeview.")
+        print(lane, "verified one block before stopping. The next agent query returned Lakeview.")
+
+
+def test_files_backend_hints_do_not_block_agent_queries(tmp_path, export_shop, stable_export_times, monkeypatch):
+    """Intent (files-backend review): hints have a separate lane and keep the same file checks."""
+    export = export_shop("customers", tmp_path / "served" / "customers.csv")
+    moved = tmp_path / "customers.csv"
+    with closing(FilesBackend(str(export.parent))) as backend:
+        gateway = Gateway(backend, backend.load_catalog([]), TokenKey(TEST_KEY.encode()))
+        entered = Event()
+        release = Event()
+        hint_thread = None
+        read_exact = files._read_exact
+
+        def pause_hint(read, size):
+            if current_thread() is hint_thread and not entered.is_set():
+                entered.set()
+                assert release.wait(5), "the test did not release the hint reader"
+            return read_exact(read, size)
+
+        def hint_count():
+            nonlocal hint_thread
+            hint_thread = current_thread()
+            return backend.hint_rows("SELECT count(*) FROM customers", 1)
+
+        sql = "SELECT city FROM customers WHERE id = 1"
+        with monkeypatch.context() as patch:
+            patch.setattr(files, "_read_exact", pause_hint)
+            hint = in_background(hint_count)
+            agent = None
+            try:
+                assert entered.wait(2), "the hint never entered the real file reader"
+                agent = in_background(gateway.query, sql, "run_query")
+                assert agent.result(timeout=2).rows == [("Lakeview",)]
+                assert not hint.done()
+            finally:
+                release.set()
+                hint.result(timeout=5)
+                if agent is not None:
+                    agent.result(timeout=5)
+        assert hint.result() == [(CUSTOMER_COUNT,)]
+        print("The agent returned Lakeview while the hint's file read was paused; the hint later counted 40.")
+        export.rename(moved)
+        with pytest.raises(DatabaseError, match="Restart pseudogate to check it again"):
+            hint_count()
+        moved.rename(export)
+        with pytest.raises(GatewayError, match="Restart pseudogate to check it again"):
+            gateway.run_query(sql)
+        print("A missing export observed by the hint still needed restart in the agent query after restoration.")
 
 
 def test_files_backend_is_not_retained_by_the_connection(tmp_path, export_shop):
