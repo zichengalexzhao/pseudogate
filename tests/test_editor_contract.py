@@ -7,14 +7,19 @@ import os
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event, current_thread
 
 import duckdb
 import pytest
 from mcp import Client, StdioServerParameters, stdio_client
 
-from pseudogate import editor, editor_person
+from pseudogate import cli, editor, editor_person
+from pseudogate.backends import DuckDBBackend
 from pseudogate.demo import DEMO_CONFIG, build_demo_duckdb
+from pseudogate.hints import ValueHints
+from pseudogate.refresh import Refresh, Rules
 
 FIXTURE = json.loads(Path(__file__).with_name("fixtures").joinpath("editor-v1.json").read_text())
 TEST_KEY = "pseudogate-test-key-0123456789"
@@ -124,7 +129,109 @@ def test_editor_demo_releases_its_files_and_leaves_the_host_logger_alone(shop, t
         with editor.open_gateway(config=shop.with_name("missing.yaml")):
             pytest.fail("Gateway started with a missing config")
     assert list(scratch.iterdir()) == []
-    print("Demo file existed in the context only; startup failure also cleaned it, and discovery left root logging unchanged.")
+    closed = []
+    actual_close = DuckDBBackend.close
+
+    def close(backend):
+        actual_close(backend)
+        closed.append(len(list(scratch.glob("*/*.duckdb"))))
+
+    monkeypatch.setattr(DuckDBBackend, "close", close)
+    invalid_labels = shop.with_name("bad-labels.yaml")
+    invalid_labels.write_text(shop.read_text() + "public: [customers]\n")
+    with pytest.raises(editor.EditorStartupError):
+        with editor.open_gateway(config=invalid_labels):
+            pytest.fail("Gateway started with an invalid public label")
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "too-short")
+    with pytest.raises(editor.EditorStartupError):
+        with editor.open_gateway():
+            pytest.fail("Gateway started with an invalid configured key")
+    assert closed == [1, 1]
+    assert list(scratch.iterdir()) == []
+    print("Demo cleanup followed backend close on both post-open errors, and discovery left root logging unchanged.")
+
+
+@pytest.mark.parametrize("worker", ["hints", "refresh"])
+def test_editor_drains_database_work_before_closing(shop, monkeypatch, worker):
+    # Stage a real read at the engine boundary; release it when shutdown tries to drain or close.
+    reading, release, closing = Event(), Event(), Event()
+    events = []
+    method = "hint_rows" if worker == "hints" else "load_catalog"
+    real_read = getattr(DuckDBBackend, method)
+    real_close = DuckDBBackend.close
+
+    def read(backend, *args, **kwargs):
+        if current_thread().name == ("pseudogate-value-hints" if worker == "hints" else "pseudogate-catalog-reload"):
+            reading.set()
+            assert release.wait(5)
+            result = real_read(backend, *args, **kwargs)
+            events.append("read finished")
+            return result
+        return real_read(backend, *args, **kwargs)
+
+    def close(backend):
+        events.append("backend close")
+        closing.set()
+        real_close(backend)
+
+    monkeypatch.setattr(DuckDBBackend, method, read)
+    monkeypatch.setattr(DuckDBBackend, "close", close)
+    config = shop.read_text()
+    if worker == "hints":
+        shop.write_text(config.replace("value_hints: false", "value_hints: true"))
+        real_join = ValueHints.join
+
+        def join(hints):
+            closing.set()
+            return real_join(hints)
+
+        monkeypatch.setattr(ValueHints, "join", join)
+    else:
+        shop.write_text(config.replace("refresh_minutes: 0", "refresh_minutes: 1"))
+        # Only server databases schedule reloads in production. Use the real refresh on the shop to exercise its teardown.
+        monkeypatch.setattr(
+            cli, "_refresh", lambda gateway, args, settings: Refresh(
+                gateway, Rules([], [], [], "off", False), settings.refresh_minutes
+            ),
+        )
+        real_start = Refresh.start
+
+        def start(refresh):
+            owner = current_thread()
+            lock, wait = refresh._lock, refresh._stopped.wait
+
+            class ObserveDrain:
+                def __enter__(self):
+                    if current_thread() == owner and reading.is_set():
+                        closing.set()
+                    return lock.__enter__()
+
+                def __exit__(self, *exc):
+                    return lock.__exit__(*exc)
+
+            def first_tick(_seconds):
+                refresh._stopped.wait = wait
+                return False
+
+            refresh._lock = ObserveDrain()
+            refresh._stopped.wait = first_tick
+            real_start(refresh)
+
+        monkeypatch.setattr(Refresh, "start", start)
+
+    def session():
+        with editor.open_gateway():
+            assert reading.wait(5)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        finished = pool.submit(session)
+        try:
+            assert closing.wait(5)
+        finally:
+            release.set()
+        finished.result(timeout=5)
+    assert events[-2:] == ["read finished", "backend close"]
+    print(f"{worker}: real DuckDB read ended before backend close.")
 
 
 def test_person_v1_reads_current_rows_with_the_real_connection_limits(shop):

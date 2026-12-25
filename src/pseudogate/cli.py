@@ -12,6 +12,7 @@ import secrets
 import shutil
 import sys
 import tempfile
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
@@ -1027,11 +1028,11 @@ def _prepare(
         # PHI mode serves no part: each of its columns already comes back as its own change.
         if settings.parts and not _phi_mode(args, settings):
             parts.apply_parts(catalog.tables, parts.rules_from_config(settings.parts))
+        if detect:
+            detect_columns(catalog.tables, _public_labels(settings), settings.detect or "names", settings.strict)
     except BaseException:
         backend.close()
         raise
-    if detect:
-        detect_columns(catalog.tables, _public_labels(settings), settings.detect or "names", settings.strict)
     return settings, backend, catalog
 
 
@@ -1063,21 +1064,27 @@ def build_gateway(
     serve-pg, which has no schema tool; ``value_hints: false`` in the config skips them too.
     A caller that supplies a demo folder owns its cleanup after the database closes."""
     settings, backend, catalog = _prepare(args, demo_folder=demo_folder)
-    value_hints = value_hints and settings.value_hints
-    named = names_among(settings.search_words)
-    if named:
-        logger.warning(OWNER_NAMES_WARNING, ", ".join(named))
-    if args.phi or settings.phi:
-        # A key of its own for every run, never PSEUDOGATE_TOKEN_KEY: with the key a server in
-        # normal mode uses, an agent could match a stand-in column against a keyed token that
-        # server showed, as in mrn = (SELECT 'MRN_...'), and link the row to its exact values.
-        try:
-            return _build_phi_gateway(
-                args, settings, backend, catalog, TokenKey(secrets.token_bytes(32)), value_hints=value_hints
+    with ExitStack() as startup:
+        startup.callback(backend.close)
+        value_hints = value_hints and settings.value_hints
+        named = names_among(settings.search_words)
+        if named:
+            logger.warning(OWNER_NAMES_WARNING, ", ".join(named))
+        if args.phi or settings.phi:
+            # A fixed key would let a normal-mode token link a stand-in to the exact same value.
+            gateway = _build_phi_gateway(
+                args, settings, backend, catalog, TokenKey(secrets.token_bytes(32)),
+                value_hints=value_hints, startup=startup,
             )
-        except Exception:
-            backend.close()
-            raise
+        else:
+            gateway = _build_normal_gateway(args, settings, backend, catalog, value_hints=value_hints, startup=startup)
+        startup.pop_all()
+    return gateway
+
+
+def _build_normal_gateway(
+    args: argparse.Namespace, settings: Settings, backend, catalog: Catalog, *, value_hints: bool, startup: ExitStack,
+) -> Gateway:
     # schema reports these keys. column.key is read only when PHI mode classifies columns,
     # which this path does not, so loading them does not change what a query returns.
     backend.load_keys(catalog)
@@ -1091,11 +1098,7 @@ def build_gateway(
     cleaner = column_cleaner = scan = None
     hints = ValueHints(backend, catalog) if value_hints else None
     wanted = args.clean_free_text or settings.clean_free_text
-    try:
-        detector = _value_detector(settings, wanted)
-    except RuntimeError:
-        backend.close()
-        raise
+    detector = _value_detector(settings, wanted)
     if detector is not None:
         column_cleaner = Cleaner(key, detector)
         if wanted:
@@ -1103,25 +1106,15 @@ def build_gateway(
         if not finds_names(detector):
             logger.info("%s", _patterns_only(args))
     _warn_about_credentials(args)
-    # Every step that can stop the start runs before the scan starts. Closing the backend under
-    # a running scan fails each table's sample, and the scan saves those tables as unreadable,
-    # so later starts would serve them on name rules alone until --rescan.
-    try:
-        audit = _open_audit(args, settings)
-    except OSError:
-        backend.close()
-        raise
+    audit = _open_audit(args, settings)
+    if audit is not None:
+        startup.callback(audit.close)
     if detector is not None and settings.detect != "off" and settings.detect != "names":
         saved = _detected_path(args)
-        try:
-            scan = ValueScan(backend, catalog, detector, _public_labels(settings), saved, rescan=args.rescan)
-            # Hints are read once the scan has decided which columns are personal.
-            scan.start(then=hints.run if hints else None)
-        except (ValueError, OSError):
-            backend.close()
-            if audit is not None:
-                audit.close()
-            raise
+        scan = ValueScan(backend, catalog, detector, _public_labels(settings), saved, rescan=args.rescan)
+        # Hints are read once the scan has decided which columns are personal.
+        scan.start(then=hints.run if hints else None)
+        startup.callback(_drain_checks, scan, hints)
     personal = sum(len(t.personal) for t in catalog.tables)
     scan_pending = bool(scan and scan.waiting())
     log_detected(catalog.tables)
@@ -1137,6 +1130,7 @@ def build_gateway(
     )
     if hints is not None and scan is None:
         hints.start()
+        startup.callback(_drain_checks, None, hints)
     gateway = Gateway(
         backend,
         catalog,
@@ -1209,7 +1203,8 @@ def _open_audit(args: argparse.Namespace, settings: Settings) -> AuditLog | None
 
 
 def _build_phi_gateway(
-    args: argparse.Namespace, settings: Settings, backend, catalog: Catalog, key: TokenKey, *, value_hints: bool
+    args: argparse.Namespace, settings: Settings, backend, catalog: Catalog, key: TokenKey, *,
+    value_hints: bool, startup: ExitStack,
 ) -> Gateway:
     """A gateway in PHI mode: columns it classifies get a change drawn from the Safe Harbor list (phi.py).
 
@@ -1235,29 +1230,24 @@ def _build_phi_gateway(
     cleaner = phitext.Cleaner(fakes, finder, cutoff=mode.cutoff) if finder else None
     hints = ValueHints(backend, catalog, phi=True) if value_hints else None
     _warn_about_credentials(args)
-    # Before the scan starts: build_gateway closes the backend on any error this function raises,
-    # and a scan still running would then save every table it had left as unreadable.
     audit = _open_audit(args, settings)
+    if audit is not None:
+        startup.callback(audit.close)
     # The scan always runs in PHI mode, for the number columns no rule names; it checks text
     # columns by value only with the phi extra's finder.
     detector = phitext.AsDetector(finder) if finder is not None and settings.detect not in ("off", "names") else None
-    try:
-        scan = ValueScan(
-            backend,
-            catalog,
-            detector,
-            _public_labels(settings),
-            _detected_path(args),
-            rescan=args.rescan,
-            on_kind=_apply_phi_detected,
-            numbers=True,
-        )
-        scan.start(then=hints.run if hints else None)
-    except (ValueError, OSError):
-        backend.close()
-        if audit is not None:
-            audit.close()
-        raise
+    scan = ValueScan(
+        backend,
+        catalog,
+        detector,
+        _public_labels(settings),
+        _detected_path(args),
+        rescan=args.rescan,
+        on_kind=_apply_phi_detected,
+        numbers=True,
+    )
+    scan.start(then=hints.run if hints else None)
+    startup.callback(_drain_checks, scan, hints)
     logger.info("serving %d tables in PHI mode from %s", len(catalog.tables), backend.dialect)
     gateway = Gateway(
         backend,
@@ -1718,17 +1708,25 @@ def _serving(gateway: Gateway) -> Gateway:
     return gateway
 
 
+def _drain_checks(scan: ValueScan | None, hints: ValueHints | None) -> None:
+    if hints is not None:
+        hints.stop()
+    # Hints can wait for a scan, or run as its completion callback.
+    if scan is not None:
+        scan.stop()
+    if hints is not None:
+        hints.join()
+
+
 def _close(gateway: Gateway) -> None:
     if gateway.refresh is not None:
         gateway.refresh.stop()
-    if gateway.hints is not None:
-        gateway.hints.stop()
-    # Before the backend closes: the check the scan is running still reads from it.
-    if gateway.scan is not None:
-        gateway.scan.stop()
-    gateway.backend.close()
-    if gateway.audit:
-        gateway.audit.close()
+    _drain_checks(gateway.scan, gateway.hints)
+    try:
+        gateway.backend.close()
+    finally:
+        if gateway.audit:
+            gateway.audit.close()
 
 
 def main(argv: list[str] | None = None) -> None:

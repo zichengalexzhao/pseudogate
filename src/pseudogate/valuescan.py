@@ -208,7 +208,7 @@ class ValueScan:
         self._measures = set(saved.measures)
         self.unreadable: frozenset[str] = saved.unreadable  # tables served on name rules alone
         self.singling: list[singling.Finding] = []  # PHI mode's warnings about singling out one person, once counted
-        self._thread: threading.Thread | None = None
+        self._threads: list[threading.Thread] = []
         self._running = False  # a thread is checking tables; set and cleared under _lock
         # Tables not started yet, in the order they are checked: each with its text and number
         # columns, True when only its newest rows are read, and True when a catalog read queued it.
@@ -302,14 +302,20 @@ class ValueScan:
         if self._todo:
             logger.info("checking values in %d tables; queries that touch them wait until they are checked", len(self._todo))
             self._running = True
-            self._thread = threading.Thread(target=self._run, args=(then, True), name="pseudogate-value-scan", daemon=True)
-            self._thread.start()
+            with self._lock:
+                self._start_worker("pseudogate-value-scan", self._run, then, True)
         else:
             logger.info("values were checked on an earlier start: read %s", self._path.name)
             if then is not None:
                 name = "pseudogate-singling" if self._numbers else "pseudogate-value-hints"
-                self._thread = threading.Thread(target=then, name=name, daemon=True)
-                self._thread.start()
+                with self._lock:
+                    self._start_worker(name, then)
+
+    def _start_worker(self, name, target, *args) -> None:
+        # Hold _lock: a reload can queue a new scan while a previous callback is still running.
+        thread = threading.Thread(target=target, args=args, name=name, daemon=True)
+        thread.start()
+        self._threads = [active for active in self._threads if active.is_alive()] + [thread]
 
     def _singling_after(self, then):
         def run() -> None:
@@ -412,9 +418,7 @@ class ValueScan:
             self._wait_on()
             if start:
                 self._running = True
-        if start:
-            self._thread = threading.Thread(target=self._run, args=(None, False), name="pseudogate-value-scan", daemon=True)
-            self._thread.start()
+                self._start_worker("pseudogate-value-scan", self._run, None, False)
 
     def _forget(self, name: str) -> None:
         """Stop waiting for a table's older version; a check of it already running ends it. Hold _lock."""
@@ -438,10 +442,10 @@ class ValueScan:
         self._ended.notify_all()
 
     def wait_checked(self, tables: list[Table]) -> None:
-        """Wait until none of these tables waits for its check, leaving the queue's order as it is."""
+        """Wait for these tables' checks or shutdown, without reordering the queue."""
         names = {table.display_name for table in tables}
         with self._lock:
-            while self._pending.intersection(names):
+            while not self._stopped.is_set() and self._pending.intersection(names):
                 self._ended.wait()
 
     def waiting(self) -> frozenset[str]:
@@ -524,11 +528,13 @@ class ValueScan:
         return "still checking this table for personal data, and a query on it waits for that check"
 
     def join(self, timeout: float | None = None) -> None:
-        if self._thread:
-            self._thread.join(timeout)
+        with self._lock:
+            threads = list(self._threads)
+        for thread in threads:
+            thread.join(timeout)
 
     def stop(self) -> None:
-        """Check no further column, wait for the scan's thread to end, and save the tables checked.
+        """Check no further column, drain the scan's workers, and save the tables checked.
 
         Call it before closing the backend and before the process exits. spaCy's matrix library,
         BLIS, frees its memory in an exit handler and aborts the process when this thread is
@@ -537,6 +543,7 @@ class ValueScan:
         with self._lock:
             self._stopped.set()
             self._todo.clear()
+            self._ended.notify_all()
         self.join()
 
     def _apply(self, table: Table, name: str, kind: str) -> None:
