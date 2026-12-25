@@ -14,6 +14,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify_columns import qualify_columns
 from sqlglot.optimizer.qualify_tables import qualify_tables
+from sqlglot.optimizer.resolver import Resolver
 from sqlglot.optimizer.scope import Scope, build_scope
 from sqlglot.schema import MappingSchema
 
@@ -75,6 +76,7 @@ class _QueryInputs:
         self.dialect = dialect
         self.parents = parents
         self.names = names
+        self.schema = MappingSchema(dialect=dialect, normalize=False)
         self.relations: dict[str, tuple[str, dict[str, str]]] = {}
         self.memo: dict[tuple[Scope, int, bool], Inputs] = {}
         self.projections: dict[Scope, _Projections] = {}
@@ -112,8 +114,8 @@ class _QueryInputs:
                     join.meta["flow_merged_key"] = True
             for expression in tree.find_all(exp.Coalesce):
                 expression.meta["flow_explicit"] = True
-            schema = self._bind_tables(scope)
-            tree = qualify_columns(tree, schema, allow_partial_qualification=True)
+            self._bind_tables(scope)
+            tree = qualify_columns(tree, self.schema, allow_partial_qualification=True)
             scope = build_scope(tree)
             if scope is None:
                 return known
@@ -198,8 +200,7 @@ class _QueryInputs:
         normalize_identifiers(table, dialect=self.dialect)
         return table.name, table.db, table.catalog
 
-    def _bind_tables(self, scope: Scope) -> MappingSchema:
-        schema = MappingSchema(dialect=self.dialect, normalize=False)
+    def _bind_tables(self, scope: Scope) -> None:
         tables = {
             id(source): source for inner in scope.traverse()
             for _, source in inner.selected_sources.values()
@@ -227,8 +228,7 @@ class _QueryInputs:
                 columns = {_column_key(self.dialect, col): col for col in self.names.get(parent, [])}
                 self.relations[key] = (parent, columns)
                 if columns:
-                    schema.add_table(table, dict.fromkeys(columns, "UNKNOWN"))
-        return schema
+                    self.schema.add_table(table, dict.fromkeys(columns, "UNKNOWN"))
 
     def _selects(self, scope: Scope) -> _Projections:
         cached = self.projections.get(scope)
@@ -238,8 +238,18 @@ class _QueryInputs:
         if isinstance(query, exp.SetOperation):
             if not query.args.get("by_name"):
                 return self._selects(scope.set_operation_scopes[0])
-            names = [name for name in query.named_selects if name and name != "*" and name not in self.unnamed]
-            projections = _Projections([exp.column(name) for name in names], dict.fromkeys(names), len(names))
+            columns = Resolver(scope, self.schema).get_source_columns_from_set_op(query)
+            if query.kind == "INNER" and not query.args.get("on"):
+                # The resolver uses a set intersection; keep the order of the left operand's headings.
+                matched = set(columns)
+                columns = [name for name in query.named_selects if name in matched]
+            names = [name for name in dict.fromkeys(columns) if name and name != "*" and name not in self.unnamed]
+            expressions: list[exp.Expr] = [exp.column(name) for name in names]
+            # A BY NAME modifier can omit the star from its output list without resolving that arm's schema.
+            arms = map(self._selects, scope.set_operation_scopes)
+            if "*" in columns or any(arm.first_star < len(arm.expressions) for arm in arms):
+                expressions.append(exp.Star())
+            projections = _Projections(expressions, dict.fromkeys(names), len(names))
             self.projections[scope] = projections
             return projections
         expressions = []

@@ -216,3 +216,32 @@ def test_unpivot_keeps_named_outputs_while_leaving_inputs_unresolved():
         select * from (select city, email, phone from "shop"."main"."stg_customers")
         unpivot (contact for channel in (email, phone)) as p
     """)[CONTACTS] == {"city": None, "channel": None, "contact": None}
+
+
+def test_bigquery_by_name_lists_only_headings_selected_by_set_modifiers():
+    manifest = flow.read_manifest(SHOP)
+    manifest["metadata"]["adapter_type"] = "bigquery"
+    for modifier, expected in [
+        ("INNER UNION ALL BY NAME", {"city": None}),
+        ("LEFT OUTER UNION ALL BY NAME", {"city": None, "left_city": None}),
+        ("FULL OUTER UNION ALL BY NAME ON (city)", {"city": None}),
+    ]:
+        assert column_inputs(manifest, f"""
+            select city, city as left_city from `shop.main.stg_customers`
+            {modifier}
+            select city, city as right_city from `shop.main.stg_customers`
+        """)[CONTACTS] == expected
+
+
+def test_a_by_name_arm_with_an_unknown_star_does_not_make_a_join_unambiguous():
+    manifest = flow.read_manifest(SHOP)
+    manifest["metadata"]["adapter_type"] = "bigquery"
+    manifest["nodes"][STG_CUSTOMERS]["compiled_code"] = 'select city, email from `shop.main.customers`'
+    assert column_inputs(manifest, """
+        with recent as (
+            select * from outside.orders
+            full outer union all by name
+            select email from `shop.main.stg_customers`
+        )
+        select city, c.city as known_city from `shop.main.stg_customers` as c cross join recent
+    """)[CONTACTS] == {"city": None, "known_city": [(STG_CUSTOMERS, "city")]}
