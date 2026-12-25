@@ -14,7 +14,7 @@ import secrets
 from collections.abc import Mapping
 
 from . import keystore
-from .credentials import MYSQL_PWD_ENV, parse_conninfo, parse_mysql_url
+from .credentials import MYSQL_PWD_ENV, parse_mysql_url
 from .tokens import KEY_ENV, TokenKey
 
 CONNECTION_ENV = "PSEUDOGATE_CONNECTION"
@@ -72,10 +72,23 @@ def token_key(environ: Mapping[str, str], connection: str | None) -> tuple[Token
     return TokenKey(secrets.token_bytes(32)), True
 
 
+def postgres_parameters(target: str) -> dict[str, str] | None:
+    """Use libpq's parsing rules so escaped values do not look like separate parameters."""
+    try:
+        from psycopg import ProgrammingError
+        from psycopg.conninfo import conninfo_to_dict
+    except ImportError:
+        return None
+    try:
+        return conninfo_to_dict(target)
+    except ProgrammingError:
+        return None
+
+
 def address_password(kind: str, target: str) -> bool:
     """Whether the Postgres address or MySQL URL carries a password of its own."""
     if kind == "postgres":
-        return bool((parse_conninfo(target) or {}).get("password"))
+        return bool((postgres_parameters(target) or {}).get("password"))
     if kind == "mysql":
         try:
             return bool((parse_mysql_url(target) or {}).get("password"))
@@ -87,12 +100,13 @@ def address_password(kind: str, target: str) -> bool:
 def store_password_used(kind: str, target: str, environ: Mapping[str, str], connection: str | None) -> bool:
     """Whether the database's password comes from the store: a connection is named, the database
     takes one, and neither the address nor the password variable gives it."""
-    return (
-        connection is not None
-        and kind in PASSWORD_ENV
-        and not environ.get(PASSWORD_ENV[kind])
-        and not address_password(kind, target)
-    )
+    if connection is None or kind not in PASSWORD_ENV or environ.get(PASSWORD_ENV[kind]):
+        return False
+    if kind == "postgres":
+        params = postgres_parameters(target)
+        # An invalid address or a missing driver must report its own error without opening the store.
+        return params is not None and not params.get("password")
+    return not address_password(kind, target)
 
 
 def database_password(kind: str, target: str, environ: Mapping[str, str], connection: str | None) -> str | None:

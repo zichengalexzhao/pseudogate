@@ -251,6 +251,29 @@ def test_a_store_that_cannot_be_read_keeps_the_server_running_and_a_call_after_t
     assert MADE_UP_KEY not in instructions + "".join(text for _, text in (first, after_the_wait)) + log.read_text()
 
 
+def test_locked_store_retries_reuse_the_demo_database(tmp_path):
+    """Approved live recovery must not leave another demo database behind on each locked read."""
+    store_file = tmp_path / "store.json"
+    hold(store_file, {}, locked=True)
+    scratch = tmp_path / "server-tmp"
+    scratch.mkdir()
+
+    async def steps(call):
+        replies = [await call(name, arguments) for name, arguments in CALLS]
+        assert all("the store is locked" in tool_error(reply) for reply in replies)
+        assert len(list(scratch.glob("pseudogate-demo-*/*.duckdb"))) <= 1
+        hold(store_file, {"shop/token-key": MADE_UP_KEY})
+        answer = await call("run_query", {"sql": TOP_EMAIL_SQL})
+        assert top_email([answer]) == expected_token("EMAIL", TOP_CUSTOMER["email"], MADE_UP_KEY)
+        assert len(list(scratch.glob("pseudogate-demo-*/*.duckdb"))) == 1
+
+    serve(
+        store_file, ["--demo", "--connection", "shop"], steps,
+        env=child_env(TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch)), retry_seconds=0,
+        log=tmp_path / "server.log",
+    )
+
+
 def test_with_no_system_store_every_tool_says_so_and_waits_for_a_restart(tmp_path):
     """Nothing saved can fix a missing store: the person keeps the variables in the server's settings,
     which the server reads only at its start."""
@@ -387,17 +410,20 @@ def test_check_with_no_key_saved_names_the_command_that_saves_one(tmp_path, stor
     assert not [line for line in lines if line[1] == "secrets"]
 
 
-def test_check_with_a_store_that_cannot_be_read_names_the_problem(tmp_path, monkeypatch):
+@pytest.mark.parametrize("env_key,status,ready", [(None, "problem", False), (TEST_KEY, "warn", True)])
+def test_check_is_ready_only_when_startup_does_not_need_the_unavailable_store(tmp_path, monkeypatch, env_key, status, ready):
+    """Check is a startup check: an env key already suffices for the demo, regardless of inventory."""
     from keyring.backends import fail
 
     monkeypatch.setattr(keyring.core, "_keyring_backend", fail.Keyring())
     home = tmp_path / "home"
     home.mkdir()
-    report, lines = check_lines(["--demo", "--connection", "shop"], {}, tmp_path, home)
+    environ = {"PSEUDOGATE_TOKEN_KEY": env_key} if env_key is not None else {}
+    report, lines = check_lines(["--demo", "--connection", "shop"], environ, tmp_path, home)
     assert [line for line in lines if line[1] == "secrets"] == [
-        ("problem", "secrets", f"could not read the secrets of connection shop: {keystore.NO_STORE}")
+        (status, "secrets", f"could not read the secrets of connection shop: {keystore.NO_STORE}")
     ]
-    assert not report.ready
+    assert report.ready is ready
 
 
 def write_client_files(home: Path) -> None:
@@ -435,12 +461,11 @@ def write_client_files(home: Path) -> None:
     }))
 
 
-def warning(where, server, variable, connection, item):
+def warning(where, server, variable):
     return (
         "warn", "secrets",
         f"{where} holds {variable} in plain text for the pseudogate server {server}, where any program that reads "
-        f"the file can read it; save it with pseudogate secret set --connection {connection} {item} in your own "
-        f"terminal, add --connection {connection} to that server's args, and delete {variable} from the file. "
+        "the file can read it. See Secret store in the pseudogate README before changing this entry. "
         "This check does not move it",
     )
 
@@ -453,23 +478,33 @@ def test_check_warns_for_each_secret_a_clients_user_file_holds_in_plain_text_and
     folder.mkdir()
     report, lines = check_lines(["--demo"], {"PSEUDOGATE_TOKEN_KEY": TEST_KEY}, folder, home)
     assert [line for line in lines if line[1] == "secrets"] == [
-        warning("~/.claude.json", "pseudogate-postgres", "PSEUDOGATE_TOKEN_KEY", "pseudogate-postgres", "token-key"),
-        warning("~/.claude.json", "pseudogate-postgres", "PGPASSWORD", "pseudogate-postgres", "database-password"),
-        warning("~/.claude.json", "shop-db", "PGPASSWORD", "shop", "database-password"),
-        warning("~/.codex/config.toml", "pseudogate-mysql", "MYSQL_PWD", "pseudogate-mysql", "database-password"),
-        warning("~/.gemini/settings.json", "pseudogate", "PSEUDOGATE_TOKEN_KEY", "pseudogate", "token-key"),
+        warning("~/.claude.json", "pseudogate-postgres", "PSEUDOGATE_TOKEN_KEY"),
+        warning("~/.claude.json", "pseudogate-postgres", "PGPASSWORD"),
+        warning("~/.claude.json", "shop-db", "PGPASSWORD"),
+        warning("~/.codex/config.toml", "pseudogate-mysql", "MYSQL_PWD"),
+        warning("~/.gemini/settings.json", "pseudogate", "PSEUDOGATE_TOKEN_KEY"),
     ]
     for secret in (MADE_UP_KEY, MADE_UP_PASSWORD):
         assert secret not in report.text() + report.json()
 
 
-def test_check_run_in_the_home_folder_names_a_key_in_a_client_file_once(tmp_path):
+def test_check_in_the_home_folder_keeps_one_warning_per_entry_and_warns_about_a_dotenv_key(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     write_client_files(home)
+    gemini_file = home / ".gemini/settings.json"
+    gemini = json.loads(gemini_file.read_text())
+    gemini["mcpServers"]["clinic"] = {
+        "command": "uvx", "args": ["pseudogate", "--demo", "clinic"], "env": {"PSEUDOGATE_TOKEN_KEY": TEST_KEY},
+    }
+    gemini_file.write_text(json.dumps(gemini))
+    (home / ".env").write_text(f"PSEUDOGATE_TOKEN_KEY={MADE_UP_KEY}\n")
     _, lines = check_lines(["--demo"], {"PSEUDOGATE_TOKEN_KEY": TEST_KEY}, home, home)
-    gemini = [line for line in lines if ".gemini/settings.json" in line[2]]
-    assert [(status, item) for status, item, _ in gemini] == [("warn", "key")]
+    assert [line for line in lines if ".gemini/settings.json" in line[2]] == [
+        warning("~/.gemini/settings.json", "pseudogate", "PSEUDOGATE_TOKEN_KEY"),
+        warning("~/.gemini/settings.json", "clinic", "PSEUDOGATE_TOKEN_KEY"),
+    ]
+    assert [(status, item) for status, item, text in lines if text.startswith("the file .env:")] == [("warn", "key")]
 
 
 def test_check_reads_a_claude_code_file_past_the_size_of_a_credentials_file(tmp_path):
@@ -487,7 +522,7 @@ def test_check_reads_a_claude_code_file_past_the_size_of_a_credentials_file(tmp_
     folder.mkdir()
     _, lines = check_lines(["--demo"], {"PSEUDOGATE_TOKEN_KEY": TEST_KEY}, folder, home)
     assert [line for line in lines if line[1] == "secrets"] == [
-        warning("~/.claude.json", "pseudogate", "PSEUDOGATE_TOKEN_KEY", "pseudogate", "token-key")
+        warning("~/.claude.json", "pseudogate", "PSEUDOGATE_TOKEN_KEY")
     ]
 
 
@@ -551,14 +586,15 @@ def test_a_refused_saved_password_is_not_sent_again_until_the_saved_one_changes(
     """The review's question, answered "sign in again only when the saved password has changed": an
     agent calling tools must not send the database a failed sign-in every few seconds, where the
     database or its directory may lock the role after several. Seen here by making the refused
-    password the right one at the database alone: the server does not try it again."""
+    password the right one at the database alone: the server does not try it again even after a
+    temporary store error."""
     import psycopg
     from psycopg import sql
 
     wrong = "made-up-wrong-password-55"
     store_file = tmp_path / "store.json"
-    hold(store_file, {"shop/token-key": MADE_UP_KEY, "shop/database-password": wrong})
-    wait = 2
+    refused_values = {"shop/token-key": MADE_UP_KEY, "shop/database-password": wrong}
+    hold(store_file, refused_values)
 
     def set_reader_password(password: str) -> None:
         with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
@@ -566,24 +602,26 @@ def test_a_refused_saved_password_is_not_sent_again_until_the_saved_one_changes(
 
     async def steps(call):
         refused = await call("run_query", {"sql": TOP_EMAIL_SQL})
+        hold(store_file, refused_values, locked=True)
+        locked = await call("run_query", {"sql": TOP_EMAIL_SQL})
         set_reader_password(wrong)
-        await anyio.sleep(wait + 0.5)
+        hold(store_file, refused_values)
         unchanged = await call("run_query", {"sql": TOP_EMAIL_SQL})
         set_reader_password(READER_PASSWORD)
         hold(store_file, {"shop/token-key": MADE_UP_KEY, "shop/database-password": READER_PASSWORD})
-        await anyio.sleep(wait + 0.5)
         changed = await call("run_query", {"sql": TOP_EMAIL_SQL})
-        return refused, unchanged, changed
+        return refused, locked, unchanged, changed
 
     try:
-        _, (refused, unchanged, changed) = serve(
+        _, (refused, locked, unchanged, changed) = serve(
             store_file,
             ["--postgres", reader_address(), "--connection", "shop", "--detected-file", str(tmp_path / "d.yaml")],
-            steps, env=child_env(), retry_seconds=wait, log=tmp_path / "server.log",
+            steps, env=child_env(), retry_seconds=0, log=tmp_path / "server.log",
         )
     finally:
         set_reader_password(READER_PASSWORD)
     assert "refused the password for role" in tool_error(refused)
+    assert "the store is locked" in tool_error(locked)
     assert tool_error(unchanged) == tool_error(refused)
     assert changed[0] is False and only_cell(changed[1]) == expected_token("EMAIL", TOP_CUSTOMER["email"], MADE_UP_KEY)
 
@@ -636,6 +674,18 @@ def test_a_password_in_the_address_wins_over_the_saved_one(tmp_path, store, post
     assert report.ready, lines
     for secret in (MADE_UP_KEY, READER_PASSWORD, "made-up-wrong-password-55"):
         assert secret not in report.text() + report.json()
+
+
+def test_a_postgres_application_name_does_not_count_as_an_address_password(tmp_path, store, postgres_demo, monkeypatch):
+    """The approved precedence uses the password option, not words inside another libpq option."""
+    saved(store, token_key=MADE_UP_KEY, database_password=READER_PASSWORD)
+    monkeypatch.delenv("PGPASSWORD", raising=False)
+    address = reader_address() + r" application_name=shop\ dashboard\ password=unused"
+    home = tmp_path / "home"
+    home.mkdir()
+    report, lines = check_lines(["--postgres", address, "--connection", "shop"], {}, tmp_path, home)
+    assert report.ready, lines
+    assert ("ok", "secrets", "database-password for connection shop is saved in the test store") in lines
 
 
 def test_pgpassword_wins_over_the_saved_password(tmp_path, store, postgres_demo, monkeypatch):

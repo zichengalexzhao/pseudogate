@@ -21,8 +21,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote
 
-from .keystore import DATABASE_PASSWORD, TOKEN_KEY, check_connection
-
 # Named, like KEY_ENV and SOURCE_ENV, for the variable it names: CodeQL reads any name holding
 # "password" as a secret and fails a pull request that prints it, as the install step does.
 MYSQL_PWD_ENV = "MYSQL_PWD"
@@ -112,7 +110,6 @@ class PlainSecret:
     where: str  # the file, with ~ for the home folder
     server: str  # the server's name in the file
     variable: str  # PSEUDOGATE_TOKEN_KEY, PGPASSWORD or MYSQL_PWD
-    connection: str  # the server's --connection, else a name to give it
     path: Path
 
 
@@ -636,8 +633,7 @@ USER_CLIENT_FILES = (
     Path("Library/Application Support/Claude/claude_desktop_config.json"),
     Path("AppData/Roaming/Claude/claude_desktop_config.json"),
 )
-# The secrets pseudogate reads from a server's env, by the item the system's secret store keeps each as.
-SECRET_VARIABLES = {"PSEUDOGATE_TOKEN_KEY": TOKEN_KEY, "PGPASSWORD": DATABASE_PASSWORD, MYSQL_PWD_ENV: DATABASE_PASSWORD}
+SECRET_VARIABLES = ("PSEUDOGATE_TOKEN_KEY", "PGPASSWORD", MYSQL_PWD_ENV)
 # pseudogate as a word of a server's command line: uvx pseudogate, pseudogate[postgres], .venv/bin/pseudogate
 # or python -m pseudogate, and not a name that only starts with it.
 _PSEUDOGATE_WORD = re.compile(r"(?<![A-Za-z0-9_-])pseudogate(?![A-Za-z0-9_-])", re.IGNORECASE)
@@ -661,7 +657,7 @@ def plain_client_secrets(home: Path) -> list[PlainSecret]:
             for variable in SECRET_VARIABLES:
                 value = env.get(variable)
                 if isinstance(value, str) and value and not _VARIABLE_REFERENCE.match(value):
-                    found.append(PlainSecret(f"~/{relative.as_posix()}", server, variable, _connection_for(server, words), path.resolve()))
+                    found.append(PlainSecret(f"~/{relative.as_posix()}", server, variable, path.resolve()))
     return found
 
 
@@ -688,23 +684,6 @@ def _client_servers(path: Path) -> list[tuple[str, dict]]:
         for name, entry in table.items()
         if isinstance(entry, dict)
     ]
-
-
-def _connection_for(server: str, words: list) -> str:
-    """The server's --connection when its args give one, else its name when that is a connection name, else NAME."""
-    given = None
-    for i, word in enumerate(words):
-        if word == "--connection" and i + 1 < len(words):
-            given = words[i + 1]
-        elif isinstance(word, str) and word.startswith("--connection="):
-            given = word.partition("=")[2]
-    for candidate in (given, server):
-        if isinstance(candidate, str):
-            try:
-                return check_connection(candidate)
-            except ValueError:
-                pass
-    return "NAME"
 
 
 def _sets_key(text: str) -> bool:

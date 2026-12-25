@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import keystore
-from .connection import PASSWORD_ENV, save_step, store_password_used
+from .connection import PASSWORD_ENV, postgres_parameters, save_step, store_password_used
 from .credentials import MYSQL_PWD_ENV, parse_conninfo, parse_mysql_url
 
 SOURCE_ENV = "PSEUDOGATE_SOURCE"
@@ -229,7 +229,8 @@ def hide_secrets(text: str, source: Source, environ: Mapping[str, str], stored: 
     """
     secrets = [environ.get("PGPASSWORD"), environ.get(MYSQL_PWD_ENV), stored]
     if source.kind == "postgres":
-        secrets += [source.target, (parse_conninfo(source.target) or {}).get("password")]
+        params = postgres_parameters(source.target) or parse_conninfo(source.target) or {}
+        secrets += [source.target, params.get("password")]
     if source.kind == "mysql":
         secrets.append(source.target)
         if _readable_mysql_url(source.target):

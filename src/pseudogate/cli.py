@@ -534,8 +534,12 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
                        set=bool(environ.get(KEY_ENV)))
         else:
             _check_key(report, environ, args.connection)
-        key_places = _check_key_place(report, folder, home)
-        _check_secrets(report, args, source, environ, home, phi_mode, key_places)
+        plain = credentials.plain_client_secrets(home)
+        named_key_paths = {found.path for found in plain if found.variable == KEY_ENV}
+        for finding in credentials.key_exposure(folder, home):
+            if finding.path not in named_key_paths:
+                report.add("warn", "key", f"{finding.where}: {finding.what}", where=finding.where)
+        _check_secrets(report, args, source, environ, phi_mode, plain)
         # The pads are bind parameters on Postgres and BigQuery, and statement text on MySQL,
         # even when PHI mode draws its own key, so the limit is named for the database in use.
         # The check does not read or change that database's logging.
@@ -733,22 +737,17 @@ def _patterns_only(args: argparse.Namespace) -> str:
     )
 
 
-def _check_key_place(report: Report, folder: Path, home: Path) -> list[credentials.Finding]:
-    """Warn when a client settings file or .env file in the agent's folder sets the key; return those findings."""
-    found = credentials.key_exposure(folder, home)
-    for finding in found:
-        report.add("warn", "key", f"{finding.where}: {finding.what}", where=finding.where)
-    return found
-
-
 def _check_key(report: Report, environ, name: str | None) -> None:
     try:
         _, generated = connection.token_key(environ, name)
     except ValueError as error:
         report.add("problem", "key", str(error), set=True)
         return
-    except keystore.StoreError:
-        return  # _check_secrets reports the store, which the server would not start without
+    except keystore.StoreError as error:
+        text = connection.unreadable(name, error)
+        if not any(line.item == "secrets" and line.text == text for line in report.lines):
+            report.add("problem", "secrets", text, connection=name)
+        return
     if generated and name is not None:
         report.add(
             "warn", "key",
@@ -770,7 +769,7 @@ def _check_key(report: Report, environ, name: str | None) -> None:
 
 
 def _check_secrets(
-    report: Report, args, source: Source | None, environ, home: Path, phi_mode: bool, key_places: list[credentials.Finding]
+    report: Report, args, source: Source | None, environ, phi_mode: bool, plain: list[credentials.PlainSecret]
 ) -> None:
     """One line per item saved for the connection, and one per secret a client's user-level file
     holds in plain text for a pseudogate server. No line holds a secret."""
@@ -781,25 +780,20 @@ def _check_secrets(
             saved = keystore.status(name)
         except keystore.StoreError as error:
             text = connection.unreadable(name, error)
-            # Opening the database may have stopped at the same store already.
+            # The startup checks already report failures to read items the server actually needs.
             if not any(line.item == "secrets" and line.text == text for line in report.lines):
-                report.add("problem", "secrets", text, connection=name)
+                report.add("warn", "secrets", text, connection=name)
             saved = {}
         for item, is_set in saved.items():
             if is_set:
                 text = f"{item} for connection {name} is saved in {store}{_why_not_read(item, source, environ, phi_mode)}"
                 report.add("ok", "secrets", text, connection=name, secret=item)
-    named_by_key_line = {finding.path for finding in key_places}
-    for found in credentials.plain_client_secrets(home):
-        if found.variable == KEY_ENV and found.path in named_by_key_line:
-            continue  # the key line already says the agent's folder holds it
-        item = credentials.SECRET_VARIABLES[found.variable]
-        step = connection.save_step(found.connection, item)
+    for found in plain:
         report.add(
             "warn", "secrets",
             f"{found.where} holds {found.variable} in plain text for the pseudogate server {found.server}, where any "
-            f"program that reads the file can read it; save it with {step} in your own terminal, add --connection "
-            f"{found.connection} to that server's args, and delete {found.variable} from the file. This check does not move it",
+            "program that reads the file can read it. See Secret store in the pseudogate README before changing this entry. "
+            "This check does not move it",
             where=found.where, server=found.server, variable=found.variable,
         )
 
@@ -814,11 +808,11 @@ def _why_not_read(item: str, source: Source | None, environ, phi_mode: bool) -> 
         return ""
     if source is None or source.kind not in connection.PASSWORD_ENV:
         return ", but this database takes no password, so it is not read"
+    if connection.address_password(source.kind, source.target):
+        return f", but the address in {source.origin} holds a password, which wins, so it is not read"
     variable = connection.PASSWORD_ENV[source.kind]
     if environ.get(variable):
         return f", but {variable} is set and wins, so it is not read"
-    if connection.address_password(source.kind, source.target):
-        return f", but the address in {source.origin} holds a password, which wins, so it is not read"
     return ""
 
 
@@ -921,6 +915,10 @@ def run_flow(args: argparse.Namespace) -> tuple[str, int]:
     return flow_report.text(result, shown, diff=diff), int(failed)
 
 
+class _UnchangedStorePassword(Exception):
+    """Carry the earlier, redacted refusal when the store still holds the same value."""
+
+
 def _prepare(
     args: argparse.Namespace, *, demo_labels: bool = True, detect: bool = True, serve: bool = True, environ=os.environ
 ) -> tuple[Settings, object, Catalog]:
@@ -930,7 +928,7 @@ def _prepare(
     no value, so it may connect as any role. ``environ`` decides whether a password variable
     is set, so that the connection's saved password is not read.
     """
-    if args.demo:
+    if args.demo and args.duckdb is None:
         from .demo import DEMO_CONFIGS, build_demo_duckdb
 
         workdir = Path(tempfile.mkdtemp(prefix="pseudogate-demo-"))
@@ -958,8 +956,12 @@ def _prepare(
         from .backends import MySQLBackend, PostgresBackend
 
         kind, target = ("postgres", args.postgres) if args.postgres is not None else ("mysql", args.mysql)
-        # Kept for startup_failure, which hides it in a line built from the driver's error.
+        # Use the same value for the retry decision, the driver and error redaction.
+        args.database_password = None
         args.database_password = connection.database_password(kind, target, environ, getattr(args, "connection", None))
+        refused = getattr(args, "refused_password", None)
+        if refused is not None and args.database_password == refused[0]:
+            raise _UnchangedStorePassword(refused[1])
         backend_class = PostgresBackend if kind == "postgres" else MySQLBackend
         backend = backend_class(target, timeout=settings.query_timeout, password=args.database_password)
         if serve:
@@ -1632,30 +1634,20 @@ def serve_http(gateway: Gateway, checker, host: str, port: int, *, demo: str | N
 def _try_gateway(args: argparse.Namespace, source: Source) -> tuple[Gateway | None, str | None, bool]:
     """The gateway over ``source``, or None, the logged line that says what failed and how to fix it,
     and whether a secret saved in the system's store can fix it, so trying again can help."""
-    args.sign_in_refused = False
     try:
         return build_gateway(args), None, False
+    except _UnchangedStorePassword as error:
+        return None, str(error), True
     except Exception as error:
         message = startup_failure(error, source, args)
         if message is None:
             raise
         logger.error("%s", message)
-        args.sign_in_refused = sign_in_refused(error)
-        return None, message, store_can_fix(error, source, args)
-
-
-def _refused_again(args: argparse.Namespace, source: Source) -> bool:
-    """Whether the database refused the sign-in at the last try and the store still holds the same
-    password, or still none: signing in again would only add a failed sign-in, and where the database
-    or its directory counts them, repeated ones can lock the role. A store that cannot be read now is
-    left for the next try to report."""
-    if not getattr(args, "sign_in_refused", False):
-        return False
-    try:
-        saved = connection.database_password(source.kind, source.target, os.environ, args.connection)
-    except keystore.StoreError:
-        return False
-    return saved == args.database_password
+        retryable = store_can_fix(error, source, args)
+        # A store read can fail between attempts without changing the last password the database refused.
+        if retryable and sign_in_refused(error):
+            args.refused_password = (args.database_password, message)
+        return None, message, retryable
 
 
 def _open_gateway(args: argparse.Namespace, source: Source) -> Gateway:
@@ -1822,8 +1814,6 @@ def main(argv: list[str] | None = None) -> None:
             elif retryable:
                 # The person saves the secret in their own terminal while the agent's session goes on.
                 def retry():
-                    if _refused_again(args, source):
-                        return None, None, True
                     later, line, again = _try_gateway(args, source)
                     if later is not None:
                         opened.append(_serving(later))
