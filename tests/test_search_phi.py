@@ -18,12 +18,13 @@ from __future__ import annotations
 import json
 import random
 import shutil
+import struct
 
 import duckdb
 import psycopg
 import pytest
 from conftest import CLINIC_SCHEMA, POSTGRES_DSN, table_rows, watch_database
-from test_pg_endpoint import serve as serve_pg
+from test_pg_endpoint import RawClient, serve as serve_pg
 from test_phi import open_clinic
 from test_phi_text import Marks
 from test_search_checks import HELD
@@ -254,15 +255,50 @@ def test_a_shown_stand_in_takes_precedence_over_an_allowed_word(noted_duckdb, mo
         _close(gateway)
 
 
-def test_case_when_search_only_exempts_its_pattern_from_the_typed_output_check(duckdb_clinic):
+@pytest.mark.parametrize("parenthesized", [False, True])
+def test_case_when_search_only_exempts_its_pattern_from_the_typed_output_check(duckdb_clinic, parenthesized):
     # Plan: CASE WHEN takes a search. Review: the admitted pattern is not an output value.
     stand_in = shown(duckdb_clinic, duckdb_clinic.run_query("SELECT full_name FROM patients"), "PERSON", "Corvina Ozwin")
     duckdb_clinic.phi_cleaner.finder.kinds[stand_in] = "PERSON"
-    branch = f"sum(CASE WHEN diagnosis_notes LIKE '%{stand_in}%' THEN 1 ELSE 0 END)"
+    pattern = f"'%{stand_in}%'"
+    if parenthesized:
+        pattern = f"(({pattern}))"
+    branch = f"sum(CASE WHEN diagnosis_notes LIKE {pattern} THEN 1 ELSE 0 END)"
     assert table_rows(duckdb_clinic.run_query(f"SELECT {branch} FROM visits")) == [["1"]]
     with pytest.raises(GatewayError) as refused:
         duckdb_clinic.run_query(f"SELECT {branch}, 'Corvina Ozwin' FROM visits")
     assert refused.value.reason == "typed-value"
+
+
+def test_schema_can_show_a_whole_stand_in_in_a_column_description(noted_duckdb, monkeypatch):
+    # Review: a column description may carry a stand-in; it must not replace the column list.
+    with duckdb.connect(noted_duckdb) as con:
+        con.execute("COMMENT ON COLUMN visits.diagnosis_notes IS 'Follow-up contact Corvina Ozwin.'")
+    gateway = open_clinic("duckdb", noted_duckdb, monkeypatch=monkeypatch, finder=finder())
+    try:
+        reply = gateway.schema()
+        stand_in = shown(gateway, reply, "PERSON", "Corvina Ozwin")
+        assert f'"Follow-up contact {stand_in}."' in reply
+        assert count(gateway, f"diagnosis_notes LIKE '%{stand_in}%'") == 1
+    finally:
+        _close(gateway)
+
+
+def test_json_key_collisions_keep_both_entries_even_inside_a_nested_json_string(noted_duckdb, monkeypatch):
+    # Review: a note's stand-in key can equal an unchanged label. Deduplication must use the rendered keys.
+    monkeypatch.setitem(SHAPES, "FIRST_NAME", lambda rng, wide: "Rose")
+    note = {"Corvina": "intake", "Rose": "follow-up", "handoff": json.dumps({"Corvina": "signed", "Rose": "sent"})}
+    with duckdb.connect(noted_duckdb) as con:
+        con.execute("UPDATE visits SET diagnosis_notes = ? WHERE id = 'VS-0009'", [json.dumps(note)])
+    gateway = open_clinic("duckdb", noted_duckdb, monkeypatch=monkeypatch, finder=Marks(Corvina="FIRST_NAME"))
+    try:
+        rows = table_rows(gateway.run_query("SELECT diagnosis_notes FROM visits WHERE reason_code = 'Z00.00'"))
+    finally:
+        _close(gateway)
+    [document] = [cell for [cell] in rows if cell.startswith("{")]
+    payload = json.loads(document.replace("\\\\", "\\"))
+    assert json.loads(payload.pop("handoff")) == {"Rose": "signed", "Rose (2)": "sent"}
+    assert payload == {"Rose": "intake", "Rose (2)": "follow-up"}
 
 
 # ---- What leaves the process -------------------------------------------------------------------
@@ -331,6 +367,45 @@ def test_a_postgres_client_is_told_the_notes_were_matched_after_cleaning(duckdb_
     assert notices == [REPLY_LINE]
 
 
+def test_a_postgres_portal_only_shows_stand_ins_in_the_rows_it_sends(duckdb_clinic):
+    # Review: describing or partly fetching a portal materializes both names, but sends only some rows.
+    gateway = duckdb_clinic
+    endpoint = serve_pg(gateway)
+    client = RawClient(endpoint.server.host, endpoint.server.port)
+    try:
+        client.startup("agent")
+        client.scram("agent", endpoint.password)
+        client.until(b"Z")
+        sql = b"SELECT full_name FROM patients WHERE state IN ('MA', 'OR') AND NOT deceased ORDER BY state"
+        client.send(b"P", b"names\0" + sql + b"\0" + struct.pack("!h", 0))
+        client.send(b"B", b"patients\0names\0" + struct.pack("!hhh", 0, 0, 0))
+        client.send(b"D", b"Ppatients\0")
+        client.send(b"H")
+        assert [kind for kind, _ in client.until(b"T")] == [b"1", b"2", b"T"]
+        corvina = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Corvina Ozwin"))
+        condition = f"diagnosis_notes LIKE '%{corvina}%'"
+        with pytest.raises(GatewayError) as before_fetch:
+            count(gateway, condition)
+        assert before_fetch.value.reason == "phi-unknown-stand-in"
+        client.send(b"E", b"patients\0" + struct.pack("!i", 1))
+        client.send(b"H")
+        first_page = client.until(b"s")
+        assert [kind for kind, _ in first_page] == [b"D", b"s"]
+        assert corvina.encode() not in first_page[0][1]
+        with pytest.raises(GatewayError) as after_first_row:
+            count(gateway, condition)
+        assert after_first_row.value.reason == "phi-unknown-stand-in"
+        client.send(b"E", b"patients\0" + struct.pack("!i", 0))
+        client.send(b"S")
+        second_page = client.until(b"Z")
+        assert [kind for kind, _ in second_page] == [b"D", b"C", b"Z"]
+        assert corvina.encode() in second_page[0][1]
+        assert count(gateway, condition) == 1
+    finally:
+        client.close()
+        endpoint.server.close()
+
+
 # ---- Time limit and failure --------------------------------------------------------------------
 
 
@@ -372,6 +447,24 @@ def test_a_search_stops_at_query_timeout_even_if_the_last_batch_runs_past_it(not
         "different texts in diagnosis_notes, and a search cleans them all before it matches. Answer without the "
         "search, or ask the person running pseudogate to raise query_timeout."
     )
+
+
+def test_matching_the_cleaned_batch_cannot_send_an_answer_after_the_deadline(duckdb_clinic, monkeypatch):
+    # Review: beyond the clean call, masking and matching the batch also count against query_timeout.
+    clock = Clock()
+    mask = duckdb_clinic.search.mask
+
+    def slow_mask(text, *, accents):
+        clock.now = 3600
+        return mask(text, accents=accents)
+
+    monkeypatch.setattr("pseudogate.gateway.time", clock)
+    monkeypatch.setattr(duckdb_clinic.search, "mask", slow_mask)
+    sent = watch_database(duckdb_clinic, monkeypatch)
+    with pytest.raises(GatewayError) as stopped:
+        count(duckdb_clinic, "diagnosis_notes ILIKE '%asthma%'")
+    assert stopped.value.sqlstate == "57014"
+    assert len(sent) == 1
 
 
 def test_a_cleaning_failure_in_a_search_withholds_the_result(duckdb_clinic, monkeypatch):

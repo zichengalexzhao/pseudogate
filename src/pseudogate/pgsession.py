@@ -112,6 +112,7 @@ class PgError(Exception):
         hint: str | None = None,
         reason: str | None = None,
         routine: str | None = None,
+        shown: set[str] | None = None,
     ):
         super().__init__(message)
         self.code = code
@@ -120,6 +121,7 @@ class PgError(Exception):
         self.hint = hint
         self.reason = reason or ENDPOINT_REFUSALS.get(code, "unsupported")  # for the audit line
         self.routine = routine  # the Postgres function that would raise it, for clients that read the R field
+        self.shown = shown or set()
 
 
 @dataclass
@@ -542,9 +544,7 @@ class Session:
             # typed values, so only a Describe run again tells whether the columns changed.
             if self._columns(prepared) != described:
                 raise PgError("0A000", "cached plan must not change result type", routine="RevalidateCachedQuery")
-        outcome = self._rows(result, dialect, described)
-        self.gateway.show_query_values(outcome.fields, outcome.rows)
-        return outcome
+        return self._rows(result, dialect, described)
 
     def _catalog(self, sql: str, tree) -> Outcome:
         entry = Entry(TOOL_CATALOG, sql, self.client)
@@ -881,7 +881,7 @@ def _gateway_error(error: GatewayError) -> PgError:
         code = REFUSAL_CODES.get(error.reason, REFUSED)
     else:
         code = error.sqlstate or "XX000"
-    return PgError(code, message)
+    return PgError(code, message, shown=error.shown)
 
 
 def encode_fields(fields: list[tuple[str, int]], formats: list[int]) -> list[tuple[str, int, int, int]]:

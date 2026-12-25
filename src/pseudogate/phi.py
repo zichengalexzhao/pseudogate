@@ -793,6 +793,7 @@ class Search:
     ilike: bool
     node: exp.Expression | None = field(default=None, compare=False, repr=False)
     stand_in_tokens: tuple[str, ...] = field(default=(), repr=False)
+    pattern: exp.Literal | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -1396,7 +1397,8 @@ def _search(
     elif (reason := words.check(term)) is not None:
         raise Refused(SEARCH_TERM, f"{name} is text that {rules.who} cleans after the query runs. {reason}")
     return Search(
-        name, table, catalog_column, term, bool(node.args.get("negate")), isinstance(node, exp.ILike), node, stand_in_tokens
+        name, table, catalog_column, term, bool(node.args.get("negate")), isinstance(node, exp.ILike), node, stand_in_tokens,
+        pattern,
     )
 
 

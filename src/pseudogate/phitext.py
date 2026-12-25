@@ -26,7 +26,7 @@ from functools import lru_cache
 
 from .backends import Result
 from .detect import name_words
-from .fakes import DEFERRED_TOKEN, SHAPES, Fakes, names
+from .fakes import SHAPES, Fakes, join_stand_in_text, names, stand_in_json
 from .freetext import MAX_CELL_CHARS, WALK_ON, WITHHELD, outside_tokens, walk
 from .phi import (
     AGE,
@@ -492,7 +492,7 @@ def _as_text(value) -> str:
 
 # Passed down as the mark by clean_keyed: an identifier found becomes its keyed token, not a mark.
 _KEYED = object()
-_DEFERRED = object()
+_TRACKED = object()
 
 
 class Cleaner:
@@ -513,8 +513,8 @@ class Cleaner:
     def cutoff(self) -> int:
         return self._cutoff() if callable(self._cutoff) else self._cutoff
 
-    def clean_text(self, text: str, mark: str | None = None, *, defer: bool = False) -> str:
-        return self.clean_value(text, _DEFERRED if defer else mark)
+    def clean_text(self, text: str, mark: str | None = None, *, track: bool = False) -> str:
+        return self.clean_value(text, _TRACKED if track else mark)
 
     def clean_value(self, value, mark: str | object | None = None):
         """A cell cleaned. With ``mark``, each identifier found becomes the mark instead of its
@@ -538,7 +538,7 @@ class Cleaner:
         *,
         mark: str | None = None,
         mark_at: frozenset[int] | None = frozenset(),
-        defer: bool = False,
+        track: bool = False,
     ) -> Result:
         """Clean every column, or only the columns at the positions in ``only``. At the positions
         in ``mark_at``, all of them when it is None, each identifier found becomes ``mark``."""
@@ -549,7 +549,7 @@ class Cleaner:
             msgpack = any(isinstance(cell, str) and cell == "msgpack" for cell in row)
             rows.append([self._prepare(cell, msgpack) if only is None or i in only else cell for i, cell in enumerate(row)])
         found = self._found(cell for row in rows for i, cell in enumerate(row) if only is None or i in only)
-        unmarked = _DEFERRED if defer else None
+        unmarked = _TRACKED if track else None
         cleaned = [
             tuple(
                 self._finish(cell, found, mark if mark_at is None or i in mark_at else unmarked)
@@ -632,7 +632,11 @@ class Cleaner:
             change = _key_change(key, value)
             return WALK_ON if change is None else self._keyed(change, value, mark)
 
-        return walk(cell, replace, keyed, every_key=True, keep_key=_field_key)
+        return walk(
+            cell, replace, keyed, every_key=True, keep_key=_field_key,
+            dump=stand_in_json if mark is _TRACKED else None,
+            suffix=(lambda key, tail: join_stand_in_text((key, tail))) if mark is _TRACKED else None,
+        )
 
     def _keyed(self, change: tuple[str, str | None], value, mark: str | object | None = None):
         """A JSON field named like an identifier column: its whole value gets that column's change."""
@@ -656,7 +660,7 @@ class Cleaner:
             out.append(self._replacement(text[span.start : span.end], span.kind, mark))
             last = span.end
         out.append(text[last:])
-        return "".join(out)
+        return join_stand_in_text(out) if mark is _TRACKED else "".join(out)
 
     def _replacement(self, text: str, kind: str, mark: str | object | None = None) -> str:
         if kind in ("DATE", "YEAR"):
@@ -671,10 +675,8 @@ class Cleaner:
 
     def _stand_in(self, kind: str, text: str, mark: str | object | None) -> str:
         """What an identifier found becomes: its stand-in, ``mark``, or with _KEYED its keyed token."""
-        if mark is None:
-            return self.fakes.for_value(kind, text)
-        if mark is _DEFERRED:
-            return DEFERRED_TOKEN.format(self.fakes.keyed(kind, text))
+        if mark is None or mark is _TRACKED:
+            return self.fakes.for_value(kind, text, track=mark is _TRACKED)
         if mark is _KEYED:
             # A bare token can merge with adjoining prose and stop looking like a whole token.
             return MASK + self.fakes.keyed(kind, text) + MASK

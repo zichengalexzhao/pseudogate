@@ -405,21 +405,19 @@ class Gateway:
 
     def _reply(self, text: str, shown: set[str]) -> str:
         self._checked(text)
-        if self.phi and shown:
-            self.phi.fakes.show(shown)
+        self.show_stand_ins(shown)
         return text
 
-    def show_query_values(self, fields, rows) -> None:
-        """The Postgres endpoint has accepted these fields and rows for its reply."""
-        if self.phi:
-            self.phi.fakes.show(shown_tokens((fields, rows)))
+    def show_stand_ins(self, shown: set[str]) -> None:
+        if self.phi and shown:
+            self.phi.fakes.show(shown)
 
     def query(self, sql: str, tool: str, client: str | None = None, *, max_rows: int | None = None) -> Result:
         """Run one query for a client that takes rows rather than text, such as the Postgres endpoint.
 
         ``max_rows`` 0 asks for the columns only: BigQuery then stops after its dry run.
         """
-        result = self._run(sql, tool, client, max_rows=max_rows)
+        result = self._run(sql, tool, client, max_rows=max_rows, deliver_errors=False)
         pending = [*result.columns, *(value for row in result.rows for value in row)]
         while pending:
             value = pending.pop()
@@ -444,14 +442,16 @@ class Gateway:
         user: dict | None = None,
         max_rows: int | None = None,
         entry: Entry | None = None,
+        *,
+        deliver_errors: bool = True,
     ) -> Result:
         entry = entry or Entry(tool, sql, client, user, phi=self.phi is not None)
         try:
             result = self._query(entry, self.max_rows if max_rows is None else max_rows)
         except Exception as error:
             self._audit(entry)
-            if self.phi and isinstance(error, GatewayError) and error.shown:
-                self.phi.fakes.show(error.shown)
+            if deliver_errors and isinstance(error, GatewayError):
+                self.show_stand_ins(error.shown)
             raise
         self._audit(entry)
         return result
@@ -684,6 +684,7 @@ class Gateway:
                         case, accents = like_folds(catalog.dialect, first.column.collation, ilike=search.ilike)
                         if any(self.search.matches(term, masked, case=case, accents=accents) for term in terms[index]):
                             found[index].add(digest)
+                self._check_search_deadline(first, deadline, done, len(texts), entry)
         digests = tuple(("", *sorted(digests)) for digests in found)
         read_bytes = None if scanned is None else sum(scan or 0 for scan in reads_scan)
         return replace(query, digests=digests, scanned=scanned), read_bytes
@@ -865,7 +866,7 @@ class Gateway:
             if cleaner:
                 if self.phi:
                     self.phi.fakes.note_tokens([text])
-                text = cleaner.clean_text(text, defer=True) if cleaner is self.phi_cleaner else cleaner.clean_text(text)
+                text = cleaner.clean_text(text, track=True) if cleaner is self.phi_cleaner else cleaner.clean_text(text)
             if self.phi:
                 text = self.phi.fakes.swap_text(text)
         except Exception as error:
@@ -924,7 +925,7 @@ class Gateway:
             marks["mark_at"] = (frozenset(range(len(result.columns))) if built is None else built) - json_keys_at
         try:
             if self.phi:
-                marks["defer"] = True
+                marks["track"] = True
             cleaned = cleaner.clean(result, only, **marks)
         except Exception as error:
             # Fail closed, and say only the error's class: its message may quote the text.
@@ -967,16 +968,15 @@ _PHI_MARK = {
 def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda text: text, hints=None, shown=None) -> str:
     hints = hints or {}
     served = [] if gateway.phi else table.parts
-    shown = []
+    columns = []
     for column in table.columns:
-        shown.append(
+        columns.append(
             _schema_column(table, column, gateway, note, hints.get(column.name, ""), gateway.searchable(table, column), shown)
         )
         if column in served:
             part_type = part_rules.type_name(column.part, gateway.catalog.dialect).lower()
-            shown.append(f"{column.part_name} {part_type} part-of:{column.name}")
-    columns = ", ".join(shown)
-    line = f"{table.display_name}({columns})"
+            columns.append(f"{column.part_name} {part_type} part-of:{column.name}")
+    line = f"{table.display_name}({', '.join(columns)})"
     if table.pseudo_columns and not gateway.phi:
         line += f" ({_load_time_note(table)})"
     if waiting and table.display_name in waiting:

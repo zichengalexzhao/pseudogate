@@ -334,7 +334,7 @@ def rewrite(
         if text_columns is not None:
             text_columns |= json_key_columns
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
-    typed_text = _typed_text(tree, {id(search.node.expression) for search in searches if search.node is not None})
+    typed_text = _typed_text(tree, {id(search.pattern) for search in searches if search.pattern is not None})
     # After cut_pieces, which leaves a piece's whole column where its start and length were,
     # and before the token subqueries, whose own SQL holds literals the client did not type.
     built_outputs = _built_outputs(tree, sources, dialect, pseudo, phi=phi is not None)

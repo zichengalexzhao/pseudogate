@@ -509,7 +509,7 @@ def _text_size(value) -> int:
 WALK_ON = object()
 
 
-def walk(value, clean, keyed=None, *, every_key: bool = False, keep_key=None):
+def walk(value, clean, keyed=None, *, every_key: bool = False, keep_key=None, dump=None, suffix=None):
     """``value`` with each string in it passed through ``clean(text, secret)``.
 
     Lists, tuples and dicts are walked, and a string that holds a JSON object or array is
@@ -519,9 +519,10 @@ def walk(value, clean, keyed=None, *, every_key: bool = False, keep_key=None):
     key ``keep_key(key)`` accepts is kept in either case, in a dict cell too. A key that cleans
     to the same text as another is numbered rather than dropped. A secret field's whole string
     value is cleaned as a secret. ``keyed(key, value)``, when given, sees each field first, by
-    its stored key, and returns its value, or WALK_ON.
+    its stored key, and returns its value, or WALK_ON. ``dump`` and ``suffix`` can preserve
+    span information when JSON is written or a colliding key is numbered.
     """
-    return _Walk(clean, keyed, every_key, keep_key, False).cell(value)
+    return _Walk(clean, keyed, every_key, keep_key, False, dump, suffix).cell(value)
 
 
 _JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
@@ -564,23 +565,25 @@ def json_texts(text: str) -> tuple[list[str], bool]:
     return texts, secret
 
 
-def _entries(pairs) -> dict:
+def _entries(pairs, suffix) -> dict:
     out: dict = {}
     for key, value in pairs:
         unique, number = key, 2
         while unique in out:
-            unique, number = f"{key} ({number})", number + 1
+            unique, number = suffix(key, f" ({number})"), number + 1
         out[unique] = value
     return out
 
 
 class _Walk:
-    def __init__(self, clean, keyed, every_key: bool, keep_key, normalize_json: bool):
+    def __init__(self, clean, keyed, every_key: bool, keep_key, normalize_json: bool, dump=None, suffix=None):
         self.clean = clean
         self.keyed = keyed
         self.every_key = every_key
         self.keep_key = keep_key
         self.normalize_json = normalize_json
+        self.dump = dump or (lambda value: json.dumps(value, ensure_ascii=False))
+        self.suffix = suffix or (lambda key, tail: f"{key}{tail}")
 
     def kept(self, key) -> bool:
         return self.keep_key is not None and isinstance(key, str) and bool(self.keep_key(key))
@@ -591,7 +594,9 @@ class _Walk:
         if isinstance(value, (list, tuple)):
             return type(value)(self.cell(v) for v in value)
         if isinstance(value, dict):
-            return _entries((k if self.kept(k) else self.cell(k), self.field(k, v, self.cell)) for k, v in value.items())
+            return _entries(
+                ((k if self.kept(k) else self.cell(k), self.field(k, v, self.cell)) for k, v in value.items()), self.suffix
+            )
         return value
 
     def text(self, text: str) -> str:
@@ -601,7 +606,8 @@ class _Walk:
         cleaned = self.parsed(parsed)
         if self.normalize_json:
             return _dump_native_json(cleaned)
-        return text if cleaned == parsed else json.dumps(cleaned, ensure_ascii=False)
+        # Unchanged JSON keeps its own spacing; changed JSON is written again, still valid JSON.
+        return text if cleaned == parsed else self.dump(cleaned)
 
     def parsed(self, value):
         if isinstance(value, str):
@@ -611,10 +617,13 @@ class _Walk:
         if isinstance(value, dict):
             return _entries(
                 (
-                    k if (not self.every_key and _FIELD_NAME.fullmatch(k)) or self.kept(k) else self.clean(k, False),
-                    self.field(k, v, self.parsed),
-                )
-                for k, v in value.items()
+                    (
+                        k if (not self.every_key and _FIELD_NAME.fullmatch(k)) or self.kept(k) else self.clean(k, False),
+                        self.field(k, v, self.parsed),
+                    )
+                    for k, v in value.items()
+                ),
+                self.suffix,
             )
         return value
 
