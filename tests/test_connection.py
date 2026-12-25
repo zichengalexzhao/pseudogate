@@ -50,6 +50,7 @@ from pseudogate.cli import (
     build_endpoint,
     build_gateway,
     parse_args,
+    parse_serve_http_args,
     parse_serve_pg_args,
     parse_suggest_args,
     run_check,
@@ -302,6 +303,21 @@ def test_serve_pg_serves_tokens_under_the_key_saved_for_the_connection(tmp_path,
     finally:
         server.close()
         server.gateway.backend.close()
+
+
+def test_serve_http_serves_tokens_under_the_key_saved_for_the_connection(tmp_path, store, monkeypatch):
+    saved(store, token_key=MADE_UP_KEY)
+    monkeypatch.delenv("PSEUDOGATE_TOKEN_KEY", raising=False)
+    args = parse_serve_http_args([
+        "--demo", "--connection", "shop", "--detected-file", str(tmp_path / "d.yaml"),
+        "--issuer", "https://idp.example.test", "--public-url", "https://p.example.test/mcp",
+    ])
+    apply_source(args, os.environ)
+    gateway = build_gateway(args)
+    try:
+        assert expected_token("EMAIL", TOP_CUSTOMER["email"], MADE_UP_KEY) in gateway.run_query(TOP_EMAIL_SQL)
+    finally:
+        gateway.backend.close()
 
 
 # check
