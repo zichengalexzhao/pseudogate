@@ -565,7 +565,8 @@ class Session:
                 f"pseudogate cut the result at {len(result.rows)} rows; add filters, GROUP BY or a LIMIT to read fewer",
             ))
         if result.searched:
-            outcome.notices.append(Notice("NOTICE", "00000", search_note(result.searched)))
+            phi = self.gateway.phi is not None
+            outcome.notices.append(Notice("NOTICE", "00000", search_note(result.searched, phi=phi)))
         return outcome
 
     def _record(self, entry: Entry) -> None:

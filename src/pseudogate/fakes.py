@@ -202,10 +202,23 @@ class Fakes:
             self._seen.add(token[-TOKEN_HEX_DIGITS:])
             return self._fake(token)
 
+    def keyed(self, kind: str, value: str) -> str:
+        """The keyed token for_value would give a fake for, with no fake drawn. A keyword search
+        matches the text it cleans this way for notes no reply has shown, so none gets a fake."""
+        token = self._key.token(kind, value)
+        with self._lock:
+            self._seen.add(token[-TOKEN_HEX_DIGITS:])
+        return token
+
     def token_for(self, kind: str, fake: str) -> str | None:
         """The keyed token behind a fake given out for this kind, or None if it was never given out."""
         with self._lock:
             return self._token_by_fake.get((kind, fake))
+
+    def tokens_for(self, fake: str) -> frozenset[str]:
+        """The keyed token behind ``fake`` for each kind it was given out for, none if it never was."""
+        with self._lock:
+            return frozenset(token for (_, given), token in self._token_by_fake.items() if given == fake)
 
     def gave_out(self, fake: str) -> bool:
         """Whether this run gave ``fake`` out as the stand-in of a value of any kind."""

@@ -1005,10 +1005,11 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   SQL can still change their text first, including text that holds serialized JSON. Database error messages
   that quote a cell are cleaned too, with `[personal data]` in place of each value found
   rather than its token.
-- A keyword search such as `note ILIKE '%refund%'` is matched on the cleaned text outside PHI
-  mode, on every database pseudogate serves, in two queries. The first reads each different
-  text in the column, as `SELECT DISTINCT note, md5(note) FROM support_notes WHERE NOT note IS
-  NULL LIMIT 100001` (`TO_HEX(MD5(note))` on BigQuery), with no term and no `LIKE`. pseudogate
+- A keyword search such as `note ILIKE '%refund%'` is matched on the cleaned text, on every
+  database pseudogate serves and in PHI mode too (see PHI mode), in two queries. The first
+  reads each different text in the column, as `SELECT DISTINCT note, md5(note) FROM
+  support_notes WHERE NOT note IS NULL LIMIT 100001` (`TO_HEX(MD5(note))` on BigQuery), with
+  no term and no `LIKE`. pseudogate
   cleans each text as a reply would, hides every word the word list below does not take, and
   matches the term as the database's own `LIKE` or `ILIKE` would (below): a word never matches
   inside a token, so `%phone%` does not match `PHONE_...`, and a token matches only a whole
@@ -1065,7 +1066,7 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   them is taken as not matching.
 - `search: false` in the config turns search off, and a list of columns, such as
   `search: [support_notes.note]`, turns it on for those alone. `schema`, `list_tables` and
-  `describe_table` mark each column that takes a search `searchable`. In PHI mode, and on a
+  `describe_table` mark each column that takes a search `searchable`, in PHI mode too. On a
   column the config leaves out, a search is still refused.
 - Every other `LIKE` or `ILIKE` on cleaned text is refused with reason
   `search-term`, and the message says what to send instead, never the term: `ILIKE`, `LIKE`,
@@ -1497,12 +1498,29 @@ cannot compute on a text, JSON or binary column in PHI mode. The agent can selec
 `GROUP BY`, `PARTITION BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`. Anything else, such
 as `LIKE`, `=`, a join on it, a function, a cast, sorting, JSON operators or a struct field such
 as `intake.name`, is refused with what it can do instead, since a filter such as
-`notes LIKE '%Lovelace%'` would pick a person's rows by their raw text. A keyword search, which
-runs outside PHI mode (see Free text), is still refused in PHI mode with that refusal, and its
-term must be 1 to 3 common English words or a stand-in this server run has shown: any other
-term, such as `Lovelace` there, is refused with reason `phi-unknown-stand-in`. A reply shows the first
-200 characters of a cell (197 and `...` when it is longer), so the agent reads a long cell in
-pieces: `substr(notes, 198, 200)`, as an item of the outermost select list, has the database
+`notes LIKE '%Lovelace%'` would pick a person's rows by their raw text.
+
+The one filter that runs on such a text column is a keyword search, such as `diagnosis_notes
+ILIKE '%asthma%'`, in the two queries and with the settings Free text describes. Its term must
+be 1 to 3 common English words or one whole stand-in this server run has shown: any other term,
+such as `Lovelace` there, is refused with reason `phi-unknown-stand-in`. pseudogate matches the
+term on the text as it cleans it for a reply, so where a note says `Readmitted March 3, 2025`
+the cleaned text says `Readmitted 2025`, and `%march%` does not match it. In the text a search
+reads, each identifier the finder found is the keyed token behind its stand-in, so a search
+draws no stand-in for a note no reply has shown, and a stand-in term matches every note that
+names the value it stands for, as `=` does on a stand-in column: the stand-in a reply showed
+in `patients.full_name` matches the notes that name that patient, shown or not. A word never
+matches inside a stand-in, whose words are drawn at random for each run, so `%lane%` does not
+match a note showing the address stand-in `1833 Elm Lane`. A condition the first query copies
+from the `WHERE` compares a stand-in as its keyed token, and the audit log keeps the stand-in.
+The reply adds a line saying the column was matched after cleaning and that only common English
+words and whole stand-ins are searched. Each different text the search reads goes through the
+model, so on a column of many notes a search can take longer than a reply's rows, within
+`query_timeout`. Without the phi extra, text columns are withheld, so a search on one is
+refused with reason `phi-hidden-column`, and the message names the install.
+
+A reply shows the first 200 characters of a cell (197 and `...` when it is longer), so the
+agent reads a long cell in pieces: `substr(notes, 198, 200)`, as an item of the outermost select list, has the database
 return the whole cell, and pseudogate cuts that piece from the cleaned text. Positions count the
 cleaned text, whose stand-ins differ in length from the values they replace. Every output column
 is cleaned except one whose change the database already made (a stand-in, a year, 3 ZIP digits,

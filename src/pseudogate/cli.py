@@ -31,7 +31,7 @@ from .freetext import PATTERN_FINDS, Cleaner, DetectionError, Detector, PatternD
 from .gateway import Gateway
 from .hints import ValueHints
 from .catalog import Catalog
-from .labels import GENERIC_KIND, apply_labels, labels_from_config, read_dbt_manifest
+from .labels import GENERIC_KIND, Label, apply_labels, labels_from_config, read_dbt_manifest
 from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, ListenError, PgServer, TLSConfigError, open_tls
 from .refresh import Refresh, Rules
 from .search import OWNER_NAMES_WARNING, names_among
@@ -1146,9 +1146,7 @@ def _build_normal_gateway(
         hints=hints,
         search_words=settings.search_words,
         search_rows=settings.search_rows,
-        search_columns=None if settings.search is None else labels_from_config(
-            dict.fromkeys(settings.search, GENERIC_KIND), "search"
-        ),
+        search_columns=_search_columns(settings),
     )
     gateway.refresh = _refresh(gateway, args, settings)
     return gateway
@@ -1261,9 +1259,18 @@ def _build_phi_gateway(
         scan=scan,
         hints=hints,
         search_words=settings.search_words,
+        search_rows=settings.search_rows,
+        search_columns=_search_columns(settings),
     )
     gateway.refresh = _refresh(gateway, args, settings, phi_clean_text=clean_text, phi_fix=fix)
     return gateway
+
+
+def _search_columns(settings: Settings) -> list[Label] | None:
+    """The columns search: in pseudogate.yaml lists, none for false, or None when it is left out or true."""
+    if settings.search is None:
+        return None
+    return labels_from_config(dict.fromkeys(settings.search, GENERIC_KIND), "search")
 
 
 def _cache_folder() -> Path:

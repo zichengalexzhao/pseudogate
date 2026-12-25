@@ -825,7 +825,12 @@ FREE_TEXT = TextRules(
 
 
 def check_query(
-    tree: exp.Expression, sources: list, fakes: Fakes, words: SearchWords, dialect: str
+    tree: exp.Expression,
+    sources: list,
+    fakes: Fakes,
+    words: SearchWords,
+    dialect: str,
+    searchable: Callable[[Table, Column], bool] = lambda table, column: False,
 ) -> tuple[list[tuple[exp.Literal, str]], list[exp.Substring], list[Search]]:
     """Refuse what PHI mode does not run, and find the stand-ins, text pieces and searches the agent's SQL names.
 
@@ -834,8 +839,15 @@ def check_query(
     token into the SQL the database runs and keeps the stand-in in the SQL it logs. Also
     returns each substr that reads a piece of a cleaned text column, for cut_pieces, and each
     keyword search on one whose term ``words`` accepts or this run gave out as a stand-in.
+    ``searchable`` tells which columns a search runs on, for the wording of a refusal.
     """
-    rules = replace(PHI_TEXT, has_filter=dialect != "mysql")
+    rules = replace(
+        PHI_TEXT,
+        searchable=frozenset(
+            ascii_lower(column.name) for _, table in sources for column in table.columns if searchable(table, column)
+        ),
+        has_filter=dialect != "mysql",
+    )
     _refuse_shapes(tree, rules)
     _refuse_hidden(tree, sources)
     names: dict[str, set[str]] = {}

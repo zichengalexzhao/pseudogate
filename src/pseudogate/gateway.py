@@ -8,6 +8,7 @@ import difflib
 import logging
 import re
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 
 from . import parts as part_rules
@@ -58,10 +59,22 @@ FREE_TEXT_USES = (
     "and test them for NULL, and read a long cell in pieces with substr in the outermost select list, nothing else."
 )
 JSON_KEY_CLEANING = "JSON keys such as first_name and email select values to tokenize; other values may remain."
+# How many texts, and how many characters at most unless one text alone is longer, a keyword
+# search in PHI mode hands the model at once, checking query_timeout between them: the model
+# reads a batch faster than its texts one by one (phitext.MODEL_BATCH), and 20,000 characters
+# take it 0.7 to 1.4 s on a laptop, as the PHI bench measures, which a search can run past its
+# time limit.
+SEARCH_CLEAN_BATCH = 64
+SEARCH_CLEAN_CHARS = 20_000
 SEARCH_USES = (
     "A column marked searchable also takes a keyword search, such as note ILIKE '%refund%', or LIKE, NOT ILIKE or "
     "NOT LIKE, in {places}, with 1 to 3 common English words or one whole "
     "token between the % signs; pseudogate matches it on the cleaned text."
+)
+PHI_SEARCH_USES = (
+    "A column marked searchable also takes a keyword search, such as notes ILIKE '%word%', or LIKE, NOT ILIKE or "
+    "NOT LIKE, in {places}, with 1 to 3 common English words or one whole stand-in you were shown between the % "
+    "signs; pseudogate matches it on the cleaned text, where a word never matches inside a stand-in."
 )
 
 
@@ -163,9 +176,10 @@ class Gateway:
         """The term check a keyword search on this server's cleaned text is held to."""
         if self._search is None:
             if self.phi:
-                # PHI mode's text holds stand-ins where it found identifiers, never tokens.
+                # PHI mode's text holds stand-ins where it found identifiers, never tokens. A search
+                # reads it with keyed tokens in their place (phitext.Cleaner.clean_keyed).
                 self._search = SearchWords(
-                    finds_names=finds_names(self.phi_cleaner), kinds=(), owner_words=self.search_words
+                    finds_names=finds_names(self.phi_cleaner), kinds=(), owner_words=self.search_words, keyed=True
                 )
             else:
                 self._search = SearchWords(
@@ -175,17 +189,16 @@ class Gateway:
 
     @property
     def runs_searches(self) -> bool:
-        """Whether a keyword search on cleaned text can run here: outside PHI mode, unless the
-        owner turned search off."""
-        return self.phi is None and self.search_columns != []
+        """Whether a keyword search on cleaned text can run here: unless the owner turned search
+        off, or PHI mode runs without the phi extra, which withholds its text."""
+        return self.search_columns != [] and (self.phi is None or self.phi_cleaner is not None)
 
     def searchable(self, table: Table, column: Column) -> bool:
         """Whether a keyword search runs on ``column`` of ``table``: a text column cleaned after
         the query, served here, that the owner's list of searched columns names, if they keep one."""
         return (
             self.runs_searches
-            and column.clean_text
-            and not column.kind
+            and (column.change == phi_rules.CLEAN if self.phi else column.clean_text and not column.kind)
             and not column.hidden
             and is_text_type(column.type)
             and not is_nested_type(column.type)
@@ -284,6 +297,8 @@ class Gateway:
         for column in found.columns:
             if self.phi:
                 shown = phi_rules.describe(column, cutoff)
+                if self.searchable(found, column):
+                    shown += "; searchable"
             else:
                 shown = (
                     "hidden by the owner" if column.hidden
@@ -328,6 +343,11 @@ class Gateway:
                 if self.phi_cleaner
                 else f"Text and JSON are withheld; to clean them, {self.phi.fix}."
             )
+            + (
+                f" {PHI_SEARCH_USES.format(places=phi_rules.search_places(catalog.dialect != 'mysql'))}"
+                if self._searches(catalog)
+                else ""
+            )
         ]
         groups = (
             (phi_rules.FAKE, "made-up stand-ins", lambda c: f"{c.name} ({c.kind})"),
@@ -347,6 +367,9 @@ class Gateway:
                 found = [shown(c) for c in table.columns if c.change == change]
                 if found:
                     line += f"; {words}: " + ", ".join(found)
+            searchable = [c.name for c in table.columns if self.searchable(table, c)]
+            if searchable:
+                line += "; searchable: " + ", ".join(searchable)
             if waiting and table.display_name in waiting:
                 line += "; " + self.scan.status(table)
             if table.description:
@@ -371,7 +394,7 @@ class Gateway:
         if entry.built_marks:
             lines.append(BUILT_MARK_NOTE)
         if result.searched:
-            lines.append(search_note(result.searched))
+            lines.append(search_note(result.searched, phi=self.phi is not None))
         if result.bytes_scanned is not None:
             lines.append(f"Scanned {human_bytes(result.bytes_scanned)}.")
         return self._checked("\n".join(lines))
@@ -578,15 +601,14 @@ class Gateway:
         return result
 
     def _refuse_held_searches(self, query: Rewritten) -> None:
-        """Refuse a keyword search that does not run here, as the filter on cleaned text it is."""
+        """Refuse a keyword search on a column the owner turned search off for, as the filter on
+        cleaned text it is."""
+        rules = phi_rules.PHI_TEXT if self.phi else phi_rules.FREE_TEXT
         for search in query.searches:
-            if self.phi:
-                # The database would match it on the raw text, where cleaning never ran.
-                raise phi_rules.text_refusal(search.name, phi_rules.PHI_TEXT)
             if not self.searchable(search.table, search.column):
-                raise Refused(
-                    "free-text",
-                    f"{search.name} is text that pseudogate cleans after the query runs, and the person running "
+                raise rules.refused(
+                    "phi-text",
+                    f"{search.name} is text that {rules.who} cleans after the query runs, and the person running "
                     f"pseudogate turned keyword search off for it. {phi_rules.TEXT_USES}",
                 )
 
@@ -601,33 +623,39 @@ class Gateway:
         search_rows + 1, with any conditions on the table's other columns that narrow it
         (rewrite.SearchRead). Each text is cleaned as a reply cleans it, every word a term may not
         hold is masked, and the term is matched there as the search's LIKE or ILIKE would on this
-        database, a word never inside a token (SearchWords.matches, search.like_folds). What
-        reaches the database, how long the cleaning takes and each refusal depend on the column
-        and those conditions alone, never on the term.
+        database, a word never inside a token (SearchWords.matches, search.like_folds). In PHI
+        mode the text holds each identifier as its keyed token, where a reply shows its stand-in,
+        and a stand-in term is matched as that token (_search_terms). What reaches the database,
+        how long the cleaning takes and each refusal depend on the column and those conditions
+        alone, never on the term.
         """
         # The empty string first in every list, which no digest equals: see rewrite._DIGEST_TESTS.
         unmatched = tuple(("",) for _ in query.searches)
         if max_rows == 0:
             # Columns alone, as a Postgres client's Describe asks: no row is read, so no text is either.
             return replace(query, digests=unmatched), None
-        cleaner = self.cleaner or self.column_cleaner
         deadline = time.monotonic() + self.backend.timeout
         entry.search_sql = []
         found: list[set[str]] = [set() for _ in query.searches]
-        # Searches whose first queries are the same read the texts once.
-        by_read: dict[str, list[int]] = {}
+        terms = [self._search_terms(search) for search in query.searches]
+        # Searches whose first queries are the same read the texts once. Each first query's SQL
+        # maps to the SQL the audit log keeps for it and the searches it reads for.
+        by_read: dict[str, tuple[str, list[int]]] = {}
         for index, read in enumerate(query.search_reads):
-            by_read.setdefault(read.sql(self.search_rows + 1, catalog.dialect), []).append(index)
+            limit = self.search_rows + 1
+            sql = read.sql(limit, catalog.dialect)
+            by_read.setdefault(sql, (read.log_sql(limit, catalog.dialect), []))[1].append(index)
         reads_scan: list[int | None] = [None] * len(by_read)
         scanned = None
         if hasattr(self.backend, "scan_bytes"):
             reads_scan, scanned = self._search_bytes(replace(query, digests=unmatched), by_read)
-        for (sql, indexes), read_scan in zip(by_read.items(), reads_scan):
+        for (sql, (log_sql, indexes)), read_scan in zip(by_read.items(), reads_scan):
             first = query.searches[indexes[0]]
-            texts = self._search_texts(first, query.search_reads[indexes[0]], sql, entry, read_scan)
+            texts = self._search_texts(first, query.search_reads[indexes[0]], sql, log_sql, entry, read_scan)
             # The searches of one first query read one column, so one collation.
             unaccented = like_folds(catalog.dialect, first.column.collation, ilike=False)[1]
-            for done, (text, digest) in enumerate(texts):
+            done = 0
+            for chunk in self._search_batches(texts):
                 if time.monotonic() > deadline:
                     entry.outcome, entry.reason = "error", "timeout"
                     logger.info("%s timeout seconds=%g cleaning a search", entry.tool, self.backend.timeout)
@@ -640,34 +668,72 @@ class Gateway:
                         ),
                         sqlstate=QUERY_CANCELED,
                     )
-                try:
-                    cleaned = cleaner.clean_value(text)
-                except Exception as error:
-                    # Fail closed, and say only the error's class: its message may quote the text.
-                    logger.error("free-text cleaning failed error=%s", type(error).__name__)
-                    entry.outcome = "withheld"
-                    raise GatewayError(
-                        "The result was withheld because pseudogate could not clean the free text a search "
-                        "reads. Ask the person running pseudogate to check it."
-                    ) from None
-                masked = self.search.mask(cleaned, accents=unaccented)
-                for index in indexes:
-                    search = query.searches[index]
-                    case, accents = like_folds(catalog.dialect, search.column.collation, ilike=search.ilike)
-                    if self.search.matches(search.term, masked, case=case, accents=accents):
-                        found[index].add(digest)
+                for (_, digest), cleaned in zip(chunk, self._search_cleaned([text for text, _ in chunk], entry)):
+                    masked = self.search.mask(cleaned, accents=unaccented)
+                    for index in indexes:
+                        search = query.searches[index]
+                        case, accents = like_folds(catalog.dialect, search.column.collation, ilike=search.ilike)
+                        if any(self.search.matches(term, masked, case=case, accents=accents) for term in terms[index]):
+                            found[index].add(digest)
+                done += len(chunk)
         digests = tuple(("", *sorted(digests)) for digests in found)
         read_bytes = None if scanned is None else sum(scan or 0 for scan in reads_scan)
         return replace(query, digests=digests, scanned=scanned), read_bytes
 
-    def _search_bytes(self, query: Rewritten, by_read: dict[str, list[int]]) -> tuple[list[int], int]:
+    def _search_batches(self, texts: list[tuple[str, str]]) -> Iterator[list[tuple[str, str]]]:
+        """``texts`` in the runs _search_cleaned cleans at once: in PHI mode, whose model reads
+        texts in batches, up to SEARCH_CLEAN_BATCH of them and SEARCH_CLEAN_CHARS; otherwise one
+        at a time, as the patterns and Presidio read them."""
+        if self.phi is None:
+            yield from ([text] for text in texts)
+            return
+        chunk: list[tuple[str, str]] = []
+        chars = 0
+        for text in texts:
+            if chunk and (len(chunk) == SEARCH_CLEAN_BATCH or chars + len(text[0]) > SEARCH_CLEAN_CHARS):
+                yield chunk
+                chunk, chars = [], 0
+            chunk.append(text)
+            chars += len(text[0])
+        if chunk:
+            yield chunk
+
+    def _search_terms(self, search: phi_rules.Search) -> tuple[str, ...]:
+        """What ``search`` looks for in the masked text: its term, or in PHI mode, for a stand-in
+        this run gave out, the keyed token behind it for each kind it stands for, as an = comparison
+        takes a stand-in; and then the term as well when it is also common words, as Grace can be."""
+        if self.phi is None:
+            return (search.term,)
+        tokens = sorted(self.phi.fakes.tokens_for(search.term))
+        return (*tokens, search.term) if not tokens or self.search.check(search.term) is None else tuple(tokens)
+
+    def _search_cleaned(self, texts: list[str], entry: Entry) -> list[str]:
+        """``texts`` cleaned as a reply cleans them, in PHI mode with keyed tokens for stand-ins; the
+        result withheld when cleaning fails."""
+        try:
+            if self.phi:
+                return self.phi_cleaner.clean_keyed(texts)
+            cleaner = self.cleaner or self.column_cleaner
+            return [cleaner.clean_value(text) for text in texts]
+        except Exception as error:
+            # Fail closed, and say only the error's class: its message may quote the text.
+            logger.error("free-text cleaning failed error=%s", type(error).__name__)
+            entry.outcome = "withheld"
+            raise GatewayError(
+                "The result was withheld because pseudogate could not clean the free text a search "
+                "reads. Ask the person running pseudogate to check it."
+            ) from None
+
+    def _search_bytes(
+        self, query: Rewritten, by_read: dict[str, tuple[str, list[int]]]
+    ) -> tuple[list[int], int]:
         """The bytes each first query in ``by_read`` and ``query`` itself would scan, as the
         backend's dry runs say; refuse before either runs when together they pass max_bytes, which
         each query alone could stay under."""
         reads: list[int] = []
-        for sql, indexes in by_read.items():
+        for sql, (log_sql, indexes) in by_read.items():
             search, read = query.searches[indexes[0]], query.search_reads[indexes[0]]
-            first = Rewritten(sql=sql, tables=[search.table], uses_key=read.uses_key, log_sql=sql)
+            first = Rewritten(sql=sql, tables=[search.table], uses_key=read.uses_key, log_sql=log_sql)
             reads.append(self.backend.scan_bytes(first, self.key))
         scanned = self.backend.scan_bytes(query, self.key)
         cap = self.backend.max_bytes
@@ -675,7 +741,7 @@ class Gateway:
         if total > cap:
             parts = [
                 f"{human_bytes(scan)} to read the different texts in {query.searches[indexes[0]].name}"
-                for scan, indexes in zip(reads, by_read.values())
+                for scan, (_, indexes) in zip(reads, by_read.values())
             ]
             count = "two" if len(reads) == 1 else f"{len(reads) + 1}"
             searches = "search" if len(query.searches) == 1 else "searches"
@@ -689,14 +755,21 @@ class Gateway:
         return reads, scanned
 
     def _search_texts(
-        self, search: phi_rules.Search, read: SearchRead, sql: str, entry: Entry, scanned: int | None = None
+        self,
+        search: phi_rules.Search,
+        read: SearchRead,
+        sql: str,
+        log_sql: str,
+        entry: Entry,
+        scanned: int | None = None,
     ) -> list[tuple[str, str]]:
         """Each different text ``sql``, the first query ``read`` with its LIMIT, reads in the searched
         column, with its md5 digest as the database computes it; refuse the search when there are
-        more than search_rows of them, or one is too long to clean. ``scanned`` is the bytes a dry
-        run already said ``sql`` scans, if one was made."""
-        entry.search_sql.append(sql)
-        first = Rewritten(sql=sql, tables=[search.table], uses_key=read.uses_key, log_sql=sql, scanned=scanned)
+        more than search_rows of them, or one is too long to clean. ``log_sql`` is ``sql`` as the
+        audit log keeps it, and ``scanned`` the bytes a dry run already said ``sql`` scans, if one
+        was made."""
+        entry.search_sql.append(log_sql)
+        first = Rewritten(sql=sql, tables=[search.table], uses_key=read.uses_key, log_sql=log_sql, scanned=scanned)
         try:
             rows = self.backend.execute(first, self.key, self.search_rows + 1).rows
         except QueryTimeout as stopped:
@@ -897,11 +970,12 @@ def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda t
     return line
 
 
-def search_note(columns: tuple[str, ...]) -> str:
+def search_note(columns: tuple[str, ...], *, phi: bool = False) -> str:
     """The line a reply adds when keyword searches on the cleaned text of ``columns`` chose its rows."""
     names = columns[0] if len(columns) == 1 else ", ".join(columns[:-1]) + " and " + columns[-1]
     verb = "was" if len(columns) == 1 else "were"
-    return f"{names} {verb} matched after cleaning: only common English words and whole tokens are searched."
+    pieces = "stand-ins" if phi else "tokens"
+    return f"{names} {verb} matched after cleaning: only common English words and whole {pieces} are searched."
 
 
 def _load_time_note(table: Table) -> str:
@@ -934,6 +1008,8 @@ def _schema_column(
         mark = _PHI_MARK.get(column.change, "")
         if mark:
             parts.append(mark)
+        if searchable:
+            parts.append("searchable")
     elif column.hidden:
         parts.append("hidden")  # marked, so the agent does not select it and learn that only from a refusal
     elif column.clean_text and not column.kind:
