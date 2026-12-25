@@ -9,15 +9,14 @@ returned a hash of the token. On a token column only select, rename, GROUP BY, D
 and COUNT(DISTINCT), joins, comparison with =, <>, IN and IS NULL against a token, COALESCE, CASE
 results, ANY_VALUE and other functions that pick one stored token, list and string aggregates, a
 cast to text that keeps the whole token and concatenation run; anything else is refused with
-reason token-math, before the
-database is called, on DuckDB, Postgres, MySQL, MariaDB and BigQuery and through serve-pg. Each
-refusal names the column, says the function would read the token and not the stored value, and
-names what to send instead. The allowed uses return the rows they did, and functions on columns
-that come back as stored are not touched. The review of this change asked that a token stay
+reason token-math, before the database is called, on DuckDB, Postgres, MySQL, MariaDB and
+BigQuery and through serve-pg. Each refusal names the column, says the function would read the
+token and not the stored value, and names what to send instead. The allowed uses return the
+rows they did, and functions on columns that come back as stored are not touched. A token stays
 followed where the query moves it under another name (DuckDB's COLUMNS(...), #3, a star's
-RENAME or REPLACE, UNPIVOT) or compares it through ALL or SOME, that a cast that cuts the token
-be refused, and that a star's EXCLUDE list, GROUPING(), ANY (SELECT ...), BigQuery's LIMIT and
-HAVING MAX inside an aggregate keep running.
+RENAME or REPLACE, UNPIVOT) or compares it through ALL or SOME; a cast that cuts the token is
+refused; a star's EXCLUDE list, GROUPING(), ANY (SELECT ...), and BigQuery's LIMIT and HAVING
+MAX inside an aggregate keep running.
 """
 
 from __future__ import annotations
