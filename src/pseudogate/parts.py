@@ -388,13 +388,19 @@ def domain_refusal(table: Table, part: Column, literal: str) -> str:
     )
 
 
-def held_sql(part: Column, literals: list[str], table_ref: exp.Expression, dialect: str) -> str:
-    """The query that reads which of ``literals`` the domain part holds, each at most once."""
-    value = exp.alias_(sql(part, exp.column(part.name, quoted=True), dialect), "part", quoted=True)
-    inner = exp.select(value).from_(table_ref).subquery("t")
-    found = exp.column("part", quoted=True)
-    test = exp.In(this=found.copy(), expressions=[exp.Literal.string(literal) for literal in literals])
-    return exp.select(found).distinct().from_(inner).where(test).sql(dialect=dialect)
+def served_domains(column: Column, source: exp.Table, dialect: str) -> exp.Select:
+    value = sql(column, exp.column(column.name, quoted=True), dialect)
+    return exp.select(exp.alias_(value, "domain_value", quoted=True)).from_(source.copy())
+
+
+def unheld_domain_index(whole: exp.Query, asked: list[tuple[str, int]]) -> exp.Select:
+    """Index of the first absent or small literal on this source, NULL if all are held."""
+    failure = exp.Case()
+    for literal, index in asked:
+        equal = exp.EQ(this=exp.column("domain_value", quoted=True), expression=exp.Literal.string(literal))
+        matching = exp.Count(this=exp.Case().when(equal, exp.Literal.number(1)))
+        failure = failure.when(exp.EQ(this=matching, expression=exp.Literal.number(0)), exp.Literal.number(index))
+    return exp.select(exp.alias_(failure, "failed", quoted=True)).from_(whole.subquery("domain_cohort"))
 
 
 def type_name(part: str, dialect: str) -> str:

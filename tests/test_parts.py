@@ -364,6 +364,38 @@ def test_the_domain_part_comes_back_beside_the_unchanged_token_and_a_filter_keep
     assert star.splitlines()[0] == "| " + " | ".join(CUSTOMER_COLUMNS) + " |"
 
 
+def test_the_domain_check_preserves_an_ordered_page_and_a_successful_empty_result(duckdb_with_domains):
+    # The review choice adds a refusal status to the result statement, not a column or row to the reply.
+    result = duckdb_with_domains.query(
+        "SELECT CAST(NULL AS INT) AS note, id FROM customers WHERE email_domain = 'example.com' "
+        "ORDER BY abs(id - 20), id LIMIT 3 OFFSET 1", "run_query",
+    )
+    # The nearest IDs at example.com are 19, 22, 16 and 25, in that order (shop.sql).
+    assert result.columns == ["note", "id"]
+    assert result.types == ["INTEGER", "INTEGER"]
+    assert result.rows == [(None, 22), (None, 16), (None, 25)]
+    empty = duckdb_with_domains.query(
+        "SELECT id FROM customers WHERE id < 0 AND email_domain = 'example.com'", "run_query",
+    )
+    assert (empty.columns, empty.rows, empty.truncated) == (["id"], [], False)
+
+
+def test_a_domain_filter_keeps_duplicate_join_column_names(shop_with_domains):
+    # A check cannot rename the two id outputs of an ordinary join.
+    result = shop_with_domains.query(
+        "SELECT c.id, o.id FROM customers c JOIN orders o ON c.id = o.customer_id "
+        "WHERE c.email_domain = 'example.com' ORDER BY o.id LIMIT 2", "run_query",
+    )
+    assert result.columns == ["id", "id"]
+    assert result.rows == [(1, 1000), (4, 1015)]  # the first orders at that domain in shop.sql
+    star = shop_with_domains.query(
+        "SELECT * FROM customers c JOIN orders o ON c.id = o.customer_id "
+        "WHERE c.email_domain = 'example.com' ORDER BY o.id LIMIT 2", "run_query",
+    )
+    assert star.columns == CUSTOMER_COLUMNS + ORDER_COLUMNS
+    assert [(row[0], row[len(CUSTOMER_COLUMNS)]) for row in star.rows] == result.rows
+
+
 def test_a_sample_keeps_the_domains_held_by_the_whole_table(demo_duckdb, tmp_path, monkeypatch):
     # The review choice keeps native sampling but checks eligibility before it.
     sample = "customers TABLESAMPLE BERNOULLI (20 PERCENT) REPEATABLE (7)"
@@ -379,7 +411,7 @@ def test_a_sample_keeps_the_domains_held_by_the_whole_table(demo_duckdb, tmp_pat
 
 
 def test_domain_check_and_result_keep_one_snapshot_after_a_concurrent_change(postgres_demo, tmp_path, monkeypatch):
-    # The review choice keeps eligibility and result reads on one snapshot, even when a writer commits between them.
+    # The review choice keeps the whole-table test and user result in one database statement.
     as_owner(
         "CREATE TABLE domain_snapshot_mail AS SELECT email FROM customers",
         GRANT.format("domain_snapshot_mail"),
@@ -388,17 +420,23 @@ def test_domain_check_and_result_keep_one_snapshot_after_a_concurrent_change(pos
         gateway = open_gateway("postgres", postgres_demo, "--config", with_parts(tmp_path, {"domain_snapshot_mail.email": "domain"}),
                                monkeypatch=monkeypatch)
         try:
-            check = gateway._refuse_unheld_domains
+            execute = gateway.backend.execute
+            statements = []
 
-            def update_after_check(*args):
-                check(*args)
-                as_owner("DELETE FROM domain_snapshot_mail WHERE email LIKE '%@example.com'")
+            def update_before_reply(query, key, max_rows):
+                statements.append(query.sql)
+                result = execute(query, key, max_rows)
+                if len(statements) == 1:
+                    as_owner("DELETE FROM domain_snapshot_mail WHERE email LIKE '%@example.com'")
+                return result
 
-            monkeypatch.setattr(gateway, "_refuse_unheld_domains", update_after_check)
+            monkeypatch.setattr(gateway.backend, "execute", update_before_reply)
             answered = gateway.run_query("SELECT count(*) FROM domain_snapshot_mail WHERE email_domain = 'example.com'")
             assert table_rows(answered) == [["14"]]
+            assert len(statements) == 1
             refused = refusal(gateway, "SELECT count(*) FROM domain_snapshot_mail WHERE email_domain = 'example.com'")
             assert refused.reason == "small-domain"
+            assert len(statements) == 2
         finally:
             gateway.backend.close()
     finally:
@@ -507,6 +545,18 @@ def test_domain_comparisons_follow_a_scoped_column_not_its_spelling(duckdb_with_
     )
     assert str(renamed) == small_domain(duckdb_with_domains, "example.com")
     assert table_rows(unrelated) == [["example.com", "24"]]
+
+
+def test_domain_comparisons_follow_set_operation_outputs(duckdb_with_domains):
+    # The review finding: a renamed result made only of domain parts must retain their refusal rule.
+    two_sources = (
+        "WITH people(d) AS (SELECT email_domain FROM customers UNION ALL SELECT email_domain FROM newsletter_signups) "
+        "SELECT count(*) FROM people WHERE d = "
+    )
+    held = duckdb_with_domains.run_query(two_sources + "'example.com'")
+    assert table_rows(held) == [["14"]]
+    error = refusal(duckdb_with_domains, two_sources + "'example.invalid'")
+    assert error.reason == "small-domain"
 
 
 def test_domain_parts_require_email_tokens_and_config_hints_qualify_ambiguous_tables(tmp_path, monkeypatch):
@@ -661,25 +711,31 @@ def test_the_audit_line_names_each_part_the_query_reads(demo_duckdb, tmp_path, m
     assert "parts" not in second
 
 
-def test_the_audit_line_keeps_the_query_that_read_which_typed_domains_the_part_holds(demo_duckdb, tmp_path, monkeypatch):
+def test_domain_audit_records_the_statement_that_produced_the_answer_or_refusal(demo_duckdb, tmp_path, monkeypatch):
+    # The gateway evaluates the refusal inside the executed statement, not in a separate read.
     audit = tmp_path / "audit.jsonl"
     gateway = open_gateway(
-        "duckdb", str(demo_duckdb), "--config", with_parts(tmp_path, DOMAINS, min_rows=10), "--audit-log", str(audit), monkeypatch=monkeypatch
+        "duckdb", str(demo_duckdb), "--config", with_parts(tmp_path, DOMAINS, min_rows=10), "--audit-log", str(audit),
+        monkeypatch=monkeypatch,
     )
+    execute = gateway.backend.execute
+    statements = []
+
+    def observe(query, key, max_rows):
+        statements.append(query.sql)
+        return execute(query, key, max_rows)
+
+    monkeypatch.setattr(gateway.backend, "execute", observe)
     try:
         gateway.run_query("SELECT count(*) FROM customers WHERE email_domain IN ('example.com', 'other')")
-        gateway.run_query("SELECT count(*) FROM customers WHERE email_domain = 'other'")
         refusal(gateway, "SELECT count(*) FROM newsletter_signups WHERE email_domain = 'example.com'")
     finally:
         gateway.backend.close()
         gateway.audit.close()
-    first, second, stopped = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+    first, stopped = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
     assert first["parts"] == [{"table": "main.customers", "column": "email_domain", "part_of": "email", "part": "domain"}]
-    assert [sql.split(" FROM (SELECT ")[0] for sql in first["domain_sql"]] == ['SELECT DISTINCT "part"']
-    assert first["domain_sql"][0].endswith(""" AS "part" FROM "main"."customers") AS t WHERE "part" IN ('example.com')""")
-    assert "domain_sql" not in second  # 'other' is always held, so nothing is read for it
-    assert stopped["reason"] == "small-domain" and stopped["domain_sql"]
-    assert stopped["rewritten_sql"] is None
+    assert stopped["reason"] == "small-domain" and stopped["rows"] is None
+    assert [first["rewritten_sql"], stopped["rewritten_sql"]] == statements
 
 
 def test_serve_pg_lists_the_domain_part_as_text_and_refuses_a_bound_domain_it_does_not_hold(shop_with_domains):

@@ -8,8 +8,7 @@ import difflib
 import logging
 import re
 import time
-from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 from . import parts as part_rules
 from . import phi as phi_rules
@@ -103,12 +102,6 @@ class _OnDemand:
         self._used = True
         refresh.on_demand()
         return self._gateway.catalog is not catalog
-
-
-@dataclass
-class _DomainBudget:
-    deadline: float | None = None
-    scanned: int = 0
 
 
 class Gateway:
@@ -429,14 +422,13 @@ class Gateway:
 
     def _query(self, entry: Entry, max_rows: int) -> Result:
         on_demand = _OnDemand(self)
-        budget = _DomainBudget()
         while True:
             try:
-                return self._query_once(entry, max_rows, on_demand, budget)
+                return self._query_once(entry, max_rows, on_demand)
             except _ReadAgain:
                 continue
 
-    def _query_once(self, entry: Entry, max_rows: int, on_demand: _OnDemand, budget: _DomainBudget) -> Result:
+    def _query_once(self, entry: Entry, max_rows: int, on_demand: _OnDemand) -> Result:
         sql, tool = entry.sql, entry.tool
         cleaner = self.cleaner
         try:
@@ -457,6 +449,7 @@ class Gateway:
                         phi=self.phi,
                         search_words=self.search,
                         searchable=self.searchable,
+                        check_domains=max_rows > 0,
                     )
                 except Refused as refusal:
                     if refusal.reason == "unknown-table" and on_demand.reloaded(catalog):
@@ -480,7 +473,7 @@ class Gateway:
             # column the query builds, even from typed pieces or cut letters, and in a database
             # error shows PERSONAL_MARK, never a token or stand-in.
             self._refuse_typed_personal_data(query, self.phi_cleaner if self.phi else cleaner)
-            result, query = self._execute(query, catalog, entry, max_rows, budget)
+            result, query = self._execute(query, catalog, entry, max_rows)
             built = _built_positions(query.built_outputs, result.columns)
             if self.phi:
                 entry.kinds = token_kinds(result.rows)
@@ -576,61 +569,29 @@ class Gateway:
                 )
 
     def _execute(
-        self, query: Rewritten, catalog: Catalog, entry: Entry, max_rows: int, budget: _DomainBudget,
+        self, query: Rewritten, catalog: Catalog, entry: Entry, max_rows: int,
     ) -> tuple[Result, Rewritten]:
-        for table, column, _, literals in query.domain_tests if max_rows else ():
-            for literal in literals:
-                if literal != literal.lower():
-                    entry.main_not_attempted = True
-                    raise Refused("small-domain", part_rules.domain_refusal(table, column, literal))
-        multiple_reads = max_rows and any(
-            literal != part_rules.OTHER for _, _, _, literals in query.domain_tests for literal in literals
-        )
-        if multiple_reads and budget.deadline is None:
-            budget.deadline = time.monotonic() + self.backend.timeout
-        if budget.deadline is not None:
-            query = replace(query, deadline=budget.deadline, prior_scan_bytes=budget.scanned)
-        entry.main_not_attempted = bool(multiple_reads)
-        read_bytes = 0
-        with self.backend.domain_snapshot(query) if multiple_reads else nullcontext():
-            if query.searches:
-                query, read_bytes = self._match_searches(query, catalog, entry, max_rows)
-                entry.query = query
-            if multiple_reads:
-                self._refuse_unheld_domains(query, catalog, entry, budget)
-            query = replace(query, prior_scan_bytes=budget.scanned) if multiple_reads else query
-            entry.main_not_attempted = False
-            result = self.backend.execute(query, self.key, max_rows)
-        if result.bytes_scanned is not None and (budget.scanned or read_bytes):
-            result = replace(result, bytes_scanned=result.bytes_scanned + budget.scanned + (read_bytes or 0))
-        return result, query
-
-    def _domain_read(self, sql: str, tables: list[Table], entry: Entry, budget: _DomainBudget, max_rows: int) -> Result:
-        entry.domain_sql.append(sql)
-        read = Rewritten(sql=sql, tables=tables, uses_key=False, log_sql=sql,
-                         deadline=budget.deadline, prior_scan_bytes=budget.scanned)
-        result = self.backend.execute(read, self.key, max_rows)
-        budget.scanned += result.bytes_scanned or 0
-        return result
-
-    def _refuse_unheld_domains(self, query: Rewritten, catalog: Catalog, entry: Entry, budget: _DomainBudget) -> None:
-        """Refuse a test of a domain part against a domain it does not hold (parts.domain_refusal).
-
-        Such a domain is one that fewer than the configured minimum of addresses have, and the
-        test would count 0 rows with no word that its rows came back as other. Only the database
-        can tell which domains the part holds, so a query of its own asks, naming only the
-        domains the agent typed, before the agent's query runs.
-        """
-        for table, column, source, literals in query.domain_tests:
-            asked = [literal for literal in literals if literal != part_rules.OTHER]
-            if not asked:
-                continue
-            sql = part_rules.held_sql(column, asked, source, catalog.dialect)
-            result = self._domain_read(sql, [table], entry, budget, len(asked))
-            held = {row[0] for row in result.rows}
-            for literal in asked:
-                if literal not in held:
-                    raise Refused("small-domain", part_rules.domain_refusal(table, column, literal))
+        read_bytes = None
+        if query.searches:
+            query, read_bytes = self._match_searches(query, catalog, entry, max_rows)
+            entry.query = query
+        result = self.backend.execute(query, self.key, max_rows)
+        if read_bytes is not None and result.bytes_scanned is not None:
+            result = replace(result, bytes_scanned=result.bytes_scanned + read_bytes)
+        if not query.domain_tail:
+            return result, query
+        if not result.rows:
+            raise DatabaseError("The database did not return the email domain check.")
+        present, failure = result.rows[0][-2:]
+        if failure is not None:
+            raise Refused("small-domain", query.domain_refusals[failure])
+        keep = -query.domain_tail
+        labels = [query.domain_labels.get(name, name) for name in result.columns[:keep]]
+        return replace(
+            result, columns=[result.columns[label] if isinstance(label, int) else label for label in labels],
+            rows=[row[:keep] for row in result.rows] if present else [],
+            types=result.types[:keep] if result.types is not None else None,
+        ), query
 
     def _match_searches(
         self, query: Rewritten, catalog: Catalog, entry: Entry, max_rows: int
@@ -653,7 +614,7 @@ class Gateway:
             # Columns alone, as a Postgres client's Describe asks: no row is read, so no text is either.
             return replace(query, digests=unmatched), None
         cleaner = self.cleaner or self.column_cleaner
-        deadline = query.deadline or time.monotonic() + self.backend.timeout
+        deadline = time.monotonic() + self.backend.timeout
         entry.search_sql = []
         found: list[set[str]] = [set() for _ in query.searches]
         # Searches whose first queries are the same read the texts once.

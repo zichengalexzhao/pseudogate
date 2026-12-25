@@ -220,12 +220,11 @@ class Rewritten:
     search_reads: tuple[SearchRead, ...] = ()
     # The parts the query reads (parts.py), each as its table and the column it is a part of.
     parts: list[tuple[Table, Column]] = field(default_factory=list)
-    # Each domain part the query tests with =, <> or IN against typed text, as its table, the
-    # column it is a part of and that text, in order. The gateway refuses the query when the part
-    # holds no such domain, which only the database can tell.
-    domain_tests: tuple[tuple[Table, Column, exp.Table, tuple[str, ...]], ...] = ()
-    deadline: float | None = None  # shared monotonic deadline when a domain answer needs several reads
-    prior_scan_bytes: int = 0  # BigQuery bytes that earlier domain reads spent
+    # A guarded result ends with private sort keys (if needed), a row marker, and a refusal index.
+    # They are never returned to a client, including through serve-pg.
+    domain_tail: int = 0
+    domain_refusals: tuple[str, ...] = ()
+    domain_labels: dict[str, str | int] = field(default_factory=dict)
     # BigQuery: the bytes a dry run already made for this SQL said it scans, so the backend need
     # not make another. None when no dry run was made.
     scanned: int | None = None
@@ -257,6 +256,7 @@ def rewrite(
     phi: phi_rules.Mode | None = None,
     search_words: SearchWords | None = None,
     searchable: Callable[[Table, Column], bool] = lambda table, column: False,
+    check_domains: bool = True,
 ) -> Rewritten:
     """``search_words`` is the term check a keyword search on cleaned text is held to, and
     ``searchable`` tells which cleaned text columns a search runs on."""
@@ -285,14 +285,21 @@ def rewrite(
     # A part is served only to a query that names it, and never in PHI mode, whose columns already
     # come back as their own change.
     named_parts = frozenset() if phi else {ascii_lower(c.part_name) for _, t in sources for c in t.parts} & named_columns
-    if dialect == "bigquery" and any(
-        c.part == part_rules.DOMAIN and ascii_lower(c.part_name) in named_parts
-        for _, table in sources for c in table.parts
-    ) and tree.find(exp.TableSample):
-        raise Refused(
-            "domain-source", "BigQuery cannot check a whole table and read a native sample of it in the same query. "
-            "Remove TABLESAMPLE to read the email domain part.",
-        )
+    if dialect == "bigquery":
+        domain_tables = {
+            id(table) for _, table in sources
+            if any(c.part == part_rules.DOMAIN and ascii_lower(c.part_name) in named_parts for c in table.parts)
+        }
+        for node, table in sources:
+            select = node.find_ancestor(exp.Select)
+            sampled = node.args.get("sample") is not None or (
+                node.args.get("version") is not None and select is not None and select.args.get("sample") is not None
+            )
+            if id(table) in domain_tables and sampled:
+                raise Refused(
+                    "domain-source", "BigQuery cannot check a whole table and read a native sample of it in the same "
+                    "query. Remove TABLESAMPLE from that table to read the email domain part.",
+                )
     owners = {id(column): table for _, table in sources for column in table.columns}
 
     def hint(found: Column | _Row) -> str:
@@ -307,7 +314,7 @@ def rewrite(
     settled_outputs = None
     text_pieces = None
     searches: list[phi_rules.Search] = []
-    domain_tests: tuple[tuple[Table, Column, exp.Table, tuple[str, ...]], ...] = ()
+    domain_tests: tuple[tuple[_DomainOrigin, tuple[str, ...]], ...] = ()
     # Before PHI's own hidden-column check: a secret name is hidden in both modes, and the
     # database's missing-column error would not say the owner hid it.
     _refuse_owner_hidden(tree, sources)
@@ -320,7 +327,8 @@ def rewrite(
         token_column = _token_column_finder(sources)
         _refuse_typed_filters(tree, token_column, dialect, hint)
         _refuse_small_areas(tree, sources, named_parts)
-        domain_tests = _domain_tests(tree, sources, named_parts, catalog)
+        if check_domains:
+            domain_tests = _domain_tests(tree, sources, named_parts, catalog)
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
         pieces, searches = phi_rules.check_text(tree, sources, words, searchable, dialect=dialect)
@@ -370,6 +378,7 @@ def rewrite(
 
     _leave_parts_out_of_stars(tree, served_parts, dialect)
     _cap_rows(tree, max_rows + 1)
+    tree, domain_tail, domain_refusals, domain_labels = _guard_domain_result(tree, domain_tests, dialect)
     unique = list({id(t): t for _, t in sources}.values())
     log_sql = _generate(tree, dialect)
     for literal, token in swaps:
@@ -392,7 +401,9 @@ def rewrite(
         searches=tuple(searches),
         search_reads=search_reads,
         parts=list({id(c): (t, c) for t, listed in served_parts.values() for c in listed}.values()),
-        domain_tests=domain_tests,
+        domain_tail=domain_tail,
+        domain_refusals=domain_refusals,
+        domain_labels=domain_labels,
     )
 
 
@@ -1293,12 +1304,51 @@ def _refuse_small_areas(tree: exp.Expression, sources: list[tuple[exp.Table, Tab
 
 
 _DomainOwner = tuple[Table, Column, exp.Table]
-_DomainLayout = list[tuple[str, _DomainOwner | None]]
+
+
+@dataclass(frozen=True)
+class _DomainSet:
+    left: _DomainOrigin
+    right: _DomainOrigin
+    intersection: bool
+
+
+_DomainOrigin = _DomainOwner | _DomainSet
+_DomainLayout = list[tuple[str, _DomainOrigin | None]]
+
+
+def _domain_sources(origin: _DomainOrigin, dialect: str) -> exp.Query:
+    if isinstance(origin, _DomainSet):
+        left = _domain_sources(origin.left, dialect)
+        right = _domain_sources(origin.right, dialect)
+        operation = exp.Intersect if origin.intersection else exp.Union
+        return operation(
+            this=left.subquery() if isinstance(left, exp.SetOperation) else left,
+            expression=right.subquery() if isinstance(right, exp.SetOperation) else right,
+            distinct=True,
+        )
+    _, column, source = origin
+    return part_rules.served_domains(column, source, dialect)
+
+
+def _domain_example(origin: _DomainOrigin) -> _DomainOwner:
+    while isinstance(origin, _DomainSet):
+        origin = origin.left
+    return origin
+
+
+def _domain_set(left: _DomainOrigin | None, right: _DomainOrigin | None, operation: exp.SetOperation) -> _DomainOrigin | None:
+    if isinstance(operation, exp.Except):
+        return left
+    if not left or not right:
+        return (left or right) if isinstance(operation, exp.Intersect) else None
+    return _DomainSet(left, right, isinstance(operation, exp.Intersect))
+
 
 
 def _domain_tests(
     tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str], catalog: Catalog
-) -> tuple[tuple[Table, Column, exp.Table, tuple[str, ...]], ...]:
+) -> tuple[tuple[_DomainOrigin, tuple[str, ...]], ...]:
     """Resolve literal tests against the domain part a scope actually reads, not a like-named column."""
     if not any(c.part == part_rules.DOMAIN and ascii_lower(c.part_name) in named_parts
                for _, table in sources for c in table.parts):
@@ -1314,7 +1364,7 @@ def _domain_tests(
     def name(identifier: exp.Identifier) -> str:
         return normalize(identifier, dialect) if dialect == "postgres" else ascii_lower(identifier.name)
 
-    def resolve(side: exp.Expression, scope: Scope) -> _DomainOwner | None:
+    def resolve(side: exp.Expression, scope: Scope) -> _DomainOrigin | None:
         side = side.unnest()
         if not isinstance(side, exp.Column) or not isinstance(side.this, exp.Identifier):
             return None
@@ -1355,6 +1405,17 @@ def _domain_tests(
             identifier = node_alias.this if node_alias is not None else node.this
             key = name(identifier) if isinstance(identifier, exp.Identifier) else fold(alias)
             visible[key] = layout, table
+        if isinstance(scope.expression, exp.SetOperation) and not scope.expression.args.get("by_name"):
+            branches = scope.set_operation_scopes
+            left, right = (layouts.get(branch) for branch in branches) if len(branches) == 2 else (None, None)
+            if left is not None and right is not None and len(left) == len(right):
+                layouts[scope] = [
+                    (key, _domain_set(a, b, scope.expression))
+                    for (key, a), (_, b) in zip(left, right)
+                ]
+            else:
+                layouts[scope] = None
+            continue
         if not isinstance(scope.expression, exp.Select) or scope.expression.args.get("kind"):
             layouts[scope] = None
             continue
@@ -1382,7 +1443,13 @@ def _domain_tests(
             continue
         layouts[scope] = None
 
-    found: dict[tuple[int, str], tuple[Table, Column, exp.Table, dict[str, None]]] = {}
+    found: dict[tuple, tuple[_DomainOrigin, dict[str, None]]] = {}
+
+    def identity(origin: _DomainOrigin) -> tuple:
+        if isinstance(origin, _DomainSet):
+            return origin.intersection, identity(origin.left), identity(origin.right)
+        _, column, source = origin
+        return id(column), source.sql(dialect=dialect)
     for test in tree.find_all(*_EQUALITY_TESTS):
         scope = by_select.get(id(test.find_ancestor(exp.Select)))
         if scope is None:
@@ -1393,10 +1460,150 @@ def _domain_tests(
         for side, literal in pairs:
             literal = literal.unnest()
             if isinstance(literal, exp.Literal) and literal.is_string and (owner := resolve(side, scope)):
-                table, column, source = owner
-                key = id(column), source.sql(dialect=dialect)
-                found.setdefault(key, (table, column, source, {}))[3][literal.this] = None
-    return tuple((table, column, source, tuple(literals)) for table, column, source, literals in found.values())
+                found.setdefault(identity(owner), (owner, {}))[1][literal.this] = None
+    return tuple((owner, tuple(literals)) for owner, literals in found.values())
+
+
+def _guard_domain_result(
+    tree: exp.Expression, tests: tuple[tuple[_DomainOrigin, tuple[str, ...]], ...], dialect: str,
+) -> tuple[exp.Expression, int, tuple[str, ...], dict[str, str | int]]:
+    """Return both the requested rows and an internal refusal signal in one database statement."""
+    checks: list[exp.Select] = []
+    messages: list[str] = []
+    for origin, literals in tests:
+        table, column, _ = _domain_example(origin)
+        asked = []
+        for literal in literals:
+            if literal == part_rules.OTHER:
+                continue
+            message = (part_rules.domain_refusal(table, column, literal) if not isinstance(origin, _DomainSet)
+                       or literal != literal.lower() else
+                       f"{column.part_name} does not hold '{literal}' on this combined result. "
+                       f"Small and absent domains cannot be tested by name. Compare with '{part_rules.OTHER}' "
+                       "to count small domains together.")
+            if literal != literal.lower():
+                raise Refused("small-domain", message)
+            asked.append((literal, len(messages)))
+            messages.append(message)
+        if asked:
+            checks.append(part_rules.unheld_domain_index(_domain_sources(origin, dialect), asked))
+    if not checks:
+        return tree, 0, (), {}
+
+    taken = {ascii_lower(identifier.name) for identifier in tree.find_all(exp.Identifier)}
+
+    def private(label: str) -> str:
+        name = "pseudogate_domain_" + label
+        while name in taken:
+            name += "_"
+        taken.add(name)
+        return name
+
+    status_name, rows_name, page_name, marker = (
+        private("check"), private("rows"), private("page"), private("present"),
+    )
+    failures = checks[0]
+    for check in checks[1:]:
+        failures = failures.union(check, distinct=False)
+    failure_name = private("failure")
+    status = exp.select(exp.alias_(exp.Min(this=exp.column("failed", quoted=True)), failure_name, quoted=True))
+    status = status.from_(failures.subquery("domain_checks"))
+    failed = exp.column(failure_name, table=status_name, quoted=True)
+    labels = _disambiguate_domain_page(tree, private, dialect)
+    order_by, sort_count = _guarded_result_order(tree, private, dialect)
+    values = exp.select("*", exp.alias_(exp.Literal.number(1), marker, quoted=True)).from_(tree.subquery(page_name, copy=False), copy=False)
+    answer = exp.select(exp.Column(this=exp.Star(), table=exp.to_identifier(rows_name)), failed.copy())
+    answer = answer.from_(status.subquery(status_name)).join(
+        values.subquery(rows_name, copy=False), join_type="LEFT", on=exp.Is(this=failed, expression=exp.Null()), copy=False,
+    )
+    if order_by:
+        answer.set("order", order_by)
+    return answer, sort_count + 2, tuple(messages), labels
+
+
+def _disambiguate_domain_page(
+    tree: exp.Expression, private: Callable[[str], str], dialect: str,
+) -> dict[str, str | int]:
+    """A MySQL derived table must have unique labels, and DuckDB renames duplicates in it."""
+    if dialect not in ("duckdb", "mysql"):
+        return {}
+    while isinstance(tree, exp.SetOperation) and not tree.args.get("by_name"):
+        tree = tree.this.unnest()
+    if not isinstance(tree, exp.Select):
+        return {}
+    relations = _from_relations(tree)
+    projections = []
+    for item in tree.expressions:
+        if not _is_star(item):
+            projections.append(item)
+            continue
+        qualified = isinstance(item, exp.Column)
+        star = item.this if qualified else item
+        if any(star.args.get(key) for key in star.args if key != "except_") or (
+            not qualified and any(j.args.get("using") or j.args.get("method") for j in tree.args.get("joins") or [])
+        ):
+            return {}
+        selected = [r for r in relations if not qualified or r.alias_or_name == item.table]
+        if not selected:
+            return {}
+        excluded = {ascii_lower(column.name) for column in star.args.get("except_") or []}
+        for relation in selected:
+            source = _cte_for(relation, dialect) if isinstance(relation, exp.Table) else relation
+            if not isinstance(source, (exp.CTE, exp.Subquery)) or not isinstance(source.this, exp.Select):
+                return {}
+            names = source.this.named_selects
+            if len(names) != len(source.this.expressions) or any(not name or name == "*" for name in names):
+                return {}
+            alias_columns = relation.alias_column_names or source.alias_column_names
+            names = list(alias_columns) + names[len(alias_columns):]
+            projections.extend(exp.column(name, table=relation.alias_or_name, quoted=True)
+                               for name in names if ascii_lower(name) not in excluded)
+    seen: dict[str, int] = {}
+    restore: dict[str, str | int] = {}
+    for index, item in enumerate(projections):
+        name = item.alias_or_name
+        key = ascii_lower(name) if name else item.sql(dialect=dialect)
+        if key not in seen:
+            seen[key] = index
+            continue
+        alias = private("label")
+        value = item.this if isinstance(item, exp.Alias) else item
+        projections[index] = exp.alias_(value, alias, quoted=True, copy=False)
+        restore[alias] = name or seen[key]
+    if restore:
+        tree.set("expressions", projections)
+    return restore
+
+
+def _guarded_result_order(tree: exp.Expression, private: Callable[[str], str], dialect: str) -> tuple[exp.Order | None, int]:
+    """Carry the order of the limited inner page through the outer check join."""
+    if (order := tree.args.get("order")) is None:
+        return None, 0
+    outside = order.copy()
+    projections = tree.selects
+    extra = 0
+    for inside_key, key in zip(order.expressions, outside.expressions):
+        value = inside_key.this
+        if _position(value) is not None or isinstance(value, exp.Var) and value.name.upper() == "ALL":
+            continue
+        matched = next(((i, item) for i, item in enumerate(projections) if (
+            value == (item.this if isinstance(item, exp.Alias) else item)
+            or isinstance(value, exp.Column) and not value.table and item.alias_or_name
+            and normalize(value.this, dialect) == normalize(item.args.get("alias") or item.alias_or_name, dialect)
+        )), None)
+        if matched is not None and not any(_is_star(item) for item in projections[:matched[0]]):
+            key.set("this", exp.Literal.number(1 + matched[0]))
+        elif isinstance(tree, exp.Select) and not tree.args.get("distinct"):
+            name = private("sort")
+            inside_key.set("this", exp.column(name, quoted=True))
+            tree.append("expressions", exp.alias_(value, name, quoted=True, copy=False))
+            key.set("this", exp.column(name, quoted=True))
+            extra += 1
+        else:
+            # The outer query can order a set or DISTINCT page by the names it exposes.
+            for column in key.find_all(exp.Column):
+                column.set("table", None)
+    return outside, extra
 
 
 def _token_column_finder(sources: list[tuple[exp.Table, Table]]):

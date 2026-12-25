@@ -188,55 +188,47 @@ def test_query_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway):
     assert [job.dry_run for job in client.jobs] == [True]
 
 
-def test_domain_reads_share_the_request_byte_limit_and_report_both_scans(stand_in_gateway):
-    # Review: the second job cannot spend the bytes already scanned to establish that a domain is held.
+def test_the_historical_domain_statement_obeys_the_byte_cap_and_reports_its_job(stand_in_gateway):
+    # The review choice puts eligibility and result in the same historical, byte-capped SELECT.
     from google.cloud.bigquery import SchemaField
     from google.cloud.bigquery.table import Row
 
-    class DomainJobs(DryRunOnly):
-        def __init__(self, scanned):
-            super().__init__(scanned)
-            self.controls = []
+    class DomainJob(DryRunOnly):
+        def __init__(self, estimated):
+            super().__init__(estimated)
             self.sql = []
 
         def query(self, sql, job_config, **limits):
-            if sql in ("BEGIN TRANSACTION", "CALL BQ.ABORT_SESSION()"):
-                self.controls.append(sql)
-                return SimpleNamespace(result=lambda **_: None, session_info=SimpleNamespace(session_id="test-session"))
-            self.jobs.append(job_config)
             self.sql.append(sql)
-            checking = sql.startswith(("SELECT DISTINCT", "SELECT CASE"))
             if job_config.dry_run:
-                return SimpleNamespace(
-                    statement_type="SELECT", total_bytes_processed=400_000_000 if checking else self.scanned,
-                )
+                return super().query(sql, job_config, **limits)
+            self.jobs.append(job_config)
 
             class Rows(list):
-                schema = [SchemaField("part", "STRING") if checking else SchemaField("n", "INTEGER")]
+                schema = [SchemaField(name, "INTEGER") for name in ("n", "present", "failed")]
 
-            return SimpleNamespace(result=lambda **options: Rows([
-                Row(("example.com",), {"part": 0}) if checking else Row((14,), {"n": 0}),
-            ]))
+            return SimpleNamespace(
+                total_bytes_processed=880_000_000,
+                result=lambda **options: Rows([Row((14, 1, None), {"n": 0, "present": 1, "failed": 2})]),
+            )
 
-    for final_bytes in (500_000_000, 700_000_000):
-        client = DomainJobs(scanned=final_bytes)
+    sql = ("SELECT count(*) AS n FROM customers FOR SYSTEM_TIME AS OF TIMESTAMP '2026-12-01 00:00:00+00' "
+           "WHERE email_domain = 'example.com'")
+    for estimate in (900_000_000, 1_100_000_000):
+        client = DomainJob(estimate)
         gateway = stand_in_gateway(client)
         apply_parts(gateway.catalog.tables, rules_from_config({"customers.email": "domain"}))
-        sql = ("SELECT count(*) AS n FROM customers FOR SYSTEM_TIME AS OF TIMESTAMP '2026-12-01 00:00:00+00' "
-               "WHERE email_domain = 'example.com'")
-        if final_bytes == 500_000_000:
-            assert "Scanned 900.0 MB." in gateway.run_query(sql)
-            assert [job.maximum_bytes_billed for job in client.jobs if not job.dry_run] == [GIGABYTE, 600_000_000]
+        if estimate < GIGABYTE:
+            answer = gateway.run_query(sql)
+            assert table_rows(answer) == [["14"]] and "Scanned 880.0 MB." in answer
+            assert [job.maximum_bytes_billed for job in client.jobs if not job.dry_run] == [GIGABYTE]
         else:
-            with pytest.raises(GatewayError, match="together scan 1.1 GB") as refused:
+            with pytest.raises(GatewayError, match="this query would scan 1.1 GB") as refused:
                 gateway.run_query(sql)
             assert refused.value.reason == "byte-cap"
-            assert [bool(job.dry_run) for job in client.jobs] == [True, False, True]
-        # Both reads use the same historical reference and session, which must close on refusal too.
-        assert all("FOR SYSTEM_TIME AS OF CAST('2026-12-01 00:00:00+00' AS TIMESTAMP)" in text for text in client.sql)
-        assert all([(p.key, p.value) for p in job.connection_properties] == [("session_id", "test-session")]
-                   for job in client.jobs)
-        assert client.controls == ["BEGIN TRANSACTION", "CALL BQ.ABORT_SESSION()"]
+            assert [bool(job.dry_run) for job in client.jobs] == [True]
+        assert client.sql == [client.sql[0]] * len(client.jobs)
+        assert client.sql[0].count("FOR SYSTEM_TIME AS OF CAST('2026-12-01 00:00:00+00' AS TIMESTAMP)") == 2
 
 
 def test_a_domain_read_with_a_bigquery_sample_or_external_source_is_refused_before_a_job(stand_in_gateway):
@@ -261,6 +253,14 @@ def test_a_domain_read_with_a_bigquery_sample_or_external_source_is_refused_befo
         gateway.run_query("SELECT count(*) FROM customers TABLESAMPLE SYSTEM (10 PERCENT)")
     assert ordinary.value.reason == "byte-cap"
     assert len(client.jobs) == 1
+    gateway.catalog.find("customers").external = False
+    with pytest.raises(GatewayError, match="over the limit") as different_table:
+        gateway.run_query(
+            "SELECT count(c.email_domain) FROM customers c JOIN orders o TABLESAMPLE SYSTEM (10 PERCENT) "
+            "ON c.id = o.customer_id"
+        )
+    assert different_table.value.reason == "byte-cap"
+    assert len(client.jobs) == 2
 
 
 def test_reveal_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway, tmp_path):

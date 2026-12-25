@@ -86,13 +86,10 @@ def in_background(call, *args) -> Future:
 
 
 def wait_until_running(backend, timeout: float = 10.0, lock: str = "_lock") -> None:
-    """Wait for the query's worker thread to hold the connection before sending another query."""
-    connection_lock = getattr(backend, lock)
+    """Wait until a query holds the backend's connection, so the next one is sent while it runs.
+    ``lock`` names the lock of the connection to watch: _hint_lock for schema hint queries."""
     deadline = time.monotonic() + timeout
-    # RLock has no locked() before Python 3.14. From the test thread, a nonblocking
-    # acquire fails while the query's worker owns either kind of lock.
-    while connection_lock.acquire(blocking=False):
-        connection_lock.release()
+    while not getattr(backend, lock).locked():
         if time.monotonic() > deadline:
             raise AssertionError("no query took the connection")
         time.sleep(0.01)
