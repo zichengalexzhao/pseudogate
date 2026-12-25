@@ -134,3 +134,95 @@ changes keep the gain. A test checks that every listed query has a DuckDB class 
   SQL that does not parse would be refused bare.
 - The demos are small: 40 customers, 146 orders, 8 patients and 7 visits. The people who build
   pseudogate wrote the list, knowing what it refuses.
+
+## BIRD Mini-Dev: gold SQL written by other people
+
+The list above was written by the people who build pseudogate. The public run takes its
+questions from [BIRD Mini-Dev](https://github.com/bird-bench/mini_dev), a text-to-SQL set of
+500 questions over 11 databases whose gold SQL its authors wrote, and runs each gold query
+straight on the database and through pseudogate with the same classes:
+
+```sh
+uv sync
+uv run python -m bench.answers.public
+```
+
+It writes `bench-results/answer-bench-public.md` and `bench-results/answer-bench-public.json`.
+The JSON holds each question's SQL, class and pseudogate's whole message.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--databases` | `duckdb`, and `postgres` when `PSEUDOGATE_TEST_POSTGRES_DSN` is set | the databases to run on |
+| `--bird-databases DB_ID ...` | all 11 | run only these BIRD databases, such as `superhero` |
+| `--cache` | the user cache folder's `pseudogate-bench` | the folder for the downloads |
+| `--out` | `bench-results` | the folder for the reports |
+| `--baseline FILE` | | exit 1 when pseudogate changes an answer that `FILE` does not hold changed |
+| `--write-baseline FILE` | | write this run's classes into `FILE`, keeping the classes of databases not run |
+
+### The data and its licence
+
+The run downloads two things into the cache folder (`~/.cache/pseudogate-bench` on Linux,
+`~/Library/Caches/pseudogate-bench` on macOS), checks each against a SHA-256 written in
+[`bird.py`](bird.py), and keeps nothing in the repository:
+
+- the questions with their SQLite and PostgreSQL gold SQL, from the Hugging Face dataset
+  `birdsql/bird_mini_dev` at revision `5b256b5a9c17478f06ed6912612e9a14d17065c8`;
+- the databases, from the authors' `minidev.zip` (about 800 MB, SHA-256
+  `cc48ba16838204e4e214512030cb572eeb5f7bcdd999bae4b9b6ff12ec13b92f`): a SQLite file per
+  database and a PostgreSQL dump holding all eleven. The run takes the SQLite files out of it,
+  about 1.5 GB more.
+
+The dataset card on Hugging Face gives the licence as CC BY-SA 4.0, and so does the README of
+the authors' GitHub repository, which has no licence file. The Hugging Face files are dated
+after `minidev.zip`; all 500 SQLite gold queries run without an error on its SQLite files.
+
+### How it runs
+
+- DuckDB: each SQLite file is copied into a DuckDB file of its own in a temporary folder, and
+  deleted after its questions run. A column's type follows what SQLite stores in it: integers
+  become `BIGINT`, reals or integers and reals `DOUBLE`, text `VARCHAR` and blobs `BLOB`; any
+  other mix is copied as text, and a column of nothing but NULL takes its declared type. Dates
+  that SQLite stores as text stay text. The SQLite gold SQL runs as written, and where DuckDB
+  rejects it, as sqlglot translates it from SQLite to DuckDB.
+- Postgres: the dump is loaded into the schema `answer_bench_bird`, which the role
+  `pseudogate_answer_bench_bird`, with a password made for the run, can only read. The
+  PostgreSQL gold SQL runs as written. The run drops both when it ends.
+- pseudogate serves each database with no `pseudogate.yaml`, as on a fresh install: it labels
+  columns by their names and by its value scan, with Presidio, which `uv sync` installs. Only
+  `max_rows` (10,000, over the largest gold answer of 929 rows) and `query_timeout` (120 s)
+  are raised.
+- Rows are compared as a multiset: BIRD's questions do not say which `ORDER BY` is part of the
+  answer.
+- A question is not measured when the database rejects every form of its gold SQL, such as a
+  SQLite `CAST` of text to a number that DuckDB refuses, or when its rows cannot be paired.
+
+The report counts the classes on each database, says which form of the SQL ran, lists the
+columns the value scan labelled, and groups the refused, changed and unmeasured questions by
+class, reason code and message, with column names, quoted values, tokens and numbers replaced,
+naming the lowest question id in each group as its example.
+
+### Its baseline
+
+[`public-baseline.json`](public-baseline.json) holds each question's class on DuckDB and
+Postgres. `--baseline bench/answers/public-baseline.json` makes the run exit 1 only when a
+question is changed and its baseline class is not; every other move is printed. The value scan
+reads a random sample of each column's rows at each start, so which columns it labels, and
+which queries are refused, moves between runs on the same data. Across five runs, same ranged
+from 146 to 167 on DuckDB and from 180 to 221 on Postgres, and refused with a way forward from
+200 to 220 and from 246 to 287; 57 questions on DuckDB and 112 on Postgres took more than one
+class. The baseline holds question 97, which came back changed on Postgres in every run, so
+the run reports it and does not fail on it. The `answer-bench-public` workflow runs it on
+DuckDB and Postgres each week and when started by hand, and keeps the reports as an artifact. A new revision of BIRD
+Mini-Dev needs new pins in `bird.py` and a new baseline.
+
+### What these numbers do not say
+
+- BIRD's questions were written to test text-to-SQL, not privacy. Many ask for a named
+  person's details, such as a driver by first and last name, and pseudogate refuses those by
+  design, since those columns come back as tokens.
+- A column of codes, such as an id or a colour, is served as cleaned text when one value of
+  its sample looks personal, and queries that filter, sort or join on it are refused. These
+  refusals count as refused with a way forward.
+- Not measured is about the database, not pseudogate: DuckDB rejects SQL that only SQLite
+  reads.
+- With a `pseudogate.yaml` that labels the columns, the classes would differ.

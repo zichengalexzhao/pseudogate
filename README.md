@@ -1985,6 +1985,36 @@ class than its committed baseline. `uv run python -m bench.answers` runs it;
 [bench/answers/README.md](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/answers/README.md)
 lists how tokens are matched and what the numbers do not say.
 
+### BIRD Mini-Dev
+
+The bench also runs the 500 gold queries of [BIRD Mini-Dev](https://github.com/bird-bench/mini_dev),
+licensed CC BY-SA 4.0, at revision `5b256b5a9c17478f06ed6912612e9a14d17065c8` of the Hugging
+Face dataset `birdsql/bird_mini_dev`, with pseudogate serving each database with no config.
+One run:
+
+| Class | DuckDB | Postgres |
+| --- | ---: | ---: |
+| Same | 155 | 196 |
+| Same through tokens | 24 | 25 |
+| Refused with a way forward | 213 | 270 |
+| Refused bare | 32 | 8 |
+| Changed | 0 | 1 |
+| Not measured | 76 | 0 |
+
+Not measured means the database itself rejected the gold SQL, as written and as sqlglot
+translates it to DuckDB's dialect.
+
+The counts move between runs, since the value scan samples rows at random. To rerun it, which
+downloads about 800 MB:
+
+```sh
+uv run python -m bench.answers.public
+```
+
+Set `PSEUDOGATE_TEST_POSTGRES_DSN` to a throwaway database to add Postgres.
+[bench/answers/README.md](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/answers/README.md#bird-mini-dev-gold-sql-written-by-other-people)
+says how it loads and compares.
+
 ## Known limits
 
 - A view is served like a table. Label the personal columns of a view too, or an
@@ -2087,7 +2117,10 @@ those are installed, and skip those checks when not. Optional suites:
   200,000 rows copied from the demo customers (one with autovacuum off), a view, and a small
   `badges` table of the demo customers keyed by a UUID, and drop it when they end.
   PHI mode's tests
-  load the demo clinic into a `clinic` schema there and drop it when they end. The catalog
+  load the demo clinic into a `clinic` schema there and drop it when they end. The answer
+  bench's public-run tests load a made-up pottery club into an `answer_bench_bird` schema
+  there, read by a role `pseudogate_answer_bench_bird` with a password made for the run, and
+  drop both when they end. The catalog
   reload tests create and drop the tables `refunds`, `gift_cards`, `gift_card_uses` and
   `gift_wraps` in the default schema and `charts`, `chart_visits`, `chart_scans` and
   `chart_requests` in `clinic`, add, rename and drop columns of `orders` and
@@ -2125,7 +2158,11 @@ database and through pseudogate, and puts each pair in a class: `uv run python -
 With `PSEUDOGATE_TEST_POSTGRES_DSN` or `PSEUDOGATE_TEST_MYSQL_URL` set it also runs there: it
 loads the demos into the schemas, or databases, `answer_bench_shop` and `answer_bench_clinic`,
 creates a reader `pseudogate_answer_bench` with a password made for the run, and drops them
-when it ends. See [bench/answers/README.md](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/answers/README.md).
+when it ends. Its public run, `uv run python -m bench.answers.public`, downloads BIRD Mini-Dev
+into the user cache folder (about 800 MB, and 1.5 GB more once its SQLite files are taken
+out); with `PSEUDOGATE_TEST_POSTGRES_DSN` set it loads BIRD's dump into the schema
+`answer_bench_bird`, creates a reader `pseudogate_answer_bench_bird` with a password made for
+the run, and drops them when it ends. See [bench/answers/README.md](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/answers/README.md).
 
 `src/pseudogate/demo/manifest.json` comes from the dbt project in
 `examples/shop_dbt`: run `dbt parse` there with a `shop_demo` profile for

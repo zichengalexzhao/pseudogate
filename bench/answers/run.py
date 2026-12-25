@@ -212,16 +212,22 @@ def read_direct(place, queries: list[Query], database: str) -> dict[str, Answer]
 
 
 def read_through(place, queries: list[Query], database: str, demo: str, folder: Path) -> dict[str, Answer | Refusal]:
+    config = _config(demo, folder)
+    detected = folder / f"{database}-{demo}.detected.yaml"
+    statements = [sql for query in queries for sql in _statements(query, database)]
+    return answers_through([*place.source, "--config", str(config), "--detected-file", str(detected)], statements)
+
+
+def answers_through(argv: list[str], statements: list[str]) -> dict[str, Answer | Refusal]:
+    """Each statement's answer from a gateway started with the server options ``argv``, as run_query gives it."""
     from pseudogate.cli import build_gateway, parse_args as gateway_args
     from pseudogate.gateway import GatewayError
     from pseudogate.tokens import KEY_ENV
 
-    config = _config(demo, folder)
-    detected = folder / f"{database}-{demo}.detected.yaml"
     saved = os.environ.get(KEY_ENV)
     os.environ[KEY_ENV] = BENCH_KEY
     try:
-        gateway = build_gateway(gateway_args([*place.source, "--config", str(config), "--detected-file", str(detected)]))
+        gateway = build_gateway(gateway_args(argv))
     finally:
         if saved is None:
             del os.environ[KEY_ENV]
@@ -233,14 +239,13 @@ def read_through(place, queries: list[Query], database: str, demo: str, folder: 
             gateway.scan.join()  # the value scan decides which columns are tokens; every query waits for it
         if gateway.hints:
             gateway.hints.join()
-        for query in queries:
-            for sql in _statements(query, database):
-                try:
-                    result = gateway.query(sql, "run_query", "answer-bench")
-                except GatewayError as error:
-                    answers[sql] = Refusal(str(error), error.reason)
-                else:
-                    answers[sql] = Answer(tuple(result.columns), tuple(tuple(row) for row in result.rows))
+        for sql in statements:
+            try:
+                result = gateway.query(sql, "run_query", "answer-bench")
+            except GatewayError as error:
+                answers[sql] = Refusal(str(error), error.reason)
+            else:
+                answers[sql] = Answer(tuple(result.columns), tuple(tuple(row) for row in result.rows))
     finally:
         gateway.backend.close()
     return answers

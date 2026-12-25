@@ -68,6 +68,7 @@ dev = [
     "httpx2>=2.10",
     "starlette>=0.27",
     "markdown-it-py>=3",
+    "numpy>=2",
 ]
 
 [tool.uv.sources]
