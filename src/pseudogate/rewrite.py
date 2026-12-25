@@ -986,7 +986,7 @@ _TEXT_TYPES = (*exp.DataType.TEXT_TYPES, exp.DataType.Type.BPCHAR)
 # How a refusal names an operator, a clause or a part of SQL that is not a function.
 _OPERATIONS = (
     (exp.Ordered, "ORDER BY"), (exp.Bracket, "an index such as [1]"), (exp.Dot, "a field reference"),
-    (exp.Struct, "a struct"),
+    (exp.Struct, "a struct"), (exp.JSONKeyValue, "a JSON object key"),
     (exp.Like, "LIKE"), (exp.ILike, "ILIKE"), (exp.SimilarTo, "SIMILAR TO"), (exp.Glob, "GLOB"),
     (exp.GT, ">"), (exp.GTE, ">="), (exp.LT, "<"), (exp.LTE, "<="), (exp.Between, "BETWEEN"),
     (exp.Collate, "COLLATE"), (exp.And, "AND"), (exp.Or, "OR"), (exp.Not, "NOT"), (exp.Neg, "-"),
@@ -1248,8 +1248,8 @@ def _passes_token(node: exp.Expression, key: str) -> bool:
     aggregate and its ORDER BY, LIMIT, FILTER and OVER, BigQuery's HAVING MAX, a list such as
     [email, phone], a cast to text, or a concatenation. A named argument, as in e := email,
     passes the token to the function it is given to, and ANY or ALL to the comparison it is
-    in. A struct is not one: the trace does not follow a field it names. A cast to text that
-    cuts the token is refused in _token_use, which knows the token's length."""
+    in. A JSON object keeps the value of each pair it is given, not a key. A struct is not one:
+    the trace does not follow a field it names. A cast to text that cuts the token is refused in _token_use, which knows the token's length."""
     if isinstance(node, (exp.Paren, exp.Tuple, exp.Rollup, exp.Cube, exp.GroupingSets, exp.Distinct, exp.Coalesce)):
         return True
     if isinstance(node, (exp.IgnoreNulls, exp.RespectNulls, *_CONCATENATIONS)):
@@ -1258,8 +1258,10 @@ def _passes_token(node: exp.Expression, key: str) -> bool:
         return key == "this"
     if isinstance(node, exp.Array):
         return key == "expressions"
-    if isinstance(node, exp.PropertyEQ):
+    if isinstance(node, (exp.PropertyEQ, exp.JSONKeyValue)):
         return key == "expression"
+    if isinstance(node, exp.JSONObject):
+        return key == "expressions"
     if isinstance(node, (exp.Window, exp.Filter, exp.Order, exp.Limit, exp.HavingMax, exp.Any, exp.All)):
         return key == "this"
     if isinstance(node, (*_VALUE_PICKERS, *_TOKEN_AGGREGATES)):

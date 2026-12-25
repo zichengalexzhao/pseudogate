@@ -338,6 +338,44 @@ LISTS = {
 }
 
 
+# A JSON object keeps the token it is given as a value, as the list above does.
+JSON_OBJECTS = {
+    "duckdb": "json_object('e', email)",
+    "postgres": "json_build_object('e', email)",
+    "mysql": "JSON_OBJECT('e', email)",
+    "mariadb": "JSON_OBJECT('e', email)",
+}
+
+
+@pytest.mark.parametrize("shop_source", SOURCES, indirect=True)
+def test_a_json_object_holding_a_token_returns_the_token_and_a_read_of_it_is_refused(shop_source, request, monkeypatch):
+    source = request.node.callspec.params["shop_source"]
+    gateway = open_gateway(*shop_source, monkeypatch=monkeypatch)
+    try:
+        listed = table_rows(gateway.run_query(f"SELECT {JSON_OBJECTS[source]} FROM customers WHERE id = 7"))
+        with pytest.raises(GatewayError) as refused:
+            gateway.run_query(f"SELECT lower({JSON_OBJECTS[source]}) FROM customers WHERE id = 7")
+    finally:
+        gateway.backend.close()
+    assert len(listed) == 1 and E7 in listed[0][0]
+    assert refused.value.reason == "token-math"
+    assert "so lower would read the token" in str(refused.value)
+
+
+@pytest.mark.parametrize("shop_source", SOURCES, indirect=True)
+def test_a_token_used_as_a_json_object_key_is_refused_by_what_the_query_wrote(shop_source, request, monkeypatch):
+    source = request.node.callspec.params["shop_source"]
+    keyed = JSON_OBJECTS[source].replace("'e', email", "email, 1")
+    gateway = open_gateway(*shop_source, monkeypatch=monkeypatch)
+    try:
+        with pytest.raises(GatewayError) as refused:
+            gateway.run_query(f"SELECT {keyed} FROM customers WHERE id = 7")
+    finally:
+        gateway.backend.close()
+    assert refused.value.reason == "token-math"
+    assert "JSONKEYVALUE" not in str(refused.value)
+
+
 @pytest.mark.parametrize("shop_source", SOURCES, indirect=True)
 def test_allowed_uses_of_a_token_column_return_their_rows(shop_source, request, raw_counts, monkeypatch):
     source = request.node.callspec.params["shop_source"]
