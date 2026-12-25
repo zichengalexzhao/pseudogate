@@ -1114,7 +1114,7 @@ def _build_normal_gateway(
         scan = ValueScan(backend, catalog, detector, _public_labels(settings), saved, rescan=args.rescan)
         # Hints are read once the scan has decided which columns are personal.
         scan.start(then=hints.run if hints else None)
-        startup.callback(_drain_checks, scan, hints)
+        startup.callback(_stop_checks, scan, hints, drain_workers=True)
     personal = sum(len(t.personal) for t in catalog.tables)
     scan_pending = bool(scan and scan.waiting())
     log_detected(catalog.tables)
@@ -1130,7 +1130,7 @@ def _build_normal_gateway(
     )
     if hints is not None and scan is None:
         hints.start()
-        startup.callback(_drain_checks, None, hints)
+        startup.callback(_stop_checks, None, hints, drain_workers=True)
     gateway = Gateway(
         backend,
         catalog,
@@ -1247,7 +1247,7 @@ def _build_phi_gateway(
         numbers=True,
     )
     scan.start(then=hints.run if hints else None)
-    startup.callback(_drain_checks, scan, hints)
+    startup.callback(_stop_checks, scan, hints, drain_workers=True)
     logger.info("serving %d tables in PHI mode from %s", len(catalog.tables), backend.dialect)
     gateway = Gateway(
         backend,
@@ -1708,20 +1708,22 @@ def _serving(gateway: Gateway) -> Gateway:
     return gateway
 
 
-def _drain_checks(scan: ValueScan | None, hints: ValueHints | None) -> None:
+def _stop_checks(scan: ValueScan | None, hints: ValueHints | None, *, drain_workers: bool) -> None:
     if hints is not None:
         hints.stop()
     # Hints can wait for a scan, or run as its completion callback.
     if scan is not None:
-        scan.stop()
-    if hints is not None:
+        scan.stop(all_workers=drain_workers)
+    if drain_workers and hints is not None:
         hints.join()
 
 
-def _close(gateway: Gateway) -> None:
+def _close(gateway: Gateway, *, drain_workers: bool = False) -> None:
     if gateway.refresh is not None:
         gateway.refresh.stop()
-    _drain_checks(gateway.scan, gateway.hints)
+        if drain_workers:
+            gateway.refresh.join()
+    _stop_checks(gateway.scan, gateway.hints, drain_workers=drain_workers)
     try:
         gateway.backend.close()
     finally:

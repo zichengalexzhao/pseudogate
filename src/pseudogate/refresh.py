@@ -114,6 +114,8 @@ class Refresh:
 
     def stop(self) -> None:
         self._stopped.set()
+
+    def join(self) -> None:
         # The lock drains an on-demand reload as well as a periodic one.
         with self._lock:
             thread = self._thread

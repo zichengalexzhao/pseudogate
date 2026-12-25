@@ -9,17 +9,18 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event, current_thread
+from threading import Event, Thread, current_thread
 
 import duckdb
 import pytest
 from mcp import Client, StdioServerParameters, stdio_client
 
-from pseudogate import cli, editor, editor_person
+from pseudogate import cli, editor, editor_person, phi, phitext
 from pseudogate.backends import DuckDBBackend
 from pseudogate.demo import DEMO_CONFIG, build_demo_duckdb
 from pseudogate.hints import ValueHints
 from pseudogate.refresh import Refresh, Rules
+from pseudogate.valuescan import ValueScan
 
 FIXTURE = json.loads(Path(__file__).with_name("fixtures").joinpath("editor-v1.json").read_text())
 TEST_KEY = "pseudogate-test-key-0123456789"
@@ -151,27 +152,32 @@ def test_editor_demo_releases_its_files_and_leaves_the_host_logger_alone(shop, t
     print("Demo cleanup followed backend close on both post-open errors, and discovery left root logging unchanged.")
 
 
-@pytest.mark.parametrize("worker", ["hints", "refresh"])
-def test_editor_drains_database_work_before_closing(shop, monkeypatch, worker):
-    # Stage a real read at the engine boundary; release it when shutdown tries to drain or close.
+@pytest.mark.parametrize("caller,worker", [("editor", "hints"), ("editor", "refresh"), ("cli", "refresh")])
+def test_worker_shutdown_respects_the_editor_and_cli_boundaries(shop, monkeypatch, caller, worker):
+    # VEIL-487 preserves CLI shutdown while the editor owns the lifetime of all its workers.
     reading, release, closing = Event(), Event(), Event()
-    events = []
+    events, refreshes = [], []
     method = "hint_rows" if worker == "hints" else "load_catalog"
     real_read = getattr(DuckDBBackend, method)
     real_close = DuckDBBackend.close
 
     def read(backend, *args, **kwargs):
         if current_thread().name == ("pseudogate-value-hints" if worker == "hints" else "pseudogate-catalog-reload"):
+            # Hold the CLI's metadata return, not DuckDB's connection lock.
+            if caller == "cli":
+                result = real_read(backend, *args, **kwargs)
             reading.set()
             assert release.wait(5)
-            result = real_read(backend, *args, **kwargs)
+            if caller == "editor":
+                result = real_read(backend, *args, **kwargs)
             events.append("read finished")
             return result
         return real_read(backend, *args, **kwargs)
 
     def close(backend):
         events.append("backend close")
-        closing.set()
+        if caller == "editor":
+            closing.set()
         real_close(backend)
 
     monkeypatch.setattr(DuckDBBackend, method, read)
@@ -197,6 +203,7 @@ def test_editor_drains_database_work_before_closing(shop, monkeypatch, worker):
         real_start = Refresh.start
 
         def start(refresh):
+            refreshes.append(refresh)
             owner = current_thread()
             lock, wait = refresh._lock, refresh._stopped.wait
 
@@ -220,18 +227,104 @@ def test_editor_drains_database_work_before_closing(shop, monkeypatch, worker):
         monkeypatch.setattr(Refresh, "start", start)
 
     def session():
-        with editor.open_gateway():
-            assert reading.wait(5)
+        if caller == "editor":
+            with editor.open_gateway():
+                assert reading.wait(5)
+        else:
+            args = cli.parse_args([])
+            cli.apply_source(args, os.environ)
+            gateway = cli._serving(cli.build_gateway(args))
+            try:
+                assert reading.wait(5)
+            finally:
+                cli._close(gateway)
+            events.append("CLI returned")
+            closing.set()
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        finished = pool.submit(session)
-        try:
-            assert closing.wait(5)
-        finally:
-            release.set()
-        finished.result(timeout=5)
-    assert events[-2:] == ["read finished", "backend close"]
-    print(f"{worker}: real DuckDB read ended before backend close.")
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            finished = pool.submit(session)
+            try:
+                assert closing.wait(5)
+            finally:
+                release.set()
+            finished.result(timeout=5)
+    finally:
+        for refresh in refreshes:
+            refresh.join()
+    if caller == "cli":
+        assert events == ["backend close", "CLI returned", "read finished"]
+    else:
+        assert events == ["read finished", "backend close"]
+    print(f"{caller} {worker}: {' -> '.join(events)}")
+
+
+def test_editor_drains_a_scan_callback_and_a_later_scan(shop, monkeypatch):
+    # The VEIL-496 shutdown check must cover the startup callback even after a reload queues a later scan.
+    shop.write_text(shop.read_text() + "phi: safe_harbor\n")
+    monkeypatch.setattr(phitext, "available", lambda: False)
+    reads = ("startup count", "later sample")
+    entered = {name: Event() for name in reads}
+    release = {name: Event() for name in reads}
+    workers, events, scans = {}, [], []
+    real_start, real_join = ValueScan.start, Thread.join
+    real_count, real_sample, real_close = DuckDBBackend.hint_rows, DuckDBBackend.sample, DuckDBBackend.close
+
+    def start(scan, then=None):
+        scans.append(scan)
+        real_start(scan, then=then)
+
+    def hold(name, read, *args, **kwargs):
+        workers[name] = current_thread()
+        entered[name].set()
+        assert release[name].wait(5)
+        rows = read(*args, **kwargs)
+        assert rows
+        events.append(name)
+        return rows
+
+    def count(backend, *args):
+        if not entered["startup count"].is_set():
+            return hold("startup count", real_count, backend, *args)
+        return real_count(backend, *args)
+
+    def sample(backend, table, *args, **kwargs):
+        if table.name == "orders" and entered["startup count"].is_set():
+            return hold("later sample", real_sample, backend, table, *args, **kwargs)
+        return real_sample(backend, table, *args, **kwargs)
+
+    def join(thread, timeout=None):
+        for name in reads:
+            if thread is workers.get(name):
+                release[name].set()
+        return real_join(thread, timeout)
+
+    def close(backend):
+        events.append("backend close")
+        real_close(backend)
+
+    monkeypatch.setattr(ValueScan, "start", start)
+    monkeypatch.setattr(Thread, "join", join)
+    monkeypatch.setattr(DuckDBBackend, "hint_rows", count)
+    monkeypatch.setattr(DuckDBBackend, "sample", sample)
+    monkeypatch.setattr(DuckDBBackend, "close", close)
+    try:
+        with editor.open_gateway():
+            assert entered["startup count"].wait(5)
+            scan, = scans
+            orders = next(t for t in scan._backend.load_catalog([]).tables if t.name == "orders")
+            phi.classify([orders], [])
+            scan.add([orders], dropped_tables=[orders.display_name])
+            assert entered["later sample"].wait(5)
+            assert workers[reads[0]] is not workers[reads[1]]
+    finally:
+        for ready in release.values():
+            ready.set()
+        for thread in list(workers.values()):
+            real_join(thread, 5)
+    assert sorted(events[:-1]) == sorted(reads)
+    assert events[-1] == "backend close"
+    print(f"editor scan: {' -> '.join(events)}")
 
 
 def test_person_v1_reads_current_rows_with_the_real_connection_limits(shop):

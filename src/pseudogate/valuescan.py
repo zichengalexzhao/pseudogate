@@ -529,12 +529,12 @@ class ValueScan:
 
     def join(self, timeout: float | None = None) -> None:
         with self._lock:
-            threads = list(self._threads)
-        for thread in threads:
+            thread = self._threads[-1] if self._threads else None
+        if thread is not None:
             thread.join(timeout)
 
-    def stop(self) -> None:
-        """Check no further column, drain the scan's workers, and save the tables checked.
+    def stop(self, *, all_workers: bool = False) -> None:
+        """Stop the scan and save the tables checked. An embedded caller also drains earlier callbacks.
 
         Call it before closing the backend and before the process exits. spaCy's matrix library,
         BLIS, frees its memory in an exit handler and aborts the process when this thread is
@@ -544,7 +544,12 @@ class ValueScan:
             self._stopped.set()
             self._todo.clear()
             self._ended.notify_all()
-        self.join()
+            threads = self._threads
+        if all_workers:
+            for thread in threads:
+                thread.join()
+        else:
+            self.join()
 
     def _apply(self, table: Table, name: str, kind: str) -> None:
         column = next(c for c in table.columns if c.name == name)

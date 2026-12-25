@@ -89,7 +89,7 @@ class EditorGateway:
     def _close(self) -> None:
         gateway, self.__gateway = self.__gateway, None
         if gateway is not None:
-            _cli._close(gateway)
+            _cli._close(gateway, drain_workers=True)
 
 
 @contextmanager
