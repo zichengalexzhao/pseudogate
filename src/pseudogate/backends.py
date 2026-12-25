@@ -1387,6 +1387,7 @@ class BigQueryBackend:
                     table.description or "",
                     database=project,
                     pseudo_columns=_load_time_columns(table.time_partitioning),
+                    external=getattr(table, "table_type", None) == "EXTERNAL",
                 )
             )
             self._constraints[(dataset, table.table_id)] = getattr(table, "table_constraints", None)
@@ -1423,8 +1424,6 @@ class BigQueryBackend:
             bigquery.ArrayQueryParameter(digest_parameter(index), "STRING", list(found))
             for index, found in enumerate(query.digests)
         ]
-        for name, values in query.domain_values.items():
-            params.append(bigquery.ArrayQueryParameter(name, "STRING", values))
         if session_id := getattr(self._session, "id", None):
             options["connection_properties"] = [bigquery.ConnectionProperty("session_id", session_id)]
         return bigquery.QueryJobConfig(query_parameters=params, use_legacy_sql=False, **options)

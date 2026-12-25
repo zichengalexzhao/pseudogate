@@ -14,7 +14,7 @@ added after startup gets its part.
 Intent, from the plan's safe-parts-domain part: in an agent run on the demo shop, every agent
 asked how many customers have an email address at each domain gave up before sending a query,
 as email comes back only as a token. With customers.email: domain, email_domain holds the
-domain, and one that fewer than 10 different addresses in the table share comes back as other,
+domain, and one that fewer than the configured number of different addresses in the table share comes back as other,
 so the part never singles out an address at a small domain; a test against a domain the part
 does not hold is refused. With no part on, schema marks each email token column part-off:.
 """
@@ -53,12 +53,14 @@ USE_PART = (
 )
 
 
-def with_parts(tmp_path, parts: dict[str, str], base=DEMO_CONFIG) -> str:
+def with_parts(tmp_path, parts: dict[str, str], base=DEMO_CONFIG, *, min_rows=None) -> str:
     """A config file: ``base``'s settings with ``parts`` added."""
     settings = yaml.safe_load(base.read_text(encoding="utf-8"))
     if "dbt_manifest" in settings:
         settings["dbt_manifest"] = str(base.parent / settings["dbt_manifest"])
     settings["parts"] = parts
+    if min_rows is not None:
+        settings["parts_min_rows"] = min_rows
     path = tmp_path / "pseudogate.yaml"
     path.write_text(yaml.safe_dump(settings), encoding="utf-8")
     return str(path)
@@ -325,27 +327,32 @@ def small_domain(gateway, domain: str) -> str:
 
 @pytest.fixture
 def shop_with_domains(shop_source, tmp_path, monkeypatch):
-    gateway = open_gateway(*shop_source, "--config", with_parts(tmp_path, DOMAINS), monkeypatch=monkeypatch)
+    gateway = open_gateway(*shop_source, "--config", with_parts(tmp_path, DOMAINS, min_rows=10), monkeypatch=monkeypatch)
     yield gateway
     gateway.backend.close()
 
 
 @pytest.fixture
 def duckdb_with_domains(demo_duckdb, tmp_path, monkeypatch):
-    gateway = open_gateway("duckdb", str(demo_duckdb), "--config", with_parts(tmp_path, DOMAINS), monkeypatch=monkeypatch)
+    gateway = open_gateway("duckdb", str(demo_duckdb), "--config", with_parts(tmp_path, DOMAINS, min_rows=10), monkeypatch=monkeypatch)
     yield gateway
     gateway.backend.close()
 
 
-def test_customers_are_counted_at_each_domain_and_small_domains_come_back_as_other(shop_with_domains):
-    customers = shop_with_domains.run_query(
-        "SELECT email_domain, count(*) AS n FROM customers GROUP BY email_domain ORDER BY email_domain"
-    )
-    signups = shop_with_domains.run_query("SELECT email_domain, count(*) AS n FROM newsletter_signups GROUP BY email_domain")
-    # shop.sql: the 40 customers' addresses are 14 at example.com, 13 at example.net and 13 at
-    # example.org; the 24 signups are 24 different addresses, 8, 9 and 7 at those domains.
+def test_the_default_domain_part_counts_customers_and_newsletter_signups(shop_source, tmp_path, monkeypatch):
+    gateway = open_gateway(*shop_source, "--config", with_parts(tmp_path, DOMAINS), monkeypatch=monkeypatch)
+    try:
+        customers = gateway.run_query(
+            "SELECT email_domain, count(*) FROM customers GROUP BY 1 ORDER BY 1"
+        )
+        signups = gateway.run_query(
+            "SELECT email_domain, count(*) FROM newsletter_signups GROUP BY 1 ORDER BY 1"
+        )
+    finally:
+        gateway.backend.close()
+    # All three groups in both tables meet the approved default of five distinct addresses.
     assert table_rows(customers) == [["example.com", "14"], ["example.net", "13"], ["example.org", "13"]]
-    assert table_rows(signups) == [["other", "24"]]
+    assert table_rows(signups) == [["example.com", "8"], ["example.net", "9"], ["example.org", "7"]]
 
 
 def test_the_domain_part_comes_back_beside_the_unchanged_token_and_a_filter_keeps_it(shop_with_domains):
@@ -367,7 +374,7 @@ def test_a_sample_keeps_the_domains_held_by_the_whole_table(demo_duckdb, tmp_pat
         answer = gateway.run_query(f"SELECT id, email_domain FROM {sample} ORDER BY id")
     finally:
         gateway.backend.close()
-    assert 0 < len(sampled) < 10, "the fixed demo sample is smaller than the part's threshold"
+    assert 0 < sum(domain == "example.com" for _, domain in sampled) < 5
     assert table_rows(answer) == [[str(id_), domain] for id_, domain in sampled]
 
 
@@ -398,12 +405,12 @@ def test_domain_check_and_result_keep_one_snapshot_after_a_concurrent_change(pos
         as_owner("DROP TABLE domain_snapshot_mail")
 
 
-def test_a_domain_is_served_from_10_different_addresses_counted_in_lowercase(tmp_path, monkeypatch):
+def test_a_domain_is_served_from_five_different_addresses_counted_in_lowercase(tmp_path, monkeypatch):
     source = build_demo_duckdb(tmp_path / "shop.duckdb")
     mail = (
-        [f"buyer{n}@example.org" for n in range(10)]
-        # Nine addresses, one written twice in other case and spacing, so ten rows.
-        + [f"buyer{n}@example.net" for n in range(9)] + [" BUYER0@Example.NET "]
+        [f"buyer{n}@example.org" for n in range(5)]
+        # Four addresses, one written twice in other case and spacing, so five rows.
+        + [f"buyer{n}@example.net" for n in range(4)] + [" BUYER0@Example.NET "]
         + [None, "no address", "trailing@", '"sales@desk"@example.org']
         + [f"contact{n}@other" for n in range(10)]
         + [f"delivery note {n}@example.net" for n in range(10)]
@@ -421,7 +428,7 @@ def test_a_domain_is_served_from_10_different_addresses_counted_in_lowercase(tmp
         first = gateway.run_query("SELECT email_domain FROM mailing WHERE id = 0")
     finally:
         gateway.backend.close()
-    assert table_rows(grouped) == [["example.org", "11"], ["other", "10"], ["NULL", "23"]]
+    assert table_rows(grouped) == [["example.org", "6"], ["other", "5"], ["NULL", "23"]]
     assert table_rows(first) == [["example.org"]]
 
 
@@ -436,7 +443,7 @@ def test_a_domain_that_differs_only_in_an_accent_is_counted_apart(mysql_server, 
             cursor.executemany("INSERT INTO pseudogate_mailing VALUES (%s, %s)", list(enumerate(mail)))
         config = tmp_path / "pseudogate.yaml"
         config.write_text(
-            yaml.safe_dump({"personal": {"pseudogate_mailing.email": "EMAIL"}, "parts": {"pseudogate_mailing.email": "domain"}})
+            yaml.safe_dump({"personal": {"pseudogate_mailing.email": "EMAIL"}, "parts": {"pseudogate_mailing.email": "domain"}, "parts_min_rows": 10})
         )
         gateway = open_gateway("mysql", mysql_server.url(MYSQL_READER), "--config", str(config), monkeypatch=monkeypatch)
         try:
@@ -555,7 +562,7 @@ def test_schema_list_tables_describe_table_and_the_schema_tool_name_the_domain_p
         in duckdb_with_domains.describe_table("newsletter_signups")
     )
     assert (
-        "An email domain part holds other for a domain that fewer than 10 different addresses in its table share."
+        "An email domain part holds other for a domain that fewer than the configured minimum of different addresses in its table share."
         in tool_descriptions(duckdb_with_domains)["schema"]
     )
 
@@ -625,7 +632,7 @@ def test_check_names_the_domain_part_and_a_column_that_cannot_serve_one(capsys, 
     _, out = check(capsys, "--demo", "shop", "--config", config)
     assert [line for line in out if " part: " in f" {line}"] == [
         "ok      part: main.customers.email_domain serves the email domain of email, worked out in the database, to a "
-        "query that names it; SELECT * leaves it out; a domain that fewer than 10 different addresses share comes "
+        "query that names it; SELECT * leaves it out; a domain that fewer than 5 different addresses share comes "
         "back as other",
         "warn    part: main.customers.birth_date is DATE, and a domain part needs a text column, so it serves none",
     ]
@@ -657,7 +664,7 @@ def test_the_audit_line_names_each_part_the_query_reads(demo_duckdb, tmp_path, m
 def test_the_audit_line_keeps_the_query_that_read_which_typed_domains_the_part_holds(demo_duckdb, tmp_path, monkeypatch):
     audit = tmp_path / "audit.jsonl"
     gateway = open_gateway(
-        "duckdb", str(demo_duckdb), "--config", with_parts(tmp_path, DOMAINS), "--audit-log", str(audit), monkeypatch=monkeypatch
+        "duckdb", str(demo_duckdb), "--config", with_parts(tmp_path, DOMAINS, min_rows=10), "--audit-log", str(audit), monkeypatch=monkeypatch
     )
     try:
         gateway.run_query("SELECT count(*) FROM customers WHERE email_domain IN ('example.com', 'other')")

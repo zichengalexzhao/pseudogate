@@ -11,10 +11,10 @@ whether or not it has one.
 Of PHI mode's rules, the one for small ZIP areas applies: a 3-digit area that held 20,000 people
 or fewer in the 2020 Census comes back as 000, and a test of a part for equality with one is
 refused, as no row holds those digits. A domain has a rule of the same kind: one that fewer than
-FEW_ADDRESSES different addresses in the table share comes back as other, so a domain part never
-narrows a token to a smaller group of addresses, and a test for equality with a domain the part
-does not hold is refused, whether no address or a few have it. Years 90 or more years back are not
-grouped: a year part is a whole number, so an age worked out from it is exact, where PHI mode's
+the configured minimum of different addresses in the table share comes back as other, and
+a test for equality with a domain the part does not hold is refused, whether no address or
+a few have it. Years 90 or more years back are not grouped: a year part is a whole number, so
+an age worked out from it is exact, where PHI mode's
 "1936 or earlier" is text that no arithmetic can use. PHI mode serves no part, since each of its
 columns already comes back as its own change.
 """
@@ -28,7 +28,7 @@ from collections.abc import Sequence
 from sqlglot import exp
 
 from . import phi as phi_rules
-from .catalog import Column, Table, ascii_lower
+from .catalog import DEFAULT_PARTS_MIN_ROWS, Column, Table, ascii_lower
 from .detect import ends_with, is_nested_type, is_text_type, name_words
 from .labels import Label, labels_from_config
 
@@ -49,8 +49,6 @@ LIST_NOTE = (
 )
 # The token kind of a column schema offers a domain part for.
 EMAIL_KIND = "EMAIL"
-# A domain that fewer than this many different addresses in a table share comes back as OTHER.
-FEW_ADDRESSES = 10
 # No address can have it as its domain, since a domain on the internet holds a dot.
 OTHER = "other"
 _THREE_DIGITS = re.compile(r"^[0-9]{3}$")
@@ -79,7 +77,7 @@ def fits(column: Column, part: str) -> bool:
     return kind == "number" or text
 
 
-def apply_parts(tables: list[Table], rules: list[Label]) -> None:
+def apply_parts(tables: list[Table], rules: list[Label], *, min_rows: int = DEFAULT_PARTS_MIN_ROWS) -> None:
     """Give each column the part of the most specific rule that matches it, when its type fits."""
     for table in tables:
         for column in table.columns:
@@ -89,6 +87,8 @@ def apply_parts(tables: list[Table], rules: list[Label]) -> None:
             part = max(matching, key=lambda rule: rule.specificity).kind
             if fits(column, part):
                 column.part = part
+                if part == DOMAIN:
+                    column.part_min_rows = min_rows
 
 
 def problems(tables: list[Table], rules: list[Label]) -> list[str]:
@@ -134,7 +134,6 @@ def log_parts(tables: list[Table], rules: list[Label]) -> None:
 
 def sql(
     column: Column, value: exp.Expression, dialect: str, *, sampled_from: exp.Table | None = None,
-    sampled_parameter: str | None = None,
 ) -> exp.Expression:
     """The part, computed in the database from the stored value: a whole-number year, the first 3
     ZIP digits as text, 000 for a small area, or the email domain as text, other for a small one."""
@@ -143,10 +142,9 @@ def sql(
     if column.part == DOMAIN:
         if sampled_from is not None:
             domain = domain_of(value, dialect)
-            held = (exp.In(this=domain.copy(), unnest=exp.Unnest(expressions=[exp.Parameter(this=exp.var(sampled_parameter))]))
-                    if sampled_parameter else exp.In(this=domain.copy(), query=qualified_domains(column, sampled_from, dialect).subquery()))
+            held = exp.In(this=domain.copy(), query=qualified_domains(column, sampled_from, dialect).subquery())
             return _domain_part(domain, held, dialect)
-        return _domain(value, dialect)
+        return _domain(value, dialect, column.part_min_rows)
     return phi_rules.zip3_of(value, phi_rules.type_class(column.type) == "number")
 
 
@@ -178,8 +176,8 @@ def domain_of(value: exp.Expression, dialect: str) -> exp.Expression:
     return exp.Case().when(valid, domain)
 
 
-def _domain(value: exp.Expression, dialect: str) -> exp.Expression:
-    """The domain, or OTHER where fewer than FEW_ADDRESSES different addresses in the table share it.
+def _domain(value: exp.Expression, dialect: str, minimum: int) -> exp.Expression:
+    """The domain, or OTHER where fewer than the configured minimum of different addresses in the table share it.
 
     The count is the two dense ranks of the address within its domain, one in each direction,
     which together give the number of different addresses on every database pseudogate serves,
@@ -197,7 +195,7 @@ def _domain(value: exp.Expression, dialect: str) -> exp.Expression:
         )
 
     addresses = exp.Sub(this=exp.Add(this=rank(False), expression=rank(True)), expression=exp.Literal.number(1))
-    return _domain_part(domain, exp.GTE(this=addresses, expression=exp.Literal.number(FEW_ADDRESSES)), dialect)
+    return _domain_part(domain, exp.GTE(this=addresses, expression=exp.Literal.number(minimum)), dialect)
 
 
 def qualified_domains(column: Column, source: exp.Table, dialect: str) -> exp.Select:
@@ -207,7 +205,7 @@ def qualified_domains(column: Column, source: exp.Table, dialect: str) -> exp.Se
     count = exp.Count(this=exp.Distinct(expressions=[_address(value)]))
     return (exp.select(domain.copy()).from_(source.copy())
             .where(exp.Not(this=exp.Is(this=domain.copy(), expression=exp.Null())))
-            .group_by(domain).having(exp.GTE(this=count, expression=exp.Literal.number(FEW_ADDRESSES))))
+            .group_by(domain).having(exp.GTE(this=count, expression=exp.Literal.number(column.part_min_rows))))
 
 
 def _domain_part(domain: exp.Expression, held: exp.Expression, dialect: str) -> exp.Expression:
@@ -232,7 +230,7 @@ def describe(column: Column) -> str:
     if column.part == DOMAIN:
         return (
             f"email domain of {column.name}, the text after its last @ in lowercase, with {OTHER} where fewer than "
-            f"{FEW_ADDRESSES} different addresses in the table share that domain; read it by name, as SELECT * "
+            f"{column.part_min_rows} different addresses in the table share that domain; read it by name, as SELECT * "
             "leaves it out"
         )
     return (
@@ -306,7 +304,7 @@ def refusal_hint(table: Table | None, column: Column, tables: Sequence[Table] = 
         if column.part == DOMAIN:
             return (
                 f" For its email domain, use {part}, lowercase text you can filter and group on; a domain that "
-                f"fewer than {FEW_ADDRESSES} different addresses in {table.display_name} share comes back as '{OTHER}'."
+                f"fewer than {column.part_min_rows} different addresses in {table.display_name} share comes back as '{OTHER}'."
             )
         return (
             f" For its first 3 ZIP digits, use {part}, text you can filter and group on; an area of 20,000 "
@@ -383,9 +381,9 @@ def domain_refusal(table: Table, part: Column, literal: str) -> str:
             f"'{literal.lower()}'."
         )
     return (
-        f"{part.part_name} does not hold '{literal}': a domain that fewer than {FEW_ADDRESSES} different addresses "
+        f"{part.part_name} does not hold '{literal}': a domain that fewer than {part.part_min_rows} different addresses "
         f"in {table.display_name} share comes back as '{OTHER}', so a test against '{literal}' cannot count its "
-        f"rows. Fewer than {FEW_ADDRESSES} different addresses there have that domain, possibly none. Compare "
+        f"rows. Fewer than {part.part_min_rows} different addresses there have that domain, possibly none. Compare "
         f"{part.part_name} with '{OTHER}' to count the small domains together."
     )
 

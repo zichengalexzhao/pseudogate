@@ -684,22 +684,17 @@ parts:
   The year and ZIP parts are worked out with the SQL PHI mode uses.
 - `domain`, on a text column that serves tokens, serves `<column>_domain`: the DNS-style
   domain after the address's last `@`, in lowercase, or `NULL` for a missing or malformed address. A
-  domain that fewer than 10 different addresses in the table share comes back as `other`, so a
-  part never singles out an address at a small domain, such as a person's own. The database
-  counts the addresses over the whole table, each in lowercase with its spaces trimmed, so a
-  query's filter cannot shrink a domain below 10, and a collation that compares case or accents
-  as equal, as MySQL's and MariaDB's defaults do, cannot join two domains into one. A query that
-  tests the part with `=`, `<>`, `IN` or a null-safe test against a domain it does not hold, such
-  as `email_domain = 'gmail.com'` where fewer than 10 addresses have it, is refused (reason
-  `small-domain`), in the same words whether no address or a few have it; compare it with
-  `'other'` to count the small domains together. To tell, pseudogate first runs a query of its own
-  that reads which of the domains the query names the part holds, and the audit log keeps it.
-  The check and result use one read snapshot and honor the table version named in the query.
-  `TABLESAMPLE` samples the rows, not the addresses used to decide which domains qualify. These
-  reads share the request's time limit and, on BigQuery, its byte limit. BigQuery replies count
-  all scans. If a BigQuery sample would need an eligibility list too large to bind, remove
-  `TABLESAMPLE`. A domain typed with a capital letter is refused with its lowercase spelling.
-  Counting the addresses reads the whole table version, whatever the query's filter or sample.
+  domain comes back as `other` when fewer than `parts_min_rows` distinct addresses in the
+  table share it. The default is 5; the owner can set a different positive whole number.
+  The database counts addresses in lowercase with spaces trimmed over the whole table
+  version, regardless of the query's filter or sample. It keeps domains distinct on MySQL
+  and MariaDB even when the default collation equates accents. A test with `=`, `<>`, `IN` or
+  a null-safe comparison against a domain the part does not hold, such as
+  `email_domain = 'gmail.com'`, is refused (`small-domain`). A domain shared by too few
+  addresses and a domain that no address holds get the same refusal. Compare with `'other'`
+  to count the small domains together. A domain typed with a capital letter is refused with
+  its lowercase spelling. BigQuery refuses domain reads on external tables or with a native
+  `TABLESAMPLE`; read from a native BigQuery table without `TABLESAMPLE` instead.
 
 No part exists until the owner lists its column. The column itself still comes back as its
 token, and its stored value never leaves the database. A part is read only by name: `SELECT *`
@@ -1673,6 +1668,7 @@ personal:                    # column: token kind
   "*.email": EMAIL               # this column in any table
 parts:                       # column: year, zip3 or domain, served beside its token
   customers.birth_date: year     # serves customers.birth_date_year
+parts_min_rows: 5           # distinct addresses a domain needs to be served
 dbt_manifest: target/manifest.json   # relative to this file
 max_rows: 100                # row cap per result
 query_timeout: 30            # seconds a query may run before it is stopped
@@ -2152,7 +2148,7 @@ ranges, get no line. It is off unless set. A line holds:
 | `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in; null for `reveal` and `token` |
 | `token` | for `reveal`, the token looked up; absent otherwise |
 | `rewritten_sql` | the result query as rewritten; null when no result query was rewritten or a domain check stopped it before the backend attempted it |
-| `domain_sql` | auxiliary queries the backend attempted to check which typed domains a part holds, or to read eligible domains before a BigQuery sample; absent otherwise |
+| `domain_sql` | auxiliary queries the backend attempted to check which typed domains a part holds; absent otherwise |
 | `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, with any conditions copied from the search's `WHERE`, one per different query; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql`, which on MySQL and MariaDB writes them into the statement the server receives, and never written here |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |

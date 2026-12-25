@@ -224,10 +224,6 @@ class Rewritten:
     # column it is a part of and that text, in order. The gateway refuses the query when the part
     # holds no such domain, which only the database can tell.
     domain_tests: tuple[tuple[Table, Column, exp.Table, tuple[str, ...]], ...] = ()
-    # BigQuery cannot reference a sampled table twice in one statement. Its unsampled
-    # qualifying domains are read in the same snapshot and bound to the result query.
-    domain_sample_reads: dict[str, exp.Select] = field(default_factory=dict)
-    domain_values: dict[str, list[str]] = field(default_factory=dict)
     deadline: float | None = None  # shared monotonic deadline when a domain answer needs several reads
     prior_scan_bytes: int = 0  # BigQuery bytes that earlier domain reads spent
     # BigQuery: the bytes a dry run already made for this SQL said it scans, so the backend need
@@ -289,6 +285,14 @@ def rewrite(
     # A part is served only to a query that names it, and never in PHI mode, whose columns already
     # come back as their own change.
     named_parts = frozenset() if phi else {ascii_lower(c.part_name) for _, t in sources for c in t.parts} & named_columns
+    if dialect == "bigquery" and any(
+        c.part == part_rules.DOMAIN and ascii_lower(c.part_name) in named_parts
+        for _, table in sources for c in table.parts
+    ) and tree.find(exp.TableSample):
+        raise Refused(
+            "domain-source", "BigQuery cannot check a whole table and read a native sample of it in the same query. "
+            "Remove TABLESAMPLE to read the email domain part.",
+        )
     owners = {id(column): table for _, table in sources for column in table.columns}
 
     def hint(found: Column | _Row) -> str:
@@ -343,11 +347,9 @@ def rewrite(
     _refuse_shared_names(tree, sources, dialect)
     uses_key = False
     served_parts: dict[int, tuple[Table, list[Column]]] = {}  # each subquery that serves a part
-    domain_sample_reads: dict[str, exp.Select] = {}
     for node, table in sources:
         _unqualify_columns(tree, node, table, catalog)
-        subquery = _token_subquery(node, table, catalog, phi.cutoff() if phi else None, pseudo, named_parts,
-                                   domain_sample_reads=domain_sample_reads)
+        subquery = _token_subquery(node, table, catalog, phi.cutoff() if phi else None, pseudo, named_parts)
         node.replace(subquery)
         listed = [c for c in table.parts if ascii_lower(c.part_name) in named_parts]
         if listed:
@@ -391,7 +393,6 @@ def rewrite(
         search_reads=search_reads,
         parts=list({id(c): (t, c) for t, listed in served_parts.values() for c in listed}.values()),
         domain_tests=domain_tests,
-        domain_sample_reads=domain_sample_reads,
     )
 
 
@@ -1069,8 +1070,6 @@ def _token_subquery(
     birth_cutoff: int | None = None,
     pseudo: frozenset[str] = frozenset(),
     named_parts: frozenset[str] = frozenset(),
-    *,
-    domain_sample_reads: dict[str, exp.Select] | None = None,
 ) -> exp.Subquery:
     """The subquery that stands in for a table, listing the catalog's columns and no other: tokens
     for personal columns, or with ``birth_cutoff`` set, every column's PHI mode change (phi.py).
@@ -1116,14 +1115,15 @@ def _token_subquery(
     for column in table.parts:
         if birth_cutoff is None and ascii_lower(column.part_name) in named_parts:
             source = None
-            parameter = None
-            if column.part == part_rules.DOMAIN and inner.args.get("sample") is not None:
-                source = _table_read(node, table, catalog, sampled=False)
-                if dialect == "bigquery":
-                    parameter = f"pseudogate_sample_domains_{len(domain_sample_reads)}"
-                    domain_sample_reads[parameter] = part_rules.qualified_domains(column, source, dialect)
-            part = part_rules.sql(column, exp.column(column.name, quoted=True), dialect,
-                                  sampled_from=source, sampled_parameter=parameter)
+            if column.part == part_rules.DOMAIN:
+                if table.external and dialect == "bigquery":
+                    raise Refused(
+                        "domain-source", f"BigQuery cannot guarantee that an external table stays on one version. "
+                        f"Read the email domain part from a native BigQuery table instead of {table.display_name}.",
+                    )
+                if inner.args.get("sample") is not None:
+                    source = _table_read(node, table, catalog, sampled=False)
+            part = part_rules.sql(column, exp.column(column.name, quoted=True), dialect, sampled_from=source)
             projection.append(exp.alias_(part, column.part_name, quoted=True))
     subquery = exp.Subquery(this=exp.select(*projection).from_(inner))
     alias = node.args.get("alias") or exp.TableAlias(this=node.this.copy())

@@ -553,7 +553,7 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
         for column in table.parts:
             name = f"{table.display_name}.{column.part_name}"
             small = (
-                f"; a domain that fewer than {parts.FEW_ADDRESSES} different addresses share comes back as {parts.OTHER}"
+                f"; a domain that fewer than {column.part_min_rows} different addresses share comes back as {parts.OTHER}"
                 if column.part == parts.DOMAIN
                 else ""
             )
@@ -882,7 +882,7 @@ def _prepare(
         apply_labels(catalog.tables, labels, docs)
         # PHI mode serves no part: each of its columns already comes back as its own change.
         if settings.parts and not _phi_mode(args, settings):
-            parts.apply_parts(catalog.tables, parts.rules_from_config(settings.parts))
+            parts.apply_parts(catalog.tables, parts.rules_from_config(settings.parts), min_rows=settings.parts_min_rows)
     except BaseException:
         backend.close()
         raise
@@ -1029,6 +1029,7 @@ def _refresh(
         phi_clean_text=phi_clean_text,
         phi_fix=phi_fix,
         parts=parts.rules_from_config(settings.parts),
+        parts_min_rows=settings.parts_min_rows,
     )
     return Refresh(gateway, rules, settings.refresh_minutes)
 

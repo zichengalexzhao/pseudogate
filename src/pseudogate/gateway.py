@@ -5,7 +5,6 @@ from __future__ import annotations
 import datetime
 import decimal
 import difflib
-import json
 import logging
 import re
 import time
@@ -584,9 +583,9 @@ class Gateway:
                 if literal != literal.lower():
                     entry.main_not_attempted = True
                     raise Refused("small-domain", part_rules.domain_refusal(table, column, literal))
-        multiple_reads = max_rows and (query.domain_sample_reads or any(
+        multiple_reads = max_rows and any(
             literal != part_rules.OTHER for _, _, _, literals in query.domain_tests for literal in literals
-        ))
+        )
         if multiple_reads and budget.deadline is None:
             budget.deadline = time.monotonic() + self.backend.timeout
         if budget.deadline is not None:
@@ -599,34 +598,12 @@ class Gateway:
                 entry.query = query
             if multiple_reads:
                 self._refuse_unheld_domains(query, catalog, entry, budget)
-            if query.domain_sample_reads:
-                values = self._sample_domains(query, catalog, entry, budget) if max_rows else {
-                    name: [] for name in query.domain_sample_reads
-                }
-                query = replace(query, domain_values=values)
             query = replace(query, prior_scan_bytes=budget.scanned) if multiple_reads else query
             entry.main_not_attempted = False
             result = self.backend.execute(query, self.key, max_rows)
         if result.bytes_scanned is not None and (budget.scanned or read_bytes):
             result = replace(result, bytes_scanned=result.bytes_scanned + budget.scanned + (read_bytes or 0))
         return result, query
-
-    def _sample_domains(
-        self, query: Rewritten, catalog: Catalog, entry: Entry, budget: _DomainBudget,
-    ) -> dict[str, list[str]]:
-        # The API accepts at most 10 MB per request. Leave room for the SQL, other parameters,
-        # and the JSON framing of each string; never use a partial eligibility list.
-        size, count, values = 0, 50_000, {}
-        for name, read in query.domain_sample_reads.items():
-            sql = read.limit(count + 1).sql(dialect=catalog.dialect)
-            result = self._domain_read(sql, query.tables, entry, budget, count)
-            domains = [row[0] for row in result.rows]
-            size += sum(len(json.dumps(domain)) + 32 for domain in domains)
-            if result.truncated or size > 6_000_000:
-                raise Refused("domain-sample-size", "This sample has too many eligible email domains for one "
-                              "BigQuery request. Remove TABLESAMPLE to read the domain part.")
-            values[name] = domains
-        return values
 
     def _domain_read(self, sql: str, tables: list[Table], entry: Entry, budget: _DomainBudget, max_rows: int) -> Result:
         entry.domain_sql.append(sql)
@@ -639,7 +616,7 @@ class Gateway:
     def _refuse_unheld_domains(self, query: Rewritten, catalog: Catalog, entry: Entry, budget: _DomainBudget) -> None:
         """Refuse a test of a domain part against a domain it does not hold (parts.domain_refusal).
 
-        Such a domain is one that fewer than parts.FEW_ADDRESSES addresses have, or none, and the
+        Such a domain is one that fewer than the configured minimum of addresses have, and the
         test would count 0 rows with no word that its rows came back as other. Only the database
         can tell which domains the part holds, so a query of its own asks, naming only the
         domains the agent typed, before the agent's query runs.

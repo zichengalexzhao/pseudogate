@@ -87,7 +87,7 @@ class DryRunOnly:
         self.schema = schema
         self.jobs = []
 
-    def query(self, sql, job_config):
+    def query(self, sql, job_config, **limits):
         self.jobs.append(job_config)
         if not job_config.dry_run:
             raise AssertionError("a query ran past the dry run")
@@ -190,7 +190,6 @@ def test_query_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway):
 
 def test_domain_reads_share_the_request_byte_limit_and_report_both_scans(stand_in_gateway):
     # Review: the second job cannot spend the bytes already scanned to establish that a domain is held.
-    from google.cloud import bigquery
     from google.cloud.bigquery import SchemaField
     from google.cloud.bigquery.table import Row
 
@@ -239,17 +238,29 @@ def test_domain_reads_share_the_request_byte_limit_and_report_both_scans(stand_i
                    for job in client.jobs)
         assert client.controls == ["BEGIN TRANSACTION", "CALL BQ.ABORT_SESSION()"]
 
-    client = DomainJobs(scanned=500_000_000)
+
+def test_a_domain_read_with_a_bigquery_sample_or_external_source_is_refused_before_a_job(stand_in_gateway):
+    # The review choice keeps ordinary BigQuery reads and refuses sources without a stable whole cohort.
+    client = DryRunOnly(scanned=2 * GIGABYTE)
     gateway = stand_in_gateway(client)
     apply_parts(gateway.catalog.tables, rules_from_config({"customers.email": "domain"}))
-    reply = gateway.run_query("SELECT count(email_domain) AS n FROM customers TABLESAMPLE SYSTEM (100 PERCENT)")
-    assert "Scanned 900.0 MB." in reply
-    reads = list(zip(client.sql, client.jobs))[1::2]
-    (whole_sql, whole_job), (sampled_sql, sampled_job) = reads
-    assert "TABLESAMPLE" not in whole_sql and "TABLESAMPLE SYSTEM (100 PERCENT)" in sampled_sql
-    assert "@pseudogate_sample_domains_0" in sampled_sql and not whole_job.query_parameters
-    domain_param = next(p for p in sampled_job.query_parameters if isinstance(p, bigquery.ArrayQueryParameter))
-    assert (domain_param.name, domain_param.values) == ("pseudogate_sample_domains_0", ["example.com"])
+    for source in (
+        "customers TABLESAMPLE SYSTEM (10 PERCENT)",
+        "customers FOR SYSTEM_TIME AS OF TIMESTAMP '2026-12-01 00:00:00+00' TABLESAMPLE SYSTEM (10 PERCENT)",
+    ):
+        with pytest.raises(GatewayError, match="Remove TABLESAMPLE") as sampled:
+            gateway.run_query(f"SELECT count(email_domain) FROM {source}")
+        assert sampled.value.reason == "domain-source"
+    gateway.catalog.find("customers").external = True
+    with pytest.raises(GatewayError, match="from a native BigQuery table") as external:
+        gateway.run_query("SELECT count(email_domain) FROM customers")
+    assert external.value.reason == "domain-source"
+    assert not client.jobs
+    # An ordinary sample never needs the whole-table domain check and still reaches the backend.
+    with pytest.raises(GatewayError, match="over the limit") as ordinary:
+        gateway.run_query("SELECT count(*) FROM customers TABLESAMPLE SYSTEM (10 PERCENT)")
+    assert ordinary.value.reason == "byte-cap"
+    assert len(client.jobs) == 1
 
 
 def test_reveal_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway, tmp_path):
@@ -1214,21 +1225,22 @@ def test_live_the_email_domain_part_groups_addresses_and_stays_out_of_select_sta
         customer_counts = shop.execute(
             "SELECT split_part(email, '@', 2) AS domain, count(*) FROM customers GROUP BY 1 ORDER BY 1"
         ).fetchall()
-        signup_count = shop.execute("SELECT count(*) FROM newsletter_signups").fetchone()[0]
+        signup_counts = shop.execute(
+            "SELECT split_part(email, '@', 2), count(*) FROM newsletter_signups GROUP BY 1 ORDER BY 1"
+        ).fetchall()
         customer_columns = [column[0] for column in shop.execute("SELECT * FROM customers LIMIT 0").description]
 
     customers = gateway.run_query("SELECT email_domain, count(*) FROM customers GROUP BY 1 ORDER BY 1")
-    signups = gateway.run_query("SELECT email_domain, count(*) FROM newsletter_signups GROUP BY 1")
+    signups = gateway.run_query("SELECT email_domain, count(*) FROM newsletter_signups GROUP BY 1 ORDER BY 1")
     star = gateway.query("SELECT * FROM customers WHERE email_domain = 'example.com'", "run_query")
 
     assert table_rows(customers) == [[domain, str(count)] for domain, count in customer_counts]
-    assert table_rows(signups) == [["other", str(signup_count)]]
+    assert table_rows(signups) == [[domain, str(count)] for domain, count in signup_counts]
     assert star.columns == customer_columns
     assert len(star.rows) == dict(customer_counts)["example.com"]
-    sampled = gateway.run_query(
-        "SELECT email_domain, count(*) FROM customers TABLESAMPLE SYSTEM (100 PERCENT) GROUP BY 1 ORDER BY 1"
-    )
-    assert table_rows(sampled) == [[domain, str(count)] for domain, count in customer_counts]
+    apply_parts(gateway.catalog.tables, rules_from_config({"newsletter_signups.email": "domain"}), min_rows=10)
+    small = gateway.run_query("SELECT email_domain, count(*) FROM newsletter_signups GROUP BY 1")
+    assert table_rows(small) == [["other", str(sum(count for _, count in signup_counts))]]
     for domain in ("example.com", "example.invalid"):
         with pytest.raises(GatewayError) as refusal:
             gateway.run_query(f"SELECT count(*) FROM newsletter_signups WHERE email_domain = '{domain}'")

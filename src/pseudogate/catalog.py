@@ -10,6 +10,7 @@ from sqlglot import exp
 # The pseudo-columns of a BigQuery table partitioned by load time, which hold when each row was
 # loaded; only a table split by day has _PARTITIONDATE.
 LOAD_TIME_COLUMNS = ("_PARTITIONTIME", "_PARTITIONDATE")
+DEFAULT_PARTS_MIN_ROWS = 5
 
 
 @dataclass
@@ -28,6 +29,7 @@ class Column:
     primary: bool = False  # part of a primary key; separate from key so a column that is both still shows its foreign key
     references: tuple[str, str, str] | None = None  # schema, table and column a foreign key points to
     part: str = ""  # outside PHI mode, the part parts: in pseudogate.yaml serves beside it: "year", "zip3" or "domain"
+    part_min_rows: int = DEFAULT_PARTS_MIN_ROWS  # a domain counts distinct normalized addresses, not rows
     # MySQL and MariaDB: the text column's collation, such as utf8mb4_0900_ai_ci, which sets how
     # its LIKE compares letters (search.like_folds). Empty elsewhere.
     collation: str = ""
@@ -49,6 +51,7 @@ class Table:
     # LOAD_TIME_COLUMNS of a BigQuery table partitioned by load time. Without them such a table
     # cannot skip partitions.
     pseudo_columns: tuple[str, ...] = ()
+    external: bool = False
 
     @property
     def display_name(self) -> str:
