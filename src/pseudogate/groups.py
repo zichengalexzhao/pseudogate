@@ -157,17 +157,19 @@ def check(
         )
     if tree.args.get("group") is None and not _aggregates(tree):
         raise refuse("The outermost SELECT reads rows without grouping them.")
-    names = [node.alias_or_name for node in _from_relations(tree, parenthesized=True)]
-    names += [lateral.alias_or_name for lateral in tree.args.get("laterals") or []]
+    selects = list(tree.find_all(exp.Select))
+    names = [relation.alias_or_name for select in selects for relation in _from_relations(select)]
+    names += [lateral.alias_or_name for select in selects for lateral in select.args.get("laterals") or []]
     for index, name in enumerate(names):
         twin = next((other for other in names[:index] if other != name and _fold(other) == _fold(name)), None)
         if twin is not None:
             # _same takes table names in any case for one name, as DuckDB does; MySQL and MariaDB on
-            # Unix keep c and C apart, so GROUP BY C.city would pass for c.city.
+            # Unix keep c and C apart, so GROUP BY C.city would pass for c.city. A subquery's own
+            # names count too, since its columns can name the outer tables.
             raise refuse(
-                f"The FROM names {twin} and {name}, which differ only in case. MySQL and MariaDB can read them as "
-                "two tables where pseudogate reads one, so a column could return one row's value. Give each table "
-                "or subquery a name that differs in more than case."
+                f"The query names two tables or subqueries {twin} and {name}, which differ only in case. MySQL and "
+                "MariaDB can read them as two tables where pseudogate reads one, so a column could return one row's "
+                "value. Give each table or subquery a name that differs in more than case."
             )
     # MariaDB answers such a column with one row's value: its default sql_mode allows it, and its
     # ONLY_FULL_GROUP_BY misses a column read through a derived table, as the rewrite reads each table.
@@ -404,8 +406,8 @@ def _fold(name: str) -> str:
 
 def _relations(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> list[frozenset[str] | None]:
     """The column names each relation in this SELECT's own FROM, JOIN and LATERAL can hold, folded;
-    None for one that could hold any name, as a subquery, a parenthesized join, a CTE, a table
-    function, a LATERAL or a table renamed with a column list can."""
+    None for one that could hold any name, as a subquery, a named parenthesized join, a CTE, a
+    table function, a LATERAL or a table renamed with a column list can."""
     tables = {id(node): table for node, table in sources}
     relations: list[frozenset[str] | None] = []
     for relation in _from_relations(select):
@@ -418,23 +420,24 @@ def _relations(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> li
     return relations + [None] * len(select.args.get("laterals") or [])
 
 
-def _from_relations(select: exp.Select, *, parenthesized: bool = False) -> list[exp.Expression]:
+def _from_relations(select: exp.Select) -> list[exp.Expression]:
     """The tables and subqueries in this SELECT's own FROM and JOIN, joins inside joins included, and
-    with parenthesized those inside a parenthesized join at any depth too."""
+    those inside an unnamed parenthesized join at any depth in its place."""
     from_ = select.args.get("from_")
     pending = [from_.this] if from_ else []
     pending += [join.this for join in select.args.get("joins") or []]
     found = []
     while pending:
         relation = pending.pop(0)
-        found.append(relation)
+        query = isinstance(relation.this, (exp.Select, exp.SetOperation))
+        if isinstance(relation, exp.Subquery) and not query and not relation.alias:
+            # sqlglot reads (orders o JOIN support_notes s ON TRUE) as an unnamed subquery around o,
+            # where the servers read o and s as two relations of the outer SELECT.
+            pending.append(relation.this)
+        else:
+            found.append(relation)
         # sqlglot hangs c of a JOIN b JOIN c ON x ON y on b's own joins.
         pending += [join.this for join in relation.args.get("joins") or []]
-        query = isinstance(relation.this, (exp.Select, exp.SetOperation))
-        if parenthesized and isinstance(relation, exp.Subquery) and not query:
-            # sqlglot reads (orders o JOIN newsletter_signups C ON TRUE) as an unnamed subquery around o,
-            # and the outer SELECT sees o and C.
-            pending.append(relation.this)
     return found
 
 

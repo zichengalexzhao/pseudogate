@@ -345,83 +345,110 @@ def test_a_group_by_name_mysql_reads_as_another_columns_output_is_refused(shop, 
 
 
 @pytest.mark.parametrize(
-    ("sql", "place"),
+    ("sql", "place", "column"),
     [
         pytest.param(
             "SELECT s.signed_up_on AS signed_up_on, c.signed_up_on AS place, count(*) "
             "FROM customers c JOIN newsletter_signups s ON TRUE GROUP BY signed_up_on",
             "GROUP BY",
+            "signed_up_on",
             id="two-tables",
         ),
         pytest.param(
             "SELECT s.signed_up_on, c.signed_up_on AS place, count(*) "
             "FROM customers c LEFT JOIN newsletter_signups s USING (signed_up_on) GROUP BY signed_up_on",
             "GROUP BY",
+            "signed_up_on",
             id="left-join-using",
         ),
         pytest.param(
             "SELECT s.signed_up_on AS signed_up_on, c.signed_up_on AS place, count(*) "
             "FROM customers c JOIN (SELECT signed_up_on FROM newsletter_signups) s ON TRUE GROUP BY signed_up_on",
             "GROUP BY",
+            "signed_up_on",
             id="subquery",
         ),
         pytest.param(
             "SELECT s.signed_up_on AS signed_up_on, c.signed_up_on AS place, count(*) FROM customers c "
             "JOIN orders o JOIN newsletter_signups s ON TRUE ON o.customer_id = c.id GROUP BY signed_up_on",
             "GROUP BY",
+            "signed_up_on",
             id="nested-join",
         ),
         pytest.param(
             "SELECT signed_up_on, count(*) FROM customers c LEFT JOIN newsletter_signups s USING (signed_up_on) "
             "GROUP BY s.signed_up_on",
             "the select list",
+            "signed_up_on",
             id="using-name-beside-a-qualified-group-by",
         ),
         pytest.param(
             "SELECT signed_up_on, count(*) FROM customers c NATURAL LEFT JOIN newsletter_signups s "
             "GROUP BY s.signed_up_on",
             "the select list",
+            "signed_up_on",
             id="natural-join-name-beside-a-qualified-group-by",
         ),
         pytest.param(
             "SELECT (SELECT signed_up_on FROM (SELECT 0 AS n) AS z) AS d, count(*) FROM customers c "
             "LEFT JOIN newsletter_signups s USING (signed_up_on) GROUP BY s.signed_up_on",
             "the select list",
+            "signed_up_on",
             id="using-name-inside-a-subquery",
         ),
         pytest.param(
             "SELECT (SELECT signed_up_on) AS d, count(*) FROM customers c NATURAL LEFT JOIN newsletter_signups s "
             "GROUP BY s.signed_up_on",
             "the select list",
+            "signed_up_on",
             id="natural-join-name-inside-a-subquery",
         ),
         pytest.param(
             "SELECT c.city, s.signed_up_on AS d, count(*) FROM customers c LEFT JOIN newsletter_signups s "
             "USING (signed_up_on) GROUP BY c.city, s.signed_up_on ORDER BY (SELECT signed_up_on)",
             "ORDER BY",
+            "signed_up_on",
             id="using-name-inside-an-order-by-subquery",
         ),
         pytest.param(
             "SELECT c.city, s.signed_up_on AS \u017figned_up_on, count(*) FROM customers c LEFT JOIN "
             "newsletter_signups s USING (signed_up_on) GROUP BY c.city, s.signed_up_on ORDER BY signed_up_on",
             "ORDER BY",
+            "signed_up_on",
             id="sort-key-beside-an-output-spelled-with-the-long-s",
+        ),
+        pytest.param(
+            "SELECT s.customer_id AS customer_id, o.customer_id AS place, count(*) FROM customers c "
+            "JOIN (orders o JOIN support_notes s ON TRUE) ON o.customer_id = c.id GROUP BY customer_id",
+            "GROUP BY",
+            "customer_id",
+            id="parenthesized-join",
+        ),
+        pytest.param(
+            "SELECT customer_id, count(*) FROM customers c "
+            "JOIN (orders o LEFT JOIN support_notes s USING (customer_id)) ON o.customer_id = c.id "
+            "GROUP BY s.customer_id",
+            "the select list",
+            "customer_id",
+            id="using-name-inside-a-parenthesized-join",
         ),
     ],
 )
-def test_a_column_name_more_than_one_relation_can_hold_is_refused(shop, sql, place):
+def test_a_column_name_more_than_one_relation_can_hold_is_refused(shop, sql, place, column):
     # MySQL without ONLY_FULL_GROUP_BY and MariaDB answered the first eight with one customer's
     # signup date per group, in groups of 38 to 146 rows: the first four grouped by the newsletter's
     # dates, read as the output signed_up_on, and the next four read signed_up_on as the customers'
     # column under the LEFT JOIN, inside a subquery or not. Both sorted the ninth by one customer's
     # date per group, and read a bare sort key spelled with plain letters as the column, not as an
-    # output spelled with the long s, as in the last one. DuckDB and Postgres refused each one.
+    # output spelled with the long s, as in the tenth. Both answered the last two, where the two
+    # tables sit inside a parenthesized join, with one customer's id per group of 122 to 292 rows.
+    # DuckDB and Postgres refused each one.
     mark(shop, customers=Rule("id", 2))
     with pytest.raises(GatewayError) as refused:
         shop.run_query(sql)
     assert refused.value.reason == "groups-only"
     assert str(refused.value) == (
-        f"signed_up_on in {place} could be a column of more than one table or subquery in the FROM, which "
+        f"{column} in {place} could be a column of more than one table or subquery in the FROM, which "
         "databases read differently, so a column could return one row's value. Qualify the column with its table "
         f"wherever the query names it. {name(shop, 'customers')} answers only in groups of at least 2 people, "
         f"counted by id. {WAY_FORWARD}"
@@ -455,23 +482,35 @@ def test_a_column_name_more_than_one_relation_can_hold_is_refused(shop, sql, pla
             "JOIN ((orders o JOIN (SELECT 1 AS city) C ON TRUE)) ON o.customer_id = c.id GROUP BY C.city",
             id="subquery-inside-double-parentheses",
         ),
+        pytest.param(
+            "SELECT (SELECT c.city FROM (SELECT 1 AS city) C) AS place, count(*) FROM customers c "
+            "GROUP BY (SELECT C.city FROM (SELECT 1 AS city) C)",
+            id="subqueries-in-the-select-list-and-group-by",
+        ),
+        pytest.param(
+            "SELECT (SELECT C.city FROM (SELECT 1 AS city) C) AS g, (SELECT c.city FROM (SELECT 1 AS city) C) "
+            "AS place, count(*) FROM customers c GROUP BY 1",
+            id="group-by-the-ordinal-of-a-subquery",
+        ),
     ],
 )
 def test_table_names_that_differ_only_in_case_are_refused(shop, sql):
     # MySQL without ONLY_FULL_GROUP_BY and MariaDB, which keep the names c and C apart on Unix,
     # answered the first with one customer's signup date beside each newsletter date and the second
     # with one customer's city, each in groups holding every customer they read, and answered so
-    # with C inside a parenthesized join too. DuckDB and Postgres refused every one as naming one
-    # table twice.
+    # with C inside a parenthesized join too. DuckDB and Postgres refused those as naming one table
+    # twice. In the last two MySQL and MariaDB read c.city in the select list as the customers'
+    # column and grouped by C.city, the constant 1, so the twelve customers from id 29 answered one
+    # city; DuckDB and Postgres read both as the constant.
     mark(shop, customers=Rule("id", 2))
     with pytest.raises(GatewayError) as refused:
         shop.run_query(sql)
     assert refused.value.reason == "groups-only"
     assert str(refused.value) == (
-        "The FROM names c and C, which differ only in case. MySQL and MariaDB can read them as two tables where "
-        "pseudogate reads one, so a column could return one row's value. Give each table or subquery a name that "
-        f"differs in more than case. {name(shop, 'customers')} answers only in groups of at least 2 people, counted "
-        f"by id. {WAY_FORWARD}"
+        "The query names two tables or subqueries c and C, which differ only in case. MySQL and MariaDB can read "
+        "them as two tables where pseudogate reads one, so a column could return one row's value. Give each table "
+        f"or subquery a name that differs in more than case. {name(shop, 'customers')} answers only in groups of at "
+        f"least 2 people, counted by id. {WAY_FORWARD}"
     )
 
 
