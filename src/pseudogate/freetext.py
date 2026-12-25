@@ -112,13 +112,18 @@ class Detector(_Finder):
 # PatternDetector's patterns. Each is written to keep a match whole and stop at a sentence's
 # end. A phone number must hold as many digits as one does, a card number must pass the Luhn
 # checksum and an IP address must parse, so dates such as 05.12.2024 or 2024-05-12, clock
-# times, three-part versions and bare runs of digits are not taken for one. A number written
-# the way a phone number or an IP address is written, such as 0123-456-789 or 1.0.0.1, is.
+# times and three-part versions are not taken for one, nor is a bare run of digits taken for
+# a phone number. A number written the way a phone number or an IP address is written, such
+# as 0123-456-789 or 1.0.0.1, is.
 _EMAIL = re.compile(
-    # It starts at a word character after a non-word one, where Presidio's pattern starts, so a
-    # quote or other mark before an address stays out of its token.
-    r"(?<!\w)\w[\w!#$%&'*+/=?^`{|}~-]*(?:\.[\w!#$%&'*+/=?^`{|}~-]+)*"
-    r"@\w(?:[\w-]*\w)?(?:\.\w(?:[\w-]*\w)?)*\.[^\W\d_]{2,}(?![\w-]|\.\w)"
+    # A match starts only where a run of the characters an address may hold starts: starting
+    # at every letter inside a long run, such as a-a-a-..., took minutes on a long cell. Dots
+    # and marks at the run's start, such as a quote, are matched outside the address group,
+    # as Presidio leaves them out; inside it, as in Presidio's pattern, dots may stand anywhere
+    # but at either end of the part before the @.
+    r"(?<![\w.!#$%&'*+/=?^`{|}~-])[.!#$%&'*+/=?^`{|}~-]*"
+    r"(?P<address>\w(?:[\w.!#$%&'*+/=?^`{|}~-]*[\w!#$%&'*+/=?^`{|}~-])?"
+    r"@\w(?:[\w-]*\w)?(?:\.\w(?:[\w-]*\w)?)*\.[^\W\d_]{2,})(?![\w-]|\.\w)"
 )
 _PHONE = re.compile(
     r"(?<![\w+./-])(?:"
@@ -188,7 +193,7 @@ class PatternDetector(_Finder):
     def spans(self, text: str, entities: dict[str, str] = ENTITY_KINDS) -> list[Span]:
         found: list[tuple[int, int, str]] = []
         if "EMAIL_ADDRESS" in entities:
-            found += [(*m.span(), "EMAIL_ADDRESS") for m in _EMAIL.finditer(text)]
+            found += [(*m.span("address"), "EMAIL_ADDRESS") for m in _EMAIL.finditer(text)]
         if "PHONE_NUMBER" in entities:
             found += [(*m.span(), "PHONE_NUMBER") for m in _PHONE.finditer(text) if _phone(m)]
         if "CREDIT_CARD" in entities:

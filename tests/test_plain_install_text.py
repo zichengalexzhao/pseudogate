@@ -128,6 +128,7 @@ def test_the_patterns_give_the_tokens_the_presidio_extra_gives(detector):
         "Call me at (202) 555-0142 or 202.555.0143, or write to rosa.ito+orders@mail.example.co.uk.",
         "Office +44 20 7946 0958, home 020 7946 0959, toll free 1-800-555-0199.",
         "Set 'kenji.bauer@example.com' as the reply address, or `ana.farah@example.com`.",
+        "Write to ...kenji.bauer@example.com, or to...ana.farah@example.com.",
     ]
     for line in lines:
         tokens = re.compile(r"(?:EMAIL|PHONE)_[0-9a-f]{16}")
