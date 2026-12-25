@@ -18,6 +18,7 @@ from dataclasses import replace
 import pytest
 import sqlglot
 from conftest import CLINIC_SCHEMA, CUSTOMER_COUNT, DETECTED_FILE, TEST_KEY, open_gateway, table_rows
+from test_parts import shop_with_year  # noqa: F401  (a fixture)
 
 from pseudogate.catalog import Catalog
 from pseudogate.cli import build_gateway, parse_args
@@ -565,6 +566,68 @@ def test_a_subquery_group_by_reaches_is_refused(shop, sql):
         "is not run on a table that answers only in groups: a name inside a subquery can read another table than "
         "the same name outside it, so a column could return one row's value. Group by columns, and join the table "
         f"the subquery reads. {name(shop, 'customers')} answers only in groups of at least 2 people, counted by id. "
+        f"{WAY_FORWARD}"
+    )
+
+
+# Customers in each birth year holding at least 2, typed from src/pseudogate/demo/shop.sql; each of
+# the other 20 years holds one customer.
+BIRTH_YEARS_OF_TWO_OR_MORE = [
+    ["1961", "3"], ["1983", "3"], ["1950", "2"], ["1953", "2"], ["1954", "2"],
+    ["1956", "2"], ["1965", "2"], ["1974", "2"], ["1984", "2"],
+]  # fmt: skip
+
+
+def test_a_year_part_groups_a_marked_table_like_a_column(shop_with_year):
+    mark(shop_with_year, customers=Rule("id", 2))
+    text = shop_with_year.run_query(
+        "SELECT birth_date_year, count(*) AS n FROM customers GROUP BY birth_date_year ORDER BY n DESC, birth_date_year"
+    )
+    assert table_rows(text) == BIRTH_YEARS_OF_TWO_OR_MORE
+    assert text.endswith(
+        f"9 rows.\n20 groups held fewer than 2 people each and were left out: {name(shop_with_year, 'customers')} "
+        "answers only in groups of at least 2 people."
+    )
+
+
+@pytest.mark.parametrize(
+    ("sql", "problem"),
+    [
+        pytest.param(
+            "SELECT city AS birth_date_year, count(*) FROM customers GROUP BY birth_date_year",
+            "city is read outside an aggregate and is not in GROUP BY, so it could return one row's value.",
+            id="output-named-like-the-part",
+        ),
+        pytest.param(
+            "SELECT signed_up_on AS birth_date_year, birth_date_year AS place, count(*) FROM customers "
+            "GROUP BY birth_date_year, signed_up_on",
+            "birth_date_year in GROUP BY names both a column and the output of another expression, which databases "
+            "read differently, so a column could return one row's value. Qualify the column with its table or give "
+            "the output another name.",
+            id="part-and-output-of-one-name",
+        ),
+        pytest.param(
+            "SELECT c.birth_date_year AS birth_date_year, d.birth_date_year AS place, count(*) "
+            "FROM customers c JOIN customers d ON d.id = c.id + 1 GROUP BY birth_date_year",
+            "birth_date_year in GROUP BY could be a column of more than one table or subquery in the FROM, which "
+            "databases read differently, so a column could return one row's value. Qualify the column with its table "
+            "wherever the query names it.",
+            id="part-two-tables-hold",
+        ),
+    ],
+)
+def test_a_part_name_read_two_ways_is_refused(shop_with_year, sql, problem):
+    # A part such as birth_date_year is a column of the subquery the rewrite reads in the table's
+    # place, though the table lists no column of that name. MariaDB grouped the first by the year
+    # and answered one customer's city in each year; MySQL without ONLY_FULL_GROUP_BY grouped the
+    # second by signed_up_on alone and the third by c's year, and each answered one customer's year
+    # in each group. DuckDB and Postgres refused all three themselves.
+    mark(shop_with_year, customers=Rule("id", 2))
+    with pytest.raises(GatewayError) as refused:
+        shop_with_year.run_query(sql)
+    assert refused.value.reason == "groups-only"
+    assert str(refused.value) == (
+        f"{problem} {name(shop_with_year, 'customers')} answers only in groups of at least 2 people, counted by id. "
         f"{WAY_FORWARD}"
     )
 

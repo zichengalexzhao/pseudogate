@@ -422,7 +422,9 @@ def _fold(name: str) -> str:
 def _relations(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> list[frozenset[str] | None]:
     """The column names each relation in this SELECT's own FROM, JOIN and LATERAL can hold, folded;
     None for one that could hold any name, as a subquery, a named parenthesized join, a CTE, a
-    table function, a LATERAL or a table renamed with a column list can."""
+    table function, a LATERAL or a table renamed with a column list can. A table holds the name of
+    each part it serves, such as birth_date_year (parts.py), a column of the subquery the rewrite
+    reads in the table's place."""
     tables = {id(node): table for node, table in sources}
     relations: list[frozenset[str] | None] = []
     for relation in _from_relations(select):
@@ -431,7 +433,8 @@ def _relations(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> li
         if table is None or (isinstance(alias, exp.TableAlias) and alias.args.get("columns")):
             relations.append(None)
         else:
-            relations.append(frozenset(_fold(column.name) for column in table.columns))
+            names = [column.name for column in table.columns] + [column.part_name for column in table.parts]
+            relations.append(frozenset(_fold(name) for name in names))
     return relations + [None] * len(select.args.get("laterals") or [])
 
 
