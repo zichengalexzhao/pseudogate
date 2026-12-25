@@ -48,7 +48,7 @@ BUILT_MARK_NOTE = (
     "its own to get its tokens or stand-ins."
 )
 FREE_TEXT_USES = (
-    "Text columns marked detected by values are cleaned after the query runs; SQL can select, group, count "
+    "Text and JSON columns marked detected by values are cleaned after the query runs; SQL can select, group, count "
     "and test them for NULL, and read a long cell in pieces with substr in the outermost select list, nothing else."
 )
 

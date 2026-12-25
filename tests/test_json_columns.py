@@ -1,0 +1,243 @@
+"""JSON columns outside PHI mode: value detection checks them, and one that holds personal data is cleaned text.
+
+The value scan reads a JSON cell the way cleaning does, string by string, and on MariaDB, where
+a JSON column is text, it reads a text cell holding a JSON object or array the same way. A JSON
+column found to hold personal data is cleaned text, never one token: selected whole, alone or
+beside other columns, it comes back with each value found replaced, and a JSON operator, JSON
+function, field read or filter on it is refused with reason free-text before the database is
+called, on every database pseudogate serves. PHI mode cleans every JSON column without
+sampling it. The people are made up.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+
+import duckdb
+import pytest
+from conftest import DETECTED_FILE, TEST_KEY, expected_token, table_rows, watch_database
+from test_phi_text import Marks
+
+from pseudogate.backends import BigQueryBackend, BigQuerySettings
+from pseudogate.catalog import Catalog, Column, Table
+from pseudogate.cli import _close, build_gateway, parse_args
+from pseudogate.demo import CLINIC_CONFIG
+from pseudogate.gateway import GatewayError
+from pseudogate.refusal import Refused
+from pseudogate.rewrite import rewrite
+from pseudogate.valuescan import CELL_CHARS, ValueScan, read_saved
+
+CONTACT = "Odalric Brisevaine"  # patient PT-0001's emergency contact in the demo clinic's intake JSON
+
+
+def serve(*args: str, monkeypatch):
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    gateway = build_gateway(parse_args([*args, "--detected-file", str(DETECTED_FILE[0])]))
+    if gateway.scan:
+        gateway.scan.join()
+    return gateway
+
+
+@pytest.fixture
+def with_presidio(monkeypatch, detector):
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+
+
+@pytest.fixture(params=["duckdb", "postgres", "mysql", "mariadb"])
+def plain_clinic(request, clinic_duckdb, with_presidio, monkeypatch):
+    """The demo clinic without PHI mode, with value detection, on each database; yields (gateway, database)."""
+    if request.param == "duckdb":
+        args = ["--duckdb", str(clinic_duckdb)]
+    elif request.param == "postgres":
+        args = ["--postgres", request.getfixturevalue("postgres_clinic"), "--schema", "clinic"]
+    else:
+        args = ["--mysql", request.getfixturevalue(f"{request.param}_clinic")]
+    gateway = serve(*args, monkeypatch=monkeypatch)
+    yield gateway, request.param
+    _close(gateway)
+
+
+def test_the_clinic_intake_comes_back_with_the_contact_replaced(plain_clinic):
+    gateway, database = plain_clinic
+    reply = gateway.run_query("SELECT id, intake FROM patients WHERE id = 'PT-0001'")
+    assert CONTACT not in reply
+    cell = table_rows(reply)[0][1]
+    # The Postgres driver hands json back parsed, and a reply shows a dict as Python writes it.
+    intake = ast.literal_eval(cell) if database == "postgres" else json.loads(cell)
+    assert intake == {"allergies": "penicillin", "emergency_contact": expected_token("PERSON", CONTACT)}
+    assert "intake (detected by values)" in gateway.list_tables()
+
+
+JSON_READS = {
+    "duckdb": [
+        "SELECT intake->>'emergency_contact' FROM patients",
+        "SELECT intake->'emergency_contact' FROM patients",
+        "SELECT json_extract_string(intake, '$.emergency_contact') FROM patients",
+        "SELECT json_extract(intake, '$.emergency_contact') FROM patients",
+        "SELECT intake.emergency_contact FROM patients",
+        "SELECT id FROM patients WHERE intake->>'allergies' = 'latex'",
+    ],
+    "postgres": [
+        "SELECT intake->>'emergency_contact' FROM patients",
+        "SELECT intake #>> '{emergency_contact}' FROM patients",
+        "SELECT jsonb_extract_path_text(intake::jsonb, 'emergency_contact') FROM patients",
+        "SELECT id FROM patients WHERE intake->>'allergies' = 'latex'",
+    ],
+    "mysql": [
+        "SELECT intake->>'$.emergency_contact' FROM patients",
+        "SELECT JSON_UNQUOTE(JSON_EXTRACT(intake, '$.emergency_contact')) FROM patients",
+        "SELECT JSON_VALUE(intake, '$.emergency_contact') FROM patients",
+        "SELECT id FROM patients WHERE JSON_EXTRACT(intake, '$.allergies') = 'latex'",
+    ],
+}
+JSON_READS["mariadb"] = JSON_READS["mysql"]
+
+
+def test_a_json_operator_function_field_or_filter_on_the_intake_is_refused_before_the_database(plain_clinic, monkeypatch):
+    gateway, database = plain_clinic
+    sent = watch_database(gateway, monkeypatch)
+    for sql in JSON_READS[database]:
+        with pytest.raises(GatewayError) as refusal:
+            gateway.run_query(sql)
+        assert refusal.value.reason == "free-text", sql
+        assert str(refusal.value).startswith("intake is text or JSON that pseudogate cleans"), sql
+    assert sent == []
+
+
+def test_a_bigquery_json_column_is_sampled_as_text_and_its_fields_refused(tmp_path, detector):
+    # The table data API reads each column through the STRING field it is given, so a JSON
+    # column's cells arrive as the document's text, as this stand-in hands them back.
+    from google.cloud.bigquery.table import Row
+
+    documents = [json.dumps({"allergies": "penicillin", "emergency_contact": CONTACT}), '{"allergies": "none"}']
+
+    class Page(list):
+        total_rows = len(documents)
+
+    class Client:
+        def list_rows(self, reference, selected_fields, max_results, start_index=0, **bounds):
+            assert [(f.name, f.field_type) for f in selected_fields] == [("intake", "STRING")]
+            return Page(Row((d,), {"intake": 0}) for d in documents[start_index : start_index + max_results])
+
+    backend = BigQueryBackend(BigQuerySettings(project="demo-project", max_bytes=10**9), client=Client())
+    patients = Table("clinic", "patients", [Column("id", "INT64"), Column("intake", "JSON")], database="demo-project")
+    catalog = Catalog("bigquery", [patients], search_schemas=["clinic"], database="demo-project")
+    scan = ValueScan(backend, catalog, detector, [], tmp_path / "pseudogate.detected.yaml")
+    scan.start()
+    scan.join()
+    assert (patients.columns[1].kind, patients.columns[1].clean_text) == (None, True)
+    for sql in ["SELECT JSON_VALUE(intake, '$.emergency_contact') FROM patients", "SELECT intake.emergency_contact FROM patients"]:
+        with pytest.raises(Refused) as refusal:
+            rewrite(sql, catalog, max_rows=100)
+        assert refusal.value.reason == "free-text", sql
+
+
+def json_table(tmp_path, rows: list[str | None]):
+    path = tmp_path / "docs.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE docs (id INTEGER, body JSON)")
+        con.executemany("INSERT INTO docs VALUES (?, ?)", list(enumerate(rows, 1)))
+    return path
+
+
+def test_a_document_longer_than_the_sample_cut_is_read_up_to_the_cut(tmp_path, with_presidio, monkeypatch):
+    # The sample keeps a cell's first 1,000 characters, so the document no longer parses. Its
+    # complete strings before the cut are checked one by one; read as one text, the finder
+    # misses the name between the quotes and braces.
+    long = json.dumps({"emergency_contact": CONTACT, "history": "Seen for a sprained ankle. " * 60})
+    assert len(long) > CELL_CHARS
+    gateway = serve("--duckdb", str(json_table(tmp_path, [long, '{"history": "none"}'])), monkeypatch=monkeypatch)
+    try:
+        listing = gateway.list_tables()
+        reply = gateway.run_query("SELECT body FROM docs WHERE id = 1")
+    finally:
+        _close(gateway)
+    assert "body (detected by values)" in listing
+    assert CONTACT not in reply
+    assert expected_token("PERSON", CONTACT) in reply
+
+
+def test_json_documents_kept_in_a_text_column_are_read_string_by_string(tmp_path, with_presidio, monkeypatch):
+    # Among plain notes, as an application may keep a form beside them in one text column.
+    path = tmp_path / "notes.duckdb"
+    rows = ["Prefers morning visits", json.dumps({"emergency_contact": CONTACT}), "Uses the side entrance", '{"allergies": "latex"}']
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE notes (id INTEGER, body VARCHAR)")
+        con.executemany("INSERT INTO notes VALUES (?, ?)", list(enumerate(rows, 1)))
+    gateway = serve("--duckdb", str(path), monkeypatch=monkeypatch)
+    try:
+        listing = gateway.list_tables()
+        reply = gateway.run_query("SELECT body FROM notes WHERE id = 2")
+    finally:
+        _close(gateway)
+    assert "body (detected by values)" in listing
+    assert json.loads(table_rows(reply)[0][0]) == {"emergency_contact": expected_token("PERSON", CONTACT)}
+
+
+def test_a_secret_field_marks_a_json_column_without_the_presidio_extra(tmp_path, monkeypatch):
+    # The value has no known key prefix, so only its field's name says it is a secret, as cleaning reads it.
+    secret = "q8Lr2mZt7Vb4Nx"
+    path = json_table(tmp_path, [json.dumps({"service": "billing", "api_key": secret}), '{"service": "mail"}'])
+    gateway = serve("--duckdb", str(path), monkeypatch=monkeypatch)
+    try:
+        assert "body (detected by values)" in gateway.list_tables()
+        reply = gateway.run_query("SELECT body FROM docs WHERE id = 1")
+        with pytest.raises(GatewayError) as refusal:
+            gateway.run_query("SELECT body->>'api_key' FROM docs")
+    finally:
+        _close(gateway)
+    assert secret not in reply
+    assert json.loads(table_rows(reply)[0][0]) == {"service": "billing", "api_key": expected_token("SECRET", secret)}
+    assert refusal.value.reason == "free-text"
+
+
+def test_a_json_column_with_nothing_personal_is_served_as_stored_and_its_fields_read(tmp_path, with_presidio, monkeypatch):
+    path = json_table(tmp_path, ['{"allergies": "penicillin"}', '{"allergies": "none"}', '{"allergies": "latex"}'])
+    gateway = serve("--duckdb", str(path), monkeypatch=monkeypatch)
+    try:
+        assert "detected by values" not in gateway.list_tables()
+        rows = table_rows(gateway.run_query("SELECT id FROM docs WHERE body->>'allergies' = 'latex'"))
+    finally:
+        _close(gateway)
+    assert rows == [["3"]]
+
+
+def test_a_json_column_of_whole_names_is_cleaned_text_not_one_token(tmp_path, with_presidio, monkeypatch):
+    # As a text column it would become PERSON tokens of the whole value; a JSON column keeps its
+    # shape, here a JSON string, with the name inside replaced.
+    names = ["Kenji Bauer", "Ana Farah", "Tomasz Wirth", "Ines Okafor"]
+    gateway = serve("--duckdb", str(json_table(tmp_path, [json.dumps(n) for n in names])), monkeypatch=monkeypatch)
+    try:
+        body = next(c for c in gateway.catalog.tables[0].columns if c.name == "body")
+        rows = table_rows(gateway.run_query("SELECT body FROM docs WHERE id = 1"))
+    finally:
+        _close(gateway)
+    assert (body.kind, body.clean_text) == (None, True)
+    assert rows == [[json.dumps(expected_token("PERSON", "Kenji Bauer"))]]
+
+
+def test_a_detections_file_saved_before_checks_the_json_column_at_the_next_start(clinic_duckdb, with_presidio, monkeypatch):
+    # A file the scan wrote when it skipped JSON lists the other text columns as checked.
+    DETECTED_FILE[0].write_text("scanned:\n  main.patients: [notes]\ndetected: []\n", encoding="utf-8")
+    gateway = serve("--duckdb", str(clinic_duckdb), monkeypatch=monkeypatch)
+    try:
+        assert CONTACT not in gateway.run_query("SELECT intake FROM patients WHERE id = 'PT-0001'")
+    finally:
+        _close(gateway)
+    assert "intake" in read_saved(DETECTED_FILE[0]).scanned["main.patients"]
+
+
+def test_phi_mode_samples_no_json_column(clinic_duckdb, monkeypatch):
+    # PHI mode cleans every JSON column with the phi extra whatever a sample holds, so its scan reads none.
+    monkeypatch.setattr("pseudogate.phitext.available", lambda: True)
+    monkeypatch.setattr("pseudogate.phitext.load_finder", lambda: Marks())
+    gateway = serve("--duckdb", str(clinic_duckdb), "--config", str(CLINIC_CONFIG), "--phi", monkeypatch=monkeypatch)
+    try:
+        with pytest.raises(GatewayError) as refusal:
+            gateway.run_query("SELECT intake->>'emergency_contact' FROM patients")
+    finally:
+        _close(gateway)
+    scanned = read_saved(DETECTED_FILE[0]).scanned["main.patients"]
+    assert "notes" in scanned and "intake" not in scanned
+    assert refusal.value.reason == "phi-text"

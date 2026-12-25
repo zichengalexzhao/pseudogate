@@ -64,8 +64,8 @@ Changes must keep these, or say why they change them in the pull request:
   them raw and cleans them in pseudogate's process before any reply, because its finder is a
   model no database runs. SQL can only select, group, count and test them for `NULL` there,
   and `substr` is cut from the cleaned text, so no filter, sort or function reads raw text.
-  Outside PHI mode, a text column that value detection finds to hold personal data inside
-  text is also read raw and cleaned in pseudogate's process, under the same SQL limits.
+  Outside PHI mode, a text or JSON column that value detection finds to hold personal data
+  inside it is also read raw and cleaned in pseudogate's process, under the same SQL limits.
   The one way a personal value comes back raw is `pseudogate reveal`, which shows a person
   the value behind a token in their own terminal. It refuses unless its input and output are
   a terminal, which keeps an agent's shell tool from running it; it refuses in PHI mode and
