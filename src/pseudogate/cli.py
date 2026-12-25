@@ -289,6 +289,7 @@ def parse_flow_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--mask-function", action="append", default=[], metavar="NAME", help="extra function that masks its input, such as a project macro's SQL function")
     parser.add_argument("--path-prefix", default="", metavar="DIR", help="folder of the dbt project inside the repository, put before file paths in reports")
     parser.add_argument("--strict", action="store_true", help="also fail when a model could not be followed")
+    parser.add_argument("--what-if", metavar="MODEL_ID", help="read one model's proposed SQL from stdin and print a JSON preview without writing files")
     parser.add_argument("--sarif", metavar="FILE", help="write the findings as SARIF 2.1.0")
     parser.add_argument("--comment", metavar="FILE", help="write the findings as a pull request comment in markdown")
     parser.add_argument(
@@ -296,7 +297,12 @@ def parse_flow_args(argv: list[str]) -> argparse.Namespace:
         metavar="FILE",
         help="write every node, edge and personal column of --manifest as JSON, masked or not, with the nodes that could not be followed",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.what_if is not None:
+        for flag in ("base-manifest", "path-prefix", "strict", "sarif", "comment", "graph"):
+            if getattr(args, flag.replace("-", "_")):
+                parser.error(f"--what-if cannot be combined with --{flag}")
+    return args
 
 
 def parse_reveal_args(argv: list[str]) -> argparse.Namespace:
@@ -895,12 +901,21 @@ def _warn_about_credentials(args: argparse.Namespace) -> None:
 
 
 def run_flow(args: argparse.Namespace) -> tuple[str, int]:
-    """The text report and the exit code (1 when a personal column reaches an AI-facing table)."""
+    """The flow report and exit code, or an unsaved model's preview as JSON."""
     import json
 
     from . import flow, flow_report
 
     labels = labels_from_config(load_settings(args.config).personal)
+    if args.what_if is not None:
+        from .flow_preview import what_if
+
+        preview = what_if(
+            flow.read_manifest(args.manifest), args.what_if, sys.stdin.read(), labels=labels,
+            ai_tags=tuple(args.ai_tag) or flow.DEFAULT_AI_TAGS,
+            masking_functions=frozenset(args.mask_function),
+        )
+        return json.dumps(preview, indent=2), 0
 
     def check(path: str) -> flow.Result:
         manifest = flow.read_manifest(path)

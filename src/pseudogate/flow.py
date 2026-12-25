@@ -28,6 +28,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import ParseError, SqlglotError
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, build_scope
 
@@ -215,12 +216,29 @@ def _ai_facing(manifest: dict, nodes: dict[str, Node], ai_tags: set[str]) -> dic
     return ai
 
 
+def _relation_key(table: exp.Table, dialect: str | None) -> tuple[str, str, str]:
+    normalized = normalize_identifiers(table.copy(), dialect=dialect)
+    return normalized.name, normalized.db, normalized.catalog
+
+
+def _node_relation(node: Node, dialect: str | None) -> tuple[str, str, str]:
+    return _relation_key(exp.Table(this=exp.to_identifier(node.name, quoted=True),
+                                   db=exp.to_identifier(node.schema, quoted=True),
+                                   catalog=exp.to_identifier(node.database, quoted=True)), dialect)
+
+
+def _matches_relation(table: tuple[str, str, str], node: tuple[str, str, str]) -> bool:
+    return table[0] == node[0] and all(not part or part == value for part, value in zip(table[1:], node[1:]))
+
+
 class _Analysis:
-    def __init__(self, nodes: dict[str, Node], labels: list[Label], masking: frozenset[str], dialect: str | None):
+    def __init__(self, nodes: dict[str, Node], labels: list[Label], masking: frozenset[str], dialect: str | None,
+                 edited_model: str | None = None):
         self.nodes = nodes
         self.labels = labels
         self.masking = masking
         self.dialect = dialect
+        self.edited_model = edited_model
         # Per table: column name (lower case) -> (name, taint), in column order.
         self.outputs: dict[str, dict[str, tuple[str, Taint]]] = {}
         self.not_followed: list[tuple[Node, str]] = []
@@ -328,14 +346,20 @@ class _ModelAnalysis:
         every column reference below valid.
         """
         upstream = [self.analysis.nodes[u] for u in self.node.depends_on if u in self.analysis.nodes]
+        edited = self.node.unique_id == self.analysis.edited_model
+        paths = [(node, _node_relation(node, self.dialect)) for node in upstream] if edited else []
         for table in list(tree.find_all(exp.Table)):
             if not isinstance(table.this, exp.Identifier) or _is_cte_reference(table, self.dialect or ""):
                 continue
-            name = ascii_lower(table.name)
-            schema = table.args.get("db")
-            matches = [n for n in upstream if ascii_lower(n.name) == name]
-            if schema is not None and len(matches) > 1:
-                matches = [n for n in matches if ascii_lower(n.schema) == ascii_lower(schema.name)] or matches
+            if edited:
+                key = _relation_key(table, self.dialect)
+                matches = [n for n, path in paths if _matches_relation(key, path)]
+            else:
+                name = ascii_lower(table.name)
+                schema = table.args.get("db")
+                matches = [n for n in upstream if ascii_lower(n.name) == name]
+                if schema is not None and len(matches) > 1:
+                    matches = [n for n in matches if ascii_lower(n.schema) == ascii_lower(schema.name)] or matches
             if not matches:
                 self.analysis.not_followed.append(
                     (self.node, f"reads {exp.table_name(table, dialect=self.dialect)}, which dbt does not list as a dependency")
@@ -447,10 +471,13 @@ def follow(
     masking_functions: frozenset[str] = frozenset(),
 ) -> Lineage:
     """Every node and the personal columns it carries, masked or not."""
-    nodes = _nodes(manifest)
-    analysis = _Analysis(
-        nodes, labels, DEFAULT_MASKING_FUNCTIONS | {f.lower() for f in masking_functions}, _dialect(manifest)
-    )
+    return _follow(manifest, _nodes(manifest), labels, ai_tags, masking_functions)
+
+
+def _follow(manifest: dict, nodes: dict[str, Node], labels: list[Label], ai_tags: tuple[str, ...],
+            masking_functions: frozenset[str], *, edited_model: str | None = None) -> Lineage:
+    analysis = _Analysis(nodes, labels, DEFAULT_MASKING_FUNCTIONS | {f.lower() for f in masking_functions},
+                         _dialect(manifest), edited_model)
     order = _order(nodes)
     analysis.run(order)
     carried = {

@@ -1576,6 +1576,43 @@ leaking AI-facing models (`dbt compile` there needs a `shop.duckdb` made with
 **Diff mode.** `--base-manifest BASE.json` (the base branch's manifest) reports only
 columns that are new compared with it, so an old leak does not block an unrelated change.
 
+**Unsaved SQL preview.** Pass one model's dbt unique id to `--what-if` and send the
+proposed SELECT on stdin. For example, with the shop project's compiled manifest:
+
+```sh
+pseudogate flow --manifest target/manifest.json \
+  --what-if model.shop_demo.ai_customer_contacts <<'SQL'
+select c.city, count(*) as customers, count(distinct c.email) as emails
+from {{ ref('stg_customers') }} as c
+group by 1
+SQL
+```
+
+This prints JSON to stdout. It does not run dbt, connect to a database or write a
+file. `columns.added` and `columns.removed` list a node id, column name, direct
+inputs and personal origins, including whether each origin is masked. For a
+column that keeps its name, `columns.changed` gives its `before` and `after` lineage
+and marks edits to explicit output expressions with `expression_changed`. `leaks`
+gives the project-wide `before` and `after` counts plus `opened` and `closed`
+origins, including effects downstream of the edited model. The example removes
+`sample_email`, adds `emails` and closes one leak, taking the count from two to one.
+`not_followed` lists flow warnings before and after the edit. This compares static
+lineage, not row contents or SQL equivalence. A masked result here is not permission
+to run a query through the gateway.
+
+Use literal `ref('model')`, `ref('package', 'model')` or `source('source', 'table')`
+calls for nodes in the manifest. `ref()` also accepts a literal `version=` (or `v=`).
+Flow refuses other Jinja, unresolved relations and SQL it cannot parse. A successful
+preview exits 0 even if some leaks remain. An error exits 2 without partial JSON.
+`--config`, `--ai-tag` and `--mask-function` still apply; report, diff and strict
+options cannot be combined with `--what-if`.
+
+From Python, `pseudogate.flow_preview.what_if(manifest, model_id, sql)` returns the
+same version 1 object and raises `pseudogate.flow.FlowError` on a refused proposal.
+Pass `labels=` for extra config labels. `pseudogate.flow_sql.resolve_model_sql(manifest,
+sql)` returns the expanded `sql` and the referenced dbt ids in `dependencies`,
+without compiling or validating that the SQL can run.
+
 **Reports.** `--sarif FILE` writes SARIF 2.1.0 for code scanning and `--comment FILE`
 a markdown pull request comment. `--path-prefix DIR` puts the dbt project's folder
 before file paths when it is not the repository root.
@@ -1748,7 +1785,9 @@ pseudogate suggest <same source options> [--rows N]
 pseudogate check-env [--duckdb PATH | --postgres DSN | --mysql URL | --bigquery PROJECT] [--folder DIR]
 pseudogate flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-tag TAG]...
              [--mask-function NAME]... [--path-prefix DIR] [--strict]
-             [--sarif FILE] [--comment FILE]
+             [--sarif FILE] [--comment FILE] [--graph FILE]
+pseudogate flow --what-if MODEL_ID [--manifest FILE] [--config FILE] [--ai-tag TAG]...
+             [--mask-function NAME]... < proposed.sql
 ```
 
 Keep the token key and the Postgres or MySQL password in the system's
