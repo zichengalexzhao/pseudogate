@@ -1,6 +1,7 @@
 """The locked files backend in the approved files-backend roadmap part."""
 
 import json
+import weakref
 from contextlib import closing
 
 import duckdb
@@ -275,7 +276,7 @@ def test_files_backend_stops_verifying_at_the_query_deadline(tmp_path, export_sh
             reads.append(len(data))
             if len(reads) == 1:
                 # Fire the real interrupt at a known block boundary without depending on disk speed.
-                backend._file_deadline._stop()
+                backend._reader.deadline._stop()
             return data
 
         sql = "SELECT city FROM customers WHERE id = 1"
@@ -287,6 +288,16 @@ def test_files_backend_stops_verifying_at_the_query_deadline(tmp_path, export_sh
         assert reads == [block_size]
         assert gateway.query(sql, "run_query").rows == [("Lakeview",)]
         print("Verified one block before stopping at the deadline. The next query returned Lakeview.")
+
+
+def test_files_backend_is_not_retained_by_the_connection(tmp_path, export_shop):
+    """Intent (files-backend review): the registered filesystem must not keep its backend alive."""
+    export_shop("customers", tmp_path / "customers.csv")
+    backend = FilesBackend(str(tmp_path))
+    reference = weakref.ref(backend)
+    with closing(backend._con):
+        del backend
+        assert reference() is None
 
 
 def test_files_backend_rejects_a_short_block(tmp_path, export_shop):

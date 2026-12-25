@@ -145,10 +145,16 @@ class _ExportReader(AbstractFileSystem):
     protocol = "pseudogate-export"
     cachable = False  # Each locked connection owns a different set of file identities.
 
-    def __init__(self, exports: dict[str, _Export], check_deadline: Callable[[], None]):
+    def __init__(self, exports: dict[str, _Export]):
         super().__init__()
         self._exports = exports
-        self._check_deadline = check_deadline
+        self.deadline: _Deadline | None = None
+
+    def _check_deadline(self) -> None:
+        # DuckDB's interrupt flag cannot stop the Python filesystem callback.
+        deadline = self.deadline
+        if deadline is not None and deadline.fired:
+            raise TimeoutError("The export read ran past the query deadline.")
 
     def _export(self, path: str) -> _Export:
         try:
@@ -189,18 +195,12 @@ class FilesBackend(DuckDBBackend):
 
     @contextmanager
     def _query_scope(self, deadline: _Deadline):
-        self._file_deadline = deadline
+        self._reader.deadline = deadline
         try:
             with deadline:
                 yield deadline
         finally:
-            self._file_deadline = None
-
-    def _check_deadline(self) -> None:
-        # DuckDB's interrupt flag cannot stop the Python filesystem callback.
-        deadline = self._file_deadline
-        if deadline is not None and deadline.fired:
-            raise TimeoutError("The export read ran past the query deadline.")
+            self._reader.deadline = None
 
     def hint_rows(self, sql: str, rows: int) -> list[tuple]:
         # The registered reader has one active deadline, so hints use the same connection and lock.
@@ -250,9 +250,9 @@ class FilesBackend(DuckDBBackend):
             config={"autoinstall_known_extensions": False, "autoload_known_extensions": False, "temp_directory": ""},
         )
         try:
-            self._file_deadline: _Deadline | None = None
             exports: dict[str, _Export] = {}
-            con.register_filesystem(_ExportReader(exports, self._check_deadline))
+            self._reader = _ExportReader(exports)
+            con.register_filesystem(self._reader)
             if con.execute("SELECT 1 FROM duckdb_settings() WHERE name = 'enable_external_file_cache'").fetchone():
                 con.execute("SET enable_external_file_cache = false")
             self.served_files: dict[str, Path] = {}
