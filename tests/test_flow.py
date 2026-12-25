@@ -2,7 +2,7 @@
 
 Intent: a check over dbt models that follows sensitive columns
 and fails when one reaches an AI-facing table unmasked, reusing the gateway's labels;
-masking functions and COUNT clear a label, MIN and MAX do not; diff mode, a pull
+masking functions mask a label, COUNT and tests clear it, MIN and MAX do neither; diff mode, a pull
 request comment and SARIF. And a graph of the whole project as JSON for a lineage
 view: every node, edge and personal column, masked or not, with names and kinds
 only, whose leaks are exactly the check's findings. The fixtures are manifests that
@@ -351,12 +351,19 @@ def test_the_graph_lists_a_model_it_could_not_follow_with_the_reason():
     assert {"from": STG, "to": CONTACTS} in document["edges"]
 
 
-def test_the_graph_names_where_a_model_stopped_reading_but_never_quotes_its_sql():
+@pytest.mark.parametrize(("sql", "reason"), [
     # sqlglot's own message for this SQL quotes the made-up email.
-    sql = f"select c.city {FROM_STG} as c where c.email = 'ada@example.com' or c.note = 'unclosed"
+    (f"select c.city {FROM_STG} as c where c.email = 'ada@example.com' or c.note = 'unclosed", "could not read its SQL"),
+    ("select * from raw.people pivot (count(*) for email in ('ada@example.com')) as p",
+     "reads raw.people, which dbt does not list as a dependency"),
+])
+def test_a_reason_the_graph_gives_never_quotes_the_sql(sql, reason):
     document = graph(with_sql(CONTACTS, sql))
-    assert document["not_followed"] == [{"node": CONTACTS, "reason": "could not read its SQL"}]
+    assert document["not_followed"] == [{"node": CONTACTS, "reason": reason}]
     assert "ada@example.com" not in json.dumps(document)
+
+
+def test_the_graph_names_where_a_model_stopped_reading():
     unfinished = f"select c.city {FROM_STG} as c where c.email = 'ada@example.com' and ("
     column = len(unfinished)  # the unclosed parenthesis at the end
     assert graph(with_sql(CONTACTS, unfinished))["not_followed"] == [

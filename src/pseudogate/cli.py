@@ -777,13 +777,12 @@ def run_flow(args: argparse.Namespace) -> tuple[str, int]:
     result = check(args.manifest)
     diff = bool(args.base_manifest)
     shown = flow.new_findings(result, check(args.base_manifest)) if diff else result.findings
-    graph = flow.graph(result.lineage)
-    if args.path_prefix:
-        prefix = args.path_prefix.strip("/")
-        shown = [replace(f, file=f"{prefix}/{f.file}") for f in shown]
-        for node in graph["nodes"]:
-            node["file"] = f"{prefix}/{node['file']}"
+    prefix = f"{args.path_prefix.strip('/')}/" if args.path_prefix else ""
+    shown = [replace(f, file=prefix + f.file) for f in shown] if prefix else shown
     if args.graph:
+        graph = flow.graph(result.lineage)
+        for node in graph["nodes"]:
+            node["file"] = prefix + node["file"]
         Path(args.graph).write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8")
     if args.sarif:
         Path(args.sarif).write_text(flow_report.sarif(shown), encoding="utf-8")

@@ -334,7 +334,7 @@ class _ModelAnalysis:
                 matches = [n for n in matches if ascii_lower(n.schema) == ascii_lower(schema.name)] or matches
             if not matches:
                 self.analysis.not_followed.append(
-                    (self.node, f"reads {table.sql(dialect=self.dialect)}, which dbt does not list as a dependency")
+                    (self.node, f"reads {exp.table_name(table, dialect=self.dialect)}, which dbt does not list as a dependency")
                 )
                 continue
             placeholder = f"__t{len(self.sources)}"

@@ -1426,10 +1426,11 @@ leaking AI-facing models (`dbt compile` there needs a `shop.duckdb` made with
 
 - **AI-facing** means a model tagged `ai` (change it with `--ai-tag`) or with
   `meta: {ai_facing: true}`, or a model an exposure with such a tag or flag depends on.
-- **Cleared** by a hash or masking function (`sha256`, `md5`, `hash`, `mask`, ...; add
-  your own with `--mask-function`), by `COUNT`, and by tests such as `IS NULL` or
-  `=` that return no value. **Not cleared**: `MIN`, `MAX`, `ANY_VALUE`, `SUM`,
-  `COALESCE`, string functions and anything else that can return the value.
+- **Masked** by a hash or masking function (`sha256`, `md5`, `hash`, `mask`, ...; add
+  your own with `--mask-function`): not reported, and listed as masked in the graph
+  below. **Cleared** by `COUNT` and by tests such as `IS NULL` or `=` that return no
+  value. **Neither**: `MIN`, `MAX`, `ANY_VALUE`, `SUM`, `COALESCE`, string functions and
+  anything else that can return the value.
 - dbt Core's manifest gives table-level lineage only: each node lists the nodes it reads,
   not which column comes from which. The per-column paths are pseudogate's own, followed
   through CTEs, subqueries, joins, unions, window functions and `SELECT *` by reading each
@@ -1475,7 +1476,11 @@ carries the email hashed and `ai_customer_contacts` carries it unmasked:
 ```
 
 From Python, `flow.graph(flow.follow(manifest, labels))` in `pseudogate.flow` gives the same
-object.
+object, with file paths as the manifest has them (no `--path-prefix`). Pass the labels the
+command uses: `read_dbt_manifest(path).labels` for the dbt `pii` meta, plus
+`labels_from_config(load_settings(file).personal)` when you have a `pseudogate.yaml`.
+`read_dbt_manifest` and `labels_from_config` are in `pseudogate.labels`, `load_settings` in
+`pseudogate.config`. Without the dbt labels, no column labelled in dbt meta is followed.
 
 **GitHub Action.** This repository is also an action:
 
