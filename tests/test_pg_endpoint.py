@@ -1017,6 +1017,23 @@ def described_types(endpoint: Endpoint, sql: str) -> list[tuple[str, int]]:
     return fields
 
 
+def described_parameter_types(endpoint: Endpoint, sql: str) -> list[int]:
+    """The type oid a Describe of the prepared statement announces for each parameter, sent untyped."""
+    client = RawClient(endpoint.server.host, endpoint.server.port)
+    try:
+        client.startup("agent")
+        client.scram("agent", endpoint.password)
+        client.until(b"Z")
+        client.send(b"P", b"\x00" + sql.encode() + b"\x00" + struct.pack("!h", 0))
+        client.send(b"D", b"S\x00")
+        client.send(b"S")
+        replies = dict(client.until(b"Z"))
+    finally:
+        client.close()
+    count = struct.unpack("!h", replies[b"t"][:2])[0]
+    return list(struct.unpack(f"!{count}i", replies[b"t"][2:]))
+
+
 def message_fields(body: bytes) -> dict[str, str]:
     """The fields of an ErrorResponse or NoticeResponse, by their one-letter codes."""
     return {field[:1].decode(): field[1:].decode() for field in body.split(b"\x00") if field}

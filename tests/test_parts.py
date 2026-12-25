@@ -22,7 +22,7 @@ import yaml
 from conftest import TEST_KEY, TOP_CUSTOMER, expected_token, open_gateway, table_rows
 from test_catalog_reload import GRANT, as_owner
 from test_check import check
-from test_pg_endpoint import described_types, listed_columns, serve
+from test_pg_endpoint import described_parameter_types, described_types, listed_columns, serve
 from test_phi import open_clinic
 
 from pseudogate.config import load_settings
@@ -312,6 +312,7 @@ def test_serve_pg_lists_the_part_typed_as_it_comes_back(shop_with_year, shop_sou
             star_names = [d.name for d in star.description]
             counted = conn.execute("SELECT count(*) FROM customers WHERE birth_date_year >= %s", [1990]).fetchone()
         described = described_types(endpoint, "SELECT birth_date_year FROM customers WHERE id = $1")
+        parameter = described_parameter_types(endpoint, "SELECT count(*) FROM customers WHERE birth_date_year >= $1")
     finally:
         endpoint.server.close()
     # MySQL and MariaDB results come back as PyMySQL reads them, with every integer a bigint.
@@ -319,6 +320,7 @@ def test_serve_pg_lists_the_part_typed_as_it_comes_back(shop_with_year, shop_sou
     assert [name for name, _ in listed] == [*CUSTOMER_COLUMNS, "birth_date_year"]
     assert listed[-1] == ("birth_date_year", integer)
     assert described == [("birth_date_year", {"integer": 23, "bigint": 20}[integer])]
+    assert parameter == [{"integer": 23, "bigint": 20}[integer]]  # an untyped parameter takes the part's type
     assert star_names == CUSTOMER_COLUMNS
     assert counted == (6,)  # six customers in shop.sql were born in 1990 or later
 
