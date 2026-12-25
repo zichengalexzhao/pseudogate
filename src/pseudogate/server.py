@@ -142,9 +142,10 @@ STORED_TEXT = (
 REFUSALS = "A refused query is not run: its error says why and, for most refusals, what to send instead."
 
 
-def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
+def tool_descriptions(gateway: Gateway | None, *, http: bool = False) -> dict[str, str]:
     """Each tool's description: PHI mode's wording when the gateway is in PHI mode, and the SQL dialect and
-    row cap it serves. With no gateway, normal mode's wording, and the row cap a server takes by default."""
+    row cap it serves. With no gateway, normal mode's wording, and the row cap a server takes by default.
+    ``http`` says people sign in over HTTP (serve-http), so they have no terminal holding the key."""
     names = gateway is None or gateway.names_in_text
     if gateway is None:
         phi = False
@@ -190,7 +191,8 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
         "describe_table": "Show one table's columns (type, what each comes back as, description) and up to "
         f"{SAMPLE_ROWS} sample rows with personal columns already tokenized. " + DESCRIBE_TABLE_ROUTES,
         "run_query": f"{query} Personal columns come back as tokens; a filter comparing one with a typed value is "
-        "refused, so filter on a token from an earlier result. On a token column only select, GROUP BY, DISTINCT, COUNT, "
+        f"refused, so filter on a token from an earlier result{_known_value_token(gateway, http)}. "
+        "On a token column only select, GROUP BY, DISTINCT, COUNT, "
         "joins, =, <>, IN and IS NULL against a token, COALESCE, CASE, ANY_VALUE, list and string aggregates, a cast to "
         "text that keeps the whole token and concatenation run; anything else, such as ORDER BY, lower or split_part, "
         "would read the token, not the value, and is refused. "
@@ -198,6 +200,20 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
         "characters with substr(column, 198, 200) in the outermost select list. "
         f"{STORED_TEXT} {REFUSALS} Table names, column names and token kinds come from schema.",
     }
+
+
+def _known_value_token(gateway: Gateway | None, http: bool) -> str:
+    """Where pseudogate token works, the other token a filter can take. It is stated here as well as in the
+    typed-filter refusal: agents asked about a person the user names by email have given up after reading
+    this description, before sending any query that would meet the refusal."""
+    if gateway is None or gateway.random_key:
+        return ""
+    if http:
+        return (
+            ", or the token whoever runs this server gets for a value the user already knows by running "
+            "pseudogate token KIND in their own terminal"
+        )
+    return ", or the token the user gets for a value they already know by running pseudogate token KIND in their own terminal"
 
 
 def _read_only(tool: str) -> ToolAnnotations:
@@ -297,7 +313,7 @@ def build_server(
         token_verifier=checker,
     )
 
-    descriptions = tool_descriptions(gateway)
+    descriptions = tool_descriptions(gateway, http=checker is not None)
 
     @server.tool(title=TITLES["schema"], annotations=_read_only("schema"), description=descriptions["schema"])
     def schema() -> str:

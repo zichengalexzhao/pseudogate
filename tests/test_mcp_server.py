@@ -215,6 +215,27 @@ def test_with_a_fixed_key_the_agent_is_told_the_user_can_get_the_token_for_a_val
     assert "pseudogate token" not in unkeyed.instructions + clinic.instructions + text_of(unkeyed_refusal)
 
 
+def test_with_a_fixed_key_the_run_query_description_says_the_user_can_get_a_values_token(tmp_path):
+    # Intent, from an agent bench on the demo shop: asked about a customer the user named by email,
+    # agents gave up after reading run_query's description, before sending any query that would meet
+    # the typed-filter refusal. So where pseudogate token works, the description says so too, beside
+    # filtering on a token from an earlier result.
+    errlog = tmp_path / "server.log"
+    run_query = {
+        name: next(tool.description for tool in connect(errlog, args, [], **options).tools if tool.name == "run_query")
+        for name, args, options in [
+            ("keyed", ["--demo"], {}),
+            ("unkeyed", ["--demo"], {"env": {}}),
+            ("clinic", ["--demo", "clinic"], {}),
+        ]
+    }
+    assert (
+        "so filter on a token from an earlier result, or the token the user gets for a value they already know by "
+        "running pseudogate token KIND in their own terminal."
+    ) in run_query["keyed"]
+    assert "pseudogate token" not in run_query["unkeyed"] + run_query["clinic"]
+
+
 def test_clinic_in_phi_mode_tells_the_agent_stand_ins_are_not_real(tmp_path):
     # Intent: in PHI mode the agent is told which columns hold made-up stand-ins, so it does
     # not act on them as real, and neither the client nor the server log sees a source value.

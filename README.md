@@ -453,7 +453,7 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 638 tokens of tool definitions: 2,553 characters of tool names, parameter names and
+- About 666 tokens of tool definitions: 2,666 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
 - About 1429 characters of server instructions.
 
@@ -1752,11 +1752,13 @@ The agent can then send `SELECT id, email FROM customers WHERE email = 'EMAIL_46
   the line cannot be written, it prints no token.
 - It exits with 0 when it printed every token and 2 on a refusal or an error.
 
-With a fixed key and outside PHI mode, the server's instructions tell the agent that you can
-run it, and so does the refusal of an equality filter on a token column, with the column's
-kind, such as `pseudogate token EMAIL`. A range or pattern filter, such as `LIKE`, gets no such
-line, since a token matches only the whole value. Over `serve-http`, both say instead that
-whoever runs the server can get the token.
+With a fixed key and outside PHI mode, the server's instructions and the `run_query` tool
+description tell the agent that you can run it, and so does the refusal of an equality filter
+on a token column, with the column's kind, such as `pseudogate token EMAIL`. A range or
+pattern filter, such as `LIKE`, or an equality on a piece of the value, such as
+`split_part(email, '@', 2) = 'example.com'`, gets no such line, since a token matches only the
+whole value. Over `serve-http`, all three say instead that whoever runs the server can get the
+token.
 
 ## Serving over HTTP
 
