@@ -573,6 +573,8 @@ def _check_nodes(tree: exp.Expression, catalog: Catalog, allowed: frozenset[str]
             )
         if isinstance(node, (exp.Anonymous, exp.AnonymousAggFunc)):
             name = node.name
+            if _is_quantified_array(node):
+                continue
             if isinstance(node.parent, exp.Dot) or ascii_lower(name) not in allowed:
                 raise Refused(
                     "function",
@@ -1122,6 +1124,20 @@ def _ends_token(node: exp.Expression, key: str) -> bool:
     return False
 
 
+def _is_quantified_array(node: exp.Expression) -> bool:
+    """Whether ``node`` is ALL or SOME over an array on the right of a comparison, as in
+    city <> ALL (ARRAY['x']). sqlglot parses these as a function call named ALL or SOME, where
+    ANY gets its own node; the comparison above decides what the call may do with a token."""
+    return (
+        isinstance(node, exp.Anonymous)
+        and isinstance(node.this, str)
+        and node.this.upper() in ("ALL", "SOME")
+        and len(node.expressions) == 1
+        and isinstance(node.parent, exp.Binary)
+        and node.arg_key == "expression"
+    )
+
+
 def _passes_token(node: exp.Expression, key: str) -> bool:
     """Whether ``node`` gives the token it takes under ``key`` back whole: parentheses, a tuple or
     grouping set, DISTINCT, COALESCE, a CASE or IF result, a value picker, a list or string
@@ -1151,7 +1167,9 @@ def _passes_token(node: exp.Expression, key: str) -> bool:
     if isinstance(node, (exp.Cast, exp.TryCast)):
         return key == "this" and node.to.is_type(*_TEXT_TYPES)
     if isinstance(node, exp.Anonymous):
-        return key == "expressions" and ascii_lower(str(node.name)) in _TOKEN_CARRYING_FUNCTIONS
+        return key == "expressions" and (
+            _is_quantified_array(node) or ascii_lower(str(node.name)) in _TOKEN_CARRYING_FUNCTIONS
+        )
     return False
 
 

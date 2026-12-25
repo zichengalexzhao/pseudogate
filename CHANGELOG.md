@@ -23,6 +23,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Fixed
 
+- On Postgres, a comparison with `ALL` or `SOME` over an array, such as `WHERE city <> ALL (ARRAY['x'])`, now runs as `= ANY (ARRAY[...])` does. It was refused as an unknown function `ALL()`, with no leak. A token column inside it follows the comparison's rules: `=` and `<>` run, other operators are refused.
 - A prepared statement's Describe in `serve-pg` now announces the type a typed parameter gives a column. `SELECT quantity * $1` with a `float8` parameter was announced as integer while its values were doubles, and `SELECT $1 AS n` with an `int4` parameter as text. The Describe now binds each typed parameter as a NULL cast to its type, on DuckDB, Postgres and BigQuery; MySQL and MariaDB still bind a plain NULL.
 - In PHI mode without the phi extra, the startup notice, each withheld text column line in `check` and the withheld sentence in `list_tables` now name the same install line as `check`'s extras line, with the source's own extra, such as `pseudogate[phi,postgres]`. They named `pseudogate[phi]` alone, and following that dropped the database's driver.
 - Over MySQL and MariaDB, `serve-pg`'s catalog lists each column with the type its values come back as, so psql's `\d customers` shows `id` as `bigint` and `signed_up_on` as `date`. It showed every column as `text`.
