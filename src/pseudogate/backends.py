@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 
 from sqlglot import exp
@@ -389,12 +390,15 @@ class DuckDBBackend:
                 keys.append((schema, table, column, schema, ref_table, ref))
         _mark_keys(catalog, keys)
 
+    def _query_scope(self, deadline: _Deadline) -> AbstractContextManager[_Deadline]:
+        return deadline
+
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         params = query.params(key)
         deadline = _Deadline(self._con, self.timeout)
         with self._lock:
             try:
-                with deadline:
+                with self._query_scope(deadline):
                     cursor = self._con.execute(query.sql, params)
                     columns = [d[0] for d in cursor.description]
                     types = [str(d[1]) for d in cursor.description]
@@ -451,7 +455,7 @@ class DuckDBBackend:
         deadline = _Deadline(self._con, self.timeout)
         with self._lock:
             try:
-                with deadline:
+                with self._query_scope(deadline):
                     return self._con.execute(sql).fetchall()
             except self._duckdb.Error as error:
                 if deadline.fired:

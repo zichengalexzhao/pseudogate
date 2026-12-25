@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import logging
@@ -9,6 +10,7 @@ import os
 import re
 import stat
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,7 +18,7 @@ from typing import NoReturn
 
 from fsspec import AbstractFileSystem
 
-from .backends import DatabaseError, DuckDBBackend
+from .backends import HINT_SECONDS, DatabaseError, DuckDBBackend, QueryTimeout, _Deadline
 from .catalog import Catalog
 from .detect import is_json_type, is_nested_type
 
@@ -74,9 +76,17 @@ def _read_exact(read: Callable[[int], bytes], size: int) -> bytes:
 
 
 class _ExportFile(io.FileIO):
-    def __init__(self, export: _Export):
+    def __init__(self, export: _Export, check_deadline: Callable[[], None] | None = None):
         self._export = export
-        super().__init__(export.path, "r", opener=_open_readonly)
+        self._check_deadline = check_deadline
+        export.check()
+        try:
+            super().__init__(export.path, "r", opener=_open_readonly)
+        except OSError as error:
+            if error.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                export.refuse()
+            export.check()
+            raise
         try:
             self._check()
         except BaseException:
@@ -84,6 +94,8 @@ class _ExportFile(io.FileIO):
             raise
 
     def _check(self) -> int:
+        if self._check_deadline is not None:
+            self._check_deadline()
         # A pathname check alone cannot tell which file the open actually got.
         status = os.fstat(self.fileno())
         if _identity(status) != self._export.identity:
@@ -92,6 +104,8 @@ class _ExportFile(io.FileIO):
         return status.st_size
 
     def _block(self, start: int, end: int) -> bytes:
+        if self._check_deadline is not None:
+            self._check_deadline()
         super().seek(start)
         # DuckDB 1.2 does not check the positional read's count. Do not give it a
         # partial block that should be present within the checked file.
@@ -131,9 +145,10 @@ class _ExportReader(AbstractFileSystem):
     protocol = "pseudogate-export"
     cachable = False  # Each locked connection owns a different set of file identities.
 
-    def __init__(self, exports: dict[str, _Export]):
+    def __init__(self, exports: dict[str, _Export], check_deadline: Callable[[], None]):
         super().__init__()
         self._exports = exports
+        self._check_deadline = check_deadline
 
     def _export(self, path: str) -> _Export:
         try:
@@ -148,7 +163,7 @@ class _ExportReader(AbstractFileSystem):
     def glob(self, path: str, **kwargs) -> list[str]:
         export = self._export(path)
         # Bind against the whole checked input, including blocks a filtered query will not read.
-        with _ExportFile(export) as file:
+        with _ExportFile(export, self._check_deadline) as file:
             if file.fingerprints() != export.fingerprints:
                 export.refuse()
         return [path]
@@ -156,9 +171,7 @@ class _ExportReader(AbstractFileSystem):
     def open(self, path: str, mode: str = "rb", **kwargs) -> _ExportFile:
         if mode != "rb":
             raise PermissionError("Exports are read-only.")
-        export = self._export(path)
-        export.check()
-        return _ExportFile(export)
+        return _ExportFile(self._export(path), self._check_deadline)
 
     def modified(self, path: str) -> datetime:
         return datetime.fromtimestamp(self._export(path).check().st_mtime, timezone.utc)
@@ -173,6 +186,34 @@ class FilesBackend(DuckDBBackend):
             for column in table.columns:
                 column.sample_as_json = is_nested_type(column.type) and not is_json_type(column.type)
         return catalog
+
+    @contextmanager
+    def _query_scope(self, deadline: _Deadline):
+        self._file_deadline = deadline
+        try:
+            with deadline:
+                yield deadline
+        finally:
+            self._file_deadline = None
+
+    def _check_deadline(self) -> None:
+        # DuckDB's interrupt flag cannot stop the Python filesystem callback.
+        deadline = self._file_deadline
+        if deadline is not None and deadline.fired:
+            raise TimeoutError("The export read ran past the query deadline.")
+
+    def hint_rows(self, sql: str, rows: int) -> list[tuple]:
+        # The registered reader has one active deadline, so hints use the same connection and lock.
+        seconds = min(HINT_SECONDS, self.timeout)
+        deadline = _Deadline(self._con, seconds)
+        with self._hint_lock, self._lock:
+            try:
+                with self._query_scope(deadline):
+                    return self._con.execute(sql).fetchmany(rows)
+            except self._duckdb.Error as error:
+                if deadline.fired:
+                    raise QueryTimeout(seconds) from None
+                raise self._database_error(error) from None
 
     def _database_error(self, error, *, query: bool = False) -> DatabaseError:
         if _CHANGED in str(error):
@@ -209,8 +250,9 @@ class FilesBackend(DuckDBBackend):
             config={"autoinstall_known_extensions": False, "autoload_known_extensions": False, "temp_directory": ""},
         )
         try:
+            self._file_deadline: _Deadline | None = None
             exports: dict[str, _Export] = {}
-            con.register_filesystem(_ExportReader(exports))
+            con.register_filesystem(_ExportReader(exports, self._check_deadline))
             if con.execute("SELECT 1 FROM duckdb_settings() WHERE name = 'enable_external_file_cache'").fetchone():
                 con.execute("SET enable_external_file_cache = false")
             self.served_files: dict[str, Path] = {}

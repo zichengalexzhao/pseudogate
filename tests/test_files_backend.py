@@ -5,7 +5,7 @@ from contextlib import closing
 
 import duckdb
 import pytest
-from conftest import TEST_KEY, expected_token
+from conftest import ORDER_COUNT, TEST_KEY, expected_token, stopped_after
 
 from pseudogate import files
 from pseudogate.backends import DuckDBBackend
@@ -160,15 +160,19 @@ def test_files_backend_refuses_replaced_and_edited_exports_until_restart(tmp_pat
         print("The unchanged file still answered. An explicit restart read both updated files.")
 
 
-def test_files_backend_checks_bytes_when_write_times_do_not_change(tmp_path, export_shop, monkeypatch):
+@pytest.fixture
+def stable_export_times(monkeypatch):
+    # Keep the real device, inode, mode and size. Model a filesystem that has not reported new times.
+    monkeypatch.setattr(files, "_identity", lambda s: (s.st_dev, s.st_ino, s.st_mode, s.st_size))
+
+
+def test_files_backend_checks_bytes_when_write_times_do_not_change(tmp_path, export_shop, stable_export_times, monkeypatch):
     """Intent (files-backend review): detect changes even when the filesystem has not updated write times."""
     export = export_shop("(SELECT city FROM customers WHERE id = 1)", tmp_path / "served" / "customers.csv")
     replacement = export_shop("(SELECT city FROM customers WHERE id = 2)", tmp_path / "customers.csv")
     before = export.read_bytes()
     after = replacement.read_bytes()
     assert len(before) == len(after) and before != after
-    # Keep the real device, inode, mode and size. Model a filesystem that has not reported new times.
-    monkeypatch.setattr(files, "_identity", lambda s: (s.st_dev, s.st_ino, s.st_mode, s.st_size))
     monkeypatch.setattr(files, "_BLOCK_SIZE", 8)
     observed = files._Export(export, files._identity(export.lstat()))
     with files._ExportFile(observed) as initial:
@@ -191,6 +195,98 @@ def test_files_backend_checks_bytes_when_write_times_do_not_change(tmp_path, exp
         with pytest.raises(GatewayError, match="Restart pseudogate to check it again"):
             gateway.run_query("SELECT city FROM customers")
         print("Restoring the original bytes did not clear the restart requirement.")
+
+
+@pytest.mark.parametrize("at_open", [False, True], ids=["removed-before-query", "removed-while-opening"])
+def test_files_backend_latches_a_missing_export(tmp_path, export_shop, stable_export_times, monkeypatch, at_open):
+    """Intent (files-backend review): a missing export needs a restart, even if its name is restored."""
+    export = export_shop("customers", tmp_path / "served" / "customers.csv")
+    moved = tmp_path / "customers.csv"
+    with closing(FilesBackend(str(export.parent))) as backend:
+        gateway = Gateway(backend, backend.load_catalog([]), TokenKey(TEST_KEY.encode()))
+        if at_open:
+            open_readonly = files._open_readonly
+
+            def remove_during_open(path, flags):
+                export.rename(moved)
+                try:
+                    return open_readonly(path, flags)
+                finally:
+                    moved.rename(export)
+        else:
+            export.rename(moved)
+        with monkeypatch.context() as patch:
+            if at_open:
+                patch.setattr(files, "_open_readonly", remove_during_open)
+            with pytest.raises(GatewayError, match="Restart pseudogate to check it again") as error:
+                gateway.run_query("SELECT city FROM customers")
+        if not at_open:
+            moved.rename(export)
+        with pytest.raises(GatewayError, match="Restart pseudogate to check it again"):
+            gateway.run_query("SELECT city FROM customers")
+        print("Removed at open:" if at_open else "Removed before query:", error.value)
+        print("The export stayed unavailable after its pathname was restored.")
+
+
+def test_files_backend_checks_data_pages_for_a_metadata_only_count(tmp_path, export_shop, stable_export_times, monkeypatch):
+    """Intent (files-backend review): binding refuses changed blocks even if the query only needs metadata."""
+    repetitions = 256
+    export = export_shop(
+        f"(SELECT orders.* FROM range({repetitions}) CROSS JOIN orders ORDER BY range, id)",
+        tmp_path / "orders.parquet",
+        "(FORMAT PARQUET, COMPRESSION UNCOMPRESSED)",
+    )
+    with duckdb.connect(":memory:") as con:
+        page, size = con.execute(
+            "SELECT data_page_offset, total_compressed_size FROM parquet_metadata(?) "
+            "WHERE row_group_id = 0 AND path_in_schema = 'id'", [str(export)]
+        ).fetchone()
+    # Change a byte in the row data well away from the footer used for the count.
+    offset = page + size // 2
+    assert offset < export.stat().st_size - 65_536
+    monkeypatch.setattr(files, "_BLOCK_SIZE", 4_096)
+    with closing(FilesBackend(str(tmp_path))) as backend:
+        gateway = Gateway(backend, backend.load_catalog([]), TokenKey(TEST_KEY.encode()))
+        sql = "SELECT count(*) FROM orders"
+        assert gateway.query(sql, "run_query").rows == [(ORDER_COUNT * repetitions,)]
+        with export.open("r+b") as file:
+            file.seek(offset)
+            byte = file.read(1)[0]
+            file.seek(offset)
+            file.write(bytes([byte ^ 1]))
+        with pytest.raises(GatewayError, match="Restart pseudogate to check it again") as error:
+            gateway.run_query(sql)
+        print("A count that only needs the Parquet footer refused the changed data page:", error.value)
+
+
+def test_files_backend_stops_verifying_at_the_query_deadline(tmp_path, export_shop, monkeypatch):
+    """Intent (query_timeout, files-backend review): verification stops between blocks and leaves the export usable."""
+    export = export_shop("customers", tmp_path / "customers.csv")
+    block_size = 128
+    assert export.stat().st_size > block_size
+    monkeypatch.setattr(files, "_BLOCK_SIZE", block_size)
+    with closing(FilesBackend(str(tmp_path), timeout=5)) as backend:
+        gateway = Gateway(backend, backend.load_catalog([]), TokenKey(TEST_KEY.encode()))
+        read_exact = files._read_exact
+        reads = []
+
+        def expire_after_first_block(read, size):
+            data = read_exact(read, size)
+            reads.append(len(data))
+            if len(reads) == 1:
+                # Fire the real interrupt at a known block boundary without depending on disk speed.
+                backend._file_deadline._stop()
+            return data
+
+        sql = "SELECT city FROM customers WHERE id = 1"
+        with monkeypatch.context() as patch:
+            patch.setattr(files, "_read_exact", expire_after_first_block)
+            with pytest.raises(GatewayError) as error:
+                gateway.run_query(sql)
+        assert str(error.value) == stopped_after(5)
+        assert reads == [block_size]
+        assert gateway.query(sql, "run_query").rows == [("Lakeview",)]
+        print("Verified one block before stopping at the deadline. The next query returned Lakeview.")
 
 
 def test_files_backend_rejects_a_short_block(tmp_path, export_shop):
