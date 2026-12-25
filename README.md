@@ -1743,10 +1743,11 @@ not an agent tool. It advertises `bounded_duckdb_read`, `pattern_cleaning` and
   tokens. The patterns can miss names and other personal values. Neither call
   opens a database.
 
-The person utilities refuse in PHI mode and without a configured token key. Both
-imports use `PSEUDOGATE_TOKEN_KEY` first, then the key saved for `PSEUDOGATE_CONNECTION`
-in the [secret store](#secret-store). `PersonError.code` identifies local refusals such
-as `phi`, `configured-key`, `select-only` and `timeout`. These imports are not a
+In normal mode, both imports use `PSEUDOGATE_TOKEN_KEY` first, then the key saved
+for `PSEUDOGATE_CONNECTION` in the [secret store](#secret-store). The gateway uses a
+fresh key for each PHI session. The person utilities refuse in PHI mode or without a
+configured key. `PersonError.code` identifies local refusals such as `phi`,
+`configured-key`, `select-only` and `timeout`. These imports are not a
 sandbox: run the agent without access to the editor's files, environment, Python
 process or direct reader. The gateway itself still has no raw tool, and the
 terminal guards on `pseudogate reveal` and `pseudogate token` are unchanged.

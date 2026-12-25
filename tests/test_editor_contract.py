@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Event, Thread, current_thread
 
 import duckdb
+import keyring.core
 import pytest
 from keyring.errors import KeyringLocked
 from memory_keyring import MemoryKeyring
@@ -397,41 +398,57 @@ def test_person_cleaning_matches_the_known_value_fixture_and_checks_mode_and_key
     print(json.dumps({"cleaned_prompt": cleaned, "phi_refusals": len(calls), "missing_key_refusals": len(calls)}))
 
 
-def test_editor_uses_the_same_saved_key_and_environment_override_for_both_paths(shop, monkeypatch, caplog):
-    # VEIL-491: exercise shared resolution and token parity without opening the system store.
+@pytest.fixture
+def editor_store(shop, monkeypatch):
     store = MemoryKeyring()
-    monkeypatch.setattr(keystore, "_backend", lambda: store)
+    monkeypatch.setitem(keystore.SYSTEM_STORES, "memory_keyring.MemoryKeyring", "the test store")
+    monkeypatch.setattr(keyring.core, "_keyring_backend", store)
     monkeypatch.setenv("PSEUDOGATE_CONNECTION", "editor-demo-shop")
     monkeypatch.delenv("PSEUDOGATE_TOKEN_KEY")
+    return store
+
+
+def test_editor_uses_the_same_saved_key_and_environment_override_for_both_paths(shop, editor_store, monkeypatch, caplog):
+    # VEIL-491: exercise shared resolution and token parity without opening the system store.
     keystore.save("editor-demo-shop", keystore.TOKEN_KEY, TEST_KEY)
+    override_key = "editor-demo-override-fixture-key"
     value = FIXTURE["person"]["known_value"]
     prompt = FIXTURE["person"]["prompt"]
     sql = FIXTURE["gateway"]["success"]["sql"]
+    audit_file = shop.with_name("audit.jsonl")
 
-    def matching_token():
-        with editor.open_gateway() as gateway:
-            reply = gateway.run_query(sql)
-        token = editor_person.token_for_value(value["kind"], value["value"])
+    def matching_token(source):
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="pseudogate"):
+            with editor.open_gateway() as gateway:
+                reply = gateway.run_query(sql)
+            token = editor_person.token_for_value(value["kind"], value["value"])
+            cleaned = editor_person.clean_prompt(prompt["input"])
+        audit = audit_file.read_text()
+        audit_file.unlink()
+        assert json.loads(audit)["outcome"] == "ok"
+        assert any(record.levelno == logging.INFO and record.getMessage().startswith("serving ") for record in caplog.records)
+        outputs = {"reply": json.dumps(reply), "audit": audit, "log": caplog.text,
+                   "person token": token, "cleaned prompt": cleaned}
+        for surface, output in outputs.items():
+            if any(key in output for key in (TEST_KEY, override_key)):
+                pytest.fail(f"{source} exposed a configured key in the {surface}", pytrace=False)
         assert reply["ok"] and f"| {token} |" in reply["text"]
-        assert editor_person.clean_prompt(prompt["input"]) == prompt["input"].replace(value["value"], token)
+        assert cleaned == prompt["input"].replace(value["value"], token)
         return token
 
-    saved = matching_token()
+    saved = matching_token("saved key")
     assert saved == value["token"]
-    override_key = "editor-demo-override-fixture-key"
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", override_key)
-    override = matching_token()
+    override = matching_token("environment override")
     assert override != saved
-    assert all(key not in caplog.text and key not in saved and key not in override for key in (TEST_KEY, override_key))
-    print(json.dumps({"saved_key_matching_token": saved, "environment_override_matching_token": override}))
+    print(json.dumps({"saved_key_matching_token": saved, "environment_override_matching_token": override,
+                      "checked_for_key_exposure": ["reply", "audit", "info log", "person token", "cleaned prompt"]}))
 
 
 @pytest.mark.parametrize("store_state", ["missing", "locked"])
-def test_person_denies_all_utilities_without_a_readable_saved_key(shop, monkeypatch, store_state):
-    store = MemoryKeyring()
-    monkeypatch.setattr(keystore, "_backend", lambda: store)
-    monkeypatch.setenv("PSEUDOGATE_CONNECTION", "editor-demo-shop")
-    monkeypatch.delenv("PSEUDOGATE_TOKEN_KEY")
+def test_person_denies_all_utilities_without_a_readable_saved_key(editor_store, monkeypatch, store_state):
+    store = editor_store
     if store_state == "locked":
         keystore.save("editor-demo-shop", keystore.TOKEN_KEY, TEST_KEY)
 
