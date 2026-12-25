@@ -1263,6 +1263,8 @@ def run_token(args: argparse.Namespace, environ, stdin, stdout) -> int:
         return 2
     try:
         kind = check_kind(args.kind)
+        # Read as the server reads it, so a demo PSEUDOGATE_SOURCE names loads that demo's config.
+        apply_source(args, environ)
         # A demo's own config is the one the server loads; the clinic's sets PHI mode.
         config = args.config or (str(DEMO_CONFIGS[args.demo]) if args.demo else None)
         settings = load_settings(config)

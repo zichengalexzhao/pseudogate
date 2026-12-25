@@ -19,7 +19,11 @@ import pytest
 from conftest import TEST_KEY, TOP_CUSTOMER, expected_token, open_gateway, table_rows
 from terminal import environment, run
 
+from pseudogate.catalog import Catalog, Column, Table
+from pseudogate.demo import DEMO_CONFIGS
 from pseudogate.gateway import GatewayError
+from pseudogate.refusal import Refused
+from pseudogate.rewrite import rewrite
 
 KENJI = TOP_CUSTOMER["email"]
 # Customer 3 of the demo shop, typed from src/pseudogate/demo/shop.sql.
@@ -80,10 +84,17 @@ def test_without_a_terminal_on_input_and_output_it_refuses(tmp_path, stdin_termi
 
 
 @pytest.mark.parametrize(
-    "options", [["--demo", "clinic"], ["--demo", "--phi"], ["--phi"]], ids=["clinic", "demo-phi-option", "phi-option"]
+    "options, settings",
+    [
+        (["--demo", "clinic"], {}),
+        (["--demo", "--phi"], {}),
+        (["--phi"], {}),
+        ([], {"PSEUDOGATE_CONFIG": str(DEMO_CONFIGS["clinic"])}),
+    ],
+    ids=["clinic", "demo-phi-option", "phi-option", "phi-config-from-environment"],
 )
-def test_phi_mode_refuses_because_its_key_and_stand_ins_last_one_server_run(tmp_path, options):
-    code, output, _ = token(["EMAIL", "zephyrine.q@example.org", *options], tmp_path)
+def test_phi_mode_refuses_because_its_key_and_stand_ins_last_one_server_run(tmp_path, options, settings):
+    code, output, _ = token(["EMAIL", "zephyrine.q@example.org", *options], tmp_path, env=environment(**settings))
     assert (code, output) == (
         2,
         "pseudogate: PHI mode draws a new key and new stand-ins for each server run, so no token or stand-in can be "
@@ -114,6 +125,7 @@ def test_the_audit_line_names_the_kind_and_the_count_and_never_a_value_or_the_ke
         "rows": 2,
     }
     assert [value for value in raw_personal_values if value in text] == []
+    assert [token for token in (expected_token("EMAIL", KENJI), expected_token("EMAIL", MO)) if token in text] == []
     assert TEST_KEY not in text + output
 
 
@@ -152,6 +164,8 @@ def keyed_gateway(demo_duckdb, monkeypatch):
         ("email IN ('kenji.bauer@example.com', 'mo.mensah@example.net')", "EMAIL"),
         ("email <> 'kenji.bauer@example.com'", "EMAIL"),
         ("birth_date = '1983-08-11'", "DATE"),
+        ("coalesce(email, '') = 'kenji.bauer@example.com'", "EMAIL"),
+        ("CAST(email AS VARCHAR) = 'kenji.bauer@example.com'", "EMAIL"),
     ],
 )
 def test_a_refused_equality_on_a_typed_value_says_the_user_can_get_its_token(keyed_gateway, where, kind):
@@ -160,11 +174,17 @@ def test_a_refused_equality_on_a_typed_value_says_the_user_can_get_its_token(key
 
 @pytest.mark.parametrize(
     "where",
-    ["email LIKE '%@example.com'", "full_name > 'M'", "birth_date BETWEEN '1980-01-01' AND '1990-01-01'"],
+    [
+        "email LIKE '%@example.com'",
+        "full_name > 'M'",
+        "birth_date BETWEEN '1980-01-01' AND '1990-01-01'",
+        "split_part(email, '@', 2) = 'example.com'",
+        "substr(email, 1, 5) = 'kenji'",
+    ],
 )
 def test_a_refused_range_or_pattern_says_nothing_of_pseudogate_token(keyed_gateway, where):
-    # A token matches only the whole value it was made from, so it cannot serve a range or a pattern,
-    # while an equality on the same server gets the line.
+    # A token matches only the whole value it was made from, so it cannot serve a range, a pattern
+    # or an equality on a piece of the value, while an equality on the same server gets the line.
     assert TOKEN_FACT.format(kind="EMAIL") in typed_filter_refusal(keyed_gateway, f"email = '{KENJI}'")
     assert "pseudogate token" not in typed_filter_refusal(keyed_gateway, where)
 
@@ -180,3 +200,26 @@ def test_a_server_without_a_fixed_key_says_nothing_of_pseudogate_token(keyed_gat
         unkeyed.backend.close()
     assert TOKEN_FACT.format(kind="EMAIL") in typed_filter_refusal(keyed_gateway, f"email = '{KENJI}'")
     assert "pseudogate token" not in unkeyed_refusal
+
+
+# The customers table as a Postgres server reads it. A refusal in the rewrite comes before any
+# query, so no database is needed.
+POSTGRES_CUSTOMERS = Catalog(
+    "postgres",
+    [Table("public", "customers", [Column("id", "integer"), Column("email", "text", kind="EMAIL")])],
+    search_schemas=["public"],
+)
+
+
+def test_an_equality_on_a_cast_that_cuts_the_token_says_nothing_of_pseudogate_token():
+    # Postgres cuts a value cast to VARCHAR(5) to five characters with no error, so no whole token
+    # can match it; a cast that keeps every character still can.
+    def refusal(sql: str) -> Refused:
+        with pytest.raises(Refused) as refused:
+            rewrite(sql, POSTGRES_CUSTOMERS, max_rows=10)
+        return refused.value
+
+    cut = refusal("SELECT id FROM customers WHERE CAST(email AS VARCHAR(5)) = 'kenji'")
+    kept = refusal(f"SELECT id FROM customers WHERE CAST(email AS VARCHAR(255)) = '{KENJI}'")
+    assert (cut.reason, cut.token_kind) == ("typed-filter", None)
+    assert (kept.reason, kept.token_kind) == ("typed-filter", "EMAIL")

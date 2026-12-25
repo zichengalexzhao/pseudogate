@@ -1,5 +1,5 @@
-"""The audit log: one JSON line for each query an agent or a Postgres client sends, and for
-each lookup ``pseudogate reveal`` makes.
+"""The audit log: one JSON line for each query an agent or a Postgres client sends, for
+each lookup ``pseudogate reveal`` makes, and for each run of ``pseudogate token``.
 
 A line says who asked (the MCP client and, over HTTP, the person signed in), what they
 sent, what pseudogate sent to the database, which tables and columns that reads, and how
@@ -30,7 +30,7 @@ class Entry:
     """One query, filled in as the gateway handles it."""
 
     tool: str
-    sql: str | None  # None for a reveal lookup, which takes a token, not SQL
+    sql: str | None  # None for a reveal lookup or a token run, which take a token or values, not SQL
     client: str | None = None
     user: dict | None = None  # who signed in over HTTP: subject, name and client_id; None over stdio
     outcome: str = "error"  # ok, refused (before the database), error (by the database or query_timeout) or withheld
@@ -40,7 +40,9 @@ class Entry:
     phi: bool = False  # PHI mode was on
     stored_text: bool = False  # the reply holds text cells the gateway marks as stored data
     built_marks: bool = False  # the reply shows [personal data] in a column whose value the query builds
-    kinds: set[str] | None = None  # in PHI mode, the token kinds of the result, read before stand-ins replace them
+    # The token kinds to log in place of those read from the result's rows: in PHI mode, read
+    # before stand-ins replace them, and for a token run, the kind the person asked for.
+    kinds: set[str] | None = None
     token: str | None = None  # the token a reveal lookup looks for; never the value it finds
     at: datetime.datetime = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
     started: float = field(default_factory=time.monotonic)

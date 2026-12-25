@@ -220,7 +220,7 @@ def rewrite(
         settled_outputs = _settled_outputs(tree, sources)
     else:
         token_column = _token_column_finder(sources)
-        _refuse_typed_filters(tree, token_column)
+        _refuse_typed_filters(tree, token_column, dialect)
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
         text_pieces = phi_rules.cut_pieces(tree, phi_rules.check_text(tree, sources))
@@ -876,7 +876,7 @@ def _token_column_finder(sources: list[tuple[exp.Table, Table]]):
     return find
 
 
-def _refuse_typed_filters(tree: exp.Expression, token_column) -> None:
+def _refuse_typed_filters(tree: exp.Expression, token_column, dialect: str) -> None:
     """Refuse comparisons of a personal column with a typed value.
 
     The comparison could never match, because the column is a token by then. Refusing
@@ -899,16 +899,35 @@ def _refuse_typed_filters(tree: exp.Expression, token_column) -> None:
                 continue
             if any(_is_typed_value(other) for j, other in enumerate(sides) if j != i):
                 name, kind = found.name, found.kind
+                # A token matches only the whole value it was made from, so it can stand in for
+                # a typed value in an equality on the whole token, never in a range, a pattern or
+                # an equality on a piece of it, such as split_part(email, '@', 2).
+                whole = _whole_token(side, token_column, dialect) if isinstance(node, _EQUALITIES) else None
                 raise Refused(
                     "typed-filter",
                     f"{name} comes back as a token ({kind}_...), so it cannot be compared with a "
                     f"typed value. Compare it with a token from an earlier result "
                     f"({name} = '{kind}_0123456789abcdef'), join on {name}, or count it with "
                     f"COUNT(DISTINCT {name}).",
-                    # A token matches only the whole value it was made from, so it can stand in
-                    # for a typed value in an equality, never in a range or a pattern.
-                    token_kind=kind if isinstance(node, _EQUALITIES) else None,
+                    token_kind=None if whole is None else whole.kind,
                 )
+
+
+def _whole_token(side: exp.Expression, token_column, dialect: str) -> Column | None:
+    """The token column this side of a comparison gives back whole: the column itself, or one
+    wrapped only in what _passes_token lets its tokens through, with no cast that cuts them."""
+    for node in side.find_all(exp.Column):
+        found = token_column(node)
+        if found is None:
+            continue
+        child, parent = node, node.parent
+        while child is not side and _passes_token(parent, child.arg_key):
+            if isinstance(parent, (exp.Cast, exp.TryCast)) and _cuts_token(parent.to, found, dialect):
+                break
+            child, parent = parent, parent.parent
+        if child is side:
+            return found
+    return None
 
 
 # Parts of a window or subquery that only choose which rows it reads, how they are grouped
