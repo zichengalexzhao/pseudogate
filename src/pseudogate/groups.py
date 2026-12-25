@@ -1,0 +1,304 @@
+"""Tables that answer only in groups of enough people.
+
+A marked table names its person column, whose distinct values count the people a group holds
+(orders: customer_id), and a minimum. A query that reads a marked table runs only when its
+outermost SELECT groups that table's rows, read in its own FROM or JOIN, with GROUP BY or with
+aggregates and no GROUP BY, and reads each column outside an aggregate only through what GROUP BY
+names. For each reference to a marked table the rewrite adds count(DISTINCT person) as one of
+the last output columns, so the database counts each group's people and only the counts leave it. The gateway then drops each row whose count is under its
+minimum, before any cleaning or stand-in swap, removes the counts, and says how many groups it
+left out. Dropping rows from the result, rather than adding a HAVING to the SQL, is what lets
+the reply say so, and a row read is refused, since it would return the person a hidden group holds.
+
+Not stopped here: two answers that each hold enough people can be subtracted to find the group
+they differ by, and an aggregate can pick one person's rows inside a large group, as
+sum(CASE WHEN id = 29 THEN total END) does.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+
+from sqlglot import exp
+
+from . import phi as phi_rules
+from .catalog import Column, Table, ascii_lower
+from .refusal import Refused
+
+# The minimum when the owner names none. Google Ads Data Hub returns a result row only when it
+# holds at least 50 users, the threshold it pairs with checks for differences between results.
+MIN_PEOPLE = 50
+
+REASON = "groups-only"
+WAY_FORWARD = "Send GROUP BY with count, sum or avg instead."
+
+# Each returns a number computed over the whole group. Every other aggregate is refused: min,
+# max, any_value, arg_max, first, list, array_agg, string_agg, mode, median and the percentiles
+# return one row's value, which a group of enough people does not hide.
+ALLOWED_AGGREGATES = (
+    exp.Count, exp.CountIf, exp.Sum, exp.Avg, exp.Stddev, exp.StddevPop, exp.StddevSamp, exp.Variance, exp.VariancePop,
+)  # fmt: skip
+# The same aggregates under DuckDB names sqlglot does not know, which arrive as Anonymous.
+SAME_AGGREGATES = frozenset({"count_star", "mean", "favg", "fsum", "kahan_sum", "sumkahan"})
+# The aggregates and aggregate macros in rewrite.DEFAULT_ALLOWED_FUNCTIONS, which also arrive as
+# Anonymous: arbitrary is any_value, histogram and the JSON and list aggregates return every value.
+OTHER_AGGREGATES = frozenset({
+    "arbitrary", "entropy", "geomean", "geometric_mean", "histogram", "json_arrayagg", "json_group_array",
+    "json_group_object", "jsonb_agg", "list_agg", "mad", "product", "reservoir_quantile", "sem", "weighted_avg",
+})  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Rule:
+    """How a marked table is counted."""
+
+    person: str  # the column whose distinct values are the people; a row where it is NULL counts as no one
+    minimum: int = MIN_PEOPLE
+
+
+@dataclass(frozen=True)
+class Count:
+    """A people count the rewrite added as an output column."""
+
+    table: str  # the marked table's display name
+    person: str  # its person column, as the catalog spells it
+    minimum: int
+    name: str  # the output column's name, lower case
+    # Counted from the end of the output columns, -1 being the last: a star's width is known only
+    # to the database.
+    position: int
+
+
+@dataclass(frozen=True)
+class Marked:
+    """A reference to a marked table in the query."""
+
+    node: exp.Table
+    table: Table
+    rule: Rule
+    person: Column
+    qualifier: exp.Identifier  # the name the query reads the table by, its alias or else its own name
+
+
+def check(
+    tree: exp.Expression,
+    sources: list[tuple[exp.Table, Table]],
+    rules: Mapping[str, Rule],
+    *,
+    phi: bool,
+    functions: frozenset[str],
+    named: Callable[[exp.Expression], str],
+    dialect: str,
+) -> list[Marked]:
+    """The query's references to marked tables, keyed by display name in ``rules``; refused unless
+    the query groups them as the module says.
+
+    ``functions`` are the dialect's default allowed functions, of which only the scalar ones run
+    on a marked table: an owner-added function could be an aggregate that returns one row's value.
+    ``named`` gives how a refusal names a function, as the query wrote it.
+    """
+    marked = []
+    for node, table in sources:
+        rule = rules.get(table.display_name)
+        if rule is not None:
+            alias = node.args.get("alias")
+            qualifier = alias.this if isinstance(alias, exp.TableAlias) and alias.this else node.this
+            marked.append(Marked(node, table, rule, _person(table, rule, phi), qualifier.copy()))
+    if not marked:
+        return []
+
+    def refuse(problem: str) -> Refused:
+        return Refused(REASON, f"{problem} {_answers(marked)} {WAY_FORWARD}")
+
+    if not isinstance(tree, exp.Select):
+        raise refuse("UNION, INTERSECT and EXCEPT are not run on a table that answers only in groups.")
+    for reference in marked:
+        if not _in_own_from(reference.node, tree):
+            raise refuse(
+                f"{reference.table.display_name} is read inside a CTE, a subquery, a parenthesized join or LATERAL, and a "
+                "table that answers only in groups is read only in the FROM or JOIN of the outermost SELECT."
+            )
+        if reference.node.args.get("pivots"):
+            raise refuse("PIVOT and UNPIVOT are not run on a table that answers only in groups.")
+    if tree.args.get("kind"):
+        raise refuse(f"SELECT AS {tree.args['kind']} is not run on a table that answers only in groups.")
+    if tree.find(exp.Window):
+        raise refuse("Window functions (OVER) are not run on a table that answers only in groups.")
+    if tree.find(exp.Rollup, exp.Cube, exp.GroupingSets):
+        raise refuse("ROLLUP, CUBE and GROUPING SETS are not run on a table that answers only in groups.")
+    if tree.args.get("distinct"):
+        raise refuse("SELECT DISTINCT is not run on a table that answers only in groups; GROUP BY gives one row per group.")
+    # Every scope, not only the outermost SELECT's: on Postgres an aggregate in a subquery over
+    # the outer query's columns, as in (SELECT max(o.total)), is computed in the outer query.
+    for node in tree.find_all(exp.AggFunc, exp.Anonymous, exp.AnonymousAggFunc):
+        if isinstance(node, ALLOWED_AGGREGATES):
+            continue
+        name = ascii_lower(str(node.name)) if isinstance(node, (exp.Anonymous, exp.AnonymousAggFunc)) else None
+        # sqlglot reads ALL or SOME over an array, as in city <> ALL (ARRAY['x']), as a call, and
+        # rewrite's node check has refused every other use of those names.
+        if name in ("all", "some") or name in SAME_AGGREGATES or (name in functions and name not in OTHER_AGGREGATES):
+            continue
+        if name is not None and name not in functions:
+            raise refuse(
+                f"{named(node)}() is not run on a table that answers only in groups: pseudogate cannot tell whether "
+                "it returns one row's value."
+            )
+        raise refuse(
+            f"{named(node)}() is not run on a table that answers only in groups. Of the aggregates only count, "
+            "count(DISTINCT ...), sum, avg, stddev and variance run there: one such as min, max or string_agg "
+            "returns one row's value."
+        )
+    if tree.args.get("group") is None and not _aggregates(tree):
+        raise refuse("The outermost SELECT reads rows without grouping them.")
+    # MariaDB answers such a column with one row's value: its default sql_mode allows it, and its
+    # ONLY_FULL_GROUP_BY misses a column read through a derived table, as the rewrite reads each table.
+    ungrouped = _ungrouped(tree)
+    if ungrouped is not None:
+        raise refuse(
+            f"{ungrouped.sql(dialect=dialect)} is read outside an aggregate and is not in GROUP BY, so it could "
+            "return one row's value."
+        )
+    return marked
+
+
+def add_counts(tree: exp.Select, marked: list[Marked]) -> tuple[Count, ...]:
+    """Append count(DISTINCT person) for each marked reference to the select list, in order."""
+    counts = []
+    for index, reference in enumerate(marked):
+        name = f"pseudogate_people_{index + 1}"
+        person = exp.Column(this=exp.to_identifier(reference.person.name, quoted=True), table=reference.qualifier.copy())
+        counted = exp.Count(this=exp.Distinct(expressions=[person]))
+        tree.append("expressions", exp.alias_(counted, name, quoted=True))
+        counts.append(Count(reference.table.display_name, reference.person.name, reference.rule.minimum, name, index - len(marked)))
+    return tuple(counts)
+
+
+def left_out(groups: int, counts: tuple[Count, ...]) -> str:
+    """The sentence a reply adds when ``groups`` rows were dropped for holding too few people."""
+    minimums = {count.table: count.minimum for count in counts}
+    was = "group was" if groups == 1 else "groups were"
+    if len(set(minimums.values())) == 1:
+        minimum = counts[0].minimum
+        tables = list(minimums)
+        answer = "answers" if len(tables) == 1 else "answer"
+        held = f"{groups} group held fewer than {minimum} people and was" if groups == 1 else (
+            f"{groups} groups held fewer than {minimum} people each and were"
+        )
+        return f"{held} left out: {_listed(tables)} {answer} only in groups of at least {minimum} people."
+    rules = "; ".join(f"{table} answers only in groups of at least {minimum} people" for table, minimum in minimums.items())
+    return f"{groups} {was} left out for holding fewer people than a table's minimum: {rules}."
+
+
+def _person(table: Table, rule: Rule, phi: bool) -> Column:
+    found = [c for c in table.columns if c.name == rule.person] or [
+        c for c in table.columns if ascii_lower(c.name) == ascii_lower(rule.person)
+    ]
+    # A person column the query cannot read would fail in the database, or count something else.
+    if len(found) != 1 or found[0].hidden or (phi and found[0].change in phi_rules.HIDDEN):
+        raise Refused(
+            REASON,
+            f"{table.display_name} answers only in groups of people counted by {rule.person}, a column pseudogate "
+            "does not serve, so no query on it runs. Ask the person running pseudogate to name a column it serves.",
+        )
+    return found[0]
+
+
+def _answers(marked: list[Marked]) -> str:
+    rules = {reference.table.display_name: reference for reference in marked}
+    return " ".join(
+        f"{name} answers only in groups of at least {reference.rule.minimum} people, counted by {reference.person.name}."
+        for name, reference in rules.items()
+    )
+
+
+def _in_own_from(node: exp.Table, select: exp.Select) -> bool:
+    return isinstance(node.parent, (exp.From, exp.Join)) and node.parent.parent is select
+
+
+def _aggregates(select: exp.Select) -> bool:
+    """Whether the select list or HAVING of this SELECT itself, outside its subqueries, holds an aggregate."""
+    pending = [*select.expressions, select.args.get("having")]
+    while pending:
+        node = pending.pop()
+        if node is None or isinstance(node, exp.Query):
+            continue
+        if isinstance(node, ALLOWED_AGGREGATES) or (
+            isinstance(node, exp.Anonymous) and ascii_lower(str(node.name)) in SAME_AGGREGATES
+        ):
+            return True
+        pending.extend(node.iter_expressions())
+    return False
+
+
+def _ungrouped(select: exp.Select) -> exp.Expression | None:
+    """The first column or star the select list, HAVING or ORDER BY reads outside an aggregate and
+    outside every expression GROUP BY names; None when there is none."""
+    items = [item.this if isinstance(item, exp.Alias) else item for item in select.expressions]
+    aliases = {ascii_lower(item.alias) for item in select.expressions if isinstance(item, exp.Alias)}
+    group = select.args.get("group")
+    grouped: list[exp.Expression] = []
+    if group is not None and group.args.get("all"):
+        grouped = list(items)
+    elif group is not None:
+        for node in group.expressions:
+            grouped.append(node)
+            # GROUP BY 2 and GROUP BY an output name group by that item of the select list.
+            if isinstance(node, exp.Literal) and not node.is_string and node.name.isdigit():
+                if 0 < int(node.name) <= len(items):
+                    grouped.append(items[int(node.name) - 1])
+            elif isinstance(node, exp.Column) and not node.table:
+                grouped.extend(
+                    item.this for item in select.expressions
+                    if isinstance(item, exp.Alias) and ascii_lower(item.alias) == ascii_lower(node.name)
+                )  # fmt: skip
+    having, order = select.args.get("having"), select.args.get("order")
+    pending = [(node, False) for node in items]
+    pending += [(node, True) for node in (having, order) if node is not None]
+    while pending:
+        node, named_output = pending.pop(0)
+        if any(_same(node, other) for other in grouped):
+            continue
+        if isinstance(node, (exp.AggFunc, exp.Filter)) or (
+            isinstance(node, exp.Anonymous) and ascii_lower(str(node.name)) in SAME_AGGREGATES
+        ):
+            continue
+        if isinstance(node, exp.Star) or (isinstance(node, exp.Column) and isinstance(node.this, exp.Star)):
+            return node
+        if isinstance(node, exp.Column):
+            # HAVING and ORDER BY can name an item of the select list by its output name.
+            if not (named_output and not node.table and ascii_lower(node.name) in aliases):
+                return node
+            continue
+        pending.extend((child, named_output) for child in node.iter_expressions())
+    return None
+
+
+def _same(one: exp.Expression, other: exp.Expression) -> bool:
+    """Whether two expressions are the same, as GROUP BY matches them: names in any case, and a
+    column without a table name matching that column of any table."""
+    if isinstance(one, exp.Column) and isinstance(other, exp.Column):
+        tables = (ascii_lower(one.table), ascii_lower(other.table))
+        return ascii_lower(one.name) == ascii_lower(other.name) and ("" in tables or tables[0] == tables[1])
+    if type(one) is not type(other):
+        return False
+    for key in one.args.keys() | other.args.keys():
+        mine, theirs = one.args.get(key), other.args.get(key)
+        mine = mine if isinstance(mine, list) else [mine]
+        theirs = theirs if isinstance(theirs, list) else [theirs]
+        if len(mine) != len(theirs):
+            return False
+        for a, b in zip(mine, theirs):
+            if isinstance(a, exp.Expression) and isinstance(b, exp.Expression):
+                if not _same(a, b):
+                    return False
+            elif isinstance(a, str) and isinstance(b, str) and isinstance(one, (exp.Identifier, exp.Anonymous)):
+                if ascii_lower(a) != ascii_lower(b):
+                    return False
+            elif (a or None) != (b or None):
+                return False
+    return True
+
+
+def _listed(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]

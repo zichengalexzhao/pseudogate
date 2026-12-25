@@ -87,6 +87,9 @@ class Entry:
                 {"table": table.display_name, "column": column.part_name, "part_of": column.name, "part": column.part}
                 for table, column in query.parts
             ]
+        if query is not None and query.group_counts:
+            # How many groups were left out for holding too few people; never what they held.
+            fields["hidden_groups"] = result.hidden_groups if result else None
         if self.phi:
             fields["phi"] = "safe_harbor"
         if self.token is not None:

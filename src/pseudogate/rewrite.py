@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
@@ -24,6 +24,7 @@ from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
 from sqlglot.tokens import TokenType
 
+from . import groups as group_rules
 from . import parts as part_rules
 from . import phi as phi_rules
 from .catalog import Catalog, Column, Table, ascii_lower, normalize
@@ -237,6 +238,10 @@ class Rewritten:
     # The subset of cleaned outputs that carry native JSON protected by key names.
     json_key_columns: frozenset[int] = frozenset()
     json_output_width: int | None = None
+    # The people counts added as the last output columns, one for each reference to a table that
+    # answers only in groups. They are not the client's: the gateway drops each row with a count
+    # under its minimum, then removes them.
+    group_counts: tuple[group_rules.Count, ...] = ()
 
     def params(self, key: TokenKey) -> list | None:
         """The bind parameters for ``sql`` on DuckDB or Postgres, or None when it takes none."""
@@ -266,9 +271,11 @@ def rewrite(
     search_words: SearchWords | None = None,
     searchable: Callable[[Table, Column], bool] = lambda table, column: False,
     observe_access: bool = False,
+    groups_only: Mapping[str, group_rules.Rule] | None = None,
 ) -> Rewritten:
-    """``search_words`` is the term check a keyword search on cleaned text is held to, and
-    ``searchable`` tells which cleaned text columns a search runs on."""
+    """``search_words`` is the term check a keyword search on cleaned text is held to,
+    ``searchable`` tells which cleaned text columns a search runs on, and ``groups_only`` maps the
+    display name of each table that answers only in groups to how its people are counted (groups.py)."""
     dialect = catalog.dialect
     words = _strictest_search_words() if search_words is None else search_words
     tree = _parse_one(sql, catalog)
@@ -285,6 +292,16 @@ def rewrite(
                 f"Table {node.sql(dialect=dialect)} is not available. {UNKNOWN_TABLE_HINT}",
             )
         sources.append((node, table))
+    # Before the other checks: a row read on a marked table is refused for that first, whatever else it does.
+    marked = group_rules.check(
+        tree,
+        sources,
+        groups_only or {},
+        phi=phi is not None,
+        functions=DEFAULT_ALLOWED_FUNCTIONS[dialect],
+        named=lambda node: _operation(node, sql, dialect),
+        dialect=dialect,
+    )
 
     named_columns = frozenset(
         ascii_lower(node.name) for node in tree.find_all(exp.Column) if not isinstance(node.this, exp.Star)
@@ -372,6 +389,9 @@ def rewrite(
             uses_key = uses_key or any(c.change == phi_rules.FAKE for c in table.columns)
         else:
             uses_key = uses_key or bool(table.personal)
+    # After every trace of the select list, whose outputs are the client's alone. The counts read
+    # the token subqueries, so a person column that holds tokens is counted by its tokens, one per value.
+    group_counts = group_rules.add_counts(tree, marked)
 
     def search_reads_now() -> tuple[SearchRead, ...]:
         # After the tables were replaced, so each copied condition reads as the second query does.
@@ -417,6 +437,7 @@ def rewrite(
         searches=tuple(searches),
         search_reads=search_reads,
         parts=list({id(c): (t, c) for t, listed in served_parts.values() for c in listed}.values()),
+        group_counts=group_counts,
     )
 
 

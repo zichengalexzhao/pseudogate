@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 
 from . import parts as part_rules
+from . import groups as group_rules
 from . import phi as phi_rules
 from .audit import AuditLog, Entry, token_kinds
 from .backends import QUERY_CANCELED, DatabaseError, MissingColumn, QueryTimeout, Result, human_bytes
@@ -147,6 +148,7 @@ class Gateway:
         search_words: frozenset[str] = frozenset(),
         search_rows: int = DEFAULT_SEARCH_ROWS,
         search_columns: list[Label] | None = None,
+        groups_only: dict[str, group_rules.Rule] | None = None,
     ):
         self.backend = backend
         self.catalog = catalog
@@ -168,6 +170,8 @@ class Gateway:
         self.search_rows = search_rows  # the most different texts one keyword search reads and cleans
         # The owner's list of the columns keyword search runs on, None for every cleaned text column.
         self.search_columns = search_columns
+        # Tables that answer only in groups of enough people, by display name (groups.py).
+        self.groups_only: dict[str, group_rules.Rule] = dict(groups_only or {})
         self._clean_hints: dict = {}  # each hint's _unchanged_by_cleaning verdict, kept for the run
         # Reloads the catalog while the server runs (refresh.Refresh), or None when it never does.
         # A reload replaces self.catalog whole, so each tool reads it once, before which tables wait.
@@ -415,12 +419,15 @@ class Gateway:
         shown: set[str] = set()
         lines.append(_table(result, shown))
         if result.truncated:
+            shown = f"{len(result.rows)} of the first" if result.hidden_groups else "the first"
             lines.append(
-                f"Showing the first {self.max_rows} rows; more rows were cut. "
+                f"Showing {shown} {self.max_rows} rows; more rows were cut. "
                 "Add filters, GROUP BY or a smaller LIMIT to see fewer."
             )
         else:
             lines.append(f"{len(result.rows)} row{'s' if len(result.rows) != 1 else ''}.")
+        if result.hidden_groups:
+            lines.append(group_rules.left_out(result.hidden_groups, entry.query.group_counts))
         if entry.built_marks:
             lines.append(BUILT_MARK_NOTE)
         if result.searched:
@@ -534,6 +541,7 @@ class Gateway:
                         search_words=self.search,
                         searchable=self.searchable,
                         observe_access=entry.executions is not None,
+                        groups_only=self.groups_only,
                     )
                 except Refused as refusal:
                     if refusal.reason in ("unknown-table", "unknown-column") and on_demand.reloaded(catalog):
@@ -565,6 +573,10 @@ class Gateway:
                 query, read_bytes = self._match_searches(query, catalog, entry, max_rows)
                 entry.query = query
             result = self._execute(entry, query, max_rows)
+            if query.group_counts:
+                # First: no cleaner, stand-in or trace of the select list sees a row left out or a
+                # count, and the JSON width below counts the client's columns alone.
+                result = _drop_small_groups(result, query.group_counts, entry)
             if query.json_output_width is not None:
                 if len(result.columns) != query.json_output_width:
                     entry.outcome = "withheld"
@@ -1263,6 +1275,31 @@ def _phi_clean_positions(settled: tuple[str | None, ...] | None, columns: list[s
     if any(name is not None and ascii_lower(name) != ascii_lower(column) for name, column in zip(settled, columns)):
         return None
     return frozenset(i for i, name in enumerate(settled) if name is None)
+
+
+def _drop_small_groups(result: Result, counts: tuple[group_rules.Count, ...], entry: Entry) -> Result:
+    """The result without each row whose people count is under its minimum, and without the counts."""
+    width = len(result.columns) - len(counts)
+    if width < 1 or [ascii_lower(str(name)) for name in result.columns[width:]] != [count.name for count in counts]:
+        entry.outcome = "withheld"
+        logger.error("withheld a result whose people counts did not line up")
+        raise GatewayError(
+            "The result was withheld because pseudogate could not find the people counts it adds to a query on a "
+            "table that answers only in groups. Ask the person running pseudogate to check it."
+        )
+    rows = [row[:width] for row in result.rows if all(_enough(row[count.position], count.minimum) for count in counts)]
+    return replace(
+        result,
+        columns=result.columns[:width],
+        rows=rows,
+        types=result.types[:width] if result.types is not None else None,
+        hidden_groups=len(result.rows) - len(rows),
+    )
+
+
+def _enough(people, minimum: int) -> bool:
+    # A count no database gives, such as NULL or text, holds no one.
+    return isinstance(people, (int, decimal.Decimal)) and not isinstance(people, bool) and people >= minimum
 
 
 def _built_positions(built: tuple[bool, ...] | None, columns: list[str]) -> frozenset[int] | None:
