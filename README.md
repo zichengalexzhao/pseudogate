@@ -423,9 +423,9 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 
 | Tool | What it does |
 | --- | --- |
-| `schema` | Every table in one reply: names, column names and types, token kinds, primary keys, foreign keys, any table note and each column's note cut at 120 characters. A column that comes back as stored also shows its few short values or a date's first and last (see below). No sample rows. The server instructions tell the agent to start here |
-| `list_tables` | Tables the agent can read, their descriptions, which columns come back as tokens, and which the owner hid (in PHI mode, what each column becomes) |
-| `describe_table` | Columns, types, descriptions and three sample rows, already tokenized |
+| `schema` | Every table in one reply: names, column names and types, token kinds, each part the owner serves beside a token, primary keys, foreign keys, any table note and each column's note cut at 120 characters. A column that comes back as stored also shows its few short values or a date's first and last (see below). No sample rows. The server instructions tell the agent to start here |
+| `list_tables` | Tables the agent can read, their descriptions, which columns come back as tokens, which the owner hid, and any part served beside a token (in PHI mode, what each column becomes) |
+| `describe_table` | Columns, types, descriptions and three sample rows, already tokenized, with any part served beside a token |
 | `run_query` | One read-only `SELECT`, returned as a short table, cut at the row cap with a note |
 
 Each has a title and is marked read-only (`readOnlyHint`) and closed-world
@@ -577,6 +577,9 @@ The agent can:
 - follow one person across queries: `WHERE email = 'EMAIL_46f07896c99f4c28'`
 - rank rows within each person, such as each customer's latest order:
   `QUALIFY row_number() OVER (PARTITION BY email ORDER BY ordered_on DESC) = 1`
+- work out an age, or group people by birth year or 3-digit ZIP area, when the owner serves
+  a part beside the token (see
+  [A year or 3-digit ZIP beside a token](#a-year-or-3-digit-zip-beside-a-token))
 
 pseudogate refuses, with a message saying what to do instead:
 
@@ -654,6 +657,54 @@ email, birth_date.
 
 Any other database error is passed on in the database's words, without the lines that
 quote the SQL it ran: that SQL is the rewritten query, not the one the agent wrote.
+
+### A year or 3-digit ZIP beside a token
+
+A personal date comes back as a token, so the agent cannot work out an age or count people
+by birth year from it, and a ZIP code token cannot group people by area. When the owner lists
+the column under `parts:` in the config file, pseudogate serves a part beside the token,
+worked out in the database with the SQL PHI mode uses:
+
+```yaml
+parts:
+  customers.birth_date: year   # serves customers.birth_date_year
+  patients.zip: zip3           # serves patients.zip_zip3
+```
+
+- `year`, on a date or timestamp column, serves `<column>_year`: the year as a whole number,
+  which the agent can filter, group and compute on, as in
+  `avg(extract(year from current_date) - birth_date_year)`. Unlike PHI mode, it does not
+  group years 90 or more years back, so an age worked out from it is exact.
+- `zip3`, on a text or number column, serves `<column>_zip3`: the first 3 digits of the ZIP
+  code, as text. As in PHI mode, a 3-digit area that held 20,000 people or fewer in the 2020
+  Census comes back as `000`. A query that tests the part with `=`, `<>`, `IN` or a null-safe
+  test against such an area's digits, such as `zip_zip3 = '821'`, is refused (reason
+  `small-area`), since no row holds them; compare it with `'000'` to count those areas together.
+
+No part exists until the owner lists its column. The column itself still comes back as its
+token, and its stored value never leaves the database. A part is read only by name: `SELECT *`
+leaves it out, so `SELECT * FROM customers` returns the same columns with or without one, and
+a CTE or subquery that selects `*` from the table does not have it. On Postgres, MySQL and
+MariaDB, a bare `*` in a query that names a part returns that part too when its `FROM` holds a
+`USING` or `NATURAL` join, a lateral join, or an item other than a table, a CTE or a named
+subquery, such as a `VALUES` list or `UNNEST`; `t.*` never does. `schema` marks each part
+`part-of:` its column and `describe_table` lists it right after that column; `list_tables`
+names it on its table's line, and the Postgres endpoint's catalog copy lists it after the
+table's columns.
+
+When the agent treats such a column as a date or ZIP code, as in `year(birth_date)`,
+`birth_date > DATE '1990-01-01'` or a query the database rejects for comparing the token with a
+date, the answer names the part to use; with no part listed, it says the owner can serve one
+by adding the column under `parts:`, and so does the answer to a query that names a part not
+listed. An agent asked for an age may read `schema` and stop before sending a query, so while
+no part is listed, `schema` marks a token date or timestamp column, and a token column named
+like a ZIP code, with the part it could serve, as in
+`birth_date date token:DATE part-off:birth_date_year`, and ends with a line saying the owner
+can serve it under `parts:`. `pseudogate check` lists each part served, and warns about an entry that matches no
+column, a column of the wrong type, a column hidden by its name, or a part whose name a
+column of the table already has. PHI mode serves no part, since its years and 3-digit ZIPs
+already come back in place of their columns, and warns that `parts:` is not used. The audit
+log names the parts each query read.
 
 ## Tokens
 
@@ -1558,6 +1609,8 @@ personal:                    # column: token kind
   customers.full_name: PERSON
   sales.customers.phone: PHONE   # schema.table.column
   "*.email": EMAIL               # this column in any table
+parts:                       # column: year or zip3, served beside its token
+  customers.birth_date: year     # serves customers.birth_date_year
 dbt_manifest: target/manifest.json   # relative to this file
 max_rows: 100                # row cap per result
 query_timeout: 30            # seconds a query may run before it is stopped
@@ -1696,7 +1749,8 @@ also warns when a client settings file or a `.env` file in the agent's folder se
 `PSEUDOGATE_TOKEN_KEY`, and, for Postgres, MySQL, MariaDB or BigQuery, names
 the limit on where the HMAC pads can be recorded. It does not move the key or change
 logging. It prints no value from the database and no secret. A `raw` line names a column that
-comes back as stored. A `hidden` line names a column the owner hid.
+comes back as stored. A `hidden` line names a column the owner hid. A `part` line names each
+part served beside a token, and warns about each `parts:` entry that serves none.
 
 ```sh
 pseudogate check --demo
@@ -2038,6 +2092,7 @@ ranges, get no line. It is off unless set. A line holds:
 | `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, one per searched column; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql` and never written |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |
+| `parts` | the parts it read (see [A year or 3-digit ZIP beside a token](#a-year-or-3-digit-zip-beside-a-token)), each with its `table`, `column`, the `part_of` column and the `part`, `year` or `zip3`; absent when it read none |
 | `token_kinds` | the token kinds in the result, such as `EMAIL`; in PHI mode, the kinds of its stand-ins; for `token`, the kind it printed tokens of |
 | `rows`, `truncated` | how many rows the agent received, and whether they were cut at the row cap; for `reveal`, how many values matched the token; for `token`, how many values it was given |
 | `ms` | how long it took |

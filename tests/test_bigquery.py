@@ -7,7 +7,9 @@ cancelled, and reading every table through the subquery of its checked columns s
 bytes than reading the table directly, and (the plan's catalog refresh part) a catalog reload
 gives a column added after startup its policy tag's kind and a new table its keys, keeps
 unqualified names in the startup dataset, and reads the tables' descriptions several at a time,
-and (its review) the value check reads the last rows of a table too. The stand-in tests show
+and (its review) the value check reads the last rows of a table too, and (the plan's safe-parts
+part) a year part gives the demo shop's average age, is filtered and grouped and stays out of
+SELECT *, and a 3-digit ZIP part gives 000 for a small area, on BigQuery too. The stand-in tests show
 the order of jobs the gateway sends; the live tests run against a real BigQuery project and are
 skipped unless PSEUDOGATE_TEST_BIGQUERY_PROJECT names one (a free sandbox project is enough).
 Set PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an access token instead of Application Default
@@ -53,6 +55,7 @@ from pseudogate.fakes import Fakes
 from pseudogate.gateway import Gateway, GatewayError, missing_column_answer
 from pseudogate.hints import ValueHints
 from pseudogate.labels import apply_labels, labels_from_config
+from pseudogate.parts import apply_parts, rules_from_config
 from pseudogate.refresh import Refresh, Rules
 from pseudogate.reveal import look_up
 from pseudogate.rewrite import rewrite
@@ -950,3 +953,69 @@ def test_live_an_agent_reads_one_load_day_of_a_table_that_requires_a_partition_f
     )
     # The demo shop's 73 orders with an even id, worth 9459.97, were loaded on that day.
     assert table_rows(rows) == [["73", "9459.97", day.isoformat()]]
+
+
+def live_gateway_with_parts(client, parts: dict[str, str]) -> Gateway:
+    gateway = live_gateway(client, max_bytes=GIGABYTE)
+    apply_parts(gateway.catalog.tables, rules_from_config(parts))
+    return gateway
+
+
+def test_live_the_year_part_gives_the_average_age_and_stays_out_of_select_star(bigquery_demo):
+    gateway = live_gateway_with_parts(bigquery_demo, {"customers.birth_date": "year"})
+    top = TOP_CUSTOMER["id"]
+    age = gateway.run_query("SELECT avg(2026 - birth_date_year) AS age FROM customers")
+    grouped = gateway.run_query(
+        "SELECT birth_date_year, count(*) AS n FROM customers WHERE birth_date_year >= 1990 "
+        "GROUP BY birth_date_year ORDER BY birth_date_year"
+    )
+    named = gateway.run_query(f"SELECT birth_date, birth_date_year FROM customers WHERE id = {top}")
+    star = gateway.run_query(f"SELECT * FROM customers WHERE id = {top} AND birth_date_year > 1900")
+    joined = gateway.run_query(
+        f"SELECT * FROM customers c JOIN orders o ON o.customer_id = c.id WHERE c.id = {top} AND birth_date_year > 1900 LIMIT 1"
+    )
+    # The 40 birth years in shop.sql sum to 78,889: 2026 - 78,889 / 40 = 53.775. BigQuery's AVG of
+    # an INT64 is a FLOAT64, so the answer is the nearest double, such as 53.77499999999999.
+    assert float(table_rows(age)[0][0]) == pytest.approx(53.775)
+    assert table_rows(grouped) == [[year, "1"] for year in ("1992", "1993", "1994", "1995", "1999", "2003")]
+    assert table_rows(named) == [[expected_token("DATE", TOP_CUSTOMER["birth_date"]), TOP_CUSTOMER["birth_date"][:4]]]
+    customers = "id | full_name | email | phone | birth_date | city | signed_up_on"
+    assert star.splitlines()[0] == f"| {customers} |"
+    # BigQuery gives a result one name per column, so it names the second id column id_1.
+    assert joined.splitlines()[0] == f"| {customers} | id_1 | customer_id | ordered_on | total | status |"
+
+
+def test_live_a_zip_part_gives_the_first_3_digits_and_000_for_a_small_area(bigquery_client, tmp_path):
+    from google.cloud import bigquery
+
+    from pseudogate.demo import build_demo_duckdb
+
+    source = build_demo_duckdb(tmp_path / "clinic.duckdb", "clinic")
+    with duckdb.connect(str(source), read_only=True) as con:
+        patients = [{"id": i, "zip": z} for i, z in con.execute("SELECT id, zip FROM patients ORDER BY id").fetchall()]
+        providers = [{"id": i, "office_zip": z} for i, z in con.execute("SELECT id, office_zip FROM providers ORDER BY id").fetchall()]
+    names = {"patients": f"zip_patients_{uuid.uuid4().hex[:8]}", "providers": f"zip_providers_{uuid.uuid4().hex[:8]}"}
+    loads = (
+        (names["patients"], patients, [bigquery.SchemaField("id", "STRING"), bigquery.SchemaField("zip", "STRING")]),
+        (names["providers"], providers, [bigquery.SchemaField("id", "STRING"), bigquery.SchemaField("office_zip", "INT64")]),
+    )
+    bigquery_client.create_dataset(f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}", exists_ok=True)
+    try:
+        for name, rows, schema in loads:
+            table = f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.{name}"
+            bigquery_client.load_table_from_json(rows, table, job_config=bigquery.LoadJobConfig(schema=schema)).result()
+        gateway = live_gateway_with_parts(
+            bigquery_client, {f"{names['patients']}.zip": "zip3", f"{names['providers']}.office_zip": "zip3"}
+        )
+        zips = table_rows(gateway.run_query(f"SELECT id, zip_zip3 FROM {names['patients']} ORDER BY id"))
+        offices = table_rows(gateway.run_query(f"SELECT id, office_zip_zip3 FROM {names['providers']} ORDER BY id"))
+    finally:
+        for name in names.values():
+            bigquery_client.delete_table(f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.{name}", not_found_ok=True)
+    # clinic.sql: areas 821, 059 and 202 held 20,000 people or fewer in the 2020 Census, and
+    # 974, 100 and 021 more; office_zip is a number, so PR-02's 2134 is ZIP 02134.
+    assert zips == [
+        ["PT-0001", "974"], ["PT-0002", "000"], ["PT-0003", "000"], ["PT-0004", "000"],
+        ["PT-0005", "100"], ["PT-0006", "974"], ["PT-0007", "021"], ["PT-0008", "NULL"],
+    ]
+    assert offices == [["PR-01", "974"], ["PR-02", "021"], ["PR-03", "000"]]

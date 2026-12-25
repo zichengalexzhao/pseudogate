@@ -162,6 +162,9 @@ def tool_descriptions(gateway: Gateway | None, *, http: bool = False) -> dict[st
         phi = gateway.phi is not None
         dialect = f"{DIALECT_NAMES[gateway.catalog.dialect]} SQL"
         cap = f"{gateway.max_rows} row{'' if gateway.max_rows == 1 else 's'}"
+    # Named only where the owner turned a part on, as no other server has one to read.
+    served = [c for t in gateway.catalog.tables for c in t.parts] if gateway is not None and not phi else []
+    example = served[0].part_name if served else ""
     query = (
         f"Run one read-only SELECT statement in {dialect} and return the rows as a table, cut at {cap} "
         "with a note when more rows match."
@@ -197,10 +200,14 @@ def tool_descriptions(gateway: Gateway | None, *, http: bool = False) -> dict[st
             if searches
             else ""
         )
+        + (f"A column marked part-of, such as {example}, is the year or first 3 ZIP digits of a token column, "
+           "worked out in the database. " if served else "")
         + ("" if names else f"{NAMES_NEED_PRESIDIO} ")
         + SCHEMA_ROUTES,
         "list_tables": "List every table you can read, one line each: its name, column count, description, "
-        "which columns come back as tokens, which the owner hid"
+        "which columns come back as tokens, "
+        + ("which serve a year or 3-digit ZIP as a part, " if served else "")
+        + "which the owner hid"
         + (", and which text columns are searchable. " if searches else ". ")
         + LIST_TABLES_ROUTES,
         "describe_table": "Show one table's columns (type, what each comes back as, description) and up to "
@@ -211,6 +218,8 @@ def tool_descriptions(gateway: Gateway | None, *, http: bool = False) -> dict[st
         "joins, =, <>, IN and IS NULL against a token, COALESCE, CASE, ANY_VALUE, list and string aggregates, a cast to "
         "text that keeps the whole token and concatenation run; anything else, such as ORDER BY, lower or split_part, "
         "would read the token, not the value, and is refused. "
+        + (f"A part, such as {example}, is a value like any other column: filter, group and compute on it; "
+           "SELECT * leaves parts out, so name each one. " if served else "")
         + (
             "Text detected by values can only be selected, grouped, counted, tested for NULL and, where schema marks "
             "it searchable, searched with column ILIKE '%word%', or LIKE, NOT ILIKE or NOT LIKE, in WHERE, JOIN ON, "

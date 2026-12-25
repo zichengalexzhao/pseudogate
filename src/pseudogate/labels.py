@@ -38,8 +38,10 @@ class Label:
         return (self.table != "*") + bool(self.schema)
 
 
-def labels_from_config(personal: dict[str, str], section: str = "personal") -> list[Label]:
-    """Read ``column: KIND`` entries keyed ``table.column``, ``schema.table.column`` or ``*.column``."""
+def labels_from_config(personal: dict[str, str], section: str = "personal", check=check_kind) -> list[Label]:
+    """Read ``column: KIND`` entries keyed ``table.column``, ``schema.table.column`` or ``*.column``.
+
+    ``check`` reads each value, as a token kind for ``personal:`` or a part for ``parts:``."""
     labels = []
     for key, kind in personal.items():
         parts = str(key).split(".")
@@ -51,7 +53,7 @@ def labels_from_config(personal: dict[str, str], section: str = "personal") -> l
             raise ValueError(
                 f"{section} entry {key!r} must look like table.column, schema.table.column or *.column"
             )
-        labels.append(Label(schema, table, column, check_kind(kind)))
+        labels.append(Label(schema, table, column, check(kind)))
     return labels
 
 

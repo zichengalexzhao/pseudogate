@@ -334,7 +334,8 @@ def test_date_functions_on_a_token_column_say_the_column_holds_tokens(gateway, s
 )
 def test_a_token_compared_with_a_date_says_the_column_holds_tokens(gateway, backend_source, sql):
     # An = or IN against a token runs, so one against a date reaches the database, whose type
-    # error quoted the rewritten SQL. The agent is told the column holds tokens instead.
+    # error quoted the rewritten SQL. The agent is told the column holds tokens instead, and,
+    # from the plan's safe-parts part, how the owner can serve its year when no part is on.
     stored = {"duckdb": "DATE", "postgres": "date"}[backend_source[0]]
     with pytest.raises(GatewayError) as rejected:
         gateway.run_query(sql)
@@ -343,7 +344,9 @@ def test_a_token_compared_with_a_date_says_the_column_holds_tokens(gateway, back
         f"so functions, casts, arithmetic and comparisons that need its {stored} type cannot run on it. "
         "You can select, group, join and count it, as in COUNT(DISTINCT birth_date), or compare it "
         "with = to a token from an earlier result. If the question needs the real values, tell the "
-        "user that pseudogate returns birth_date only as a token."
+        "user that pseudogate returns birth_date only as a token. pseudogate serves the year of birth_date "
+        "beside its token as birth_date_year when the owner adds customers.birth_date: year under parts: in "
+        "pseudogate.yaml; tell the user if the question needs it."
     )
 
 

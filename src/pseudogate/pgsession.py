@@ -31,7 +31,7 @@ from .backends import Result
 from .catalog import normalize
 from .gateway import Gateway, GatewayError, search_note
 from .phi import HIDDEN_COLUMN_HINT
-from .pgcatalog import CatalogCopy, CatalogError, catalog_query, parse_postgres, served_column_oid
+from .pgcatalog import CatalogCopy, CatalogError, catalog_query, parse_postgres, served_column_oid, served_part_oid
 from .pgtypes import ARRAYS, SCALARS, TEXT, BadParameter, column_oid, parameter_literal, parameter_null, type_name
 from .rewrite import PARAMETER_REFUSAL, TABLE_FUNCTION_HINT, UNKNOWN_TABLE_HINT, USE_SCHEMA_HINT
 
@@ -385,6 +385,9 @@ class Session:
             oids = {
                 served_column_oid(catalog.dialect, c)
                 for t in candidates for c in t.columns if normalize(c.name, dialect) == name
+            } | {
+                served_part_oid(catalog.dialect, c)
+                for t in candidates for c in t.parts if normalize(c.part_name, dialect) == name
             }
             return oids.pop() if len(oids) == 1 else None
 

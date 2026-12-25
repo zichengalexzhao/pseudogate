@@ -270,14 +270,14 @@ def test_a_time_limit_under_a_microsecond_still_stops_a_query(mysql_server, gate
 
 def test_schema_lists_the_shop_from_information_schema(mysql_server, gateway):
     """The goal: catalog columns from information_schema, with the tables' comments and keys."""
-    lines = gateway.schema().splitlines()
+    lines = [line for line in gateway.schema().splitlines() if "(" in line.split(" ")[0]]  # tables, not notes
     db = mysql_server.database
     assert [line.split("(")[0] for line in lines] == [f"{db}.{table}" for table in sorted(MYSQL_SHOP_TABLES)]
     assert lines[0].startswith(
         f'{db}.customers(id int pk "Customer number, used by orders.customer_id.", '
         'full_name varchar token:PERSON "First and last name.", '
         'email varchar token:EMAIL "Email address the customer signed up with.", '
-        'phone varchar token:PHONE "Phone number.", birth_date date token:DATE "Date of birth.", '
+        'phone varchar token:PHONE "Phone number.", birth_date date token:DATE part-off:birth_date_year "Date of birth.", '
         'city varchar "City from the shipping address, as the shopper typed it.", '
         'signed_up_on date "Day the shopper created an account.")'
     )

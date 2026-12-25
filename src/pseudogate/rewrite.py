@@ -23,6 +23,7 @@ from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
 from sqlglot.tokens import TokenType
 
+from . import parts as part_rules
 from . import phi as phi_rules
 from .catalog import Catalog, Column, Table, ascii_lower, normalize
 from .refusal import Refused
@@ -194,6 +195,8 @@ class Rewritten:
     # For each search, in order, the md5 digests of the cells it matches, bound after the key's
     # pads; the gateway fills them in once it has matched the cleaned text.
     digests: tuple[tuple[str, ...], ...] = ()
+    # The parts the query reads (parts.py), each as its table and the column it is a part of.
+    parts: list[tuple[Table, Column]] = field(default_factory=list)
 
     def params(self, key: TokenKey) -> list | None:
         """The bind parameters for ``sql`` on DuckDB or Postgres, or None when it takes none."""
@@ -241,6 +244,16 @@ def rewrite(
     )
     # PHI mode serves no load time: rows loaded each day, such as visits, would give away their day.
     pseudo = frozenset() if phi else {ascii_lower(p) for _, t in sources for p in t.pseudo_columns} & named_columns
+    # A part is served only to a query that names it, and never in PHI mode, whose columns already
+    # come back as their own change.
+    named_parts = frozenset() if phi else {ascii_lower(c.part_name) for _, t in sources for c in t.parts} & named_columns
+    owners = {id(column): table for _, table in sources for column in table.columns}
+
+    def hint(found: Column | _Row) -> str:
+        # A whole row read as one value, as in to_json(c), gets no part: its refusal names the row.
+        if not isinstance(found, Column):
+            return ""
+        return part_rules.refusal_hint(owners.get(id(found)), found)
 
     typed_text = _typed_text(tree)
     swaps: list[tuple[exp.Literal, str]] = []
@@ -258,12 +271,13 @@ def rewrite(
         settled_outputs = _settled_outputs(tree, sources)
     else:
         token_column = _token_column_finder(sources)
-        _refuse_typed_filters(tree, token_column, dialect)
+        _refuse_typed_filters(tree, token_column, dialect, hint)
+        _refuse_small_areas(tree, sources, named_parts)
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
         pieces, searches = phi_rules.check_text(tree, sources, words, searchable)
         text_pieces = phi_rules.cut_pieces(tree, pieces)
-        _refuse_token_math(tree, token_column, sources, dialect, pseudo, sql)
+        _refuse_token_math(tree, token_column, sources, dialect, pseudo, sql, hint)
         text_columns = _text_output_columns(tree, sources)
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
     # After cut_pieces, which leaves a piece's whole column where its start and length were,
@@ -280,9 +294,14 @@ def rewrite(
     # is what keeps a column the catalog does not hold away from the agent.
     _refuse_shared_names(tree, sources, dialect)
     uses_key = False
+    served_parts: dict[int, tuple[Table, list[Column]]] = {}  # each subquery that serves a part
     for node, table in sources:
         _unqualify_columns(tree, node, table, catalog)
-        node.replace(_token_subquery(node, table, catalog, phi.cutoff() if phi else None, pseudo))
+        subquery = _token_subquery(node, table, catalog, phi.cutoff() if phi else None, pseudo, named_parts)
+        node.replace(subquery)
+        listed = [c for c in table.parts if ascii_lower(c.part_name) in named_parts]
+        if listed:
+            served_parts[id(subquery)] = (table, listed)
         if phi:
             uses_key = uses_key or any(c.change == phi_rules.FAKE for c in table.columns)
         else:
@@ -293,6 +312,7 @@ def rewrite(
         for index, search in enumerate(searches):
             search.node.replace(_digest_test(search, first + index, dialect))
 
+    _leave_parts_out_of_stars(tree, served_parts, dialect)
     _cap_rows(tree, max_rows + 1)
     unique = list({id(t): t for _, t in sources}.values())
     log_sql = _generate(tree, dialect)
@@ -314,6 +334,7 @@ def rewrite(
         references=references,
         named_columns=named_columns,
         searches=tuple(searches),
+        parts=list({id(c): (t, c) for t, listed in served_parts.values() for c in listed}.values()),
     )
 
 
@@ -858,12 +879,19 @@ def pseudo_column_alias(name: str) -> str:
 
 
 def _token_subquery(
-    node: exp.Table, table: Table, catalog: Catalog, birth_cutoff: int | None = None, pseudo: frozenset[str] = frozenset()
+    node: exp.Table,
+    table: Table,
+    catalog: Catalog,
+    birth_cutoff: int | None = None,
+    pseudo: frozenset[str] = frozenset(),
+    named_parts: frozenset[str] = frozenset(),
 ) -> exp.Subquery:
     """The subquery that stands in for a table, listing the catalog's columns and no other: tokens
     for personal columns, or with ``birth_cutoff`` set, every column's PHI mode change (phi.py).
     The table's pseudo-columns whose lowercase names are in ``pseudo`` are listed too, only when
-    the query names them, so SELECT * reads what it reads on the table itself."""
+    the query names them, so SELECT * reads what it reads on the table itself; then, last, so a
+    position such as DuckDB's #2 counts the same columns with or without them, each served part
+    whose lowercase name is in ``named_parts``, which _leave_parts_out_of_stars keeps out of *."""
     dialect = catalog.dialect
     unsupported = [
         key for key, value in node.args.items()
@@ -902,6 +930,10 @@ def _token_subquery(
     for name in table.pseudo_columns:
         if ascii_lower(name) in pseudo:
             projection.append(exp.alias_(exp.column(name), pseudo_column_alias(name), quoted=True))
+    for column in table.parts:
+        if birth_cutoff is None and ascii_lower(column.part_name) in named_parts:
+            part = part_rules.sql(column, exp.column(column.name, quoted=True))
+            projection.append(exp.alias_(part, column.part_name, quoted=True))
     subquery = exp.Subquery(this=exp.select(*projection).from_(inner))
     alias = node.args.get("alias") or exp.TableAlias(this=node.this.copy())
     subquery.set("alias", alias)
@@ -909,6 +941,153 @@ def _token_subquery(
         if node.args.get(key):
             subquery.set(key, node.args[key])
     return subquery
+
+
+# Dialects whose * takes EXCLUDE or EXCEPT, which sqlglot writes for each from Star's except_.
+_STAR_EXCEPT_DIALECTS = ("duckdb", "bigquery")
+
+
+def _leave_parts_out_of_stars(
+    tree: exp.Expression, served_parts: dict[int, tuple[Table, list[Column]]], dialect: str
+) -> None:
+    """Leave the parts a query names out of each * over a subquery that serves them, so * reads a
+    table's served columns whether or not the query names a part.
+
+    ``t.*`` over such a subquery keeps the part out by EXCLUDE on DuckDB, EXCEPT on BigQuery, and
+    on Postgres and MySQL, which have neither, by naming the subquery's other columns instead. A
+    bare * becomes each FROM item's own ``t.*`` in FROM order, which the database expands to the
+    same columns, with the serving subqueries' handled as above. A bare * that cannot be split so,
+    over a USING or NATURAL join, an item with no name, a lateral view or with modifiers of its own,
+    takes the parts' names in EXCLUDE or EXCEPT on DuckDB and BigQuery, which also leaves out a
+    column of the same name another item has; on Postgres and MySQL it keeps the parts. Only a
+    subquery or a CTE splits: ``x.*`` fails on BigQuery when an UNNEST item ``x`` holds no struct.
+    DuckDB 1.1 does not parse a qualified name in EXCLUDE, as in ``* EXCLUDE (c.y)``, so a bare *
+    never takes one.
+    """
+    if not served_parts:
+        return
+    for select in list(tree.find_all(exp.Select)):
+        relations = _from_relations(select)
+        if not any(id(relation) in served_parts for relation in relations):
+            continue
+        items: list[exp.Expression] = []
+        for item in select.expressions:
+            if isinstance(item, exp.Column) and isinstance(item.this, exp.Star):
+                qualifier = ascii_lower(item.table)
+                relation = next((r for r in relations if ascii_lower(r.alias_or_name) == qualifier), None)
+                if relation is None or id(relation) not in served_parts or item.args.get("db") is not None:
+                    items.append(item)
+                else:
+                    items += _star_without_parts(item, *served_parts[id(relation)], dialect)
+            elif isinstance(item, exp.Star):
+                items += _bare_star_without_parts(item, select, relations, served_parts, dialect)
+            else:
+                items.append(item)
+        select.set("expressions", items)
+
+
+def _star_without_parts(star: exp.Column, table: Table, listed: list[Column], dialect: str) -> list[exp.Expression]:
+    """``t.*`` over a subquery serving ``listed``'s parts, without them."""
+    if dialect in _STAR_EXCEPT_DIALECTS:
+        kept = list(star.this.args.get("except_") or [])
+        star.this.set("except_", kept + [exp.column(c.part_name, quoted=True) for c in listed])
+        return [star]
+    qualifier = star.args["table"]
+    return [
+        exp.Column(this=exp.to_identifier(column.name, quoted=True), table=qualifier.copy())
+        for column in table.columns
+        if not column.hidden
+    ]
+
+
+def _bare_star_without_parts(
+    star: exp.Star,
+    select: exp.Select,
+    relations: list[exp.Expression],
+    served_parts: dict[int, tuple[Table, list[Column]]],
+    dialect: str,
+) -> list[exp.Expression]:
+    joins = select.args.get("joins") or []
+    qualifiers = [_relation_qualifier(relation) for relation in relations]
+    splittable = (
+        not any(star.args.values())
+        and not select.args.get("laterals")
+        and all(qualifier is not None for qualifier in qualifiers)
+        and not any(join.args.get("using") or str(join.args.get("method") or "").upper() == "NATURAL" for join in joins)
+        and not any(relation.args.get("pivots") for relation in relations)
+    )
+    if not splittable:
+        if dialect in _STAR_EXCEPT_DIALECTS:
+            names = [c.part_name for r in relations if id(r) in served_parts for c in served_parts[id(r)][1]]
+            kept = list(star.args.get("except_") or [])
+            star.set("except_", kept + [exp.column(name, quoted=True) for name in dict.fromkeys(names)])
+        return [star]
+    items: list[exp.Expression] = []
+    kinds = [""] + [str(join.args.get("kind") or "").upper() for join in joins]
+    for relation, qualifier, kind in zip(relations, qualifiers, kinds):
+        if kind in ("SEMI", "ANTI"):
+            continue  # its columns are not in the result
+        whole = exp.Column(this=exp.Star(), table=qualifier)
+        if id(relation) in served_parts:
+            items += _star_without_parts(whole, *served_parts[id(relation)], dialect)
+        else:
+            items.append(whole)
+    return items
+
+
+def _relation_qualifier(relation: exp.Expression) -> exp.Identifier | None:
+    """The name a column takes to read from a subquery or CTE in FROM, or None for any other item
+    or one with no name."""
+    alias = relation.args.get("alias")
+    if not isinstance(relation, (exp.Subquery, exp.Table)):
+        return None
+    if isinstance(relation, exp.Table) and not (isinstance(relation.this, exp.Identifier) and not relation.args.get("db")):
+        return None
+    if isinstance(alias, exp.TableAlias) and isinstance(alias.this, exp.Identifier):
+        return alias.this.copy()
+    return relation.this.copy() if isinstance(relation, exp.Table) else None
+
+
+# Tests of a value against one or more others, which cannot pick out the rows of a 3-digit area
+# a ZIP part never holds.
+_EQUALITY_TESTS = (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.NullSafeNEQ, exp.In)
+
+
+def _refuse_small_areas(tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str]) -> None:
+    """Refuse testing a ZIP part with =, <> or IN against a 3-digit area it never holds
+    (parts.small_area_refusal). The literal is a ZIP area, which names no one."""
+    if not named_parts:
+        return
+    by_reference = {ascii_lower(node.alias_or_name): table for node, table in sources}
+    by_name: dict[str, Column] = {}
+    for _, table in sources:
+        for column in table.parts:
+            if column.part == part_rules.ZIP3:
+                by_name.setdefault(ascii_lower(column.part_name), column)
+    if not by_name:
+        return
+
+    def zip_part(side: exp.Expression | None) -> Column | None:
+        if not isinstance(side, exp.Column) or not isinstance(side.this, exp.Identifier):
+            return None
+        name = ascii_lower(side.name)
+        table = by_reference.get(ascii_lower(side.table)) if side.table else None
+        if table is None:
+            return by_name.get(name)
+        return next((c for c in table.parts if c.part == part_rules.ZIP3 and ascii_lower(c.part_name) == name), None)
+
+    for node in tree.find_all(*_EQUALITY_TESTS):
+        if isinstance(node, exp.In):
+            pairs = [(node.this, other) for other in node.expressions]
+        else:
+            pairs = [(node.this, node.expression), (node.expression, node.this)]
+        for side, other in pairs:
+            column = zip_part(side)
+            if column is None or not (isinstance(other, exp.Literal) and other.is_string):
+                continue
+            message = part_rules.small_area_refusal(column, str(other.this))
+            if message:
+                raise Refused("small-area", message)
 
 
 def _token_column_finder(sources: list[tuple[exp.Table, Table]]):
@@ -938,11 +1117,12 @@ def _token_column_finder(sources: list[tuple[exp.Table, Table]]):
     return find
 
 
-def _refuse_typed_filters(tree: exp.Expression, token_column, dialect: str) -> None:
+def _refuse_typed_filters(tree: exp.Expression, token_column, dialect: str, hint) -> None:
     """Refuse comparisons of a personal column with a typed value.
 
     The comparison could never match, because the column is a token by then. Refusing
-    it tells the agent why and how to filter instead.
+    it tells the agent why and how to filter instead, ending with ``hint(column)``: the part
+    to filter on, or how the owner can serve one.
     """
     for node in tree.walk():
         if not isinstance(node, COMPARISONS):
@@ -970,7 +1150,7 @@ def _refuse_typed_filters(tree: exp.Expression, token_column, dialect: str) -> N
                     f"{name} comes back as a token ({kind}_...), so it cannot be compared with a "
                     f"typed value. Compare it with a token from an earlier result "
                     f"({name} = '{kind}_0123456789abcdef'), join on {name}, or count it with "
-                    f"COUNT(DISTINCT {name}).",
+                    f"COUNT(DISTINCT {name}).{hint(found)}",
                     token_kind=None if whole is None else whole.kind,
                 )
 
@@ -1113,6 +1293,7 @@ def _refuse_token_math(
     dialect: str,
     pseudo: frozenset[str],
     sql: str,
+    hint,
 ) -> None:
     """Refuse any use of a token column but those _ends_token and _passes_token allow.
 
@@ -1124,19 +1305,20 @@ def _refuse_token_math(
     as in c['email'] or to_json(c)->>'email', is followed as the column of that name. A sort is
     also followed through a position into ``*``. A position or COLUMNS(...) pseudogate cannot
     follow is refused when the query reads a token column. ``sql`` is the query as the agent
-    wrote it, for naming a function as written.
+    wrote it, for naming a function as written. ``hint(column)`` ends a refusal on a column: the
+    part to use instead, or how the owner can serve one.
     """
     trace = _TokenTrace(tree, token_column, sources, dialect, pseudo)
     for column in tree.find_all(exp.Column):
         found = None if _is_sort_key(column) else trace.column(column)
         if found:
-            _check_token_use(column, found, sql, dialect, trace)
+            _check_token_use(column, found, sql, dialect, trace, hint)
     for query in tree.find_all(exp.Query):
         if _read_as_relation(query):
             continue
         entries = trace.outputs(query)
         if entries and entries[0] is not _UNKNOWN and entries[0]:
-            _check_token_use(query, entries[0], sql, dialect, trace)
+            _check_token_use(query, entries[0], sql, dialect, trace, hint)
     for node in tree.find_all(exp.Columns, exp.PositionalColumn):
         if isinstance(node, exp.PositionalColumn) and _is_sort_key(node):
             continue
@@ -1152,7 +1334,7 @@ def _refuse_token_math(
                     "not the stored value. Name the column instead.",
                 )
         elif found:
-            _check_token_use(node, found, sql, dialect, trace)
+            _check_token_use(node, found, sql, dialect, trace, hint)
     for order in tree.find_all(exp.Order):
         parent = order.parent
         if isinstance(parent, exp.Window):  # its keys are refused above, as any other use
@@ -1168,16 +1350,16 @@ def _refuse_token_math(
                     "column it sorts on, and token columns are not sorted. Sort by a named column.",
                 )
             if found:
-                raise Refused("token-math", _token_math_message(found, "ORDER BY"))
+                raise Refused("token-math", _token_math_message(found, "ORDER BY") + hint(found))
 
 
 def _check_token_use(
-    start: exp.Expression, found: Column | _Row, sql: str, dialect: str, trace: _TokenTrace
+    start: exp.Expression, found: Column | _Row, sql: str, dialect: str, trace: _TokenTrace, hint
 ) -> None:
     misuse = _token_use(start, found, dialect, trace)
     if misuse is not None:
         use, read = misuse
-        raise Refused("token-math", _token_math_message(read, _operation(use, sql, dialect)))
+        raise Refused("token-math", _token_math_message(read, _operation(use, sql, dialect)) + hint(read))
 
 
 def _token_use(
