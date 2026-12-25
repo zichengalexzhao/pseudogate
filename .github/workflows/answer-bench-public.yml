@@ -1,0 +1,47 @@
+name: answer-bench-public
+# The answer bench on BIRD Mini-Dev (bench/answers/public.py): 500 gold queries written by the
+# dataset's authors, each run straight on DuckDB and Postgres and through pseudogate with no
+# config. It downloads about 800 MB and takes minutes, so it runs each week and by hand, not on
+# every push. It fails when pseudogate changes an answer that the committed baseline does not
+# hold changed.
+on:
+  schedule:
+    - cron: "41 6 * * 2"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  public:
+    name: answer-bench-public
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - run: uv sync
+      - name: Keep BIRD Mini-Dev's download between runs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/pseudogate-bench/bird-mini-dev-*.zip
+            ~/.cache/pseudogate-bench/bird-mini-dev-*.jsonl
+          key: bird-mini-dev-${{ hashFiles('bench/answers/bird.py') }}
+      - name: Start Postgres
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres'"
+          sudo -u postgres createdb pseudogate_test
+      - name: Run the bench on DuckDB and Postgres against the committed baseline
+        run: >-
+          uv run python -m bench.answers.public --databases duckdb postgres
+          --baseline bench/answers/public-baseline.json --out bench-results
+        env:
+          PSEUDOGATE_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/pseudogate_test
+      - name: Add the report to the job summary
+        if: always() && hashFiles('bench-results/answer-bench-public.md') != ''
+        run: cat bench-results/answer-bench-public.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always() && hashFiles('bench-results/answer-bench-public.json') != ''
+        with:
+          name: answer-bench-public
+          path: bench-results/
