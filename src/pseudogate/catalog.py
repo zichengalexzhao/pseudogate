@@ -10,6 +10,7 @@ from sqlglot import exp
 # The pseudo-columns of a BigQuery table partitioned by load time, which hold when each row was
 # loaded; only a table split by day has _PARTITIONDATE.
 LOAD_TIME_COLUMNS = ("_PARTITIONTIME", "_PARTITIONDATE")
+DEFAULT_PARTS_MIN_ROWS = 5
 
 
 @dataclass
@@ -27,7 +28,8 @@ class Column:
     key: bool = False  # part of a primary or foreign key; PHI mode treats it as an identifier
     primary: bool = False  # part of a primary key; separate from key so a column that is both still shows its foreign key
     references: tuple[str, str, str] | None = None  # schema, table and column a foreign key points to
-    part: str = ""  # outside PHI mode, the part parts: in pseudogate.yaml serves beside it: "year" or "zip3"
+    part: str = ""  # outside PHI mode, the part parts: in pseudogate.yaml serves beside it: "year", "zip3" or "domain"
+    part_min_rows: int = DEFAULT_PARTS_MIN_ROWS  # a domain counts distinct normalized addresses, not rows
     # MySQL and MariaDB: the text column's collation, such as utf8mb4_0900_ai_ci, which sets how
     # its LIKE compares letters (search.like_folds). Empty elsewhere.
     collation: str = ""
@@ -49,6 +51,7 @@ class Table:
     # LOAD_TIME_COLUMNS of a BigQuery table partitioned by load time. Without them such a table
     # cannot skip partitions.
     pseudo_columns: tuple[str, ...] = ()
+    external: bool = False
 
     @property
     def display_name(self) -> str:
@@ -60,9 +63,12 @@ class Table:
 
     @property
     def parts(self) -> list[Column]:
-        """The columns whose part is served: a hidden column serves none, and neither does one whose
-        part's name the table already has, which a query would read instead."""
-        return [c for c in self.columns if c.part and not c.hidden and not self.has_name(c.part_name)]
+        """Use the current kind: a value scan can tokenize a domain source after its rule is loaded."""
+        return [
+            c for c in self.columns
+            if c.part and not c.hidden and not self.has_name(c.part_name)
+            and (c.part != "domain" or c.kind)
+        ]
 
     def has_name(self, name: str) -> bool:
         """Whether a column or pseudo-column of the table has this name."""

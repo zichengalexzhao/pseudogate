@@ -1269,6 +1269,7 @@ class BigQueryBackend:
                     table.description or "",
                     database=project,
                     pseudo_columns=_load_time_columns(table.time_partitioning),
+                    external=getattr(table, "table_type", None) == "EXTERNAL",
                 )
             )
             self._constraints[(dataset, table.table_id)] = getattr(table, "table_constraints", None)
@@ -1358,6 +1359,8 @@ class BigQueryBackend:
                 job_config=self._job_config(key, query, maximum_bytes_billed=cap, job_timeout_ms=_milliseconds(seconds)),
             )
             columns, types, rows = self._read_until(job, max_rows + 1, started + seconds)
+            if query.domain_tail and (actual := getattr(job, "total_bytes_processed", None)) is not None:
+                scanned = actual
         except GoogleAPICallError as error:
             # BigQuery stops a job at job_timeout_ms itself and reports it failed. This clock
             # started before the job was created, so it never reads less than BigQuery's.

@@ -33,8 +33,7 @@ class Entry:
     sql: str | None  # None for a reveal lookup or a token run, which take a token or values, not SQL
     client: str | None = None
     user: dict | None = None  # who signed in over HTTP: subject, name and client_id; None over stdio
-    # ok; refused, before the database except for a keyword search refused after its first query;
-    # error, by the database or query_timeout; or withheld
+    # A small-domain refusal follows the combined result statement; a keyword search may stop after its first read.
     outcome: str = "error"
     reason: str | None = None  # why pseudogate refused it, or timeout for an error at query_timeout
     query: Rewritten | None = None  # set once the query is sent to the database

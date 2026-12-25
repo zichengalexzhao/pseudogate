@@ -20,7 +20,8 @@ from functools import lru_cache
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import ParseError, TokenError
+from sqlglot.errors import OptimizeError, ParseError, TokenError
+from sqlglot.optimizer.scope import Scope, traverse_scope
 from sqlglot.tokens import TokenType
 
 from . import parts as part_rules
@@ -219,6 +220,11 @@ class Rewritten:
     search_reads: tuple[SearchRead, ...] = ()
     # The parts the query reads (parts.py), each as its table and the column it is a part of.
     parts: list[tuple[Table, Column]] = field(default_factory=list)
+    # A guarded result ends with private sort keys (if needed), a row marker, and a refusal index.
+    # They are never returned to a client, including through serve-pg.
+    domain_tail: int = 0
+    domain_refusals: tuple[str, ...] = ()
+    domain_labels: dict[str, str | int] = field(default_factory=dict)
     # BigQuery: the bytes a dry run already made for this SQL said it scans, so the backend need
     # not make another. None when no dry run was made.
     scanned: int | None = None
@@ -250,6 +256,7 @@ def rewrite(
     phi: phi_rules.Mode | None = None,
     search_words: SearchWords | None = None,
     searchable: Callable[[Table, Column], bool] = lambda table, column: False,
+    check_domains: bool = True,
 ) -> Rewritten:
     """``search_words`` is the term check a keyword search on cleaned text is held to, and
     ``searchable`` tells which cleaned text columns a search runs on."""
@@ -278,13 +285,28 @@ def rewrite(
     # A part is served only to a query that names it, and never in PHI mode, whose columns already
     # come back as their own change.
     named_parts = frozenset() if phi else {ascii_lower(c.part_name) for _, t in sources for c in t.parts} & named_columns
+    if dialect == "bigquery":
+        domain_tables = {
+            id(table) for _, table in sources
+            if any(c.part == part_rules.DOMAIN and ascii_lower(c.part_name) in named_parts for c in table.parts)
+        }
+        for node, table in sources:
+            select = node.find_ancestor(exp.Select)
+            sampled = node.args.get("sample") is not None or (
+                node.args.get("version") is not None and select is not None and select.args.get("sample") is not None
+            )
+            if id(table) in domain_tables and sampled:
+                raise Refused(
+                    "domain-source", "BigQuery cannot check a whole table and read a native sample of it in the same "
+                    "query. Remove TABLESAMPLE from that table to read the email domain part.",
+                )
     owners = {id(column): table for _, table in sources for column in table.columns}
 
     def hint(found: Column | _Row) -> str:
         # A whole row read as one value, as in to_json(c), gets no part: its refusal names the row.
         if not isinstance(found, Column):
             return ""
-        return part_rules.refusal_hint(owners.get(id(found)), found)
+        return part_rules.refusal_hint(owners.get(id(found)), found, catalog.tables)
 
     typed_text = _typed_text(tree)
     swaps: list[tuple[exp.Literal, str]] = []
@@ -292,6 +314,7 @@ def rewrite(
     settled_outputs = None
     text_pieces = None
     searches: list[phi_rules.Search] = []
+    domain_tests: tuple[tuple[_DomainOrigin, tuple[str, ...]], ...] = ()
     # Before PHI's own hidden-column check: a secret name is hidden in both modes, and the
     # database's missing-column error would not say the owner hid it.
     _refuse_owner_hidden(tree, sources)
@@ -304,6 +327,8 @@ def rewrite(
         token_column = _token_column_finder(sources)
         _refuse_typed_filters(tree, token_column, dialect, hint)
         _refuse_small_areas(tree, sources, named_parts)
+        if check_domains:
+            domain_tests = _domain_tests(tree, sources, named_parts, catalog)
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
         pieces, searches = phi_rules.check_text(tree, sources, words, searchable, dialect=dialect)
@@ -353,6 +378,7 @@ def rewrite(
 
     _leave_parts_out_of_stars(tree, served_parts, dialect)
     _cap_rows(tree, max_rows + 1)
+    tree, domain_tail, domain_refusals, domain_labels = _guard_domain_result(tree, domain_tests, dialect)
     unique = list({id(t): t for _, t in sources}.values())
     log_sql = _generate(tree, dialect)
     for literal, token in swaps:
@@ -375,6 +401,9 @@ def rewrite(
         searches=tuple(searches),
         search_reads=search_reads,
         parts=list({id(c): (t, c) for t, listed in served_parts.values() for c in listed}.values()),
+        domain_tail=domain_tail,
+        domain_refusals=domain_refusals,
+        domain_labels=domain_labels,
     )
 
 
@@ -1037,6 +1066,14 @@ def pseudo_column_alias(name: str) -> str:
     return "pseudogate" + ascii_lower(name)
 
 
+def _table_read(node: exp.Table, table: Table, catalog: Catalog, *, sampled: bool = True) -> exp.Table:
+    ref = catalog.table_ref(table)
+    for key in INNER_TABLE_ARGS:
+        if (expr := node.args.get(key)) is not None and (sampled or key != "sample"):
+            ref.set(key, expr.copy() if isinstance(expr, exp.Expression) else expr)
+    return ref
+
+
 def _token_subquery(
     node: exp.Table,
     table: Table,
@@ -1064,10 +1101,7 @@ def _token_subquery(
             f"{clause} is not supported on {table.display_name}: pseudogate reads every table through a "
             "subquery of the columns it serves, and the clause cannot be kept there. Leave it out.",
         )
-    inner = catalog.table_ref(table)
-    for key in INNER_TABLE_ARGS:
-        if node.args.get(key) is not None:
-            inner.set(key, node.args[key])
+    inner = _table_read(node, table, catalog)
     projection = []
     for column in table.columns:
         if column.hidden:
@@ -1091,7 +1125,16 @@ def _token_subquery(
             projection.append(exp.alias_(exp.column(name), pseudo_column_alias(name), quoted=True))
     for column in table.parts:
         if birth_cutoff is None and ascii_lower(column.part_name) in named_parts:
-            part = part_rules.sql(column, exp.column(column.name, quoted=True))
+            source = None
+            if column.part == part_rules.DOMAIN:
+                if table.external and dialect == "bigquery":
+                    raise Refused(
+                        "domain-source", f"BigQuery cannot guarantee that an external table stays on one version. "
+                        f"Read the email domain part from a native BigQuery table instead of {table.display_name}.",
+                    )
+                if inner.args.get("sample") is not None:
+                    source = _table_read(node, table, catalog, sampled=False)
+            part = part_rules.sql(column, exp.column(column.name, quoted=True), dialect, sampled_from=source)
             projection.append(exp.alias_(part, column.part_name, quoted=True))
     subquery = exp.Subquery(this=exp.select(*projection).from_(inner))
     alias = node.args.get("alias") or exp.TableAlias(this=node.this.copy())
@@ -1118,7 +1161,8 @@ def _leave_parts_out_of_stars(
     same columns, with the serving subqueries' handled as above. A bare * that cannot be split so,
     over a USING or NATURAL join, an item with no name, a lateral view or with modifiers of its own,
     takes the parts' names in EXCLUDE or EXCEPT on DuckDB and BigQuery, which also leaves out a
-    column of the same name another item has; on Postgres and MySQL it keeps the parts. Only a
+    column of the same name another item has; on Postgres and MySQL it cannot safely omit a domain
+    part and asks for explicit output columns. Only a
     subquery or a CTE splits: ``x.*`` fails on BigQuery when an UNNEST item ``x`` holds no struct.
     DuckDB 1.1 does not parse a qualified name in EXCLUDE, as in ``* EXCLUDE (c.y)``, so a bare *
     never takes one.
@@ -1180,6 +1224,12 @@ def _bare_star_without_parts(
             names = [c.part_name for r in relations if id(r) in served_parts for c in served_parts[id(r)][1]]
             kept = list(star.args.get("except_") or [])
             star.set("except_", kept + [exp.column(name, quoted=True) for name in dict.fromkeys(names)])
+        elif any(column.part == part_rules.DOMAIN for relation in relations if id(relation) in served_parts
+                 for column in served_parts[id(relation)][1]):
+            raise Refused(
+                "domain-star", "This SELECT * cannot omit the email domain part in this join. "
+                "List the output columns or use table-qualified wildcards, such as customers.*.",
+            )
         return [star]
     items: list[exp.Expression] = []
     kinds = [""] + [str(join.args.get("kind") or "").upper() for join in joins]
@@ -1208,45 +1258,367 @@ def _relation_qualifier(relation: exp.Expression) -> exp.Identifier | None:
 
 
 # Tests of a value against one or more others, which cannot pick out the rows of a 3-digit area
-# a ZIP part never holds.
+# or a domain a part never holds.
 _EQUALITY_TESTS = (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.NullSafeNEQ, exp.In)
 
 
-def _refuse_small_areas(tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str]) -> None:
-    """Refuse testing a ZIP part with =, <> or IN against a 3-digit area it never holds
-    (parts.small_area_refusal). The literal is a ZIP area, which names no one."""
+def _part_literal_tests(
+    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str], kind: str
+) -> list[tuple[Table, Column, str]]:
+    """Each test of a ``kind`` part with =, <>, IN or a null-safe test against typed text, as the
+    part's table and column and the text, in the order the SQL holds them."""
     if not named_parts:
-        return
+        return []
     by_reference = {ascii_lower(node.alias_or_name): table for node, table in sources}
-    by_name: dict[str, Column] = {}
+    by_name: dict[str, tuple[Table, Column]] = {}
     for _, table in sources:
         for column in table.parts:
-            if column.part == part_rules.ZIP3:
-                by_name.setdefault(ascii_lower(column.part_name), column)
+            if column.part == kind:
+                by_name.setdefault(ascii_lower(column.part_name), (table, column))
     if not by_name:
-        return
+        return []
 
-    def zip_part(side: exp.Expression | None) -> Column | None:
+    def part(side: exp.Expression | None) -> tuple[Table, Column] | None:
         if not isinstance(side, exp.Column) or not isinstance(side.this, exp.Identifier):
             return None
         name = ascii_lower(side.name)
         table = by_reference.get(ascii_lower(side.table)) if side.table else None
         if table is None:
             return by_name.get(name)
-        return next((c for c in table.parts if c.part == part_rules.ZIP3 and ascii_lower(c.part_name) == name), None)
+        column = next((c for c in table.parts if c.part == kind and ascii_lower(c.part_name) == name), None)
+        return None if column is None else (table, column)
 
+    found = []
     for node in tree.find_all(*_EQUALITY_TESTS):
         if isinstance(node, exp.In):
             pairs = [(node.this, other) for other in node.expressions]
         else:
             pairs = [(node.this, node.expression), (node.expression, node.this)]
         for side, other in pairs:
-            column = zip_part(side)
-            if column is None or not (isinstance(other, exp.Literal) and other.is_string):
+            tested = part(side)
+            if tested is not None and isinstance(other, exp.Literal) and other.is_string:
+                found.append((*tested, str(other.this)))
+    return found
+
+
+def _refuse_small_areas(tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str]) -> None:
+    """Refuse testing a ZIP part with =, <> or IN against a 3-digit area it never holds
+    (parts.small_area_refusal). The literal is a ZIP area, which names no one."""
+    for _, column, literal in _part_literal_tests(tree, sources, named_parts, part_rules.ZIP3):
+        message = part_rules.small_area_refusal(column, literal)
+        if message:
+            raise Refused("small-area", message)
+
+
+_DomainOwner = tuple[Table, Column, exp.Table]
+
+
+@dataclass(frozen=True)
+class _DomainSet:
+    left: _DomainOrigin
+    right: _DomainOrigin
+    intersection: bool
+
+
+_DomainOrigin = _DomainOwner | _DomainSet
+_DomainLayout = list[tuple[str, _DomainOrigin | None]]
+
+
+def _domain_sources(origin: _DomainOrigin, dialect: str) -> exp.Query:
+    if isinstance(origin, _DomainSet):
+        left = _domain_sources(origin.left, dialect)
+        right = _domain_sources(origin.right, dialect)
+        operation = exp.Intersect if origin.intersection else exp.Union
+        return operation(
+            this=left.subquery() if isinstance(left, exp.SetOperation) else left,
+            expression=right.subquery() if isinstance(right, exp.SetOperation) else right,
+            distinct=True,
+        )
+    _, column, source = origin
+    return part_rules.served_domains(column, source, dialect)
+
+
+def _domain_example(origin: _DomainOrigin) -> _DomainOwner:
+    while isinstance(origin, _DomainSet):
+        origin = origin.left
+    return origin
+
+
+def _domain_set(left: _DomainOrigin | None, right: _DomainOrigin | None, operation: exp.SetOperation) -> _DomainOrigin | None:
+    if isinstance(operation, exp.Except):
+        return left
+    if not left or not right:
+        return (left or right) if isinstance(operation, exp.Intersect) else None
+    return _DomainSet(left, right, isinstance(operation, exp.Intersect))
+
+
+def _domain_tests(
+    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str], catalog: Catalog
+) -> tuple[tuple[_DomainOrigin, tuple[str, ...]], ...]:
+    """Resolve literal tests against the domain part a scope actually reads, not a like-named column."""
+    if not any(c.part == part_rules.DOMAIN and ascii_lower(c.part_name) in named_parts
+               for _, table in sources for c in table.parts):
+        return ()
+    dialect = catalog.dialect
+    physical = {id(node): table for node, table in sources}
+    scopes = traverse_scope(tree)
+    by_select = {id(scope.expression): scope for scope in scopes}
+    layouts: dict[Scope, _DomainLayout | None] = {}
+    relations: dict[Scope, dict[str, tuple[_DomainLayout | None, Table | None]]] = {}
+    fold = (lambda name: name) if dialect == "postgres" else ascii_lower
+
+    def name(identifier: exp.Identifier) -> str:
+        return normalize(identifier, dialect) if dialect == "postgres" else ascii_lower(identifier.name)
+
+    def resolve(side: exp.Expression, scope: Scope) -> _DomainOrigin | None:
+        side = side.unnest()
+        if not isinstance(side, exp.Column) or not isinstance(side.this, exp.Identifier):
+            return None
+        key = name(side.this)
+        visible = relations.get(scope, {})
+        if side.table:
+            qualifier = name(side.args["table"])
+            if qualifier not in visible and scope.can_be_correlated and scope.parent:
+                return resolve(side, scope.parent)
+            candidates = [visible[qualifier]] if qualifier in visible else []
+        else:
+            candidates = list(visible.values())
+        if any(layout is None for layout, _ in candidates):
+            return None
+        matched = [owner for layout, _ in candidates for column, owner in layout if column == key]
+        if not matched and not side.table and scope.can_be_correlated and scope.parent:
+            return resolve(side, scope.parent)
+        return matched[0] if len(matched) == 1 else None
+
+    for scope in scopes:
+        visible = relations[scope] = {}
+        try:
+            selected = scope.selected_sources
+        except OptimizeError:
+            layouts[scope] = None
+            continue  # The database can report ambiguous source aliases.
+        for alias, (node, source) in selected.items():
+            table = physical.get(id(source))
+            if table is None:
+                layout = layouts.get(source) if isinstance(source, Scope) else None
+            else:
+                layout = [(fold(c.name), None) for c in table.columns if not c.hidden]
+                layout += [(fold(n), None) for n in table.pseudo_columns]
+                ref = _table_read(source, table, catalog, sampled=False)
+                layout += [(fold(c.part_name), (table, c, ref) if c.part == part_rules.DOMAIN else None)
+                           for c in table.parts if ascii_lower(c.part_name) in named_parts]
+            if layout is not None and node.alias_column_names:
+                layout = [(fold(key), owner) for key, (_, owner) in zip(node.alias_column_names, layout)] + layout[len(node.alias_column_names):]
+            node_alias = node.args.get("alias")
+            identifier = node_alias.this if node_alias is not None else node.this
+            key = name(identifier) if isinstance(identifier, exp.Identifier) else fold(alias)
+            visible[key] = layout, table
+        if isinstance(scope.expression, exp.SetOperation) and not scope.expression.args.get("by_name"):
+            branches = scope.set_operation_scopes
+            left, right = (layouts.get(branch) for branch in branches) if len(branches) == 2 else (None, None)
+            if left is not None and right is not None and len(left) == len(right):
+                layouts[scope] = [
+                    (key, _domain_set(a, b, scope.expression))
+                    for (key, a), (_, b) in zip(left, right)
+                ]
+            else:
+                layouts[scope] = None
+            continue
+        if not isinstance(scope.expression, exp.Select) or scope.expression.args.get("kind"):
+            layouts[scope] = None
+            continue
+        output: _DomainLayout = []
+        for item in scope.expression.expressions:
+            if _is_star(item):
+                star = item.this if isinstance(item, exp.Column) else item
+                if any(star.args.values()) or any(j.args.get("using") or j.args.get("method")
+                                                 for j in scope.expression.args.get("joins") or []):
+                    break
+                choices = ([visible[name(item.args["table"])]] if isinstance(item, exp.Column)
+                           and name(item.args["table"]) in visible else list(visible.values()))
+                if any(layout is None for layout, _ in choices):
+                    break
+                for layout, table in choices:
+                    output.extend((key, owner) for key, owner in layout
+                                  if table is None or table.has_name(key))
+            else:
+                operand = item.this if isinstance(item, exp.Alias) else item
+                identifier = item.args.get("alias") if isinstance(item, exp.Alias) else getattr(operand.unnest(), "this", None)
+                key = name(identifier) if isinstance(identifier, exp.Identifier) else fold(item.output_name)
+                output.append((key, resolve(operand, scope)))
+        else:
+            layouts[scope] = [(fold(key), owner) for key, (_, owner) in zip(scope.outer_columns, output)] + output[len(scope.outer_columns):]
+            continue
+        layouts[scope] = None
+
+    found: dict[tuple, tuple[_DomainOrigin, dict[str, None]]] = {}
+
+    def identity(origin: _DomainOrigin) -> tuple:
+        if isinstance(origin, _DomainSet):
+            return origin.intersection, identity(origin.left), identity(origin.right)
+        _, column, source = origin
+        return id(column), source.sql(dialect=dialect)
+    for test in tree.find_all(*_EQUALITY_TESTS):
+        scope = by_select.get(id(test.find_ancestor(exp.Select)))
+        if scope is None:
+            continue
+        pairs = ((test.this, other) for other in test.expressions) if isinstance(test, exp.In) else (
+            (test.this, test.expression), (test.expression, test.this),
+        )
+        for side, literal in pairs:
+            literal = literal.unnest()
+            if isinstance(literal, exp.Literal) and literal.is_string and (owner := resolve(side, scope)):
+                found.setdefault(identity(owner), (owner, {}))[1][literal.this] = None
+    return tuple((owner, tuple(literals)) for owner, literals in found.values())
+
+
+def _guard_domain_result(
+    tree: exp.Expression, tests: tuple[tuple[_DomainOrigin, tuple[str, ...]], ...], dialect: str,
+) -> tuple[exp.Expression, int, tuple[str, ...], dict[str, str | int]]:
+    """Return both the requested rows and an internal refusal signal in one database statement."""
+    checks: list[exp.Select] = []
+    messages: list[str] = []
+    for origin, literals in tests:
+        table, column, _ = _domain_example(origin)
+        asked = []
+        for literal in literals:
+            if literal == part_rules.OTHER:
                 continue
-            message = part_rules.small_area_refusal(column, str(other.this))
-            if message:
-                raise Refused("small-area", message)
+            message = (part_rules.domain_refusal(table, column, literal) if not isinstance(origin, _DomainSet)
+                       or literal != literal.lower() else
+                       f"{column.part_name} does not hold '{literal}' on this combined result. "
+                       f"Small and absent domains cannot be tested by name. Compare with '{part_rules.OTHER}' "
+                       "to count small domains together.")
+            if literal != literal.lower():
+                raise Refused("small-domain", message)
+            asked.append((literal, len(messages)))
+            messages.append(message)
+        if asked:
+            checks.append(part_rules.unheld_domain_index(_domain_sources(origin, dialect), asked))
+    if not checks:
+        return tree, 0, (), {}
+
+    taken = {ascii_lower(identifier.name) for identifier in tree.find_all(exp.Identifier)}
+
+    def private(label: str) -> str:
+        name = "pseudogate_domain_" + label
+        while name in taken:
+            name += "_"
+        taken.add(name)
+        return name
+
+    status_name, rows_name, page_name, marker = (
+        private("check"), private("rows"), private("page"), private("present"),
+    )
+    failures = checks[0]
+    for check in checks[1:]:
+        failures = failures.union(check, distinct=False)
+    failure_name = private("failure")
+    status = exp.select(exp.alias_(exp.Min(this=exp.column("failed", quoted=True)), failure_name, quoted=True))
+    status = status.from_(failures.subquery("domain_checks"))
+    failed = exp.column(failure_name, table=status_name, quoted=True)
+    labels = _disambiguate_domain_page(tree, private, dialect)
+    order_by, sort_count = _guarded_result_order(tree, private, dialect)
+    values = exp.select("*", exp.alias_(exp.Literal.number(1), marker, quoted=True)).from_(tree.subquery(page_name, copy=False), copy=False)
+    answer = exp.select(exp.Column(this=exp.Star(), table=exp.to_identifier(rows_name)), failed.copy())
+    answer = answer.from_(status.subquery(status_name)).join(
+        values.subquery(rows_name, copy=False), join_type="LEFT", on=exp.Is(this=failed, expression=exp.Null()), copy=False,
+    )
+    if order_by:
+        answer.set("order", order_by)
+    return answer, sort_count + 2, tuple(messages), labels
+
+
+def _disambiguate_domain_page(
+    tree: exp.Expression, private: Callable[[str], str], dialect: str,
+) -> dict[str, str | int]:
+    """A MySQL derived table must have unique labels, and DuckDB renames duplicates in it."""
+    if dialect not in ("duckdb", "mysql"):
+        return {}
+    while isinstance(tree, exp.SetOperation) and not tree.args.get("by_name"):
+        tree = tree.this.unnest()
+    if not isinstance(tree, exp.Select):
+        return {}
+    relations = _from_relations(tree)
+    projections = []
+    for item in tree.expressions:
+        if not _is_star(item):
+            projections.append(item)
+            continue
+        qualified = isinstance(item, exp.Column)
+        star = item.this if qualified else item
+        if any(star.args.get(key) for key in star.args if key != "except_") or (
+            not qualified and any(j.args.get("using") or j.args.get("method") for j in tree.args.get("joins") or [])
+        ):
+            return {}
+        selected = [r for r in relations if not qualified or r.alias_or_name == item.table]
+        if not selected:
+            return {}
+        excluded = {ascii_lower(column.name) for column in star.args.get("except_") or []}
+        for relation in selected:
+            source = _cte_for(relation, dialect) if isinstance(relation, exp.Table) else relation
+            if not isinstance(source, (exp.CTE, exp.Subquery)) or not isinstance(source.this, exp.Select):
+                return {}
+            names = source.this.named_selects
+            if len(names) != len(source.this.expressions) or any(not name or name == "*" for name in names):
+                return {}
+            alias_columns = relation.alias_column_names or source.alias_column_names
+            names = list(alias_columns) + names[len(alias_columns):]
+            projections.extend(exp.column(name, table=relation.alias_or_name, quoted=True)
+                               for name in names if ascii_lower(name) not in excluded)
+    seen: dict[str, int] = {}
+    restore: dict[str, str | int] = {}
+    for index, item in enumerate(projections):
+        name = item.alias_or_name
+        key = ascii_lower(name) if name else item.sql(dialect=dialect)
+        if key not in seen:
+            seen[key] = index
+            continue
+        alias = private("label")
+        value = item.this if isinstance(item, exp.Alias) else item
+        projections[index] = exp.alias_(value, alias, quoted=True, copy=False)
+        restore[alias] = name or seen[key]
+    if restore:
+        tree.set("expressions", projections)
+    return restore
+
+
+def _guarded_result_order(tree: exp.Expression, private: Callable[[str], str], dialect: str) -> tuple[exp.Order | None, int]:
+    """Carry the order of the limited inner page through the outer check join."""
+    if (order := tree.args.get("order")) is None:
+        return None, 0
+    outside = order.copy()
+    projections = tree.selects
+    extra = 0
+    for inside_key, key in zip(order.expressions, outside.expressions):
+        value = inside_key.this
+        if _position(value) is not None or isinstance(value, exp.Var) and value.name.upper() == "ALL":
+            continue
+        matched = next(((i, item) for i, item in enumerate(projections) if (
+            value == (item.this if isinstance(item, exp.Alias) else item)
+            or isinstance(value, exp.Column) and not value.table and item.alias_or_name
+            and normalize(value.this, dialect) == normalize(item.args.get("alias") or item.alias_or_name, dialect)
+        )), None)
+        if matched is not None:
+            index, item = matched
+            if not any(_is_star(prior) for prior in projections[:index]):
+                key.set("this", exp.Literal.number(1 + index))
+                continue
+            identifier = item.args.get("alias") if isinstance(item, exp.Alias) else item.this
+            if isinstance(identifier, exp.Identifier):
+                key.set("this", exp.column(normalize(identifier, dialect), quoted=True))
+                continue
+        if isinstance(tree, exp.Select) and not tree.args.get("distinct"):
+            name = private("sort")
+            inside_key.set("this", exp.column(name, quoted=True))
+            tree.append("expressions", exp.alias_(value, name, quoted=True, copy=False))
+            key.set("this", exp.column(name, quoted=True))
+            extra += 1
+        else:
+            # The outer query can order a set or DISTINCT page by the names it exposes.
+            for column in key.find_all(exp.Column):
+                column.set("table", None)
+    return outside, extra
 
 
 def _token_column_finder(sources: list[tuple[exp.Table, Table]]):

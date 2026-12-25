@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import phi as phi_rules
-from .catalog import Catalog, Table
+from .catalog import DEFAULT_PARTS_MIN_ROWS, Catalog, Table
 from .detect import detect_columns, log_detected
 from .labels import DbtDocs, Label, apply_labels, read_dbt_manifest
 from .parts import apply_parts
@@ -55,6 +55,7 @@ class Rules:
     phi_clean_text: bool = False  # PHI mode cleans text in this process
     phi_fix: str = phi_rules.PHI_EXTRA  # how a withheld text column names the phi extra
     parts: list[Label] = field(default_factory=list)  # parts: in pseudogate.yaml, unused in PHI mode
+    parts_min_rows: int = DEFAULT_PARTS_MIN_ROWS
 
 
 @dataclass
@@ -169,7 +170,7 @@ class Refresh:
             columns = [kept.get((c.name, c.type), c) for c in table.columns]
             added = [c for c in table.columns if (c.name, c.type) not in kept]
             dropped = [c for c in old.columns if (c.name, c.type) not in now]
-            if not added and not dropped:
+            if not added and not dropped and old.external == table.external:
                 tables.append(old)
                 unchanged.append(old)
                 kept_parts.append(old)
@@ -181,6 +182,7 @@ class Refresh:
                 old.description,
                 database=old.database,
                 pseudo_columns=table.pseudo_columns,
+                external=table.external,
             )
             tables.append(merged)
             changed.append(merged)
@@ -228,7 +230,7 @@ class Refresh:
             phi_rules.classify(parts, rules.public, clean_text=rules.phi_clean_text, fix=rules.phi_fix, served=kept)
             phi_rules.log_changes(parts)
         else:
-            apply_parts(parts, rules.parts)
+            apply_parts(parts, rules.parts, min_rows=rules.parts_min_rows)
             log_detected(parts)
 
     def _docs(self) -> DbtDocs | None:

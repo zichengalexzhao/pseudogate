@@ -68,7 +68,7 @@ PHI_CLEANS_NO_TEXT = "PHI mode withholds text and JSON columns, so clean_free_te
 PHI_CLEANS_TEXT_ITSELF = "PHI mode cleans text itself, so clean_free_text has nothing to clean"
 PHI_SERVES_NO_PARTS = (
     "PHI mode serves no part, so parts: is not used: its years and 3-digit ZIPs already come back in place of "
-    "their columns"
+    "their columns, and its emails as made-up stand-ins"
 )
 
 
@@ -552,8 +552,13 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
     for table in catalog.tables:
         for column in table.parts:
             name = f"{table.display_name}.{column.part_name}"
+            small = (
+                f"; a domain that fewer than {column.part_min_rows} different addresses share comes back as {parts.OTHER}"
+                if column.part == parts.DOMAIN
+                else ""
+            )
             report.add("ok", "part", f"{name} serves the {parts.HOLDS[column.part]} of {column.name}, worked out in the "
-                       "database, to a query that names it; SELECT * leaves it out",
+                       f"database, to a query that names it; SELECT * leaves it out{small}",
                        column=name, part=column.part, part_of=column.name)
     for problem in parts.problems(catalog.tables, parts.rules_from_config(settings.parts)):
         report.add("warn", "part", problem)
@@ -877,7 +882,7 @@ def _prepare(
         apply_labels(catalog.tables, labels, docs)
         # PHI mode serves no part: each of its columns already comes back as its own change.
         if settings.parts and not _phi_mode(args, settings):
-            parts.apply_parts(catalog.tables, parts.rules_from_config(settings.parts))
+            parts.apply_parts(catalog.tables, parts.rules_from_config(settings.parts), min_rows=settings.parts_min_rows)
     except BaseException:
         backend.close()
         raise
@@ -1024,6 +1029,7 @@ def _refresh(
         phi_clean_text=phi_clean_text,
         phi_fix=phi_fix,
         parts=parts.rules_from_config(settings.parts),
+        parts_min_rows=settings.parts_min_rows,
     )
     return Refresh(gateway, rules, settings.refresh_minutes)
 

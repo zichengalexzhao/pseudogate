@@ -8,13 +8,15 @@ from pathlib import Path
 
 import yaml
 
+from .catalog import DEFAULT_PARTS_MIN_ROWS
 from .detect import DETECT_MODES
 from .labels import GENERIC_KIND, labels_from_config
+from .parts import KIND_LIST as PART_KIND_LIST
 from .parts import KINDS as PART_KINDS
 from .search import owner_word
 from .tokens import check_kind
 
-KNOWN_KEYS = {"schemas", "personal", "parts", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes", "search_words", "search", "search_rows"}
+KNOWN_KEYS = {"schemas", "personal", "parts", "parts_min_rows", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes", "search_words", "search", "search_rows"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 DEFAULT_MAX_ROWS = 100
 # Seconds: well under the minute after which MCP clients give up on a tool call and leave
@@ -36,7 +38,8 @@ MAX_REFRESH_MINUTES = 1_440
 @dataclass
 class Settings:
     personal: dict[str, str] = field(default_factory=dict)
-    parts: dict[str, str] = field(default_factory=dict)  # column: year or zip3, served beside its token (parts.py)
+    parts: dict[str, str] = field(default_factory=dict)  # column: year, zip3 or domain, served beside its token (parts.py)
+    parts_min_rows: int = DEFAULT_PARTS_MIN_ROWS
     schemas: list[str] = field(default_factory=list)
     dbt_manifest: Path | None = None
     max_rows: int = DEFAULT_MAX_ROWS
@@ -84,6 +87,7 @@ def load_settings(path: str | Path | None) -> Settings:
         return Settings(
             personal={str(k): str(v) for k, v in _mapping(data.get("personal"), "personal").items()},
             parts={str(k): _part(v, k) for k, v in _mapping(data.get("parts"), "parts").items()},
+            parts_min_rows=positive_int(data.get("parts_min_rows", DEFAULT_PARTS_MIN_ROWS), "parts_min_rows"),
             schemas=_strings(data.get("schemas"), "schemas"),
             dbt_manifest=(path.parent / manifest) if manifest else None,
             max_rows=positive_int(data.get("max_rows", DEFAULT_MAX_ROWS), "max_rows"),
@@ -187,7 +191,7 @@ def _detect(value) -> str:
 
 def _part(value, key) -> str:
     if value not in PART_KINDS:
-        raise ValueError(f"parts: {key} must be {' or '.join(PART_KINDS)}")
+        raise ValueError(f"parts: {key} must be {PART_KIND_LIST}")
     return value
 
 

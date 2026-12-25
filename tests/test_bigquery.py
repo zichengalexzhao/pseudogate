@@ -12,7 +12,8 @@ part) a year part gives the demo shop's average age, is filtered and grouped and
 SELECT *, and a 3-digit ZIP part gives 000 for a small area, on BigQuery too, and (the plan's
 search-dialects part) a keyword search on cleaned text runs on BigQuery: its LIKE keeps case and
 its ILIKE ignores it, no job holds the term, the matching digests reach the second query as an
-array parameter, and max_bytes counts both of the search's queries. The stand-in tests show
+array parameter, and max_bytes counts both of the search's queries. The safe-parts-domain plan also checks whole-table email domain groups and that SELECT *
+leaves out the part. The stand-in tests show
 the order of jobs the gateway sends; the live tests run against a real BigQuery project and are
 skipped unless PSEUDOGATE_TEST_BIGQUERY_PROJECT names one (a free sandbox project is enough).
 Set PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an access token instead of Application Default
@@ -68,7 +69,7 @@ from pseudogate.tokens import BIGQUERY_PARAM_NAMES, TokenKey, token_sql
 from pseudogate.valuescan import ValueScan
 
 BIGQUERY_PROJECT = os.environ.get("PSEUDOGATE_TEST_BIGQUERY_PROJECT")
-BIGQUERY_DATASET = os.environ.get("PSEUDOGATE_TEST_BIGQUERY_DATASET", "pseudogate_demo")
+BIGQUERY_DATASET = f'{os.environ.get("PSEUDOGATE_TEST_BIGQUERY_DATASET", "pseudogate_demo")}_{uuid.uuid4().hex}'
 GIGABYTE = 1_000_000_000
 
 
@@ -86,7 +87,7 @@ class DryRunOnly:
         self.schema = schema
         self.jobs = []
 
-    def query(self, sql, job_config):
+    def query(self, sql, job_config, **limits):
         self.jobs.append(job_config)
         if not job_config.dry_run:
             raise AssertionError("a query ran past the dry run")
@@ -185,6 +186,81 @@ def test_query_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway):
     with pytest.raises(GatewayError, match="Refused before running: this query would scan 5.0 GB, over the limit of 1.0 GB"):
         stand_in_gateway(client).run_query("SELECT * FROM orders")
     assert [job.dry_run for job in client.jobs] == [True]
+
+
+def test_the_historical_domain_statement_obeys_the_byte_cap_and_reports_its_job(stand_in_gateway):
+    # The review choice puts eligibility and result in the same historical, byte-capped SELECT.
+    from google.cloud.bigquery import SchemaField
+    from google.cloud.bigquery.table import Row
+
+    class DomainJob(DryRunOnly):
+        def __init__(self, estimated):
+            super().__init__(estimated)
+            self.sql = []
+
+        def query(self, sql, job_config, **limits):
+            self.sql.append(sql)
+            if job_config.dry_run:
+                return super().query(sql, job_config, **limits)
+            self.jobs.append(job_config)
+
+            class Rows(list):
+                schema = [SchemaField(name, "INTEGER") for name in ("n", "present", "failed")]
+
+            return SimpleNamespace(
+                total_bytes_processed=880_000_000,
+                result=lambda **options: Rows([Row((14, 1, None), {"n": 0, "present": 1, "failed": 2})]),
+            )
+
+    sql = ("SELECT count(*) AS n FROM customers FOR SYSTEM_TIME AS OF TIMESTAMP '2026-12-01 00:00:00+00' "
+           "WHERE email_domain = 'example.com'")
+    for estimate in (900_000_000, 1_100_000_000):
+        client = DomainJob(estimate)
+        gateway = stand_in_gateway(client)
+        apply_parts(gateway.catalog.tables, rules_from_config({"customers.email": "domain"}))
+        if estimate < GIGABYTE:
+            answer = gateway.run_query(sql)
+            assert table_rows(answer) == [["14"]] and "Scanned 880.0 MB." in answer
+            assert [job.maximum_bytes_billed for job in client.jobs if not job.dry_run] == [GIGABYTE]
+        else:
+            with pytest.raises(GatewayError, match="this query would scan 1.1 GB") as refused:
+                gateway.run_query(sql)
+            assert refused.value.reason == "byte-cap"
+            assert [bool(job.dry_run) for job in client.jobs] == [True]
+        assert client.sql == [client.sql[0]] * len(client.jobs)
+        assert client.sql[0].count("FOR SYSTEM_TIME AS OF CAST('2026-12-01 00:00:00+00' AS TIMESTAMP)") == 2
+
+
+def test_a_domain_read_with_a_bigquery_sample_or_external_source_is_refused_before_a_job(stand_in_gateway):
+    # The review choice keeps ordinary BigQuery reads and refuses sources without a stable whole cohort.
+    client = DryRunOnly(scanned=2 * GIGABYTE)
+    gateway = stand_in_gateway(client)
+    apply_parts(gateway.catalog.tables, rules_from_config({"customers.email": "domain"}))
+    for source in (
+        "customers TABLESAMPLE SYSTEM (10 PERCENT)",
+        "customers FOR SYSTEM_TIME AS OF TIMESTAMP '2026-12-01 00:00:00+00' TABLESAMPLE SYSTEM (10 PERCENT)",
+    ):
+        with pytest.raises(GatewayError, match="Remove TABLESAMPLE") as sampled:
+            gateway.run_query(f"SELECT count(email_domain) FROM {source}")
+        assert sampled.value.reason == "domain-source"
+    gateway.catalog.find("customers").external = True
+    with pytest.raises(GatewayError, match="from a native BigQuery table") as external:
+        gateway.run_query("SELECT count(email_domain) FROM customers")
+    assert external.value.reason == "domain-source"
+    assert not client.jobs
+    # An ordinary sample never needs the whole-table domain check and still reaches the backend.
+    with pytest.raises(GatewayError, match="over the limit") as ordinary:
+        gateway.run_query("SELECT count(*) FROM customers TABLESAMPLE SYSTEM (10 PERCENT)")
+    assert ordinary.value.reason == "byte-cap"
+    assert len(client.jobs) == 1
+    gateway.catalog.find("customers").external = False
+    with pytest.raises(GatewayError, match="over the limit") as different_table:
+        gateway.run_query(
+            "SELECT count(c.email_domain) FROM customers c JOIN orders o TABLESAMPLE SYSTEM (10 PERCENT) "
+            "ON c.id = o.customer_id"
+        )
+    assert different_table.value.reason == "byte-cap"
+    assert len(client.jobs) == 2
 
 
 def test_reveal_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway, tmp_path):
@@ -303,7 +379,7 @@ def test_a_catalog_reload_reads_new_policy_tags_and_keeps_names_in_the_startup_d
     gateway.query("SELECT buyer FROM orders", "postgres", max_rows=0)
     read = sqlglot.parse_one(client.sent[-1], read="bigquery")
     assert (changes.added_tables, changes.added_columns) == (["a_ci.orders"], ["shop.orders.buyer"])
-    assert "shop.orders(id int64, total numeric, buyer string token:EMAIL)" in gateway.schema()
+    assert "shop.orders(id int64, total numeric, buyer string token:EMAIL part-off:buyer_domain)" in gateway.schema()
     assert "a_ci.orders(id int64 pk, total numeric)" in gateway.schema()  # a new table's keys, as at startup
     assert {(table.catalog, table.db, table.name) for table in read.find_all(sqlglot.exp.Table)} == {
         ("demo-project", "shop", "orders")
@@ -726,6 +802,7 @@ def test_a_hint_job_stops_at_query_timeout_when_that_is_shorter():
 def bigquery_client():
     if not BIGQUERY_PROJECT:
         pytest.skip("set PSEUDOGATE_TEST_BIGQUERY_PROJECT to run the live BigQuery tests")
+    from google.api_core.exceptions import NotFound
     from google.cloud import bigquery
 
     credentials = None
@@ -734,8 +811,18 @@ def bigquery_client():
 
         credentials = Credentials(os.environ["PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN"])
     client = bigquery.Client(project=BIGQUERY_PROJECT, credentials=credentials, location="US")
-    yield client
-    client.close()
+    dataset = f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}"
+    try:
+        client.create_dataset(dataset)
+        try:
+            yield client
+        finally:
+            client.delete_dataset(dataset, delete_contents=True)
+            with pytest.raises(NotFound):
+                client.get_dataset(dataset)
+            print(f"Verified removal of scratch dataset {BIGQUERY_DATASET}")
+    finally:
+        client.close()
 
 
 BIGQUERY_TYPES = {"INTEGER": "INT64", "VARCHAR": "STRING", "DATE": "DATE", "DECIMAL(10,2)": "NUMERIC"}
@@ -759,7 +846,6 @@ def bigquery_demo(bigquery_client, tmp_path_factory):
         bigquery_client.load_table_from_json(rows, f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.{name}", job_config=config).result()
 
     source = build_demo_duckdb(tmp_path_factory.mktemp("bq") / "shop.duckdb")
-    bigquery_client.create_dataset(f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}", exists_ok=True)
     loaded = {}
     with duckdb.connect(str(source), read_only=True) as con:
         for table in ("customers", "orders", "newsletter_signups", "support_notes"):
@@ -1131,6 +1217,36 @@ def test_live_the_year_part_gives_the_average_age_and_stays_out_of_select_star(b
     assert joined.splitlines()[0] == f"| {customers} | id_1 | customer_id | ordered_on | total | status |"
 
 
+def test_live_the_email_domain_part_groups_addresses_and_stays_out_of_select_star(bigquery_demo, demo_duckdb):
+    gateway = live_gateway_with_parts(bigquery_demo, {
+        "customers.email": "domain", "newsletter_signups.email": "domain",
+    })
+    with duckdb.connect(str(demo_duckdb), read_only=True) as shop:
+        customer_counts = shop.execute(
+            "SELECT split_part(email, '@', 2) AS domain, count(*) FROM customers GROUP BY 1 ORDER BY 1"
+        ).fetchall()
+        signup_counts = shop.execute(
+            "SELECT split_part(email, '@', 2), count(*) FROM newsletter_signups GROUP BY 1 ORDER BY 1"
+        ).fetchall()
+        customer_columns = [column[0] for column in shop.execute("SELECT * FROM customers LIMIT 0").description]
+
+    customers = gateway.run_query("SELECT email_domain, count(*) FROM customers GROUP BY 1 ORDER BY 1")
+    signups = gateway.run_query("SELECT email_domain, count(*) FROM newsletter_signups GROUP BY 1 ORDER BY 1")
+    star = gateway.query("SELECT * FROM customers WHERE email_domain = 'example.com'", "run_query")
+
+    assert table_rows(customers) == [[domain, str(count)] for domain, count in customer_counts]
+    assert table_rows(signups) == [[domain, str(count)] for domain, count in signup_counts]
+    assert star.columns == customer_columns
+    assert len(star.rows) == dict(customer_counts)["example.com"]
+    apply_parts(gateway.catalog.tables, rules_from_config({"newsletter_signups.email": "domain"}), min_rows=10)
+    small = gateway.run_query("SELECT email_domain, count(*) FROM newsletter_signups GROUP BY 1")
+    assert table_rows(small) == [["other", str(sum(count for _, count in signup_counts))]]
+    for domain in ("example.com", "example.invalid"):
+        with pytest.raises(GatewayError) as refusal:
+            gateway.run_query(f"SELECT count(*) FROM newsletter_signups WHERE email_domain = '{domain}'")
+        assert refusal.value.reason == "small-domain"
+
+
 def test_live_a_zip_part_gives_the_first_3_digits_and_000_for_a_small_area(bigquery_client, tmp_path):
     from google.cloud import bigquery
 
@@ -1145,7 +1261,6 @@ def test_live_a_zip_part_gives_the_first_3_digits_and_000_for_a_small_area(bigqu
         (names["patients"], patients, [bigquery.SchemaField("id", "STRING"), bigquery.SchemaField("zip", "STRING")]),
         (names["providers"], providers, [bigquery.SchemaField("id", "STRING"), bigquery.SchemaField("office_zip", "INT64")]),
     )
-    bigquery_client.create_dataset(f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}", exists_ok=True)
     try:
         for name, rows, schema in loads:
             table = f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.{name}"

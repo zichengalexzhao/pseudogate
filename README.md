@@ -577,9 +577,9 @@ The agent can:
 - follow one person across queries: `WHERE email = 'EMAIL_46f07896c99f4c28'`
 - rank rows within each person, such as each customer's latest order:
   `QUALIFY row_number() OVER (PARTITION BY email ORDER BY ordered_on DESC) = 1`
-- work out an age, or group people by birth year or 3-digit ZIP area, when the owner serves
-  a part beside the token (see
-  [A year or 3-digit ZIP beside a token](#a-year-or-3-digit-zip-beside-a-token))
+- work out an age, or group people by birth year, 3-digit ZIP area or email domain, when the
+  owner serves a part beside the token (see
+  [A year, 3-digit ZIP or email domain beside a token](#a-year-3-digit-zip-or-email-domain-beside-a-token))
 
 pseudogate refuses, with a message saying what to do instead:
 
@@ -658,17 +658,18 @@ email, birth_date.
 Any other database error is passed on in the database's words, without the lines that
 quote the SQL it ran: that SQL is the rewritten query, not the one the agent wrote.
 
-### A year or 3-digit ZIP beside a token
+### A year, 3-digit ZIP or email domain beside a token
 
 A personal date comes back as a token, so the agent cannot work out an age or count people
-by birth year from it, and a ZIP code token cannot group people by area. When the owner lists
-the column under `parts:` in the config file, pseudogate serves a part beside the token,
-worked out in the database with the SQL PHI mode uses:
+by birth year from it, a ZIP code token cannot group people by area, and an email token cannot
+group people by email domain. When the owner lists the column under `parts:` in the config
+file, pseudogate serves a part beside the token, worked out in the database:
 
 ```yaml
 parts:
   customers.birth_date: year   # serves customers.birth_date_year
   patients.zip: zip3           # serves patients.zip_zip3
+  customers.email: domain      # serves customers.email_domain
 ```
 
 - `year`, on a date or timestamp column, serves `<column>_year`: the year as a whole number,
@@ -680,6 +681,21 @@ parts:
   Census comes back as `000`. A query that tests the part with `=`, `<>`, `IN` or a null-safe
   test against such an area's digits, such as `zip_zip3 = '821'`, is refused (reason
   `small-area`), since no row holds them; compare it with `'000'` to count those areas together.
+  The year and ZIP parts are worked out with the SQL PHI mode uses.
+- `domain`, on a text column that serves tokens, serves `<column>_domain`: the DNS-style
+  domain after the address's last `@`, in lowercase, or `NULL` for a missing or malformed address. A
+  domain comes back as `other` when fewer than `parts_min_rows` distinct addresses in the
+  table share it. The default is 5; the owner can set a different positive whole number.
+  The database counts addresses in lowercase with spaces trimmed over the whole table
+  version, regardless of the query's filter or sample. It keeps domains distinct on MySQL
+  and MariaDB even when the default collation equates accents. A test with `=`, `<>`, `IN` or
+  a null-safe comparison against a domain the part does not hold, such as
+  `email_domain = 'gmail.com'`, is refused (`small-domain`). A domain shared by too few
+  addresses and a domain that no address holds get the same refusal. Compare with `'other'`
+  to count the small domains together. A domain typed with a capital letter is refused with
+  its lowercase spelling. The domain check and user result are computed in one read-only
+  statement. BigQuery refuses domain reads on external tables or when their source table is
+  sampled; read the domain part from a native BigQuery table without `TABLESAMPLE` instead.
 
 No part exists until the owner lists its column. The column itself still comes back as its
 token, and its stored value never leaves the database. A part is read only by name: `SELECT *`
@@ -687,24 +703,28 @@ leaves it out, so `SELECT * FROM customers` returns the same columns with or wit
 a CTE or subquery that selects `*` from the table does not have it. On Postgres, MySQL and
 MariaDB, a bare `*` in a query that names a part returns that part too when its `FROM` holds a
 `USING` or `NATURAL` join, a lateral join, or an item other than a table, a CTE or a named
-subquery, such as a `VALUES` list or `UNNEST`; `t.*` never does. `schema` marks each part
+subquery, such as a `VALUES` list or `UNNEST`. For an email domain, pseudogate instead refuses
+that bare `*`; list the output columns or use `t.*`, which keeps all parts out. `schema` marks each part
 `part-of:` its column and `describe_table` lists it right after that column; `list_tables`
 names it on its table's line, and the Postgres endpoint's catalog copy lists it after the
 table's columns.
 
-When the agent treats such a column as a date or ZIP code, as in `year(birth_date)`,
-`birth_date > DATE '1990-01-01'` or a query the database rejects for comparing the token with a
-date, the answer names the part to use; with no part listed, it says the owner can serve one
-by adding the column under `parts:`, and so does the answer to a query that names a part not
-listed. An agent asked for an age may read `schema` and stop before sending a query, so while
-no part is listed, `schema` marks a token date or timestamp column, and a token column named
-like a ZIP code, with the part it could serve, as in
-`birth_date date token:DATE part-off:birth_date_year`, and ends with a line saying the owner
-can serve it under `parts:`. `pseudogate check` lists each part served, and warns about an entry that matches no
-column, a column of the wrong type, a column hidden by its name, or a part whose name a
-column of the table already has. PHI mode serves no part, since its years and 3-digit ZIPs
-already come back in place of their columns, and warns that `parts:` is not used. The audit
-log names the parts each query read.
+When the agent treats such a column as a date, ZIP code or email address, as in
+`year(birth_date)`, `birth_date > DATE '1990-01-01'`, `split_part(email, '@', 2)` or a query the
+database rejects for comparing the token with a date, the answer names the part to use; with
+no part listed, it says the owner can serve one by adding the column under `parts:`, and so
+does the answer to a query that names a part not listed. An agent asked for an age or for
+people per email domain may read `schema` and stop before sending a query, so while no part
+is listed, `schema` marks a token date or timestamp column, a token column named like a ZIP
+code and an `EMAIL` token text column with the part it could serve, as in
+`birth_date date token:DATE part-off:birth_date_year` or
+`email varchar token:EMAIL part-off:email_domain`, and ends with a line saying the owner can
+serve it under `parts:`, naming one column of each part as an example. `pseudogate check` lists
+each part served, and warns about an entry that matches no column, a column of the wrong type,
+a column hidden by its name, or a part whose name a column of the table already has. PHI mode
+serves no part, since its years and 3-digit ZIPs already come back in place of their columns
+and its emails as made-up stand-ins, and warns that `parts:` is not used. The audit log names
+the parts each query read.
 
 ## Tokens
 
@@ -1648,8 +1668,9 @@ personal:                    # column: token kind
   customers.full_name: PERSON
   sales.customers.phone: PHONE   # schema.table.column
   "*.email": EMAIL               # this column in any table
-parts:                       # column: year or zip3, served beside its token
+parts:                       # column: year, zip3 or domain, served beside its token
   customers.birth_date: year     # serves customers.birth_date_year
+parts_min_rows: 5           # distinct addresses a domain needs to be served
 dbt_manifest: target/manifest.json   # relative to this file
 max_rows: 100                # row cap per result
 query_timeout: 30            # seconds a query may run before it is stopped
@@ -2124,15 +2145,15 @@ ranges, get no line. It is off unless set. A line holds:
 | `client` | the name the MCP client gave when it connected, such as `claude-code`; for a Postgres client, its `application_name`, else its user name |
 | `user` | over HTTP, who signed in: the token's `subject`, a `name` (the first of its `email`, `preferred_username`, `upn` or `name` claims) and the OAuth `client_id`; null over stdio and for a Postgres client |
 | `tool` | `run_query` or `describe_table`; `reveal` for a `pseudogate reveal` lookup; `token` for a `pseudogate token` run; for a Postgres client, `postgres` for a query, `postgres-catalog` for one answered from the catalog copy, and `postgres-session` for `BEGIN`, `SET`, `SHOW` and the like, and for a statement the endpoint refuses itself, such as several statements in one prepared statement |
-| `outcome` | `ok`; `refused` by pseudogate, before the database except for a keyword search's `search-rows` and `search-too-long`, which come after its first query; `error` from the database; or `withheld` when free-text cleaning failed |
+| `outcome` | `ok`; `refused` by pseudogate, normally before the database; a domain check or the first query of a keyword search can produce a refusal; `error` from the database; or `withheld` when free-text cleaning failed |
 | `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter`; for a statement `serve-pg` refuses itself, why, such as `statements`, `setting`, `transaction`, `failed-transaction` or `function-call`; for `error`, `timeout` when the query ran past `query_timeout` and was stopped |
 | `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in; null for `reveal` and `token` |
 | `token` | for `reveal`, the token looked up; absent otherwise |
-| `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
+| `rewritten_sql` | the query as rewritten, including a domain check when needed; null when no query was rewritten |
 | `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, with any conditions copied from the search's `WHERE`, one per different query; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql`, which on MySQL and MariaDB writes them into the statement the server receives, and never written here |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |
-| `parts` | the parts it read (see [A year or 3-digit ZIP beside a token](#a-year-or-3-digit-zip-beside-a-token)), each with its `table`, `column`, the `part_of` column and the `part`, `year` or `zip3`; absent when it read none |
+| `parts` | the parts it read (see [A year, 3-digit ZIP or email domain beside a token](#a-year-3-digit-zip-or-email-domain-beside-a-token)), each with its `table`, `column`, the `part_of` column and the `part`, `year`, `zip3` or `domain`; absent when it read none |
 | `token_kinds` | the token kinds in the result, such as `EMAIL`; in PHI mode, the kinds of its stand-ins; for `token`, the kind it printed tokens of |
 | `rows`, `truncated` | how many rows the agent received, and whether they were cut at the row cap; for `reveal`, how many values matched the token; for `token`, how many values it was given |
 | `ms` | how long it took |
@@ -2365,9 +2386,10 @@ those are installed, and skip those checks when not. Optional suites:
   services.
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
   works). The tests load the demo tables, and two copies of `orders` partitioned by
-  `customer_id` ranges and by load day, into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
-  (default `pseudogate_demo`), create a view `order_tickets` over `orders` there, and leave
-  the dataset in place for the next run. They use
+  `customer_id` ranges and by load day, into a scratch dataset with the prefix from
+  `PSEUDOGATE_TEST_BIGQUERY_DATASET` (default `pseudogate_demo`) and a unique suffix. They
+  create a view `order_tickets` over `orders` there, then delete the scratch dataset and verify
+  it is gone, even if a test fails. They use
   Application Default Credentials, or an access token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
 
 The leak fuzzer, `tests/test_leak_fuzz.py`, generates SELECT statements over the demo shop and clinic from a grammar and runs them through the gateway in four setups (name rules only, value detection, strict and PHI mode). It fails on a raw value of a column the setup tokenizes or withholds, on anything but a refusal raised by the gateway, and on a refusal with no reason code, and prints the seed and a minimized statement. The default run uses a fixed seed and 2,000 statements on DuckDB. Set `PSEUDOGATE_FUZZ_SEED`, `PSEUDOGATE_FUZZ_COUNT` and `PSEUDOGATE_FUZZ_BACKENDS` (`duckdb`, `postgres`, `mysql`, comma-separated) to run another seed or database; the weekly `leak-fuzz` workflow draws a fresh seed and prints it in its log.

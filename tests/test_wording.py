@@ -156,17 +156,26 @@ def server_texts() -> dict[str, str]:
             texts[name] = refused.message
     birth = Column("birth_date", "DATE", kind="DATE", part=parts.YEAR)
     zip_code = Column("zip", "VARCHAR", kind="ADDRESS", part=parts.ZIP3)
-    with_parts = Table("main", "patients", [Column("id", "INTEGER"), birth, zip_code])
-    without = Table("main", "customers", [Column("id", "INTEGER"), Column("birth_date", "DATE", kind="DATE")])
+    email = Column("email", "VARCHAR", kind="EMAIL", part=parts.DOMAIN)
+    with_parts = Table("main", "patients", [Column("id", "INTEGER"), birth, zip_code, email])
+    without = Table(
+        "main", "customers",
+        [Column("id", "INTEGER"), Column("birth_date", "DATE", kind="DATE"), Column("email", "VARCHAR", kind="EMAIL")],
+    )
     texts["list_tables note on parts"] = parts.LIST_NOTE
     texts["describe_table row for a year part"] = parts.describe(birth)
     texts["describe_table row for a ZIP part"] = parts.describe(zip_code)
+    texts["describe_table row for an email domain part"] = parts.describe(email)
     texts["refusal hint naming a year part"] = parts.refusal_hint(with_parts, birth)
     texts["refusal hint naming a ZIP part"] = parts.refusal_hint(with_parts, zip_code)
+    texts["refusal hint naming an email domain part"] = parts.refusal_hint(with_parts, email)
     texts["refusal hint saying how a part is turned on"] = parts.refusal_hint(without, without.columns[1])
+    texts["refusal hint saying how an email domain part is turned on"] = parts.refusal_hint(without, without.columns[2])
     texts["answer for a part a CTE read with *"] = parts.missing_answer("birth_date_year", [with_parts])
     texts["answer for a small ZIP area"] = parts.small_area_refusal(zip_code, "821")
-    texts["schema line for parts not turned on"] = parts.off_note([(without, without.columns[1])])
+    texts["answer for a domain a part does not hold"] = parts.domain_refusal(with_parts, email, "gmail.com")
+    texts["answer for a domain typed with a capital"] = parts.domain_refusal(with_parts, email, "Gmail.com")
+    texts["schema line for parts not turned on"] = parts.off_note([(without, column) for column in without.columns[1:]])
     # build_server reads only the gateway's settings until a tool is called, so a gateway with no
     # database behind it serves the same text.
     key = TokenKey(secrets.token_bytes(32))
@@ -222,6 +231,9 @@ def test_scan_reaches_every_text_it_names():
         assert "PHI mode" in texts[f"description of tool {tool} in PHI mode"], tool
     assert "birth_date_year" in texts["description of tool run_query with a part"]
     assert "under parts: in pseudogate.yaml" in texts["refusal hint saying how a part is turned on"]
+    assert "customers.email: domain" in texts["refusal hint saying how an email domain part is turned on"]
+    assert "customers.email: domain" in texts["schema line for parts not turned on"]
+    assert "An email domain part holds other" in texts["description of tool schema with a part"]
     for mode in ("", " with a database", " in PHI mode"):
         for parameter in ("describe_table.table", "run_query.sql"):
             assert texts[f"description of parameter {parameter}{mode}"].strip(), parameter + mode
