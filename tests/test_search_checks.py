@@ -4,9 +4,10 @@ Intent: from the plan for keyword search on cleaned text, the step that teaches 
 find a search. The checks take column ILIKE, LIKE, NOT ILIKE or NOT LIKE with one quoted pattern
 holding % at both ends and no other wildcard, on a cleaned text column read straight from its
 table in the same SELECT, in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER, with a term the
-search word list accepts, and return each such search on the rewritten query. Until searches run
-on cleaned text, the gateway refuses a query holding one with the refusal it gave before, so
-nothing new reaches the database. Every other search shape is refused with reason search-term,
+search word list accepts, and return each such search on the rewritten query. On DuckDB and
+Postgres outside PHI mode the gateway runs such a search (tests/test_search_run.py); on MySQL and
+MariaDB, and in PHI mode, where later steps of the plan run it, the gateway refuses a query holding
+one with the refusal it gave before, so nothing reaches the database. Every other search shape is refused with reason search-term,
 whose message says what to send and never repeats the term, and other matchers keep their
 earlier refusal. No refused query reaches the database, on any database pseudogate serves.
 
@@ -37,12 +38,20 @@ from pseudogate.rewrite import rewrite
 DATABASES = ("duckdb", "postgres", "mysql")  # MySQL and MariaDB share one dialect
 
 # What a query reading support_notes.note's text got before searches were found, as main gave it
-# for note ILIKE '%refund%'. An accepted search gets it word for word until searches run.
+# for note ILIKE '%refund%'. An accepted search gets it word for word where searches do not run yet.
 HELD = (
     "note is text or JSON that pseudogate cleans after the query runs. It can be selected, grouped by, "
     "counted and checked for NULL, and substr(column, start, length) as an item of the outermost select "
     "list reads a piece of its cleaned text; nothing else is run on it, because a filter, sort, join or "
     "function would read the text before it is cleaned."
+)
+# What a filter or function on note gets where searches run: the same, naming the search it can take.
+SEARCHABLE = (
+    "note is text or JSON that pseudogate cleans after the query runs. It can be selected, grouped by, "
+    "counted and checked for NULL, substr(column, start, length) as an item of the outermost select list "
+    "reads a piece of its cleaned text, and a keyword search such as note ILIKE '%word%' in WHERE, JOIN ON, "
+    "CASE WHEN or an aggregate's FILTER is matched on its cleaned text; nothing else is run on it, because a "
+    "filter, sort, join or function would read the text before it is cleaned."
 )
 # The same for the demo clinic's notes in PHI mode, as main gave it for notes ILIKE '%family%'.
 PHI_HELD = HELD.replace("note is", "notes is").replace("pseudogate cleans", "PHI mode cleans")
@@ -117,8 +126,9 @@ def any_shop(shop_source, monkeypatch):
     gateway.backend.close()
 
 
+@pytest.mark.parametrize("shop_source", ["mysql", "mariadb"], indirect=True)
 @pytest.mark.parametrize("case", ACCEPTED, ids=lambda case: case.id)
-def test_an_accepted_search_is_refused_as_before_and_never_reaches_the_database(any_shop, monkeypatch, case):
+def test_an_accepted_search_is_held_on_mysql_and_mariadb_and_never_reaches_them(any_shop, monkeypatch, case):
     gateway, database = any_shop
     if database not in case.sql:
         pytest.skip(f"{database} has no such form")
@@ -268,7 +278,7 @@ def test_ilike_escape_keeps_the_text_refusal_once_allowed(shop, monkeypatch):
     with pytest.raises(GatewayError) as refusal:
         gateway.run_query("SELECT id FROM support_notes WHERE ilike_escape(note, '%kenji%', '!')")
     assert refusal.value.reason == "free-text"
-    assert str(refusal.value) == HELD
+    assert str(refusal.value) == SEARCHABLE
     assert sent == []
 
 
@@ -318,31 +328,29 @@ def test_a_word_listed_under_search_words_is_a_search_term(shop, demo_duckdb, tm
     sent = watch_database(listed, monkeypatch)
     try:
         query = rewrite(sql, listed.catalog, max_rows=listed.max_rows, search_words=listed.search)
-        with pytest.raises(GatewayError) as held:
-            listed.run_query(sql)
+        reply = listed.run_query(sql)
     finally:
         _close(listed)
     assert unlisted.value.reason == "search-term"
     assert [(s.column.name, s.term) for s in query.searches] == [("note", "zorblax")]
-    assert (held.value.reason, str(held.value)) == ("free-text", HELD)
-    assert sent == []
+    assert table_rows(reply) == [["0"]]  # no demo note names the product
+    assert sent and not [sql for sql in sent if "zorblax" in sql.lower()]
 
 
-def test_a_search_and_a_refused_shape_reach_a_postgres_client_as_42501(backend_source, monkeypatch):
+def test_a_search_answers_a_postgres_client_and_a_refused_shape_reaches_it_as_42501(backend_source, monkeypatch):
     gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
     endpoint = serve_pg(gateway)
-    sent = watch_database(gateway, monkeypatch)
     try:
         with endpoint.connect() as conn:
-            with pytest.raises(psycopg.errors.InsufficientPrivilege) as held:
-                conn.execute("SELECT count(*) FROM support_notes WHERE note ILIKE '%refund%'")
+            found = conn.execute("SELECT count(*) FROM support_notes WHERE note ILIKE '%refund%'").fetchall()
+            sent = watch_database(gateway, monkeypatch)
             with pytest.raises(psycopg.errors.InsufficientPrivilege) as shape:
                 conn.execute("SELECT count(*) FROM support_notes WHERE note ILIKE 'refund%'")
     finally:
         endpoint.server.close()
         gateway.backend.close()
-    assert held.value.sqlstate == shape.value.sqlstate == "42501"
-    assert held.value.diag.message_primary == HELD
+    assert found == [(1,)]  # note 5, the approved refund
+    assert shape.value.sqlstate == "42501"
     assert shape.value.diag.message_primary == (
         "note is text that pseudogate cleans after the query runs. A search pattern needs % at both ends, as a "
         f"search finds its term anywhere in the cleaned text. {send()}"

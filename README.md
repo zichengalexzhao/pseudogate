@@ -453,9 +453,9 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 666 tokens of tool definitions: 2,666 characters of tool names, parameter names and
+- About 763 tokens of tool definitions: 3,053 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
-- About 1429 characters of server instructions.
+- About 1627 characters of server instructions.
 
 A test recomputes these from the server and fails when this list drifts from them.
 
@@ -771,11 +771,12 @@ cleans every one with the phi extra and withholds it without.
   only the ones that read the detected column. For anything it cannot follow (`*`,
   `SELECT AS STRUCT`, subqueries, CTEs, `UNION`), it cleans every column of the result.
 - Such a column is read raw and cleaned only after the query runs, so SQL can only select
-  it, `GROUP BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`, as for text in PHI mode.
-  A function, cast, slice, `||`, JSON operator such as `intake->>'emergency_contact'`, field
-  read such as `intake.emergency_contact`, filter, sort or join on it is refused with what it
-  can do instead, since the database would run it on the raw text, where cleaning never sees
-  it. So is a query on its table that reaches columns by position or pattern (`COLUMNS()`,
+  it, `GROUP BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`, as for text in PHI mode,
+  and search it for a keyword, as `note ILIKE '%refund%'`, which pseudogate matches on the
+  cleaned text (see Free text). Any other function, cast, slice, `||`, JSON operator such as
+  `intake->>'emergency_contact'`, field read such as `intake.emergency_contact`, filter, sort
+  or join on it is refused with what it can do instead, since the database would run it on
+  the raw text, where cleaning never sees it. So is a query on its table that reaches columns by position or pattern (`COLUMNS()`,
   `#2`, column alias lists, `* RENAME`, `PIVOT`) or reads whole rows (`to_json(t)`). A reply
   shows the first 200 characters of a cell (197 and `...` when it is longer), so read a long
   cell in pieces: `substr(note, 198, 200)`, as an item of the outermost select list, has
@@ -925,14 +926,38 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   `EMAIL` or `PHONE`. A column labeled with another kind (including `PII` from dbt
   `pii: true` or an unmapped BigQuery policy tag) gives tokens that never match.
 - SQL can only select, group, count and test for `NULL` a column that value detection
-  found (see Detection by values). Any other text column is cleaned as the query returns
+  found (see Detection by values), and search it for a keyword as below. Any other text column is cleaned as the query returns
   it: a query that changes its text first, such as `CAST(note AS BLOB)`, `hex(note)`,
   `lower(note)` or splitting it into characters, gets names past cleaning. With
   `detect: names` or `detect: off`, that is every text column. Database error messages
   that quote a cell are cleaned too, with `[personal data]` in place of each value found
   rather than its token.
-- A keyword search such as `note ILIKE '%refund%'` is still refused on cleaned text, with the
-  refusal any filter on it gets. Every other `LIKE` or `ILIKE` on it is refused with reason
+- A keyword search such as `note ILIKE '%refund%'` is matched on the cleaned text, on DuckDB
+  and Postgres outside PHI mode, in two queries. The first reads each different text in the
+  column, as `SELECT DISTINCT note, md5(note) FROM support_notes WHERE NOT note IS NULL LIMIT
+  100001`, with no term and no `LIKE`. pseudogate cleans each text as a reply would, hides every
+  word the word list below does not take, and matches the term by `ILIKE`'s rule (case ignored)
+  or `LIKE`'s (case kept): a word never matches inside a token, so `%phone%` does not match
+  `PHONE_...`, and a token matches only a whole token. The second query is the one sent, with
+  the search replaced by a test of `md5(note)` against the bound digests of the texts that
+  matched, negated for `NOT ILIKE`, so the database never sees the term, and a `NULL` note
+  matches neither form, as in SQL. The reply adds a line saying the column was matched after
+  cleaning and that only common English words and whole tokens are searched; through
+  `serve-pg` the client gets that line as a notice, and a Describe of a prepared statement
+  reads no text. Neither the digests nor the cleaned texts reach the reply or the audit log.
+- A search cleans every different text in the column before it matches, at most `search_rows`
+  of them (100,000 by default). A column holding more is refused with reason `search-rows`,
+  whatever the term, and one holding a text over 200,000 characters, which is never cleaned,
+  with reason `search-too-long`. These two are refused after the first query ran. Reading the
+  texts and cleaning them count toward `query_timeout`, at the speed given above, and a search
+  stopped there says whether it was reading or cleaning, and how many texts it had cleaned.
+  If cleaning fails, the result is withheld. On Postgres the two queries are separate
+  statements, so a note written between them is taken as not matching.
+- `search: false` in the config turns search off, and a list of columns, such as
+  `search: [support_notes.note]`, turns it on for those alone. `schema`, `list_tables` and
+  `describe_table` mark each column that takes a search `searchable`. On MySQL, MariaDB and
+  BigQuery, in PHI mode, and on a column the config leaves out, a search is still refused.
+- Every other `LIKE` or `ILIKE` on cleaned text is refused with reason
   `search-term`, and the message says what to send instead, never the term: `ILIKE`, `LIKE`,
   `NOT ILIKE` or `NOT LIKE` on the column itself, read straight from its table in the same
   `SELECT`, with one quoted pattern holding `%` at both ends and no other wildcard, in `WHERE`,
@@ -942,7 +967,7 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   column, and a term the word list below does not take, such as a name, a raw email address or
   digits, get that reason. Other matchers, such as `~`, `SIMILAR TO`, `GLOB`, `REGEXP_LIKE`,
   `strpos`, `position`, `contains` and `LOCATE`, keep the refusal any function on the text
-  gets. The word list such a search is to be held to ships with pseudogate: the 61,612 lower-case words
+  gets. The word list a search is held to ships with pseudogate: the 61,612 lower-case words
   of letters in [SCOWL](http://wordlist.aspell.net/) size 50, American spelling. A term is 1
   to 3 of these words or one whole token, and every other word in the text is hidden before a
   match, so a search reads only listed words and tokens: a name cleaning missed can match only
@@ -1360,10 +1385,10 @@ cannot compute on a text, JSON or binary column in PHI mode. The agent can selec
 `GROUP BY`, `PARTITION BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`. Anything else, such
 as `LIKE`, `=`, a join on it, a function, a cast, sorting, JSON operators or a struct field such
 as `intake.name`, is refused with what it can do instead, since a filter such as
-`notes LIKE '%Lovelace%'` would pick a person's rows by their raw text. A keyword search is
-refused as outside PHI mode (see Free text), except that its term must be 1 to 3 common English
-words or a stand-in this server run has shown, and any other term, such as `Lovelace` there, is
-refused with reason `phi-unknown-stand-in`. A reply shows the first
+`notes LIKE '%Lovelace%'` would pick a person's rows by their raw text. A keyword search, which
+runs outside PHI mode (see Free text), is still refused in PHI mode with that refusal, and its
+term must be 1 to 3 common English words or a stand-in this server run has shown: any other
+term, such as `Lovelace` there, is refused with reason `phi-unknown-stand-in`. A reply shows the first
 200 characters of a cell (197 and `...` when it is longer), so the agent reads a long cell in
 pieces: `substr(notes, 198, 200)`, as an item of the outermost select list, has the database
 return the whole cell, and pseudogate cuts that piece from the cleaned text. Positions count the
@@ -1547,6 +1572,8 @@ max_bytes: 1000000000        # BigQuery: bytes one query may scan
 allow_functions: [jaro_similarity]   # extra functions sqlglot does not know
 value_hints: true            # false: schema shows no value lists or date ranges
 search_words: [acme]         # your own words for keyword search on cleaned text; see Free text
+search: true                 # false, or a list of columns such as [support_notes.note]
+search_rows: 100000          # different texts a keyword search may clean in one column
 bigquery:
   datasets: [shop]
   location: US
@@ -1959,11 +1986,12 @@ ranges, get no line. It is off unless set. A line holds:
 | `client` | the name the MCP client gave when it connected, such as `claude-code`; for a Postgres client, its `application_name`, else its user name |
 | `user` | over HTTP, who signed in: the token's `subject`, a `name` (the first of its `email`, `preferred_username`, `upn` or `name` claims) and the OAuth `client_id`; null over stdio and for a Postgres client |
 | `tool` | `run_query` or `describe_table`; `reveal` for a `pseudogate reveal` lookup; `token` for a `pseudogate token` run; for a Postgres client, `postgres` for a query, `postgres-catalog` for one answered from the catalog copy, and `postgres-session` for `BEGIN`, `SET`, `SHOW` and the like, and for a statement the endpoint refuses itself, such as several statements in one prepared statement |
-| `outcome` | `ok`; `refused` by pseudogate before the database; `error` from the database; or `withheld` when free-text cleaning failed |
+| `outcome` | `ok`; `refused` by pseudogate, before the database except for a keyword search's `search-rows` and `search-too-long`, which come after its first query; `error` from the database; or `withheld` when free-text cleaning failed |
 | `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter`; for a statement `serve-pg` refuses itself, why, such as `statements`, `setting`, `transaction`, `failed-transaction` or `function-call`; for `error`, `timeout` when the query ran past `query_timeout` and was stopped |
 | `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in; null for `reveal` and `token` |
 | `token` | for `reveal`, the token looked up; absent otherwise |
 | `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
+| `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, one per searched column; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql` and never written |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |
 | `token_kinds` | the token kinds in the result, such as `EMAIL`; in PHI mode, the kinds of its stand-ins; for `token`, the kind it printed tokens of |

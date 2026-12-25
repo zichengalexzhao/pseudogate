@@ -68,7 +68,7 @@ def test_schema_list_tables_describe_table_and_instructions_say_names_need_the_e
     assert "-- People who bought from the shop, one row each." in schema and "withheld" not in schema
     assert NAMES_CAVEAT in gateway.list_tables()
     described = {row[0]: row[2] for row in table_rows(gateway.describe_table("support_notes").split("\n\n")[0])}
-    assert described["note"] == "text, personal data replaced except names"
+    assert described["note"] == "text, personal data replaced except names, searchable"
     assert NAMES_CAVEAT in build_server(gateway).instructions
 
 
@@ -171,7 +171,7 @@ def test_a_plain_install_cleans_a_column_holding_only_secrets_or_addresses(presi
     try:
         reply = gateway.run_query("SELECT line FROM logs ORDER BY id")
         with pytest.raises(GatewayError):
-            gateway.run_query("SELECT id FROM logs WHERE line LIKE '%x%'")
+            gateway.run_query("SELECT id FROM logs WHERE line = 'no notes'")
     finally:
         _close(gateway)
     secret = OPENAI_KEY if kind == "SECRET" else INES_ADDRESS

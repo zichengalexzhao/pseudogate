@@ -111,8 +111,8 @@ def test_each_gold_query_is_put_in_an_answer_bench_class(source, tmp_path, detec
         7: SAME,  # the largest studio key, past 2**40
         8: REFUSED_WAY_FORWARD,  # sorted by first name
         9: REFUSED_WAY_FORWARD,  # sorted by last name
-        10: REFUSED_WAY_FORWARD,  # a filter on an event's notes, free text
-        11: REFUSED_WAY_FORWARD,  # a filter on a member's bio, free text
+        10: SAME,  # a keyword search on an event's notes, free text matched after cleaning
+        11: SAME,  # a keyword search on a member's bio, free text matched after cleaning
         **expected,  # question 4 casts 'open' to an integer, which only SQLite reads as 0
     }
     if database == "duckdb":
@@ -123,7 +123,7 @@ def test_each_gold_query_is_put_in_an_answer_bench_class(source, tmp_path, detec
     refusals = {g["reason"]: g for g in groups if g["class"] == REFUSED_WAY_FORWARD}
     # One group per reason, though each pair of questions names two columns.
     assert {reason: g["questions"] for reason, g in refusals.items()} == {
-        "typed-filter": [2, 6], "token-math": [8, 9], "free-text": [10, 11],
+        "typed-filter": [2, 6], "token-math": [8, 9],
     }
     assert refusals["typed-filter"]["example"]["question"] == 2
 

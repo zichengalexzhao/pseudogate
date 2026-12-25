@@ -8,7 +8,8 @@ keep a match from telling an agent more than reading the cleaned notes would:
   bundled list of common English words (SCOWL size 50) or among the words the owner lists
   under ``search_words:``, or else exactly one whole token of a kind the server writes.
 - Before a match, the mask replaces every word off that list, so a match reads only listed
-  words and tokens: ``%ken%`` cannot match the "Kenji" a plain install leaves in a note.
+  words and tokens: ``%ken%`` cannot match the "Kenji" a plain install leaves in a note. A term
+  of words never matches inside a token, and a token term only a whole token.
 
 A cleaner that finds no names, as on a plain install, leaves every name in the text. There a
 word on the bundled first-name and surname lists is neither a term nor kept by the mask, even
@@ -142,6 +143,19 @@ class SearchWords:
         """Cleaned text with every word a term may not hold replaced by MASK, and every whole
         token of the server's kinds kept."""
         return _PIECE.sub(self._piece, text)
+
+    def matches(self, term: str, masked: str, *, ilike: bool) -> bool:
+        """Whether a search for ``term`` matches ``masked``, a text ``mask`` returned, by ILIKE's
+        rule or LIKE's. A token term matches a whole token there, and a term of words the listed
+        words alone: never a token's kind, as phone in PHONE_..., or letters among its hex digits."""
+        if TOKEN_PATTERN.fullmatch(term):
+            tokens = [token for token in TOKEN_IN_TEXT.findall(masked) if _kind(token) in self.kinds]
+            return term.lower() in (token.lower() for token in tokens) if ilike else term in tokens
+        words = TOKEN_IN_TEXT.sub(self._masked_token, masked)
+        return term.lower() in words.lower() if ilike else term in words
+
+    def _masked_token(self, match: re.Match) -> str:
+        return MASK if _kind(match.group()) in self.kinds else match.group()
 
     def _piece(self, match: re.Match) -> str:
         piece = match.group()

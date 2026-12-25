@@ -9,10 +9,11 @@ from pathlib import Path
 import yaml
 
 from .detect import DETECT_MODES
+from .labels import GENERIC_KIND, labels_from_config
 from .search import owner_word
 from .tokens import check_kind
 
-KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes", "search_words"}
+KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes", "search_words", "search", "search_rows"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 DEFAULT_MAX_ROWS = 100
 # Seconds: well under the minute after which MCP clients give up on a tool call and leave
@@ -23,6 +24,9 @@ DEFAULT_QUERY_TIMEOUT = 30.0
 # or never fire.
 MAX_QUERY_TIMEOUT = 86_400
 DEFAULT_REFRESH_MINUTES = 10
+# The most different texts one keyword search on cleaned text reads from its column: each is
+# cleaned in this process before the match.
+DEFAULT_SEARCH_ROWS = 100_000
 # One day, far under threading.TIMEOUT_MAX (about 49 days on Windows), past which the
 # thread that reloads the catalog could not wait.
 MAX_REFRESH_MINUTES = 1_440
@@ -46,6 +50,10 @@ class Settings:
     value_hints: bool = True  # schema's value lists and date ranges (hints.py)
     refresh_minutes: int = DEFAULT_REFRESH_MINUTES  # how often the catalog is read again (refresh.py); 0 never
     search_words: frozenset[str] = frozenset()  # words keyword search may use beyond the bundled list (search.py)
+    # The cleaned text columns keyword search runs on, as table.column, schema.table.column or
+    # *.column: None for every one, empty for none (`search: false`).
+    search: list[str] | None = None
+    search_rows: int = DEFAULT_SEARCH_ROWS  # the most different texts one search reads
     bigquery_datasets: list[str] = field(default_factory=list)
     bigquery_location: str | None = None
     bigquery_policy_tags: dict[str, str] = field(default_factory=dict)
@@ -88,6 +96,8 @@ def load_settings(path: str | Path | None) -> Settings:
             value_hints=_flag(data.get("value_hints", True), "value_hints"),
             refresh_minutes=_minutes(data.get("refresh_minutes", DEFAULT_REFRESH_MINUTES), "refresh_minutes"),
             search_words=_search_words(data.get("search_words")),
+            search=_search(data.get("search", True)),
+            search_rows=positive_int(data.get("search_rows", DEFAULT_SEARCH_ROWS), "search_rows"),
             bigquery_datasets=_strings(bigquery.get("datasets"), "bigquery.datasets"),
             bigquery_location=bigquery.get("location"),
             bigquery_policy_tags={str(k): check_kind(v) for k, v in policy_tags.items()},
@@ -118,6 +128,18 @@ def _search_words(value) -> frozenset[str]:
     if not isinstance(value, list):
         raise ValueError(f"search_words must be a list, such as [{value}]")
     return frozenset(owner_word(item) for item in value)
+
+
+def _search(value) -> list[str] | None:
+    if value is True:
+        return None
+    if value is False:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("search must be true, false or a list of columns, such as [support_notes.note]")
+    columns = [str(item) for item in value]
+    labels_from_config(dict.fromkeys(columns, GENERIC_KIND), "search")  # each names a column
+    return columns
 
 
 def positive_int(value, name: str) -> int:

@@ -29,7 +29,7 @@ from sqlglot.tokens import TokenType
 from .audit import Entry
 from .backends import Result
 from .catalog import normalize
-from .gateway import Gateway, GatewayError
+from .gateway import Gateway, GatewayError, search_note
 from .phi import HIDDEN_COLUMN_HINT
 from .pgcatalog import CatalogCopy, CatalogError, catalog_query, parse_postgres, served_column_oid
 from .pgtypes import ARRAYS, SCALARS, TEXT, BadParameter, column_oid, parameter_literal, parameter_null, type_name
@@ -561,6 +561,8 @@ class Session:
                 "WARNING", "01000",
                 f"pseudogate cut the result at {len(result.rows)} rows; add filters, GROUP BY or a LIMIT to read fewer",
             ))
+        if result.searched:
+            outcome.notices.append(Notice("NOTICE", "00000", search_note(result.searched)))
         return outcome
 
     def _record(self, entry: Entry) -> None:
