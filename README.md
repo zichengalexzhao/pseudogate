@@ -238,7 +238,7 @@ gemini extensions install https://github.com/zichengalexzhao/pseudogate
 The database and the token key are settings of the plugin. Claude Code asks for them when
 the plugin is enabled and Gemini CLI when the extension is installed; values marked secret
 (`PSEUDOGATE_TOKEN_KEY`, `PGPASSWORD`) are kept by the client (Gemini CLI uses the system keychain; Claude Code uses its own credential store), so a password is
-never typed in chat or saved in a project file. Without a config file the plugin picks personal columns by name only. Codex has no settings screen for plugins and
+never typed in chat or saved in a project file. Without a config file the plugin picks personal columns by name and checks values by fixed patterns. Codex has no settings screen for plugins and
 reads the same variables from its environment. Codex and Gemini CLI start the server with `sh`, so they need a POSIX shell. The skills alone install into any agent with
 `npx skills add zichengalexzhao/pseudogate`, or on Claude Code as the `pseudogate-skills`
 plugin (`claude plugin install pseudogate-skills@pseudogate`), which holds no server. The

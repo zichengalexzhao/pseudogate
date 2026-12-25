@@ -1,7 +1,7 @@
 {
   "name": "pseudogate-skills",
   "displayName": "pseudogate skills",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Skills for AI agents and LLMs that query DuckDB, Postgres, MySQL, MariaDB or BigQuery through the pseudogate MCP server, which gives read-only SQL and PII masking and returns stable tokens. The server itself is installed separately.",
   "author": {
     "name": "zichengalexzhao",

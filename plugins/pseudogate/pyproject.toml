@@ -1,6 +1,6 @@
 [project]
 name = "pseudogate-plugin"
-version = "0.3.1"
+version = "0.4.0"
 description = "Pins the pseudogate release that the Claude Code, Codex and Gemini CLI plugins start."
 requires-python = ">=3.11"
-dependencies = ["pseudogate[postgres,bigquery]==0.3.1"]
+dependencies = ["pseudogate[postgres,bigquery]==0.4.0"]

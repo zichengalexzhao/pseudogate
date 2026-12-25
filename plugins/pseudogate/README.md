@@ -2,7 +2,7 @@
 
 This plugin adds [pseudogate](https://github.com/zichengalexzhao/pseudogate) to Claude Code, Codex and Gemini CLI as an MCP server. pseudogate sits between the agent and a DuckDB, Postgres, MySQL, MariaDB or BigQuery database. The agent sends one read-only `SELECT` at a time, and personal columns such as names, emails and phone numbers come back as stable tokens that it can still join, group and count on. Raw values of the columns it tokenizes never reach the agent.
 
-With no settings the plugin serves a made-up demo shop on DuckDB, so you can try it without a database. On your own database, without a config file the plugin picks personal columns by their names only, and a personal column with another name comes back as stored. A column named like a secret, such as `api_key` or `password_hash`, is left out, and a query that names it is refused. `list_tables` shows which columns become tokens. To label more columns, list `public:` tables or turn on strict mode, write a `pseudogate.yaml` and set its path in the Config file setting below. It adds four tools, `schema`, `list_tables`, `describe_table` and `run_query`, and two skills: `pseudogate` (what the tools and tokens are) and `pseudogate-setup` (how to connect a real database).
+With no settings the plugin serves a made-up demo shop on DuckDB, so you can try it without a database. On your own database, without a config file the plugin picks personal columns by their names and checks values for fixed patterns such as email addresses and phone numbers (no names, which need the presidio extra), and a personal value those miss comes back as stored. A column named like a secret, such as `api_key` or `password_hash`, is left out, and a query that names it is refused. `list_tables` shows which columns become tokens. To label more columns, list `public:` tables or turn on strict mode, write a `pseudogate.yaml` and set its path in the Config file setting below. It adds four tools, `schema`, `list_tables`, `describe_table` and `run_query`, and two skills: `pseudogate` (what the tools and tokens are) and `pseudogate-setup` (how to connect a real database).
 
 ## What it runs
 
@@ -38,7 +38,7 @@ Claude Code asks for these when you enable the plugin, and Gemini CLI asks when 
 | Token key | yes | `PSEUDOGATE_TOKEN_KEY` | The key that makes tokens. Keep it to keep tokens the same across runs. Not needed on the demo. |
 | Postgres password | yes | `PGPASSWORD` | The password of the Postgres user. Use a read-only user. |
 | BigQuery key file | no | `GOOGLE_APPLICATION_CREDENTIALS` | A service-account key file; without it BigQuery uses gcloud sign-in |
-| Config file | no | `PSEUDOGATE_CONFIG` | The path of a `pseudogate.yaml`; without it, personal columns are picked by name only |
+| Config file | no | `PSEUDOGATE_CONFIG` | The path of a `pseudogate.yaml`; without it, personal columns are picked by name, and values are checked by fixed patterns |
 
 Codex has no settings screen for plugins: it passes these five variables, and the `PG*` ones for `postgres`, from the environment Codex starts in, so set them there. With none set, the server serves the demo. Codex and Gemini CLI start the server with `sh serve.sh`, so they need a POSIX shell (not native Windows), and a relative `duckdb:PATH` is read from the plugin's folder, so give a full path.
 
