@@ -865,7 +865,7 @@ def test_live_token_previews_match_the_demo_shop(bigquery_client, preview_datase
 
     def watched(sql, *args, **kwargs):
         config = kwargs["job_config"]
-        jobs.append((config.dry_run, config.maximum_bytes_billed))
+        jobs.append((bool(config.dry_run), config.maximum_bytes_billed))
         return query(sql, *args, **kwargs)
 
     monkeypatch.setattr(bigquery_client, "query", watched)
