@@ -190,13 +190,23 @@ def test_query_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway):
 
 def test_domain_reads_share_the_request_byte_limit_and_report_both_scans(stand_in_gateway):
     # Review: the second job cannot spend the bytes already scanned to establish that a domain is held.
+    from google.cloud import bigquery
     from google.cloud.bigquery import SchemaField
     from google.cloud.bigquery.table import Row
 
     class DomainJobs(DryRunOnly):
+        def __init__(self, scanned):
+            super().__init__(scanned)
+            self.controls = []
+            self.sql = []
+
         def query(self, sql, job_config, **limits):
+            if sql in ("BEGIN TRANSACTION", "CALL BQ.ABORT_SESSION()"):
+                self.controls.append(sql)
+                return SimpleNamespace(result=lambda **_: None, session_info=SimpleNamespace(session_id="test-session"))
             self.jobs.append(job_config)
-            checking = sql.startswith("SELECT DISTINCT")
+            self.sql.append(sql)
+            checking = sql.startswith(("SELECT DISTINCT", "SELECT CASE"))
             if job_config.dry_run:
                 return SimpleNamespace(
                     statement_type="SELECT", total_bytes_processed=400_000_000 if checking else self.scanned,
@@ -213,7 +223,8 @@ def test_domain_reads_share_the_request_byte_limit_and_report_both_scans(stand_i
         client = DomainJobs(scanned=final_bytes)
         gateway = stand_in_gateway(client)
         apply_parts(gateway.catalog.tables, rules_from_config({"customers.email": "domain"}))
-        sql = "SELECT count(*) AS n FROM customers WHERE email_domain = 'example.com'"
+        sql = ("SELECT count(*) AS n FROM customers FOR SYSTEM_TIME AS OF TIMESTAMP '2026-12-01 00:00:00+00' "
+               "WHERE email_domain = 'example.com'")
         if final_bytes == 500_000_000:
             assert "Scanned 900.0 MB." in gateway.run_query(sql)
             assert [job.maximum_bytes_billed for job in client.jobs if not job.dry_run] == [GIGABYTE, 600_000_000]
@@ -222,6 +233,23 @@ def test_domain_reads_share_the_request_byte_limit_and_report_both_scans(stand_i
                 gateway.run_query(sql)
             assert refused.value.reason == "byte-cap"
             assert [bool(job.dry_run) for job in client.jobs] == [True, False, True]
+        # Both reads use the same historical reference and session, which must close on refusal too.
+        assert all("FOR SYSTEM_TIME AS OF CAST('2026-12-01 00:00:00+00' AS TIMESTAMP)" in text for text in client.sql)
+        assert all([(p.key, p.value) for p in job.connection_properties] == [("session_id", "test-session")]
+                   for job in client.jobs)
+        assert client.controls == ["BEGIN TRANSACTION", "CALL BQ.ABORT_SESSION()"]
+
+    client = DomainJobs(scanned=500_000_000)
+    gateway = stand_in_gateway(client)
+    apply_parts(gateway.catalog.tables, rules_from_config({"customers.email": "domain"}))
+    reply = gateway.run_query("SELECT count(email_domain) AS n FROM customers TABLESAMPLE SYSTEM (100 PERCENT)")
+    assert "Scanned 900.0 MB." in reply
+    reads = list(zip(client.sql, client.jobs))[1::2]
+    (whole_sql, whole_job), (sampled_sql, sampled_job) = reads
+    assert "TABLESAMPLE" not in whole_sql and "TABLESAMPLE SYSTEM (100 PERCENT)" in sampled_sql
+    assert "@pseudogate_sample_domains_0" in sampled_sql and not whole_job.query_parameters
+    domain_param = next(p for p in sampled_job.query_parameters if isinstance(p, bigquery.ArrayQueryParameter))
+    assert (domain_param.name, domain_param.values) == ("pseudogate_sample_domains_0", ["example.com"])
 
 
 def test_reveal_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway, tmp_path):
@@ -1197,6 +1225,10 @@ def test_live_the_email_domain_part_groups_addresses_and_stays_out_of_select_sta
     assert table_rows(signups) == [["other", str(signup_count)]]
     assert star.columns == customer_columns
     assert len(star.rows) == dict(customer_counts)["example.com"]
+    sampled = gateway.run_query(
+        "SELECT email_domain, count(*) FROM customers TABLESAMPLE SYSTEM (100 PERCENT) GROUP BY 1 ORDER BY 1"
+    )
+    assert table_rows(sampled) == [[domain, str(count)] for domain, count in customer_counts]
     for domain in ("example.com", "example.invalid"):
         with pytest.raises(GatewayError) as refusal:
             gateway.run_query(f"SELECT count(*) FROM newsletter_signups WHERE email_domain = '{domain}'")

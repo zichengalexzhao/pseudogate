@@ -357,6 +357,47 @@ def test_the_domain_part_comes_back_beside_the_unchanged_token_and_a_filter_keep
     assert star.splitlines()[0] == "| " + " | ".join(CUSTOMER_COLUMNS) + " |"
 
 
+def test_a_sample_keeps_the_domains_held_by_the_whole_table(demo_duckdb, tmp_path, monkeypatch):
+    # The review choice keeps native sampling but checks eligibility before it.
+    sample = "customers TABLESAMPLE BERNOULLI (20 PERCENT) REPEATABLE (7)"
+    with duckdb.connect(str(demo_duckdb), read_only=True) as shop:
+        sampled = shop.execute(f"SELECT id, split_part(email, '@', 2) FROM {sample} ORDER BY id").fetchall()
+    gateway = open_gateway("duckdb", str(demo_duckdb), "--config", with_parts(tmp_path, DOMAINS), monkeypatch=monkeypatch)
+    try:
+        answer = gateway.run_query(f"SELECT id, email_domain FROM {sample} ORDER BY id")
+    finally:
+        gateway.backend.close()
+    assert 0 < len(sampled) < 10, "the fixed demo sample is smaller than the part's threshold"
+    assert table_rows(answer) == [[str(id_), domain] for id_, domain in sampled]
+
+
+def test_domain_check_and_result_keep_one_snapshot_after_a_concurrent_change(postgres_demo, tmp_path, monkeypatch):
+    # The review choice keeps eligibility and result reads on one snapshot, even when a writer commits between them.
+    as_owner(
+        "CREATE TABLE domain_snapshot_mail AS SELECT email FROM customers",
+        GRANT.format("domain_snapshot_mail"),
+    )
+    try:
+        gateway = open_gateway("postgres", postgres_demo, "--config", with_parts(tmp_path, {"domain_snapshot_mail.email": "domain"}),
+                               monkeypatch=monkeypatch)
+        try:
+            check = gateway._refuse_unheld_domains
+
+            def update_after_check(*args):
+                check(*args)
+                as_owner("DELETE FROM domain_snapshot_mail WHERE email LIKE '%@example.com'")
+
+            monkeypatch.setattr(gateway, "_refuse_unheld_domains", update_after_check)
+            answered = gateway.run_query("SELECT count(*) FROM domain_snapshot_mail WHERE email_domain = 'example.com'")
+            assert table_rows(answered) == [["14"]]
+            refused = refusal(gateway, "SELECT count(*) FROM domain_snapshot_mail WHERE email_domain = 'example.com'")
+            assert refused.reason == "small-domain"
+        finally:
+            gateway.backend.close()
+    finally:
+        as_owner("DROP TABLE domain_snapshot_mail")
+
+
 def test_a_domain_is_served_from_10_different_addresses_counted_in_lowercase(tmp_path, monkeypatch):
     source = build_demo_duckdb(tmp_path / "shop.duckdb")
     mail = (

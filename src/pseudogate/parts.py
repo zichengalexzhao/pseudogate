@@ -132,12 +132,20 @@ def log_parts(tables: list[Table], rules: list[Label]) -> None:
         logger.warning("%s", problem)
 
 
-def sql(column: Column, value: exp.Expression, dialect: str) -> exp.Expression:
+def sql(
+    column: Column, value: exp.Expression, dialect: str, *, sampled_from: exp.Table | None = None,
+    sampled_parameter: str | None = None,
+) -> exp.Expression:
     """The part, computed in the database from the stored value: a whole-number year, the first 3
     ZIP digits as text, 000 for a small area, or the email domain as text, other for a small one."""
     if column.part == YEAR:
         return exp.Cast(this=phi_rules.year_of(value), to=exp.DataType.build("INT"))
     if column.part == DOMAIN:
+        if sampled_from is not None:
+            domain = domain_of(value, dialect)
+            held = (exp.In(this=domain.copy(), unnest=exp.Unnest(expressions=[exp.Parameter(this=exp.var(sampled_parameter))]))
+                    if sampled_parameter else exp.In(this=domain.copy(), query=qualified_domains(column, sampled_from, dialect).subquery()))
+            return _domain_part(domain, held, dialect)
         return _domain(value, dialect)
     return phi_rules.zip3_of(value, phi_rules.type_class(column.type) == "number")
 
@@ -189,12 +197,22 @@ def _domain(value: exp.Expression, dialect: str) -> exp.Expression:
         )
 
     addresses = exp.Sub(this=exp.Add(this=rank(False), expression=rank(True)), expression=exp.Literal.number(1))
-    part = (
-        exp.Case()
-        .when(exp.Is(this=domain.copy(), expression=exp.Null()), exp.Null())
-        .when(exp.GTE(this=addresses, expression=exp.Literal.number(FEW_ADDRESSES)), domain)
-        .else_(exp.Literal.string(OTHER))
-    )
+    return _domain_part(domain, exp.GTE(this=addresses, expression=exp.Literal.number(FEW_ADDRESSES)), dialect)
+
+
+def qualified_domains(column: Column, source: exp.Table, dialect: str) -> exp.Select:
+    """Count over the unsampled source so a sample cannot redefine which domains are common."""
+    value = exp.column(column.name, quoted=True)
+    domain = domain_of(value.copy(), dialect)
+    count = exp.Count(this=exp.Distinct(expressions=[_address(value)]))
+    return (exp.select(domain.copy()).from_(source.copy())
+            .where(exp.Not(this=exp.Is(this=domain.copy(), expression=exp.Null())))
+            .group_by(domain).having(exp.GTE(this=count, expression=exp.Literal.number(FEW_ADDRESSES))))
+
+
+def _domain_part(domain: exp.Expression, held: exp.Expression, dialect: str) -> exp.Expression:
+    part = (exp.Case().when(exp.Is(this=domain.copy(), expression=exp.Null()), exp.Null())
+            .when(held, domain).else_(exp.Literal.string(OTHER)))
     if dialect == "mysql":
         # Keep the wire type text while making both domain reads compare accents exactly.
         text = exp.DataType(this=exp.DType.CHARACTER_SET, kind=exp.var("utf8mb4"))

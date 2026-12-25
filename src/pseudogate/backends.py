@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from sqlglot import exp
@@ -334,8 +335,18 @@ class DuckDBBackend:
             read_only=True,
             config={"enable_external_access": False, "lock_configuration": True},
         )
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._hint_lock = threading.Lock()  # held by a hint query; close() waits for it
+
+    @contextmanager
+    def domain_snapshot(self, query: Rewritten):
+        with self._lock:
+            _remaining(query, self.timeout)
+            self._con.begin()
+            try:
+                yield
+            finally:
+                self._con.rollback()
 
     def load_catalog(self, schemas: list[str]) -> Catalog:
         with self._lock:
@@ -504,9 +515,22 @@ class PostgresBackend:
         )
         self._conninfo = make_conninfo(dsn, options=options.strip())
         self._conn = self._connect()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._domain_snapshot = False
         self._hint_conn = None  # opened for schema hints and closed once they are read
         self._hint_lock = threading.Lock()
+
+    @contextmanager
+    def domain_snapshot(self, query: Rewritten):
+        with self._lock:
+            _remaining(query, self.timeout)
+            try:
+                self._open().execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                self._domain_snapshot = True
+                yield
+            finally:
+                self._domain_snapshot = False
+                self._end_transaction()
 
     def _connect(self):
         conn = self._psycopg.connect(self._conninfo, autocommit=False)
@@ -640,7 +664,8 @@ class PostgresBackend:
             try:
                 # RawCursor sends the SQL with $1 placeholders as is and the pads, and a keyword
                 # search's digests, as bind parameters, so the SQL text never carries them.
-                with self._psycopg.RawCursor(self._open()) as cursor:
+                conn = self._conn if self._domain_snapshot else self._open()
+                with self._psycopg.RawCursor(conn) as cursor:
                     if query.deadline is not None:
                         cursor.execute(f"SET LOCAL statement_timeout = {_milliseconds(seconds)}")
                     cursor.execute(query.sql, params)
@@ -657,7 +682,8 @@ class PostgresBackend:
                     missing_column=_postgres_missing_column(error),
                 ) from None
             finally:
-                self._end_transaction()
+                if not self._domain_snapshot:
+                    self._end_transaction()
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
 
     def sample(
@@ -896,9 +922,24 @@ class MySQLBackend:
         self._args = mysql_connect_args(url)
         self.mariadb = False
         self._conn = self._connect()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._domain_snapshot = False
         self._hint_conn = None  # opened for schema hints and closed once they are read
         self._hint_lock = threading.Lock()
+
+    @contextmanager
+    def domain_snapshot(self, query: Rewritten):
+        with self._lock:
+            _remaining(query, self.timeout)
+            try:
+                with self._open().cursor() as cursor:
+                    cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+                self._domain_snapshot = True
+                yield
+            finally:
+                self._domain_snapshot = False
+                self._end_transaction()
 
     @property
     def product(self) -> str:
@@ -1109,10 +1150,10 @@ class MySQLBackend:
 
             try:
                 if query.deadline is not None:
-                    conn = self._open()
+                    conn = self._conn if self._domain_snapshot else self._open()
                     with conn.cursor() as settings:
                         settings.execute(f"SET SESSION {timer} = %s", [limit(seconds)])
-                cursor = self._begin()
+                cursor = self._conn.cursor() if self._domain_snapshot else self._begin()
                 cursor.execute(sql, args)
                 columns = [d[0] for d in cursor.description or ()]
                 # PEP 249's description holds no character set, and only the field's tells
@@ -1124,7 +1165,8 @@ class MySQLBackend:
             except self._pymysql.MySQLError as error:
                 raise self._error(error) from None
             finally:
-                self._end_transaction()
+                if not self._domain_snapshot:
+                    self._end_transaction()
                 if conn is not None and conn.open:
                     with conn.cursor() as settings:
                         settings.execute(f"SET SESSION {timer} = %s", [limit(self.timeout)])
@@ -1254,11 +1296,56 @@ class BigQueryBackend:
         self._bigquery = bigquery
         self.settings = settings
         self._client = client or bigquery.Client(project=settings.project, location=settings.location)
+        self._session = threading.local()
         self._constraints: dict[tuple[str, str], object] = {}
 
     @property
     def timeout(self) -> float:
         return self.settings.query_timeout
+
+    @contextmanager
+    def domain_snapshot(self, query: Rewritten):
+        from google.api_core.exceptions import GoogleAPICallError
+
+        remaining = _remaining(query, self.timeout)
+        config = self._bigquery.QueryJobConfig(create_session=True, use_legacy_sql=False,
+                                              job_timeout_ms=_milliseconds(remaining))
+        session = None
+        try:
+            begin = self._client.query("BEGIN TRANSACTION", job_config=config, timeout=remaining)
+            try:
+                begin.result(timeout=_remaining(query, self.timeout))
+            finally:
+                session = begin.session_info
+            if session is None:
+                raise DatabaseError("BigQuery did not open a read snapshot for this domain query.")
+        except (GoogleAPICallError, TimeoutError, QueryTimeout):
+            if session is not None:
+                self._close_session(session.session_id)
+            if query.deadline is not None and time.monotonic() >= query.deadline:
+                raise QueryTimeout(self.timeout) from None
+            raise DatabaseError("BigQuery could not start a read snapshot for this domain query.") from None
+        self._session.id = session.session_id
+        try:
+            yield
+        finally:
+            del self._session.id
+            self._close_session(session.session_id)
+
+    def _close_session(self, session_id: str) -> None:
+        from google.api_core.exceptions import GoogleAPICallError
+
+        config = self._bigquery.QueryJobConfig(
+            connection_properties=[self._bigquery.ConnectionProperty("session_id", session_id)],
+            use_legacy_sql=False,
+            job_timeout_ms=_milliseconds(CANCEL_SECONDS),
+        )
+        try:
+            self._client.query("CALL BQ.ABORT_SESSION()", job_config=config, timeout=CANCEL_SECONDS).result(
+                timeout=CANCEL_SECONDS
+            )
+        except (GoogleAPICallError, TimeoutError):
+            raise DatabaseError("BigQuery did not confirm it closed the read snapshot.") from None
 
     def _kind(self, field) -> str | None:
         names = list(getattr(field.policy_tags, "names", None) or []) if field.policy_tags else []
@@ -1321,10 +1408,6 @@ class BigQueryBackend:
         _mark_keys(catalog, keys)
 
     @property
-    def timeout(self) -> float:
-        return self.settings.query_timeout
-
-    @property
     def max_bytes(self) -> int:
         return self.settings.max_bytes
 
@@ -1340,6 +1423,10 @@ class BigQueryBackend:
             bigquery.ArrayQueryParameter(digest_parameter(index), "STRING", list(found))
             for index, found in enumerate(query.digests)
         ]
+        for name, values in query.domain_values.items():
+            params.append(bigquery.ArrayQueryParameter(name, "STRING", values))
+        if session_id := getattr(self._session, "id", None):
+            options["connection_properties"] = [bigquery.ConnectionProperty("session_id", session_id)]
         return bigquery.QueryJobConfig(query_parameters=params, use_legacy_sql=False, **options)
 
     def _dry_run(self, query: Rewritten, key: TokenKey):

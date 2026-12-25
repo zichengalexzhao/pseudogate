@@ -223,7 +223,11 @@ class Rewritten:
     # Each domain part the query tests with =, <> or IN against typed text, as its table, the
     # column it is a part of and that text, in order. The gateway refuses the query when the part
     # holds no such domain, which only the database can tell.
-    domain_tests: tuple[tuple[Table, Column, tuple[str, ...]], ...] = ()
+    domain_tests: tuple[tuple[Table, Column, exp.Table, tuple[str, ...]], ...] = ()
+    # BigQuery cannot reference a sampled table twice in one statement. Its unsampled
+    # qualifying domains are read in the same snapshot and bound to the result query.
+    domain_sample_reads: dict[str, exp.Select] = field(default_factory=dict)
+    domain_values: dict[str, list[str]] = field(default_factory=dict)
     deadline: float | None = None  # shared monotonic deadline when a domain answer needs several reads
     prior_scan_bytes: int = 0  # BigQuery bytes that earlier domain reads spent
     # BigQuery: the bytes a dry run already made for this SQL said it scans, so the backend need
@@ -299,7 +303,7 @@ def rewrite(
     settled_outputs = None
     text_pieces = None
     searches: list[phi_rules.Search] = []
-    domain_tests: tuple[tuple[Table, Column, tuple[str, ...]], ...] = ()
+    domain_tests: tuple[tuple[Table, Column, exp.Table, tuple[str, ...]], ...] = ()
     # Before PHI's own hidden-column check: a secret name is hidden in both modes, and the
     # database's missing-column error would not say the owner hid it.
     _refuse_owner_hidden(tree, sources)
@@ -312,7 +316,7 @@ def rewrite(
         token_column = _token_column_finder(sources)
         _refuse_typed_filters(tree, token_column, dialect, hint)
         _refuse_small_areas(tree, sources, named_parts)
-        domain_tests = _domain_tests(tree, sources, named_parts, dialect)
+        domain_tests = _domain_tests(tree, sources, named_parts, catalog)
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
         pieces, searches = phi_rules.check_text(tree, sources, words, searchable, dialect=dialect)
@@ -339,9 +343,11 @@ def rewrite(
     _refuse_shared_names(tree, sources, dialect)
     uses_key = False
     served_parts: dict[int, tuple[Table, list[Column]]] = {}  # each subquery that serves a part
+    domain_sample_reads: dict[str, exp.Select] = {}
     for node, table in sources:
         _unqualify_columns(tree, node, table, catalog)
-        subquery = _token_subquery(node, table, catalog, phi.cutoff() if phi else None, pseudo, named_parts)
+        subquery = _token_subquery(node, table, catalog, phi.cutoff() if phi else None, pseudo, named_parts,
+                                   domain_sample_reads=domain_sample_reads)
         node.replace(subquery)
         listed = [c for c in table.parts if ascii_lower(c.part_name) in named_parts]
         if listed:
@@ -385,6 +391,7 @@ def rewrite(
         search_reads=search_reads,
         parts=list({id(c): (t, c) for t, listed in served_parts.values() for c in listed}.values()),
         domain_tests=domain_tests,
+        domain_sample_reads=domain_sample_reads,
     )
 
 
@@ -1047,6 +1054,14 @@ def pseudo_column_alias(name: str) -> str:
     return "pseudogate" + ascii_lower(name)
 
 
+def _table_read(node: exp.Table, table: Table, catalog: Catalog, *, sampled: bool = True) -> exp.Table:
+    ref = catalog.table_ref(table)
+    for key in INNER_TABLE_ARGS:
+        if (expr := node.args.get(key)) is not None and (sampled or key != "sample"):
+            ref.set(key, expr.copy() if isinstance(expr, exp.Expression) else expr)
+    return ref
+
+
 def _token_subquery(
     node: exp.Table,
     table: Table,
@@ -1054,6 +1069,8 @@ def _token_subquery(
     birth_cutoff: int | None = None,
     pseudo: frozenset[str] = frozenset(),
     named_parts: frozenset[str] = frozenset(),
+    *,
+    domain_sample_reads: dict[str, exp.Select] | None = None,
 ) -> exp.Subquery:
     """The subquery that stands in for a table, listing the catalog's columns and no other: tokens
     for personal columns, or with ``birth_cutoff`` set, every column's PHI mode change (phi.py).
@@ -1074,10 +1091,7 @@ def _token_subquery(
             f"{clause} is not supported on {table.display_name}: pseudogate reads every table through a "
             "subquery of the columns it serves, and the clause cannot be kept there. Leave it out.",
         )
-    inner = catalog.table_ref(table)
-    for key in INNER_TABLE_ARGS:
-        if node.args.get(key) is not None:
-            inner.set(key, node.args[key])
+    inner = _table_read(node, table, catalog)
     projection = []
     for column in table.columns:
         if column.hidden:
@@ -1101,7 +1115,15 @@ def _token_subquery(
             projection.append(exp.alias_(exp.column(name), pseudo_column_alias(name), quoted=True))
     for column in table.parts:
         if birth_cutoff is None and ascii_lower(column.part_name) in named_parts:
-            part = part_rules.sql(column, exp.column(column.name, quoted=True), dialect)
+            source = None
+            parameter = None
+            if column.part == part_rules.DOMAIN and inner.args.get("sample") is not None:
+                source = _table_read(node, table, catalog, sampled=False)
+                if dialect == "bigquery":
+                    parameter = f"pseudogate_sample_domains_{len(domain_sample_reads)}"
+                    domain_sample_reads[parameter] = part_rules.qualified_domains(column, source, dialect)
+            part = part_rules.sql(column, exp.column(column.name, quoted=True), dialect,
+                                  sampled_from=source, sampled_parameter=parameter)
             projection.append(exp.alias_(part, column.part_name, quoted=True))
     subquery = exp.Subquery(this=exp.select(*projection).from_(inner))
     alias = node.args.get("alias") or exp.TableAlias(this=node.this.copy())
@@ -1270,17 +1292,18 @@ def _refuse_small_areas(tree: exp.Expression, sources: list[tuple[exp.Table, Tab
             raise Refused("small-area", message)
 
 
-_DomainOwner = tuple[Table, Column]
+_DomainOwner = tuple[Table, Column, exp.Table]
 _DomainLayout = list[tuple[str, _DomainOwner | None]]
 
 
 def _domain_tests(
-    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str], dialect: str
-) -> tuple[tuple[Table, Column, tuple[str, ...]], ...]:
+    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str], catalog: Catalog
+) -> tuple[tuple[Table, Column, exp.Table, tuple[str, ...]], ...]:
     """Resolve literal tests against the domain part a scope actually reads, not a like-named column."""
     if not any(c.part == part_rules.DOMAIN and ascii_lower(c.part_name) in named_parts
                for _, table in sources for c in table.parts):
         return ()
+    dialect = catalog.dialect
     physical = {id(node): table for node, table in sources}
     scopes = traverse_scope(tree)
     by_select = {id(scope.expression): scope for scope in scopes}
@@ -1323,7 +1346,8 @@ def _domain_tests(
             else:
                 layout = [(fold(c.name), None) for c in table.columns if not c.hidden]
                 layout += [(fold(n), None) for n in table.pseudo_columns]
-                layout += [(fold(c.part_name), (table, c) if c.part == part_rules.DOMAIN else None)
+                ref = _table_read(source, table, catalog, sampled=False)
+                layout += [(fold(c.part_name), (table, c, ref) if c.part == part_rules.DOMAIN else None)
                            for c in table.parts if ascii_lower(c.part_name) in named_parts]
             if layout is not None and node.alias_column_names:
                 layout = [(fold(key), owner) for key, (_, owner) in zip(node.alias_column_names, layout)] + layout[len(node.alias_column_names):]
@@ -1358,7 +1382,7 @@ def _domain_tests(
             continue
         layouts[scope] = None
 
-    found: dict[int, tuple[Table, Column, dict[str, None]]] = {}
+    found: dict[tuple[int, str], tuple[Table, Column, exp.Table, dict[str, None]]] = {}
     for test in tree.find_all(*_EQUALITY_TESTS):
         scope = by_select.get(id(test.find_ancestor(exp.Select)))
         if scope is None:
@@ -1369,9 +1393,10 @@ def _domain_tests(
         for side, literal in pairs:
             literal = literal.unnest()
             if isinstance(literal, exp.Literal) and literal.is_string and (owner := resolve(side, scope)):
-                table, column = owner
-                found.setdefault(id(column), (table, column, {}))[2][literal.this] = None
-    return tuple((table, column, tuple(literals)) for table, column, literals in found.values())
+                table, column, source = owner
+                key = id(column), source.sql(dialect=dialect)
+                found.setdefault(key, (table, column, source, {}))[3][literal.this] = None
+    return tuple((table, column, source, tuple(literals)) for table, column, source, literals in found.values())
 
 
 def _token_column_finder(sources: list[tuple[exp.Table, Table]]):

@@ -694,10 +694,12 @@ parts:
   `small-domain`), in the same words whether no address or a few have it; compare it with
   `'other'` to count the small domains together. To tell, pseudogate first runs a query of its own
   that reads which of the domains the query names the part holds, and the audit log keeps it.
-  These reads share the request's time limit and, on BigQuery, its byte limit. BigQuery replies
-  count both scans. A domain typed with a capital letter is refused with its lowercase spelling. Counting the
-  addresses reads every row of the table, so a query that names the part does too, whatever
-  its filter.
+  The check and result use one read snapshot and honor the table version named in the query.
+  `TABLESAMPLE` samples the rows, not the addresses used to decide which domains qualify. These
+  reads share the request's time limit and, on BigQuery, its byte limit. BigQuery replies count
+  all scans. If a BigQuery sample would need an eligibility list too large to bind, remove
+  `TABLESAMPLE`. A domain typed with a capital letter is refused with its lowercase spelling.
+  Counting the addresses reads the whole table version, whatever the query's filter or sample.
 
 No part exists until the owner lists its column. The column itself still comes back as its
 token, and its stored value never leaves the database. A part is read only by name: `SELECT *`
@@ -2150,7 +2152,7 @@ ranges, get no line. It is off unless set. A line holds:
 | `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in; null for `reveal` and `token` |
 | `token` | for `reveal`, the token looked up; absent otherwise |
 | `rewritten_sql` | the result query as rewritten; null when no result query was rewritten or a domain check stopped it before the backend attempted it |
-| `domain_sql` | the auxiliary queries the backend attempted to check which typed domains a part holds, one per tested part; absent otherwise |
+| `domain_sql` | auxiliary queries the backend attempted to check which typed domains a part holds, or to read eligible domains before a BigQuery sample; absent otherwise |
 | `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, with any conditions copied from the search's `WHERE`, one per different query; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql`, which on MySQL and MariaDB writes them into the statement the server receives, and never written here |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |
