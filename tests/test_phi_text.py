@@ -242,6 +242,48 @@ def test_a_company_name_the_model_finds_takes_the_employer_columns_stand_in():
     assert cleaned == f"Works night shifts at {shared.for_token(KEY.token('COMPANY', 'Vexholt Cooperage'))}"
 
 
+# --- name fields ---------------------------------------------------------------------------
+# Source: the PHI bench's public synthetic health records, where PHI mode left raw a surname in a
+# "| **Last Name** | ... |" table row, a surname after a first name the model found on a
+# "Patient Name:" line, and a company name on a "**Company Name:**" line. The model read each as
+# an ordinary word. The names here are made up, and the stub finders miss them as the model did.
+
+
+def test_a_surname_the_model_misses_in_a_last_name_table_row_takes_the_last_name_columns_stand_in():
+    # Intent: a surname that is also a common word, alone in a two-cell table row labeled Last Name.
+    shared = fakes()
+    cleaned = Cleaner(shared).clean_text("| **Last Name**  | Meadows   |")
+    assert cleaned == f"| **Last Name**  | {shared.for_token(KEY.token('LAST_NAME', 'Meadows'))}   |"
+
+
+def test_a_surname_the_model_misses_after_a_first_name_it_finds_on_a_patient_name_line_is_replaced():
+    # Intent: a "Patient Name:" line whose surname the model misses beside the first name it found
+    # comes back as the full-name column's stand-in for the whole name.
+    shared = fakes()
+    cleaned = Cleaner(shared, Marks(Odile="FIRST_NAME")).clean_text("Patient Name: Odile Banks")
+    assert cleaned == f"Patient Name: {shared.for_token(KEY.token('PERSON', 'Odile Banks'))}"
+
+
+def test_a_company_name_the_model_misses_on_a_company_name_line_takes_the_employer_columns_stand_in():
+    # Intent: an employer's name the model misses, on a bold "Company Name:" line.
+    shared = fakes()
+    cleaned = Cleaner(shared).clean_text("**Company Name:** Harrow Lane Billing Group")
+    assert cleaned == f"**Company Name:** {shared.for_token(KEY.token('COMPANY', 'Harrow Lane Billing Group'))}"
+
+
+def test_the_name_field_rule_replaces_only_the_name_a_name_field_holds():
+    # Intent: text that holds no name stays as written: a label that names no person or employer,
+    # a table's header row, a placeholder, and the date beside a name, which keeps its year. A
+    # title stays, and the name after it takes the full-name column's stand-in.
+    shared = fakes()
+    clean = Cleaner(shared, Marks(Odile="FIRST_NAME", Banks="LAST_NAME")).clean_text
+    kept = "Test Name: Complete Blood Count\n| Provider Name | Role |\n|---|---|\n- Provider Name: [Provider Name]"
+    assert clean(kept) == kept
+    banks = shared.for_token(KEY.token("PERSON", "Odile Banks"))
+    assert clean("Patient Name: Odile Banks, seen 2024-03-16") == f"Patient Name: {banks}, seen 2024"
+    assert clean("Name: Dr. Odile Banks") == f"Name: Dr. {banks}"
+
+
 def test_a_value_written_right_after_a_keyed_token_is_still_replaced():
     # The model and the code rule can read a token and the identifier after it as one span. The
     # token stays for the swap, and the identifier gets the fake its column gets.

@@ -28,7 +28,7 @@ SYSTEM_NOTES = {
     "none": "no cleaning: the reply as stored, which shows the oracle finds every identifier",
     "pseudogate": "pseudogate's free-text cleaning (clean_free_text: true), as it ships",
     "presidio-all": "reference: every Presidio entity at score 0.35 or more, JSON walked, replaced by [X]",
-    "phi": "PHI mode: the pinned OpenMed finder, Presidio pattern recognizers, and the code, date and age rules",
+    "phi": "PHI mode: the pinned OpenMed finder, Presidio pattern recognizers, and the code, name field, date and age rules",
 }
 # Systems a baseline holds to their counts. "none" and "presidio-all" are references.
 HELD = ("pseudogate", "phi")

@@ -212,7 +212,7 @@ KEY_TERMS = ("id", "uuid", "guid", "key", "sk", "pk", "fk", "number", "num", "no
 _QUALIFIERS = {"number", "no", "num", "address"}
 # Kinds whose value is a name, which a qualifier never follows: employer_address is a place
 # and company_number a key, not an employer's name.
-_NAME_KINDS = {"COMPANY", "FIRST_NAME", "LAST_NAME", "PERSON"}
+NAME_KINDS = frozenset({"COMPANY", "FIRST_NAME", "LAST_NAME", "PERSON"})
 
 # MySQL and MariaDB add MEDIUMINT, YEAR, TINYBLOB, MEDIUMBLOB and the LINESTRING and MULTI...
 # geometry types.
@@ -264,7 +264,7 @@ def identifier_kind(name: str) -> str | None:
             return kind
     if len(words) > 1 and words[-1] in _QUALIFIERS:
         for kind, terms in IDENTIFIER_RULES:  # phone_no is a phone, email_address an email
-            if kind not in _NAME_KINDS and _ends_with(words[:-1], terms):
+            if kind not in NAME_KINDS and _ends_with(words[:-1], terms):
                 return kind
     return None
 

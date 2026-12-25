@@ -2,10 +2,10 @@
 
 The finder is OpenMed's clinical token classifier, pinned and run on the CPU as a Presidio
 recognizer, plus Presidio's pattern recognizers. Our rules sit on top: a catch-all code
-rule, dates kept as their year, a year 90 or more years back shown as one group, ages over 89
-shown as "90 or older", and a text that is a short code alone (one letter, two letters in one
-case, or three letters in one case that are
-not a Census name) kept as it is. Each find is swapped for a fake from the run's shared table
+rule, the name a line or table row labeled as a name field holds, dates kept as their year, a
+year 90 or more years back shown as one group, ages over 89 shown as "90 or older", and a text
+that is a short code alone (one letter, two letters in one case, or three letters in one case
+that are not a Census name) kept as it is. Each find is swapped for a fake from the run's shared table
 (fakes.py). Without the phi extra the columns stay withheld and the startup line names what to
 install.
 """
@@ -33,12 +33,14 @@ from .phi import (
     BIRTH_YEAR,
     CLEAN,
     FAKE,
+    NAME_KINDS,
     OLDEST_AGE,
     PLACE,
     REMOVED,
     YEAR,
     ZIP3,
     birth_cutoff,
+    identifier_kind,
     json_key_change,
     large_zip_areas,
 )
@@ -159,6 +161,18 @@ _AGE = re.compile(
     r"|\bage[d]?\s*[:=]?\s*(\d{2,3})\b"
 )
 _YEAR = re.compile(r"(?:19|20)\d\d")
+# A line written as a field, such as "Patient Name: Ada Price" or "- **Last Name:** Price", and a
+# table row of two cells, such as "| **Last Name** | Price |". The label is read as a column's name.
+_LABEL = r"(?:\*\*|__)?(?P<label>[^\W\d_]+(?:['’]s)?(?:[ \t]+[^\W\d_]+(?:['’]s)?){0,4})(?:\*\*|__)?"
+_FIELD_LINE = re.compile(rf"^[ \t]*(?:[-*+][ \t]+)?{_LABEL}[ \t]*:(?P<value>[^\n]*)", re.M)
+_FIELD_ROW = re.compile(rf"^[ \t]*\|[ \t]*{_LABEL}[ \t]*\|(?P<value>[^|\n]*)\|[ \t\r]*$", re.M)
+# The row under a table's header row, such as |---|:---:|. A row above it is a header, not a field.
+_TABLE_RULE = re.compile(r"[ \t]*\|?(?:[ \t]*:?-+:?[ \t]*\|)+(?:[ \t]*:?-+:?)?[ \t\r]*")
+# A name: words of letters joined by the spaces, apostrophes, hyphens, periods, commas and
+# ampersands names and company names hold. A digit, bracket or underscore marks a date, a code or a
+# placeholder such as [Provider Name] or first_name, which the other rules and the model read.
+_NAME_VALUE = re.compile(r"[^\W\d_]+(?:[ '’.,&-]+[^\W\d_]+){0,5}\.?")
+_TITLE = re.compile(r"(?:Dr|Mr|Mrs|Ms|Mx|Miss|Prof)\b\.?[ \t]*")
 _NUMBER_TEXT = re.compile(r"\s*\d+(?:\.\d+)?\s*")
 _MEDIA = re.compile(
     r"data:(?:image|audio)/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+",
@@ -214,6 +228,45 @@ def year_spans(text: str) -> list[Span]:
 def age_spans(text: str) -> list[Span]:
     """Age phrases. The replacement keeps an age of 89 or under and groups the rest."""
     return [Span(m.start(), m.end(), "AGE") for m in _AGE.finditer(text)]
+
+
+def field_spans(text: str) -> list[Span]:
+    """The name a field holds, on a line or a two-cell table row whose label names a person's or
+    an employer's name as a column's name would, such as "Patient Name: Ada Price". The span takes
+    that column's kind.
+
+    The model can miss a name it reads as an ordinary word, such as the surname Fields, and its
+    labels change with the text around a name. A field's label says what its value is, as a JSON
+    key or a column name does. A title before the name, such as Dr., stays, so the name takes the
+    stand-in a name column gives it.
+    """
+    found = []
+    for pattern in (_FIELD_LINE, _FIELD_ROW):
+        for match in pattern.finditer(text):
+            kind = identifier_kind(match["label"])
+            if kind not in NAME_KINDS:
+                continue
+            if pattern is _FIELD_ROW and _TABLE_RULE.fullmatch(_next_line(text, match.end())):
+                continue
+            start, end = match.span("value")
+            while start < end and text[start] in " \t*_":
+                start += 1
+            while end > start and text[end - 1] in " \t\r*_":
+                end -= 1
+            title = _TITLE.match(text, start, end)
+            if title:
+                start = title.end()
+            if start < end and _NAME_VALUE.fullmatch(text, start, end):
+                found.append(Span(start, end, kind))
+    return found
+
+
+def _next_line(text: str, end: int) -> str:
+    """The line after the one that ends at ``end``, or "" when it is the last."""
+    if not text.startswith("\n", end):
+        return ""
+    stop = text.find("\n", end + 1)
+    return text[end + 1 : stop if stop >= 0 else len(text)]
 
 
 def year_of(value) -> str:
@@ -339,7 +392,9 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     """
     if _is_short_code(text):
         return []
-    spans = list(found) + code_spans(text) + date_spans(text) + year_spans(text) + age_spans(text)
+    # The finder's spans come first, so where a field's span is the same span the model named,
+    # the model's kind stays: a company under Provider Name keeps the company stand-in.
+    spans = list(found) + field_spans(text) + code_spans(text) + date_spans(text) + year_spans(text) + age_spans(text)
     return _join_names(text, _merge(outside_tokens(spans, text)))
 
 
