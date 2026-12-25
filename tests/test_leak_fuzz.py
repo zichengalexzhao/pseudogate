@@ -153,6 +153,8 @@ def test_generated_preview_variants_keep_whole_tokens_and_refuse_before_executio
     logs = io.StringIO()
     handler = logging.StreamHandler(logs)
     logger = logging.getLogger("pseudogate")
+    prior_level = logger.level
+    logger.setLevel(logging.INFO)
     logger.addHandler(handler)
     try:
         sent = watch_database(gateway, monkeypatch)
@@ -173,6 +175,7 @@ def test_generated_preview_variants_keep_whole_tokens_and_refuse_before_executio
                 answered[trial.label] += 1
     finally:
         logger.removeHandler(handler)
+        logger.setLevel(prior_level)
         handler.close()
         gateway.backend.close()
         gateway.audit.close()
