@@ -336,6 +336,41 @@ def test_a_group_by_name_mysql_reads_as_another_columns_output_is_refused(shop):
 @pytest.mark.parametrize(
     "sql",
     [
+        pytest.param(
+            "SELECT s.signed_up_on AS signed_up_on, c.signed_up_on AS place, count(*) "
+            "FROM customers c JOIN newsletter_signups s ON TRUE GROUP BY signed_up_on",
+            id="two-tables",
+        ),
+        pytest.param(
+            "SELECT s.signed_up_on, c.signed_up_on AS place, count(*) "
+            "FROM customers c LEFT JOIN newsletter_signups s USING (signed_up_on) GROUP BY signed_up_on",
+            id="left-join-using",
+        ),
+        pytest.param(
+            "SELECT s.signed_up_on AS signed_up_on, c.signed_up_on AS place, count(*) "
+            "FROM customers c JOIN (SELECT signed_up_on FROM newsletter_signups) s ON TRUE GROUP BY signed_up_on",
+            id="subquery",
+        ),
+    ],
+)
+def test_a_group_by_name_more_than_one_relation_can_hold_is_refused(shop, sql):
+    # MySQL without ONLY_FULL_GROUP_BY and MariaDB grouped each of these by the newsletter's signup
+    # dates, the output signed_up_on, and answered one customer's signup date for each group of 38
+    # or 40 customers. DuckDB and Postgres refused each one.
+    mark(shop, customers=Rule("id", 2))
+    with pytest.raises(GatewayError) as refused:
+        shop.run_query(sql)
+    assert refused.value.reason == "groups-only"
+    assert str(refused.value) == (
+        "signed_up_on in GROUP BY could be a column of more than one table or subquery in the FROM, which "
+        "databases read differently, so a column could return one row's value. Qualify the column with its table. "
+        f"{name(shop, 'customers')} answers only in groups of at least 2 people, counted by id. {WAY_FORWARD}"
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
         pytest.param("SELECT city FROM customers", id="no-grouping"),
         pytest.param("SELECT city, count(*) OVER () FROM customers GROUP BY city", id="window"),
         pytest.param("SELECT city, count(*) FROM customers GROUP BY ROLLUP (city)", id="rollup"),
@@ -356,6 +391,15 @@ def test_a_group_by_name_mysql_reads_as_another_columns_output_is_refused(shop):
         pytest.param("SELECT city, count(*) FROM customers GROUP BY city ORDER BY full_name", id="ungrouped-order-by"),
         pytest.param("SELECT city, count(*) FROM customers GROUP BY city HAVING full_name > ''", id="ungrouped-having"),
         pytest.param("SELECT * FROM customers GROUP BY id", id="star-grouped-by-key"),
+        pytest.param(
+            "SELECT a.city AS city, b.city AS place, count(*) FROM customers a JOIN customers b ON TRUE GROUP BY city",
+            id="group-by-name-of-a-self-join",
+        ),
+        pytest.param(
+            "SELECT year(c.signed_up_on), count(*) FROM customers c JOIN newsletter_signups s ON TRUE "
+            "GROUP BY year(signed_up_on)",
+            id="name-two-tables-hold-inside-a-group-by-expression",
+        ),
         *(
             pytest.param(f"SELECT city, {aggregate} FROM customers GROUP BY city", id=aggregate.split("(")[0])
             for aggregate in (
@@ -450,13 +494,16 @@ def test_an_output_name_mysql_matches_to_a_column_beyond_ascii_is_not_taken_for_
         pytest.param("catégorie", "CATÉGORIE", "catégorie", id="accented-letter-in-both"),
         pytest.param("kind", "kind", "\u212aind", id="kelvin-sign-in-group-by"),
         pytest.param("kind", "\u212aind", "kind", id="kelvin-sign-in-the-output-name"),
+        pytest.param("city", "city", "c\u0130ty", id="dotted-capital-i-in-group-by"),
+        pytest.param("city", "c\u0130ty", "city", id="dotted-capital-i-in-the-output-name"),
     ],
 )
 def test_a_group_by_name_mysql_matches_to_another_columns_output_beyond_ascii_is_refused(
     shop_catalog, column, output, grouped
 ):
-    # MySQL 8.4 matched CATÉGORIE to catégorie and the Kelvin sign to k both ways, so it would read
-    # each GROUP BY name here as the output signed_up_on, group by it alone and answer one row's city.
+    # MySQL 8.4 matched CATÉGORIE to catégorie, the Kelvin sign to k and the dotted capital I to i
+    # both ways, so it would read each GROUP BY name here as the output signed_up_on, group by it
+    # alone and answer one row's city.
     def renamed(table):
         columns = [replace(c, name=column) if c.name == "city" else c for c in table.columns]
         return replace(table, schema="shop", columns=columns)
@@ -495,6 +542,9 @@ def test_rollup_written_the_mysql_way_is_refused(shop_catalog):
         "SELECT city AS id, count(*) FROM customers GROUP BY city ORDER BY id",
         "SELECT customers.city AS city, count(*) FROM customers GROUP BY city",
         "SELECT signed_up_on AS city, city AS place, count(*) FROM customers GROUP BY customers.city, signed_up_on",
+        "SELECT customers.city, count(*) FROM orders JOIN customers ON customers.id = orders.customer_id GROUP BY city",
+        "SELECT newsletter_signups.signed_up_on, count(*) FROM customers JOIN newsletter_signups ON TRUE "
+        "GROUP BY newsletter_signups.signed_up_on",
     ],
 )
 def test_a_grouped_query_runs_with_a_people_count_after_its_own_columns(shop_catalog, sql):

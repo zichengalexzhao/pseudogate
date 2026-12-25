@@ -173,8 +173,15 @@ def check(
         )
     two_way = _read_two_ways(tree, sources)
     if two_way is not None:
+        node, shared = two_way
+        if shared:
+            raise refuse(
+                f"{node.sql(dialect=dialect)} in GROUP BY could be a column of more than one table or subquery in "
+                "the FROM, which databases read differently, so a column could return one row's value. Qualify the "
+                "column with its table."
+            )
         raise refuse(
-            f"{two_way.sql(dialect=dialect)} in GROUP BY names both a column and the output of another expression, "
+            f"{node.sql(dialect=dialect)} in GROUP BY names both a column and the output of another expression, "
             "which databases read differently, so a column could return one row's value. Qualify the column with "
             "its table or give the output another name."
         )
@@ -318,47 +325,76 @@ def _ungrouped(
     return None
 
 
-def _read_two_ways(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> exp.Column | None:
-    """The first bare name in GROUP BY that a relation in the FROM can hold as a column and that an
-    output of another expression also carries; None when there is none.
+def _read_two_ways(
+    select: exp.Select, sources: list[tuple[exp.Table, Table]]
+) -> tuple[exp.Column, bool] | None:
+    """The first name in GROUP BY that databases can read two ways, with True when more than one
+    relation in the FROM can hold it and False when one can and an output of another expression
+    carries it too; None when there is none.
 
-    MySQL groups SELECT signed_up_on AS city, city AS place ... GROUP BY city, signed_up_on by
-    signed_up_on alone and answers one row's city in each group, where DuckDB, Postgres and MariaDB
-    group by both columns. Names match by casefold, which joins every pair MySQL and MariaDB match
-    beyond ASCII, as CATÉGORIE and catégorie or the Kelvin sign and k."""
+    MySQL and MariaDB read a bare GROUP BY name two relations hold as the output of that name when
+    there is one: SELECT s.signed_up_on AS signed_up_on, c.signed_up_on AS place ... GROUP BY
+    signed_up_on groups by the newsletter's dates and answers one customer's date in each, where
+    DuckDB and Postgres refuse the name as ambiguous. A name held by two relations inside a GROUP BY expression is refused too,
+    as _same would take it for that column of either. With one relation holding a bare name, MySQL
+    groups SELECT signed_up_on AS city, city AS place ... GROUP BY city, signed_up_on by signed_up_on
+    alone and answers one row's city in each group, where DuckDB, Postgres and MariaDB group by both
+    columns. Names match by _fold."""
     group = select.args.get("group")
     if group is None:
         return None
-    held = _held_names(select, sources)
-    for node in group.expressions:
-        if not isinstance(node, exp.Column) or node.table or _is_star(node):
-            continue
-        name = node.name.casefold()
-        # held names are ASCII in lower case, which casefold leaves as they are.
-        if held is not None and name not in held:
-            continue
-        for item in select.expressions:
-            if isinstance(item, exp.Alias) and item.alias.casefold() == name and not _same(item.this, node):
-                return node
+    relations = _relations(select, sources)
+    for expression in group.expressions:
+        for node in expression.walk(prune=lambda child: isinstance(child, exp.Query)):
+            if not isinstance(node, exp.Column) or node.table or _is_star(node):
+                continue
+            name = _fold(node.name)
+            holders = sum(names is None or name in names for names in relations)
+            if holders > 1:
+                return node, True
+            if node is not expression or holders == 0:
+                continue
+            for item in select.expressions:
+                if isinstance(item, exp.Alias) and _fold(item.alias) == name and not _same(item.this, node):
+                    return node, False
     return None
 
 
-def _held_names(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> frozenset[str] | None:
-    """The column names the relations in this SELECT's own FROM and JOIN can hold, lower case; None
-    when one could hold any name, as a subquery, a CTE, a table function or a renamed table can,
-    or when a name is not ASCII, which MySQL and MariaDB can match to a name ascii_lower does not."""
+def _fold(name: str) -> str:
+    """The name in a form two names share whenever MySQL or MariaDB could take one for the other.
+
+    Both servers took a name in another case letter by letter for the same name, as CATÉGORIE for
+    catégorie and the Kelvin sign for k, and took the dotted capital I for i (MariaDB only in output
+    names); neither took an accented letter for a plain one, a ligature for its letters or ß for ss.
+    casefold joins every pair of names lower case joins, and more such as ß and ss, once the dotted
+    capital I, the one letter whose lower case is two letters, is i."""
+    return name.replace("\u0130", "i").casefold()
+
+
+def _relations(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> list[frozenset[str] | None]:
+    """The column names each relation in this SELECT's own FROM, JOIN and LATERAL can hold, folded;
+    None for one that could hold any name, as a subquery, a CTE, a table function, a LATERAL or a
+    table renamed with a column list can."""
     tables = {id(node): table for node, table in sources}
     from_ = select.args.get("from_")
-    names: set[str] = set()
+    relations: list[frozenset[str] | None] = []
     for relation in [from_.this if from_ else None, *(join.this for join in select.args.get("joins") or [])]:
         if relation is None:
             continue
         table = tables.get(id(relation))
         alias = relation.args.get("alias")
         if table is None or (isinstance(alias, exp.TableAlias) and alias.args.get("columns")):
-            return None
-        names.update(ascii_lower(column.name) for column in table.columns)
-    return None if select.args.get("laterals") or not all(name.isascii() for name in names) else frozenset(names)
+            relations.append(None)
+        else:
+            relations.append(frozenset(_fold(column.name) for column in table.columns))
+    return relations + [None] * len(select.args.get("laterals") or [])
+
+
+def _held_names(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> frozenset[str] | None:
+    """The column names the relations in this SELECT's own FROM, JOIN and LATERAL can hold, folded;
+    None when one could hold any name."""
+    relations = _relations(select, sources)
+    return None if None in relations else frozenset().union(*relations)
 
 
 def _is_star(node: exp.Expression) -> bool:
