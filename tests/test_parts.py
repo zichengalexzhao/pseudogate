@@ -7,8 +7,9 @@ shop is the number its rows give, the part can be filtered, grouped and computed
 leaves it out and the token is unchanged, on DuckDB, Postgres, MySQL and MariaDB. With no part
 on, a refusal on birth_date says how the owner turns it on; with it on, the refusal names it. A
 zip3 part holds the first 3 ZIP digits, 000 for an area of 20,000 people or fewer as PHI mode
-gives, and a test against such an area is refused. PHI mode serves no part. pseudogate check,
-the audit log and serve-pg's catalog name each part; a column added after startup gets its part.
+gives, and a test against such an area is refused. PHI mode serves no part. schema, list_tables,
+describe_table, pseudogate check, the audit log and serve-pg's catalog name each part; a column
+added after startup gets its part.
 """
 
 from __future__ import annotations
@@ -105,6 +106,22 @@ def test_select_star_leaves_the_part_out_even_when_the_query_names_it(shop_with_
     assert joined.splitlines()[0] == "| " + " | ".join(CUSTOMER_COLUMNS + ORDER_COLUMNS) + " |"
     assert named.splitlines()[0] == "| " + " | ".join([*CUSTOMER_COLUMNS, "birth_date_year"]) + " |"
     assert table_rows(named)[0][-1] == TOP_CUSTOMER["birth_date"][:4]
+
+
+def test_schema_list_tables_and_describe_table_list_the_part_beside_its_column(duckdb_with_year):
+    listed = duckdb_with_year.list_tables()
+    schema = duckdb_with_year.schema()
+    described = duckdb_with_year.describe_table("customers")
+    assert (
+        "- main.customers (7 columns); tokens: full_name (PERSON), email (EMAIL), phone (PHONE), birth_date (DATE); "
+        "parts: birth_date_year (year of birth_date)." in listed
+    )
+    assert 'birth_date date token:DATE "Date of birth.", birth_date_year integer part-of:birth_date, city varchar' in schema
+    assert (
+        "| birth_date | DATE | token DATE_... | Date of birth. |\n"
+        "| birth_date_year | INTEGER | year of birth_date, a whole number; read it by name, as SELECT * leaves it out | |\n"
+        "| city | VARCHAR |" in described
+    )
 
 
 # ---- refusals --------------------------------------------------------------------------------
