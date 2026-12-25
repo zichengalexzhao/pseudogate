@@ -319,14 +319,17 @@ class DuckDBBackend:
 
         self._duckdb = duckdb
         self.timeout = timeout
+        self._con = self._connect(path)
+        self._lock = threading.Lock()
+        self._hint_lock = threading.Lock()  # held by a hint query; close() waits for it
+
+    def _connect(self, path: str):
         # External access off: no file, URL or extension reads even if a path slips through.
-        self._con = duckdb.connect(
+        return self._duckdb.connect(
             path,
             read_only=True,
             config={"enable_external_access": False, "lock_configuration": True},
         )
-        self._lock = threading.Lock()
-        self._hint_lock = threading.Lock()  # held by a hint query; close() waits for it
 
     def load_catalog(self, schemas: list[str]) -> Catalog:
         with self._lock:
