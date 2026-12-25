@@ -20,7 +20,7 @@ from .audit import AuditLog
 from .backends import UnsafeRoleError
 from .check import HOW, Report, tables_text
 from .config import (
-    DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, ConfigSyntaxError, Settings, load_settings, positive_int, query_seconds,
+    DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, ConfigReadError, ConfigSyntaxError, Settings, load_settings, positive_int, query_seconds,
 )
 from .diagnostics import ValidationError
 from .detect import NO_PERSONAL_WARNING, detect_columns, log_detected
@@ -409,10 +409,8 @@ def startup_failure(error: BaseException, source: Source, args: argparse.Namespa
     name = getattr(args, "connection", None)
     if isinstance(error, keystore.StoreError):
         message = connection.unreadable(name, error)
-    elif isinstance(error, (UnsafeRoleError, TLSConfigError, ListenError, ConfigSyntaxError, DetectionError, ValidationError, AuditOpenError)):
+    elif isinstance(error, (UnsafeRoleError, TLSConfigError, ListenError, ConfigReadError, ConfigSyntaxError, DetectionError, ValidationError, AuditOpenError)):
         message = error.diagnostic()
-    elif isinstance(error, FileNotFoundError) and getattr(args, "config", None) and str(error.filename) == str(args.config):
-        message = f"could not read configuration file {args.config}; check that it exists and is readable"
     elif isinstance(error, connection.InvalidStoredKey):
         message = (
             f"the token-key saved for connection {name} is shorter than 16 bytes; save another with "
@@ -1384,6 +1382,12 @@ def _is_terminal(stream) -> bool:
         return False
 
 
+def _terminal_error(error: Exception, source: Source | None, environ, args: argparse.Namespace) -> str:
+    if isinstance(error, (ConfigReadError, ConfigSyntaxError, ValidationError)):
+        return redact_diagnostic(error.diagnostic(), source, environ, getattr(args, "database_password", None), getattr(args, "connection", None))
+    return str(error)
+
+
 def run_reveal(args: argparse.Namespace, environ, stdin, stdout) -> int:
     """Print the value behind each token and return the exit code: 0 when every token was found,
     1 when one was not, 2 for a refusal or an error, which one logged line explains."""
@@ -1394,6 +1398,7 @@ def run_reveal(args: argparse.Namespace, environ, stdin, stdout) -> int:
     if not (_is_terminal(stdin) and _is_terminal(stdout)):
         logger.error("%s", reveal.NO_TERMINAL)
         return 2
+    source = None
     try:
         tokens = reveal.check_tokens(args.tokens)
         source = apply_source(args, environ)
@@ -1410,7 +1415,7 @@ def run_reveal(args: argparse.Namespace, environ, stdin, stdout) -> int:
         logger.error("%s", connection.unreadable(args.connection, error))
         return 2
     except (ValueError, OSError) as error:
-        logger.error("%s", error)
+        logger.error("%s", _terminal_error(error, source, environ, args))
         return 2
     try:
         settings, backend, catalog = _prepare(args, environ=environ)
@@ -1453,10 +1458,11 @@ def run_token(args: argparse.Namespace, environ, stdin, stdout) -> int:
     if not (_is_terminal(stdin) and _is_terminal(stdout)):
         logger.error("%s", knowntoken.NO_TERMINAL)
         return 2
+    source = None
     try:
         kind = check_kind(args.kind)
         # Read as the server reads it, so a demo PSEUDOGATE_SOURCE names loads that demo's config.
-        apply_source(args, environ)
+        source = apply_source(args, environ)
         # A demo's own config is the one the server loads; the clinic's sets PHI mode.
         config = args.config or (str(DEMO_CONFIGS[args.demo]) if args.demo else None)
         settings = load_settings(config)
@@ -1477,7 +1483,7 @@ def run_token(args: argparse.Namespace, environ, stdin, stdout) -> int:
         logger.error("%s", connection.unreadable(args.connection, error))
         return 2
     except (ValueError, OSError) as error:
-        logger.error("%s", error)
+        logger.error("%s", _terminal_error(error, source, environ, args))
         return 2
     try:
         knowntoken.write_audit(audit, kind, found)
@@ -1793,10 +1799,18 @@ def main(argv: list[str] | None = None) -> None:
     if argv and argv[0] == "flow":
         from .flow import FlowError
 
+        args = parse_flow_args(argv[1:])
         try:
-            report, code = run_flow(parse_flow_args(argv[1:]))
+            report, code = run_flow(args)
         except (ValueError, OSError, FlowError) as error:
-            logger.error("%s", error)
+            if isinstance(error, (ConfigReadError, ConfigSyntaxError, ValidationError)):
+                try:
+                    source = from_args(args, os.environ)
+                except ValueError:
+                    source = None
+                logger.error("%s", _terminal_error(error, source, os.environ, args))
+            else:
+                logger.error("%s", error)
             raise SystemExit(2) from None
         print(report)
         raise SystemExit(code)

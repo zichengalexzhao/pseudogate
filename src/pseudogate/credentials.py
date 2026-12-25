@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote
 
+from .diagnostics import ValidationError
+
 # Named, like KEY_ENV and SOURCE_ENV, for the variable it names: CodeQL reads any name holding
 # "password" as a secret and fails a pull request that prints it, as the install step does.
 MYSQL_PWD_ENV = "MYSQL_PWD"
@@ -159,7 +161,7 @@ def parse_mysql_url(text: str) -> dict | None:
     except ValueError:
         # urllib's own message quotes the text it read as the port, which can be part of a
         # password holding a / or ? that was not percent-encoded.
-        raise ValueError(
+        raise ValidationError(
             "the MySQL URL could not be read: its port is not a number from 0 to 65535, or a character in "
             "the password, such as / ? # or @, is not percent-encoded"
         ) from None

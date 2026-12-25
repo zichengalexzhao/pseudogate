@@ -62,6 +62,17 @@ class Settings:
     bigquery_policy_tags: dict[str, str] = field(default_factory=dict)
 
 
+class ConfigReadError(OSError):
+    """A configuration file could not be read."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        super().__init__(self.diagnostic())
+
+    def diagnostic(self) -> str:
+        return f"could not read configuration file {self.path}; check that it exists and is readable"
+
+
 class ConfigSyntaxError(ValueError):
     """A configuration file cannot be parsed without quoting its contents."""
 
@@ -75,11 +86,22 @@ class ConfigSyntaxError(ValueError):
 
 
 def load_settings(path: str | Path | None) -> Settings:
+    try:
+        return _load_settings(path)
+    except TypeError:
+        raise ValidationError("configuration has a value of the wrong type; check the configuration settings") from None
+
+
+def _load_settings(path: str | Path | None) -> Settings:
     if path is None:
         return Settings()
     path = Path(path)
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        contents = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise ConfigReadError(path) from None
+    try:
+        data = yaml.safe_load(contents) or {}
     except yaml.YAMLError as error:
         mark = getattr(error, "problem_mark", None)
         raise ConfigSyntaxError(path, mark.line + 1 if mark else None, mark.column + 1 if mark else None) from None
