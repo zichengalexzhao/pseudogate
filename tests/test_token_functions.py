@@ -17,6 +17,15 @@ followed where the query moves it under another name (DuckDB's COLUMNS(...), #3,
 RENAME or REPLACE, UNPIVOT) or compares it through ALL or SOME; a cast that cuts the token is
 refused; a star's EXCLUDE list, GROUPING(), ANY (SELECT ...), and BigQuery's LIMIT and HAVING
 MAX inside an aggregate keep running.
+
+A field read by name out of a whole row, as in lower(c['email']), struct_extract(c, 'email'),
+(c).email or row_to_json(c)->>'email', ran on the token too: on the demo shop it returned
+email_..., the lowercased token. It is now refused like lower(email) on DuckDB, Postgres and
+BigQuery, also through a name a subquery or CTE gives the row or its JSON, while the same field
+read on a column that comes back as stored still runs. A whole row that holds a token column is
+followed like one: it can be selected, as JSON too, grouped, counted and compared with =, and
+any other use, such as lower(c::text) or ORDER BY c, is refused. MySQL and MariaDB have no
+whole-row reference.
 """
 
 from __future__ import annotations
@@ -41,6 +50,7 @@ from pseudogate.tokens import TOKEN_IN_TEXT
 SOFIA = {"id": 8, "email": "sofia.sato@example.org", "phone": "+1-202-555-0107"}
 E7 = expected_token("EMAIL", TOP_CUSTOMER["email"])
 P7 = expected_token("PHONE", TOP_CUSTOMER["phone"])
+N7 = expected_token("PERSON", TOP_CUSTOMER["full_name"])
 E8 = expected_token("EMAIL", SOFIA["email"])
 P8 = expected_token("PHONE", SOFIA["phone"])
 
@@ -59,6 +69,13 @@ READS_THE_TOKEN = {
         ("SELECT lower(e) FROM (SELECT * RENAME (email AS e) FROM customers) s", "email", "lower"),
         ("SELECT lower(city) FROM (SELECT * REPLACE (email AS city) FROM customers) s", "email", "lower"),
         ("SELECT lower(v) FROM customers UNPIVOT (v FOR k IN (email, phone))", "email", "lower"),
+        # A field read by name out of a whole row is the column of that name.
+        ("SELECT lower(c['email']) FROM customers c", "email", "lower"),
+        ("SELECT lower(struct_extract(c, 'email')) FROM customers c", "email", "lower"),
+        ("SELECT split_part(json_extract_string(to_json(c), '$.email'), '@', 2) FROM customers c", "email", "split_part"),
+        ("SELECT md5(customers['email']) FROM customers", "email", "md5"),
+        ("SELECT lower(r['email']) FROM (SELECT c AS r FROM customers c) s", "email", "lower"),
+        ("SELECT id FROM customers c ORDER BY c['email']", "email", "ORDER BY"),
     ],
     "postgres": [
         ("SELECT split_part(email, '@', 2) FROM customers", "email", "split_part"),
@@ -69,6 +86,12 @@ READS_THE_TOKEN = {
         # A cast to text cuts the value to its length with no error; CHAR with no length is CHAR(1).
         ("SELECT CAST(email AS VARCHAR(5)) FROM customers", "email", "a cast to VARCHAR(5)"),
         ("SELECT email::char FROM customers", "email", "a cast to CHAR"),
+        ("SELECT lower(row_to_json(c)->>'email') FROM customers c", "email", "lower"),
+        ("SELECT lower(to_jsonb(c)#>>'{email}') FROM customers c", "email", "lower"),
+        ("SELECT lower(jsonb_extract_path_text(to_jsonb(c), 'email')) FROM customers c", "email", "lower"),
+        ("SELECT lower((c.*).email) FROM customers c", "email", "lower"),
+        ("WITH t AS (SELECT row_to_json(c) AS j FROM customers c) SELECT lower(j->>'email') FROM t", "email", "lower"),
+        ("SELECT id FROM customers c ORDER BY (c).email", "email", "ORDER BY"),
     ],
     "mysql": [
         ("SELECT substring_index(email, '@', -1) FROM customers", "email", "substring_index"),
@@ -88,12 +111,19 @@ READS_THE_TOKEN_ANYWHERE = [
     ("SELECT id FROM customers WHERE email > 'EMAIL_0123456789abcdef'", "email", ">"),
     ("SELECT id FROM customers WHERE 'EMAIL_0123456789abcdef' > ALL (SELECT email FROM newsletter_signups)", "email", ">"),
 ]
+# Field reads out of a whole row that DuckDB and Postgres both run.
+READS_A_ROW_FIELD = [
+    ("SELECT lower((c).email) FROM customers c", "email", "lower"),
+    ("SELECT lower(to_json(c)->>'email') FROM customers c", "email", "lower"),
+]
 DIALECT = {"duckdb": "duckdb", "postgres": "postgres", "mysql": "mysql", "mariadb": "mysql"}
 SOURCES = ["duckdb", "postgres", "mysql", "mariadb"]
+ROW_SOURCES = ["duckdb", "postgres"]  # MySQL and MariaDB have no whole-row reference
 
 
 def reads(source: str) -> list:
-    return [(source, *case) for case in READS_THE_TOKEN[DIALECT[source]] + READS_THE_TOKEN_ANYWHERE]
+    rows = READS_A_ROW_FIELD if source in ROW_SOURCES else []
+    return [(source, *case) for case in READS_THE_TOKEN[DIALECT[source]] + READS_THE_TOKEN_ANYWHERE + rows]
 
 
 def assert_token_refusal(reason: str, message: str, column: str, operation: str) -> None:
@@ -141,6 +171,101 @@ def test_a_function_on_a_column_pseudogate_cannot_follow_is_refused(demo_duckdb,
         "lower on COLUMNS(*) is not run here: pseudogate cannot tell which column COLUMNS(*) stands for, and on a "
         "token column lower would read the token, not the stored value. Name the column instead."
     )
+
+
+CUSTOMER_TOKENS = "full_name, email, phone and birth_date"
+# Uses of a whole row that would read the tokens it holds, as the query wrote each one.
+READS_A_WHOLE_ROW = {
+    "duckdb": [
+        ("SELECT lower(CAST(c AS VARCHAR)) FROM customers c", "lower"),
+        ("SELECT id FROM customers c ORDER BY c", "ORDER BY"),
+        # An output alias, or a column of another query, that shares the row's name leaves c the row.
+        ("SELECT lower(CAST(c AS VARCHAR)) AS c FROM customers c", "lower"),
+        ("SELECT lower(CAST(c AS VARCHAR)) FROM customers c WHERE EXISTS (SELECT 1 FROM (SELECT status AS c FROM orders) o)",
+         "lower"),
+    ],
+    "postgres": [
+        ("SELECT lower(c::text) FROM customers c", "lower"),
+        ("SELECT lower(c::text) AS c FROM customers c", "lower"),
+        ("SELECT lower(c::text) FROM customers c WHERE EXISTS (SELECT 1 FROM (SELECT status AS c FROM orders) o)", "lower"),
+        # A filter in a JSON path reads the values it tests, here a token's first letter.
+        ("SELECT jsonb_path_query_first(to_jsonb(c), '$.email ? (@ starts with \"E\")') FROM customers c",
+         "jsonb_path_query_first"),
+    ],
+}
+
+
+def row_refusal(row: str, held: str, operation: str) -> str:
+    return (
+        f"{row} is a whole row that holds {held} as tokens, so {operation} would read the tokens, not the stored "
+        f"values, and is not run. Send {row} as it is, or name the columns the question needs instead. If the "
+        f"question needs a stored value, tell the user that pseudogate returns {held} only as tokens."
+    )
+
+
+@pytest.mark.parametrize(
+    ("shop_source", "sql", "operation"),
+    [pytest.param(source, *case, id=f"{source}-{case[0]}") for source in ROW_SOURCES for case in READS_A_WHOLE_ROW[source]],
+    indirect=["shop_source"],
+)
+def test_a_function_on_a_whole_row_that_holds_tokens_is_refused(shop_source, sql, operation, monkeypatch):
+    gateway = open_gateway(*shop_source, monkeypatch=monkeypatch)
+    try:
+        seen = watch_database(gateway, monkeypatch)
+        with pytest.raises(GatewayError) as refused:
+            gateway.run_query(sql)
+    finally:
+        gateway.backend.close()
+    assert seen == []
+    assert refused.value.reason == "token-math"
+    assert str(refused.value) == row_refusal("c", CUSTOMER_TOKENS, operation)
+
+
+def whole_rows(source: str) -> dict[str, list[list[str]]]:
+    """Whole rows of the demo shop and fields read out of them, with the rows each returns."""
+    city = TOP_CUSTOMER["city"]  # Milltown
+    if source == "duckdb":
+        return {
+            "SELECT c['email'], struct_extract(c, 'phone'), (c).full_name FROM customers c WHERE id = 7": [[E7, P7, N7]],
+            "SELECT to_json(c)->>'email', json_extract_string(to_json(c), '$.phone') FROM customers c WHERE id = 7": [[E7, P7]],
+            "SELECT lower(c['city']), upper(to_json(c)->>'city') FROM customers c WHERE id = 7": [[city.lower(), city.upper()]],
+            "SELECT count(DISTINCT c['email']) FROM customers c": [[str(CUSTOMER_COUNT)]],
+            f"SELECT id FROM customers c WHERE c['email'] = '{E7}'": [["7"]],
+            "SELECT r['email'] FROM (SELECT c AS r FROM customers c) s WHERE r['id'] = 7": [[E7]],
+            # A whole row with no token column is not followed.
+            "SELECT upper(o['status']), length(CAST(o AS VARCHAR)) > 0 FROM orders o WHERE id = 1000": [["RETURNED", "True"]],
+            # A column wins over a row of the same name, as in the database.
+            "SELECT upper(c) FROM (SELECT city AS c FROM customers WHERE id = 7) c": [[city.upper()]],
+            "SELECT upper(city) FROM customers city WHERE id = 7": [[city.upper()]],
+        }
+    return {
+        "SELECT (c).email, row_to_json(c)->>'phone', to_jsonb(c)->>'full_name' FROM customers c WHERE id = 7": [[E7, P7, N7]],
+        "SELECT jsonb_extract_path_text(to_jsonb(c), 'email'), to_json(c)#>>'{phone}' FROM customers c WHERE id = 7": [[E7, P7]],
+        "SELECT lower((c).city), upper(row_to_json(c)->>'city') FROM customers c WHERE id = 7": [[city.lower(), city.upper()]],
+        "SELECT count(DISTINCT (c).email) FROM customers c": [[str(CUSTOMER_COUNT)]],
+        f"SELECT id FROM customers c WHERE (c).email = '{E7}'": [["7"]],
+        "SELECT j->>'email' FROM (SELECT row_to_json(c) AS j FROM customers c WHERE id = 7) s": [[E7]],
+        "SELECT upper((o).status), length(o::text) > 0 FROM orders o WHERE id = 1000": [["RETURNED", "True"]],
+        "SELECT upper(c) FROM (SELECT city AS c FROM customers WHERE id = 7) c": [[city.upper()]],
+        "SELECT upper(city) FROM customers city WHERE id = 7": [[city.upper()]],
+    }
+
+
+@pytest.mark.parametrize("shop_source", ROW_SOURCES, indirect=True)
+def test_whole_rows_and_fields_read_out_of_them_return_their_tokens(shop_source, request, monkeypatch):
+    source = request.node.callspec.params["shop_source"]
+    whole = ["SELECT c FROM customers c WHERE id = 7", "SELECT to_json(c) FROM customers c WHERE id = 7"]
+    if source == "postgres":
+        whole.append("SELECT row_to_json(c) FROM customers c WHERE id = 7")
+    gateway = open_gateway(*shop_source, monkeypatch=monkeypatch)
+    try:
+        answers = {sql: table_rows(gateway.run_query(sql)) for sql in whole_rows(source)}
+        texts = [gateway.run_query(sql) for sql in whole]
+    finally:
+        gateway.backend.close()
+    assert answers == whole_rows(source)
+    for text in texts:
+        assert E7 in text and P7 in text and TOP_CUSTOMER["email"] not in text
 
 
 @pytest.fixture(scope="module")
@@ -286,6 +411,8 @@ BIGQUERY_SHOP = Catalog(
         ("SELECT TO_HEX(MD5(email)) FROM customers", "email", "TO_HEX"),
         ("SELECT ANY_VALUE(id HAVING MAX email) FROM customers", "email", "HAVING MAX"),
         ("SELECT CAST(email AS STRING(5)) FROM customers", "email", "a cast to STRING(5)"),
+        ("SELECT LOWER((c).email) FROM customers c", "email", "LOWER"),
+        ("SELECT LOWER(JSON_VALUE(TO_JSON_STRING(c), '$.email')) FROM customers c", "email", "LOWER"),
     ],
 )
 def test_bigquery_functions_that_read_a_token_are_refused(sql, column, operation):
@@ -306,6 +433,8 @@ def test_bigquery_functions_that_read_a_token_are_refused(sql, column, operation
         "SELECT COUNT(DISTINCT email), APPROX_COUNT_DISTINCT(email) FROM customers",
         "SELECT id FROM customers WHERE email IN UNNEST(['EMAIL_0123456789abcdef'])",
         "SELECT LOWER(city), SPLIT(city, 'l')[OFFSET(0)] FROM customers",
+        "SELECT c, TO_JSON_STRING(c), (c).email, JSON_VALUE(TO_JSON_STRING(c), '$.email') FROM customers c",
+        "SELECT LOWER((c).city), LOWER(JSON_VALUE(TO_JSON_STRING(c), '$.city')) FROM customers c",
     ],
 )
 def test_bigquery_uses_that_need_only_the_token_are_rewritten(sql):
@@ -351,3 +480,50 @@ def test_postgres_all_over_an_array_refuses_what_it_should(sql, reason):
     with pytest.raises(Refused) as refused:
         rewrite(sql, POSTGRES_SHOP, max_rows=10)
     assert refused.value.reason == reason
+
+
+def test_bigquery_function_on_a_whole_row_is_refused():
+    with pytest.raises(Refused) as refused:
+        rewrite("SELECT LOWER(TO_JSON_STRING(c)) FROM customers c", BIGQUERY_SHOP, max_rows=10)
+    assert refused.value.reason == "token-math"
+    assert refused.value.message == row_refusal("c", "full_name, email and phone", "LOWER")
+
+
+ONE_TOKEN_SHOP = Catalog("duckdb", [Table("main", "customers", [Column("id", "INTEGER"), Column("email", "VARCHAR", kind="EMAIL")])], ["main"])
+
+
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        (
+            "SELECT lower(CAST(c AS VARCHAR)) FROM customers c",
+            "c is a whole row that holds email as a token (EMAIL_...), so lower would read the token, not the stored "
+            "value, and is not run. Send c as it is, or name the columns the question needs instead. If the question "
+            "needs the stored value, tell the user that pseudogate returns email only as a token.",
+        ),
+        (
+            # pseudogate cannot tell which columns a star with EXCLUDE gives the row.
+            "SELECT lower(CAST(s AS VARCHAR)) FROM (SELECT * EXCLUDE (id) FROM customers) s",
+            "s is a whole row that may hold a column that comes back as a token, so lower would read the token, not "
+            "the stored value, and is not run. Send s as it is, or name the columns the question needs instead.",
+        ),
+        (
+            # The refusal names the row by the name the query uses where it reads it.
+            "SELECT lower(CAST(r AS VARCHAR)) FROM (SELECT c AS r FROM customers c) s",
+            "r is a whole row that holds email as a token (EMAIL_...), so lower would read the token, not the stored "
+            "value, and is not run. Send r as it is, or name the columns the question needs instead. If the question "
+            "needs the stored value, tell the user that pseudogate returns email only as a token.",
+        ),
+    ],
+)
+def test_a_whole_row_refusal_names_the_token_columns_it_holds(sql, message):
+    with pytest.raises(Refused) as refused:
+        rewrite(sql, ONE_TOKEN_SHOP, max_rows=10)
+    assert (refused.value.reason, refused.value.message) == ("token-math", message)
+
+
+def test_mysql_reads_a_table_name_as_a_column_not_a_whole_row():
+    """MySQL and MariaDB have no whole-row reference, so c in lower(c) is left to the database,
+    which answers that customers has no column c."""
+    catalog = Catalog("mysql", [Table("shop", "customers", [Column("id", "int"), Column("email", "text", kind="EMAIL")])], ["shop"])
+    assert rewrite("SELECT lower(c) FROM customers c", catalog, max_rows=10).sql

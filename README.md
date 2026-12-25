@@ -609,7 +609,12 @@ pseudogate refuses, with a message saying what to do instead:
   `*`, such as `SELECT * FROM customers ORDER BY 3`, through a name a CTE, subquery, column
   list, `UNION`, a star's `RENAME` or `REPLACE`, or `UNPIVOT` gives the column, through
   DuckDB's `COLUMNS(...)` and `#3`, and through a subquery compared with `ALL` or `SOME`,
-  wrapped in one of the uses above or not. A sort position it cannot follow, such as into
+  wrapped in one of the uses above or not. A whole row that holds a token column, such as
+  `c` in `to_json(c)`, is followed the same way: it can be selected, as JSON too, grouped,
+  counted and compared with `=`; a field read out of it by name, such as `c['email']`,
+  `(c).email` or `row_to_json(c)->>'email'`, counts as that column, so `lower(c['email'])`
+  is refused and `lower(c['city'])` runs; and any other use of the row, such as
+  `lower(c::text)` or `ORDER BY c`, is refused. A sort position it cannot follow, such as into
   `*` over a `USING` join, or a `COLUMNS(...)` it cannot follow, is refused when the query
   reads a token column. Functions on columns that come back as stored run as before
 - anything but a single `SELECT`: writes, DDL, `SELECT INTO`, `FOR UPDATE`,
@@ -1953,8 +1958,7 @@ lists how tokens are matched and what the numbers do not say.
 - A token column allows only uses that need nothing but the token (see What the agent can
   and cannot do), so a question that needs the stored value, such as each email's domain,
   cannot be answered from it: `split_part(email, '@', 2)` and the like are refused, since
-  they would read the token. A field read from a whole row is not followed, so a function
-  on `c['email']` or `row_to_json(c)->>'email'` still runs on the token.
+  they would read the token.
 
 ## Privacy law
 

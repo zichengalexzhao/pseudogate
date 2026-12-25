@@ -26,8 +26,9 @@ does not match comes back as stored.
   `IS NULL` against a token, `COALESCE`, `CASE`, `ANY_VALUE`, list and string aggregates, a
   cast to text that keeps the whole token and concatenation run. Anything else, such as
   `ORDER BY`, `MIN`, `lower(email)`, `split_part(email, '@', 2)` or a cast that cuts the
-  token, is refused, also through a position such as `ORDER BY 3` into `*` and through a
-  name a CTE or subquery gives the column. Sort by another column.
+  token, is refused, also through a position such as `ORDER BY 3` into `*`, through a
+  name a CTE or subquery gives the column, and through a field read out of a whole row,
+  such as `lower(c['email'])`. Sort by another column.
 - Columns that are not marked come back as they are, except a column named like a secret, such as `api_key` or `password_hash`. The owner hid it: it is left out of results, and a query that names it is refused. List it under `public:` to serve it as stored.
 - Free-text cells can hold names, emails and phone numbers; with free-text cleaning on,
   those parts come back as the same kinds of tokens. Without the presidio extra, cleaning
