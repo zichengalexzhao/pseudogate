@@ -56,16 +56,18 @@ PREVIEWS = {
 class Shop:
     customers: list[tuple[int, str, str, str]]
     orders: list[tuple[int, Decimal]]
+    phones: frozenset[str]
 
     @classmethod
     def read(cls, path):
         with duckdb.connect(str(path), read_only=True) as db:
             customers = db.execute("SELECT id, full_name, email, city FROM customers ORDER BY id").fetchall()
             orders = db.execute("SELECT customer_id, total FROM orders").fetchall()
-        return cls(customers, orders)
+            phones = db.execute("SELECT phone FROM customers WHERE phone IS NOT NULL").fetchall()
+        return cls(customers, orders, frozenset(phone for (phone,) in phones))
 
     def personal(self):
-        return {value for _, name, email, _ in self.customers for value in (name, email)}
+        return {value for _, name, email, _ in self.customers for value in (name, email)} | self.phones
 
     def rows(self, preview: str, *, first_id: int = 1):
         customers = [row for row in self.customers if row[0] >= first_id]
@@ -89,12 +91,18 @@ class Shop:
         ]
 
 
-def cells(rows):
-    return Counter(tuple("NULL" if value is None else str(value) for value in row) for row in rows)
+def cells(rows, columns):
+    # NUMERIC can display without the scale of DECIMAL(10,2). Only the public spend total is numeric here.
+    total = columns.index("total_spent") if "total_spent" in columns else None
+    return Counter(
+        tuple("NULL" if value in (None, "NULL") else Decimal(value) if i == total else str(value)
+              for i, value in enumerate(row))
+        for row in rows
+    )
 
 
-def text_cells(reply):
-    return Counter(map(tuple, table_rows(reply)))
+def text_cells(reply, columns):
+    return cells(table_rows(reply), columns)
 
 
 def assert_originals_refused(gateway, dialect, sent):
@@ -135,14 +143,18 @@ def assert_previews(gateway, dialect, shop, monkeypatch):
         assert "SHA2" in str(refused.value) and "Group by the whole email token" in str(refused.value)
         assert len(sent) == before
         messages.append(str(refused.value))
-    for name, preview in PREVIEWS.items():
-        want = shop.rows(name)
-        result = gateway.query(preview.sql, "serve-pg")
-        assert tuple(result.columns) == preview.columns
-        assert Counter(result.rows) == Counter(want)
-        assert Counter(tuple(map(type, row)) for row in result.rows) == Counter(tuple(map(type, row)) for row in want)
-        reply = gateway.run_query(preview.sql)
-        assert "| " + " | ".join(preview.columns) + " |" in reply.splitlines()
-        assert text_cells(reply) == cells(want)
-        messages.append(reply)
+    messages.extend(assert_answer(gateway, shop, name) for name in PREVIEWS)
     return messages
+
+
+def assert_answer(gateway, shop, name):
+    preview = PREVIEWS[name]
+    want = shop.rows(name)
+    result = gateway.query(preview.sql, "serve-pg")
+    assert tuple(result.columns) == preview.columns
+    assert Counter(result.rows) == Counter(want)
+    assert Counter(tuple(map(type, row)) for row in result.rows) == Counter(tuple(map(type, row)) for row in want)
+    reply = gateway.run_query(preview.sql)
+    assert "| " + " | ".join(preview.columns) + " |" in reply.splitlines()
+    assert text_cells(reply, preview.columns) == cells(want, preview.columns)
+    return reply

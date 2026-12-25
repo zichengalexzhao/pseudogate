@@ -48,7 +48,7 @@ from conftest import (
     table_rows,
 )
 from leakfuzz import preview_leaks
-from preview_cases import PREVIEWS, Shop, assert_originals_refused, assert_previews
+from preview_cases import PREVIEWS, Shop, assert_answer, assert_originals_refused
 
 from pseudogate import backends, phi
 from pseudogate.audit import AuditLog
@@ -766,6 +766,17 @@ _TODAY = datetime.datetime.now(datetime.timezone.utc).date()
 LOAD_DAYS = (_TODAY - datetime.timedelta(days=1), _TODAY)
 
 
+def bigquery_table(con, table):
+    from google.cloud import bigquery
+
+    described = con.execute(f"DESCRIBE {table}").fetchall()
+    schema = [bigquery.SchemaField(name, BIGQUERY_TYPES[kind]) for name, kind, *_ in described]
+    cursor = con.execute(f"SELECT * FROM {table}")
+    names = [d[0] for d in cursor.description]
+    rows = [{n: (v if isinstance(v, (int, str)) or v is None else str(v)) for n, v in zip(names, row)} for row in cursor.fetchall()]
+    return schema, rows
+
+
 @pytest.fixture(scope="module")
 def bigquery_demo(bigquery_client, tmp_path_factory):
     """Copy the demo shop's four tables into the dataset with free load jobs (a sandbox allows no DML)."""
@@ -782,11 +793,7 @@ def bigquery_demo(bigquery_client, tmp_path_factory):
     loaded = {}
     with duckdb.connect(str(source), read_only=True) as con:
         for table in ("customers", "orders", "newsletter_signups", "support_notes"):
-            described = con.execute(f"DESCRIBE {table}").fetchall()
-            schema = [bigquery.SchemaField(name, BIGQUERY_TYPES[kind]) for name, kind, *_ in described]
-            cursor = con.execute(f"SELECT * FROM {table}")
-            names = [d[0] for d in cursor.description]
-            rows = [{n: (v if isinstance(v, (int, str)) or v is None else str(v)) for n, v in zip(names, row)} for row in cursor.fetchall()]
+            schema, rows = bigquery_table(con, table)
             load(table, rows, bigquery.LoadJobConfig(schema=schema))
             loaded[table] = schema, rows
     # Two copies of orders BigQuery can skip parts of, to read partition pruning through the
@@ -806,9 +813,9 @@ def bigquery_demo(bigquery_client, tmp_path_factory):
     return bigquery_client
 
 
-def live_gateway(client, max_bytes: int, **options) -> Gateway:
+def live_gateway(client, max_bytes: int, *, dataset=BIGQUERY_DATASET, **options) -> Gateway:
     settings = BigQuerySettings(
-        project=BIGQUERY_PROJECT, datasets=[BIGQUERY_DATASET], location="US", max_bytes=max_bytes, **options
+        project=BIGQUERY_PROJECT, datasets=[dataset], location="US", max_bytes=max_bytes, **options
     )
     backend = BigQueryBackend(settings, client=client)
     catalog = backend.load_catalog([])
@@ -816,23 +823,59 @@ def live_gateway(client, max_bytes: int, **options) -> Gateway:
     return Gateway(backend, catalog, TokenKey(TEST_KEY.encode()))
 
 
-def test_live_token_previews_match_the_demo_shop(bigquery_demo, demo_duckdb, monkeypatch, tmp_path, caplog):
+@pytest.fixture
+def preview_dataset(bigquery_client, demo_duckdb):
+    from google.api_core.exceptions import NotFound
+    from google.cloud import bigquery
+
+    name = f"pseudogate_previews_{uuid.uuid4().hex}"
+    target = f"{BIGQUERY_PROJECT}.{name}"
+    with pytest.raises(NotFound):
+        bigquery_client.get_dataset(target)
+    dataset = bigquery.Dataset(target)
+    dataset.location = "US"
+    dataset.default_table_expiration_ms = 86_400_000
+    bigquery_client.create_dataset(dataset, exists_ok=False)
+    print("Preview sandbox dataset was absent before creation.")
+    try:
+        with duckdb.connect(str(demo_duckdb), read_only=True) as con:
+            for table in ("customers", "orders"):
+                schema, rows = bigquery_table(con, table)
+                config = bigquery.LoadJobConfig(schema=schema, write_disposition="WRITE_EMPTY")
+                bigquery_client.load_table_from_json(rows, f"{target}.{table}", job_config=config).result()
+        yield name
+    finally:
+        bigquery_client.delete_dataset(target, delete_contents=True)
+        with pytest.raises(NotFound):
+            bigquery_client.get_dataset(target)
+        print("Preview sandbox dataset is absent after cleanup.")
+
+
+def test_live_token_previews_match_the_demo_shop(bigquery_client, preview_dataset, demo_duckdb, monkeypatch, tmp_path, caplog):
     """VEIL-486: exact typed and agent results, with no BigQuery client call on a refusal."""
     shop = Shop.read(demo_duckdb)
-    gateway = live_gateway(bigquery_demo, max_bytes=10 * 1024 * 1024)
+    mib = 1024 * 1024
+    # Spend joins two tables, each subject to BigQuery's 10 MiB minimum per table.
+    limits = {"contacts": 10 * mib, "spend": 20 * mib, "directory": 10 * mib}
+    gateway = live_gateway(bigquery_client, max_bytes=limits["contacts"], dataset=preview_dataset)
     audit = tmp_path / "previews.jsonl"
     gateway.audit = AuditLog(audit)
     jobs = []
-    query = bigquery_demo.query
+    query = bigquery_client.query
 
     def watched(sql, *args, **kwargs):
-        jobs.append(kwargs["job_config"].dry_run)
+        config = kwargs["job_config"]
+        jobs.append((config.dry_run, config.maximum_bytes_billed))
         return query(sql, *args, **kwargs)
 
-    monkeypatch.setattr(bigquery_demo, "query", watched)
+    monkeypatch.setattr(bigquery_client, "query", watched)
     try:
-        messages = assert_previews(gateway, "bigquery", shop, monkeypatch)
-        assert jobs == [True, False] * (2 * len(PREVIEWS))
+        messages = assert_originals_refused(gateway, "bigquery", jobs)
+        assert jobs == []
+        for name, cap in limits.items():
+            gateway.backend.settings.max_bytes = cap
+            messages.append(assert_answer(gateway, shop, name))
+        assert jobs == [job for cap in limits.values() for job in ((True, None), (False, cap)) * 2]
     finally:
         gateway.audit.close()
     assert not preview_leaks("\n".join([*messages, audit.read_text(), caplog.text]), shop.personal())

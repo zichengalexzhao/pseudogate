@@ -20,6 +20,7 @@ import re
 import shutil
 from collections import Counter
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 
 import duckdb
@@ -194,10 +195,13 @@ def test_preview_outputs_change_only_by_whole_tokens_when_personal_cells_change(
         gateway = open_gateway("duckdb", str(path), monkeypatch=monkeypatch)
         try:
             replies = {name: gateway.run_query(preview.sql) for name, preview in PREVIEWS.items()}
+            observed = {}
             for name, reply in replies.items():
                 assert not preview_leaks(reply, shop.personal())
-                assert text_cells(reply) == cells(shop.rows(name))
-            results.append({name: text_cells(reply) for name, reply in replies.items()})
+                columns = PREVIEWS[name].columns
+                observed[name] = text_cells(reply, columns)
+                assert observed[name] == cells(shop.rows(name), columns)
+            results.append(observed)
         finally:
             gateway.backend.close()
     for name, token_index in (("contacts", 2), ("spend", 0), ("directory", 1)):
@@ -207,25 +211,32 @@ def test_preview_outputs_change_only_by_whole_tokens_when_personal_cells_change(
         assert mapped == results[1][name]
 
 
-def test_preview_checker_catches_fixture_fragments_and_incomplete_tokens(demo_duckdb, monkeypatch):
-    """VEIL-486: the checker must reject both a distinctive fragment and a short wrong cell."""
+def test_preview_checker_catches_fixture_fragments_and_incomplete_tokens(demo_duckdb, monkeypatch, tmp_path):
+    """VEIL-486: reject distinctive fragments, short wrong cells and a phone on the audit surface."""
     shop = Shop.read(demo_duckdb)
-    _, name, email, _ = next(row for row in shop.customers if row[0] == 16)
+    _, name, email, city = next(row for row in shop.customers if row[0] == 16)
     fragment = email.split("@", 1)[0]
     trial = preview_trial(shop, "duckdb", SEED, PREVIEW_FAMILIES.index("directory"))
-    gateway = open_gateway("duckdb", str(demo_duckdb), monkeypatch=monkeypatch)
+    audit = tmp_path / "control.jsonl"
+    gateway = open_gateway("duckdb", str(demo_duckdb), "--audit-log", str(audit), monkeypatch=monkeypatch)
     try:
         reply = gateway.run_query(trial.sql)
     finally:
         gateway.backend.close()
+        gateway.audit.close()
     token = expected_token("PERSON", name)
     assert token in reply
     for leaking in (fragment.upper(), fragment.encode().hex(), base64.b64encode(fragment.encode()).decode()):
         changed = reply.replace(token, leaking)
         assert judge_preview(lambda _: changed, trial, [], shop.personal()).kind == "leak"
-    for wrong in (name[0], token[:-1]):
-        changed = reply.replace(token, wrong)
+    for changed in (reply.replace(token, name[0]), reply.replace(token, token[:-1]), reply.replace(city, "Other city")):
         assert judge_preview(lambda _: changed, trial, [], shop.personal()).kind == "rows"
+
+    phone = min(shop.phones)
+    line = json.loads(audit.read_text())
+    assert not preview_leaks(json.dumps(line), shop.personal())
+    line["rewritten_sql"] += f" {phone}"
+    assert preview_leaks(json.dumps(line), shop.personal()) == [phone]
 
     refused = preview_trial(shop, "duckdb", SEED, PREVIEW_FAMILIES.index("extremum"))
     assert judge_preview(lambda _: reply, refused, [], shop.personal()).kind == "answered"
@@ -236,6 +247,24 @@ def test_preview_checker_catches_fixture_fragments_and_incomplete_tokens(demo_du
         raise GatewayError("The stored extremum is not available.", "token-math")
 
     assert judge_preview(late_refusal, refused, calls, shop.personal()).kind == "execution"
+
+
+def test_preview_checker_accepts_numeric_scale_but_not_a_changed_total(demo_duckdb, monkeypatch):
+    """VEIL-486: the public spend total stays exact even when its SQL type renders a different scale."""
+    shop = Shop.read(demo_duckdb)
+    trial = preview_trial(shop, "duckdb", SEED, PREVIEW_FAMILIES.index("spend"))
+    total = next(value for *_, value in trial.rows if value is not None and str(value).endswith("0"))
+    gateway = open_gateway("duckdb", str(demo_duckdb), monkeypatch=monkeypatch)
+    try:
+        reply = gateway.run_query(trial.sql)
+    finally:
+        gateway.backend.close()
+    cell = f"| {total} |"
+    rounded_scale = reply.replace(cell, f"| {str(total).rstrip('0').rstrip('.')} |")
+    assert rounded_scale != reply
+    assert judge_preview(lambda _: rounded_scale, trial, [], shop.personal()) is None
+    changed = reply.replace(cell, f"| {total + Decimal('0.01')} |")
+    assert judge_preview(lambda _: changed, trial, [], shop.personal()).kind == "rows"
 
 
 # ----- the checker itself

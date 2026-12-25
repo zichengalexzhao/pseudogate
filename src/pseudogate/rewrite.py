@@ -1518,7 +1518,8 @@ def _check_token_use(
     misuse = _token_use(start, found, dialect, trace)
     if misuse is not None:
         use, read = misuse
-        raise Refused("token-math", _token_math_message(read, _operation(use, sql, dialect), dialect) + hint(read))
+        message = _token_math_message(read, _operation(use, sql, dialect), dialect, use)
+        raise Refused("token-math", message + hint(read))
 
 
 def _token_use(
@@ -1753,7 +1754,9 @@ def _operation(node: exp.Expression, sql: str, dialect: str) -> str:
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 
 
-def _token_math_message(found: Column | _Row, operation: str, dialect: str) -> str:
+def _token_math_message(
+    found: Column | _Row, operation: str, dialect: str, use: exp.Expression | None = None,
+) -> str:
     if isinstance(found, _Row):
         return _row_math_message(found, operation)
     name, kind = found.name, found.kind
@@ -1761,19 +1764,20 @@ def _token_math_message(found: Column | _Row, operation: str, dialect: str) -> s
         f"{name} comes back as a token ({kind}_...), so {operation} would read the token, not the stored value, "
         "and is not run. "
     )
-    op = operation.upper()
-    if op in {"MIN", "MAX", "HAVING MIN", "HAVING MAX"}:
+    if isinstance(use, (exp.Min, exp.Max, exp.ArgMin, exp.ArgMax, exp.HavingMax)):
         alternative = "Ask for a count instead."
         if dialect != "bigquery":
             alternative += f" Or choose a row by a unique public key and select its whole {name} token in a separate query."
         return refused + "Finding a stored minimum or maximum needs the stored value's order. " + alternative
-    if op in {"MD5", "SHA", "SHA1", "SHA2", "SHA256", "SHA512", "DIGEST"}:
+    if isinstance(use, (exp.MD5, exp.MD5Digest, exp.SHA, exp.SHA1Digest, exp.SHA2, exp.SHA2Digest)) or (
+        isinstance(use, exp.Anonymous) and ascii_lower(use.name) in {"digest", "sha224"}
+    ):
         if dialect == "bigquery":
             alternative = f"Select the whole {name} token instead."
         else:
             alternative = f"Group by the whole {name} token in a separate query for a stable key within this gateway."
         return refused + alternative + " The keyed token is not the unkeyed digest this query asks for."
-    if op in {"UPPER", "LOWER"}:
+    if isinstance(use, (exp.Upper, exp.Lower)):
         return refused + f"Select the whole {name} token instead. It cannot display the stored value."
     return refused + (
         f"Send {name} as it is, GROUP BY {name}, COUNT(DISTINCT {name}), a join on {name}, or "
