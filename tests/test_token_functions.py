@@ -22,6 +22,7 @@ MAX inside an aggregate keep running.
 from __future__ import annotations
 
 import secrets
+import shutil
 
 import duckdb
 import psycopg
@@ -143,10 +144,14 @@ def test_a_function_on_a_column_pseudogate_cannot_follow_is_refused(demo_duckdb,
 
 
 @pytest.fixture(scope="module")
-def raw_counts(demo_duckdb) -> dict[str, str]:
-    """Counts over the stored values, read straight from the demo database: a token stands for
-    one value, so a count over tokens must equal them."""
-    with duckdb.connect(str(demo_duckdb), read_only=True) as con:
+def raw_counts(demo_duckdb, tmp_path_factory) -> dict[str, str]:
+    """Counts over the stored values, read straight from a copy of the demo database: a token
+    stands for one value, so a count over tokens must equal them."""
+    # A copy, because a gateway an earlier test opened may still hold the demo file open with
+    # another configuration, and DuckDB then refuses a second connection to it.
+    copy = tmp_path_factory.mktemp("raw") / "shop.duckdb"
+    shutil.copy(demo_duckdb, copy)
+    with duckdb.connect(str(copy), read_only=True) as con:
         def one(sql: str) -> str:
             return str(con.execute(sql).fetchone()[0])
 
