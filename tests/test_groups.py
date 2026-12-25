@@ -316,14 +316,25 @@ def test_a_column_mariadb_reads_from_one_row_of_a_group_is_refused(shop, sql, pr
     assert str(refused.value).startswith(problem)
 
 
-def test_a_group_by_name_mysql_reads_as_another_columns_output_is_refused(shop):
-    # MySQL without ONLY_FULL_GROUP_BY grouped this by signed_up_on alone and answered one
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param(
+            "SELECT signed_up_on AS city, city AS place, count(*) FROM customers GROUP BY city, signed_up_on",
+            id="bare",
+        ),
+        pytest.param(
+            "SELECT signed_up_on AS city, (city) AS place, count(*) FROM customers GROUP BY (city), signed_up_on",
+            id="in-parentheses",
+        ),
+    ],
+)
+def test_a_group_by_name_mysql_reads_as_another_columns_output_is_refused(shop, sql):
+    # MySQL without ONLY_FULL_GROUP_BY grouped each of these by signed_up_on alone and answered one
     # customer's city for each signup date two customers in different cities share.
     mark(shop, customers=Rule("id", 2))
     with pytest.raises(GatewayError) as refused:
-        shop.run_query(
-            "SELECT signed_up_on AS city, city AS place, count(*) FROM customers GROUP BY city, signed_up_on"
-        )
+        shop.run_query(sql)
     assert refused.value.reason == "groups-only"
     assert str(refused.value) == (
         "city in GROUP BY names both a column and the output of another expression, which databases read "
@@ -334,37 +345,60 @@ def test_a_group_by_name_mysql_reads_as_another_columns_output_is_refused(shop):
 
 
 @pytest.mark.parametrize(
-    "sql",
+    ("sql", "place"),
     [
         pytest.param(
             "SELECT s.signed_up_on AS signed_up_on, c.signed_up_on AS place, count(*) "
             "FROM customers c JOIN newsletter_signups s ON TRUE GROUP BY signed_up_on",
+            "GROUP BY",
             id="two-tables",
         ),
         pytest.param(
             "SELECT s.signed_up_on, c.signed_up_on AS place, count(*) "
             "FROM customers c LEFT JOIN newsletter_signups s USING (signed_up_on) GROUP BY signed_up_on",
+            "GROUP BY",
             id="left-join-using",
         ),
         pytest.param(
             "SELECT s.signed_up_on AS signed_up_on, c.signed_up_on AS place, count(*) "
             "FROM customers c JOIN (SELECT signed_up_on FROM newsletter_signups) s ON TRUE GROUP BY signed_up_on",
+            "GROUP BY",
             id="subquery",
+        ),
+        pytest.param(
+            "SELECT s.signed_up_on AS signed_up_on, c.signed_up_on AS place, count(*) FROM customers c "
+            "JOIN orders o JOIN newsletter_signups s ON TRUE ON o.customer_id = c.id GROUP BY signed_up_on",
+            "GROUP BY",
+            id="nested-join",
+        ),
+        pytest.param(
+            "SELECT signed_up_on, count(*) FROM customers c LEFT JOIN newsletter_signups s USING (signed_up_on) "
+            "GROUP BY s.signed_up_on",
+            "the select list",
+            id="using-name-beside-a-qualified-group-by",
+        ),
+        pytest.param(
+            "SELECT signed_up_on, count(*) FROM customers c NATURAL LEFT JOIN newsletter_signups s "
+            "GROUP BY s.signed_up_on",
+            "the select list",
+            id="natural-join-name-beside-a-qualified-group-by",
         ),
     ],
 )
-def test_a_group_by_name_more_than_one_relation_can_hold_is_refused(shop, sql):
-    # MySQL without ONLY_FULL_GROUP_BY and MariaDB grouped each of these by the newsletter's signup
-    # dates, the output signed_up_on, and answered one customer's signup date for each group of 38
-    # or 40 customers. DuckDB and Postgres refused each one.
+def test_a_column_name_more_than_one_relation_can_hold_is_refused(shop, sql, place):
+    # MySQL without ONLY_FULL_GROUP_BY and MariaDB answered each of these with one customer's signup
+    # date per group, in groups of 38 to 146 rows: the first four grouped by the newsletter's dates,
+    # read as the output signed_up_on, and the last two read signed_up_on as the customers' column
+    # under the LEFT JOIN. DuckDB and Postgres refused each one.
     mark(shop, customers=Rule("id", 2))
     with pytest.raises(GatewayError) as refused:
         shop.run_query(sql)
     assert refused.value.reason == "groups-only"
     assert str(refused.value) == (
-        "signed_up_on in GROUP BY could be a column of more than one table or subquery in the FROM, which "
-        "databases read differently, so a column could return one row's value. Qualify the column with its table. "
-        f"{name(shop, 'customers')} answers only in groups of at least 2 people, counted by id. {WAY_FORWARD}"
+        f"signed_up_on in {place} could be a column of more than one table or subquery in the FROM, which "
+        "databases read differently, so a column could return one row's value. Qualify the column with its table "
+        f"wherever the query names it. {name(shop, 'customers')} answers only in groups of at least 2 people, "
+        f"counted by id. {WAY_FORWARD}"
     )
 
 
@@ -399,6 +433,16 @@ def test_a_group_by_name_more_than_one_relation_can_hold_is_refused(shop, sql):
             "SELECT year(c.signed_up_on), count(*) FROM customers c JOIN newsletter_signups s ON TRUE "
             "GROUP BY year(signed_up_on)",
             id="name-two-tables-hold-inside-a-group-by-expression",
+        ),
+        pytest.param(
+            "SELECT s.signed_up_on AS d, count(*) FROM customers c LEFT JOIN newsletter_signups s USING (signed_up_on) "
+            "GROUP BY s.signed_up_on HAVING signed_up_on > DATE '2024-01-01'",
+            id="using-name-in-having",
+        ),
+        pytest.param(
+            "SELECT s.signed_up_on AS d, count(*) FROM customers c LEFT JOIN newsletter_signups s USING (signed_up_on) "
+            "GROUP BY s.signed_up_on ORDER BY year(signed_up_on)",
+            id="using-name-in-a-sort-expression",
         ),
         *(
             pytest.param(f"SELECT city, {aggregate} FROM customers GROUP BY city", id=aggregate.split("(")[0])
@@ -545,6 +589,8 @@ def test_rollup_written_the_mysql_way_is_refused(shop_catalog):
         "SELECT customers.city, count(*) FROM orders JOIN customers ON customers.id = orders.customer_id GROUP BY city",
         "SELECT newsletter_signups.signed_up_on, count(*) FROM customers JOIN newsletter_signups ON TRUE "
         "GROUP BY newsletter_signups.signed_up_on",
+        "SELECT newsletter_signups.signed_up_on AS signed_up_on, count(*) FROM customers JOIN newsletter_signups "
+        "ON TRUE GROUP BY newsletter_signups.signed_up_on ORDER BY signed_up_on",
     ],
 )
 def test_a_grouped_query_runs_with_a_people_count_after_its_own_columns(shop_catalog, sql):

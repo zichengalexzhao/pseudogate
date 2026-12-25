@@ -173,12 +173,12 @@ def check(
         )
     two_way = _read_two_ways(tree, sources)
     if two_way is not None:
-        node, shared = two_way
-        if shared:
+        node, place = two_way
+        if place is not None:
             raise refuse(
-                f"{node.sql(dialect=dialect)} in GROUP BY could be a column of more than one table or subquery in "
+                f"{node.sql(dialect=dialect)} in {place} could be a column of more than one table or subquery in "
                 "the FROM, which databases read differently, so a column could return one row's value. Qualify the "
-                "column with its table."
+                "column with its table wherever the query names it."
             )
         raise refuse(
             f"{node.sql(dialect=dialect)} in GROUP BY names both a column and the output of another expression, "
@@ -327,36 +327,53 @@ def _ungrouped(
 
 def _read_two_ways(
     select: exp.Select, sources: list[tuple[exp.Table, Table]]
-) -> tuple[exp.Column, bool] | None:
-    """The first name in GROUP BY that databases can read two ways, with True when more than one
-    relation in the FROM can hold it and False when one can and an output of another expression
-    carries it too; None when there is none.
+) -> tuple[exp.Column, str | None] | None:
+    """The first column name that databases can read two ways, with the clause naming it when more
+    than one relation in the FROM can hold it, or None for a bare GROUP BY name one relation holds
+    and an output of another expression carries too; None when there is none.
 
     MySQL and MariaDB read a bare GROUP BY name two relations hold as the output of that name when
     there is one: SELECT s.signed_up_on AS signed_up_on, c.signed_up_on AS place ... GROUP BY
     signed_up_on groups by the newsletter's dates and answers one customer's date in each, where
-    DuckDB and Postgres refuse the name as ambiguous. A name held by two relations inside a GROUP BY expression is refused too,
-    as _same would take it for that column of either. With one relation holding a bare name, MySQL
-    groups SELECT signed_up_on AS city, city AS place ... GROUP BY city, signed_up_on by signed_up_on
-    alone and answers one row's city in each group, where DuckDB, Postgres and MariaDB group by both
-    columns. Names match by _fold."""
-    group = select.args.get("group")
-    if group is None:
-        return None
+    DuckDB and Postgres refuse the name as ambiguous. Outside GROUP BY a name joined by USING or
+    NATURAL is the left table's column under LEFT JOIN, so SELECT signed_up_on ... LEFT JOIN
+    newsletter_signups s USING (signed_up_on) GROUP BY s.signed_up_on answers one customer's date,
+    while _same takes the name for the grouped column. A name more than one relation could hold
+    counts wherever GROUP BY, the select list, HAVING or ORDER BY names it, except a sort key that is
+    an output name, which all four databases read from the select list first. With one relation
+    holding a bare GROUP BY name, in parentheses or not, MySQL groups SELECT signed_up_on AS city,
+    city AS place ... GROUP BY city, signed_up_on by signed_up_on alone and answers one row's city in
+    each group, where DuckDB, Postgres and MariaDB group by both columns. Names match by _fold."""
     relations = _relations(select, sources)
-    for expression in group.expressions:
+
+    def holders(node: exp.Column) -> int:
+        name = _fold(node.name)
+        return sum(names is None or name in names for names in relations)
+
+    group, having, order = select.args.get("group"), select.args.get("having"), select.args.get("order")
+    outputs = frozenset(_fold(item.alias) for item in select.expressions if isinstance(item, exp.Alias))
+    places: list[tuple[str, exp.Expression]] = [("GROUP BY", node) for node in group.expressions] if group else []
+    places += [("the select list", item) for item in select.expressions]
+    places += [("HAVING", having)] if having is not None else []
+    for key in order.expressions if order is not None else []:
+        if not (isinstance(key.this, exp.Column) and not key.this.table and _fold(key.this.name) in outputs):
+            places.append(("ORDER BY", key))
+    for place, expression in places:
         for node in expression.walk(prune=lambda child: isinstance(child, exp.Query)):
-            if not isinstance(node, exp.Column) or node.table or _is_star(node):
-                continue
-            name = _fold(node.name)
-            holders = sum(names is None or name in names for names in relations)
-            if holders > 1:
-                return node, True
-            if node is not expression or holders == 0:
-                continue
-            for item in select.expressions:
-                if isinstance(item, exp.Alias) and _fold(item.alias) == name and not _same(item.this, node):
-                    return node, False
+            if isinstance(node, exp.Column) and not node.table and not _is_star(node) and holders(node) > 1:
+                return node, place
+    for expression in group.expressions if group else []:
+        # MySQL reads GROUP BY (city) as the bare name.
+        node = expression.unnest()
+        if not isinstance(node, exp.Column) or node.table or _is_star(node) or holders(node) == 0:
+            continue
+        for item in select.expressions:
+            if (
+                isinstance(item, exp.Alias)
+                and _fold(item.alias) == _fold(node.name)
+                and not _same(item.this.unnest(), node)
+            ):
+                return node, None
     return None
 
 
@@ -377,10 +394,13 @@ def _relations(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> li
     table renamed with a column list can."""
     tables = {id(node): table for node, table in sources}
     from_ = select.args.get("from_")
+    pending = [from_.this] if from_ else []
+    pending += [join.this for join in select.args.get("joins") or []]
     relations: list[frozenset[str] | None] = []
-    for relation in [from_.this if from_ else None, *(join.this for join in select.args.get("joins") or [])]:
-        if relation is None:
-            continue
+    while pending:
+        relation = pending.pop(0)
+        # sqlglot hangs c of a JOIN b JOIN c ON x ON y on b's own joins.
+        pending += [join.this for join in relation.args.get("joins") or []]
         table = tables.get(id(relation))
         alias = relation.args.get("alias")
         if table is None or (isinstance(alias, exp.TableAlias) and alias.args.get("columns")):
