@@ -310,3 +310,44 @@ def test_bigquery_functions_that_read_a_token_are_refused(sql, column, operation
 )
 def test_bigquery_uses_that_need_only_the_token_are_rewritten(sql):
     assert rewrite(sql, BIGQUERY_SHOP, max_rows=10).sql
+
+
+POSTGRES_SHOP = Catalog(
+    "postgres",
+    [
+        Table("shop", "customers", [
+            Column("id", "integer"), Column("email", "text", kind="EMAIL"), Column("city", "text"),
+        ]),
+    ],
+    search_schemas=["shop"],
+)  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM customers WHERE city <> ALL (ARRAY['x'])",
+        "SELECT id FROM customers WHERE city = SOME (ARRAY['x', 'y'])",
+        "SELECT id FROM customers WHERE id > ALL (ARRAY[1, 2])",
+        "SELECT id FROM customers WHERE email <> ALL (ARRAY['EMAIL_0123456789abcdef'])",
+        "SELECT id FROM customers WHERE 'EMAIL_0123456789abcdef' <> ALL (ARRAY[email])",
+    ],
+)
+def test_postgres_compares_with_all_or_some_over_an_array(sql):
+    assert rewrite(sql, POSTGRES_SHOP, max_rows=10).sql
+
+
+@pytest.mark.parametrize(
+    ("sql", "reason"),
+    [
+        ("SELECT id FROM customers WHERE email > ALL (ARRAY['a'])", "typed-filter"),
+        ("SELECT id FROM customers WHERE 'a' > ALL (ARRAY[email])", "typed-filter"),
+        ("SELECT id FROM customers WHERE ALL(ARRAY['x'])", "function"),
+        ("SELECT id FROM customers WHERE city <> ALL (ARRAY['x'], ARRAY['y'])", "function"),
+        ("SELECT id FROM customers WHERE city <> ALL (pg_read_file('x'))", "function"),
+    ],
+)
+def test_postgres_all_over_an_array_refuses_what_it_should(sql, reason):
+    with pytest.raises(Refused) as refused:
+        rewrite(sql, POSTGRES_SHOP, max_rows=10)
+    assert refused.value.reason == reason
