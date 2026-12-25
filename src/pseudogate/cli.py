@@ -1318,7 +1318,7 @@ def run_token(args: argparse.Namespace, environ, stdin, stdout) -> int:
 # set keeps a secret from passing through an agent; remove keeps an agent's shell tool from
 # deleting a token key through pseudogate, since tokens made with a deleted key match no new key.
 # A program run as the same user can still delete the entry through the store itself.
-SECRET_NO_TERMINAL = {
+TERMINAL_ONLY = {
     "set": "pseudogate secret set reads a secret",
     "remove": "pseudogate secret remove deletes a secret for good",
 }
@@ -1327,7 +1327,7 @@ _NEEDS_TERMINAL = (
     "run it yourself in a terminal, not through an agent's shell tool or a pipe"
 )
 # The extra words are not repeated: they may be the secret, typed where it does not belong.
-SECRET_EXTRA = (
+EXTRA_WORDS_REFUSED = (
     "pseudogate secret {command} takes only --connection NAME and an item; a secret is never given on the "
     "command line, where shell history and an agent's transcript keep it, so set reads it from the terminal. "
     "Nothing was changed"
@@ -1369,11 +1369,11 @@ def run_secret(args: argparse.Namespace, extra: list[str], stdin, stdout) -> int
     from . import keystore
 
     if extra:
-        logger.error("%s", SECRET_EXTRA.format(command=args.command))
+        logger.error("%s", EXTRA_WORDS_REFUSED.format(command=args.command))
         return 2
     # Checked first, so a run without a terminal asks for nothing and opens no store.
-    if args.command in SECRET_NO_TERMINAL and not (_is_terminal(stdin) and _is_terminal(stdout)):
-        logger.error("%s", SECRET_NO_TERMINAL[args.command] + _NEEDS_TERMINAL)
+    if args.command in TERMINAL_ONLY and not (_is_terminal(stdin) and _is_terminal(stdout)):
+        logger.error("%s", TERMINAL_ONLY[args.command] + _NEEDS_TERMINAL)
         return 2
     connection, item = args.connection, args.item
     try:

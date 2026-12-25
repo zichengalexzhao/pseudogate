@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import fcntl
 import getpass
-import hashlib
 import io
 import json
 import os
@@ -54,15 +53,14 @@ NO_STORE = (
     "PSEUDOGATE_TOKEN_KEY and the database password variable in the environment pseudogate starts with"
 )
 # The child process: the named in-memory backend, counted as a system store and holding the
-# entries given, then the real command line. Afterwards it writes a digest of each entry the
-# store holds, never the entry, to a file.
+# entries given, then the real command line. Afterwards it writes what the store holds to a file.
 CHILD = """
-import hashlib, json, sys
+import json, sys
 import keyring, memory_keyring
 from keyring.backends import fail
 from pseudogate import cli, keystore
 
-name, digests, entries, *argv = sys.argv[1:]
+name, held, entries, *argv = sys.argv[1:]
 backend = fail.Keyring() if name == "none" else getattr(memory_keyring, name)()
 for account, value in json.loads(entries).items():
     backend.entries["pseudogate", account] = value
@@ -72,13 +70,9 @@ try:
     cli.main(argv)
 finally:
     entries = getattr(backend, "entries", {})
-    with open(digests, "w") as file:
-        json.dump({"/".join(key): hashlib.sha256(value.encode()).hexdigest() for key, value in entries.items()}, file)
+    with open(held, "w") as file:
+        json.dump({"/".join(key): value for key, value in entries.items()}, file)
 """
-
-
-def digest(value: str) -> str:
-    return hashlib.sha256(value.encode()).hexdigest()
 
 
 def controlling_terminal():
@@ -108,17 +102,17 @@ def secret_in_terminal(
     stdin itself; ``locale`` sets LC_ALL.
 
     Returns the exit code, every byte it wrote (the pseudo-terminal, which shows anything echoed,
-    and piped stdout), and the digests of what the store holds afterwards. With stdin piped,
+    and piped stdout), and what the store holds afterwards. With stdin piped,
     ``typed`` is sent down the pipe, as `printf ... | pseudogate secret set` would.
     """
-    digests = tmp_path / "digests.json"
+    held = tmp_path / "held.json"
     env = {name: value for name, value in os.environ.items() if not name.startswith(("PSEUDOGATE_", "PYTHON_KEYRING"))}
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(TESTS), env.get("PYTHONPATH")]))
     if locale is not None:
         env["LC_ALL"] = locale
     master, slave = pty.openpty()
     process = subprocess.Popen(
-        [sys.executable, "-c", CHILD, backend, str(digests), json.dumps(entries or {}), "secret", *args],
+        [sys.executable, "-c", CHILD, backend, str(held), json.dumps(entries or {}), "secret", *args],
         stdin=slave if stdin_terminal else subprocess.PIPE,
         stdout=slave if stdout_terminal else subprocess.PIPE,
         stderr=slave,
@@ -160,7 +154,7 @@ def secret_in_terminal(
         os.close(master)
         if process.stdout is not None:
             process.stdout.close()
-    return code, output.decode("utf-8").replace("\r\n", "\n"), json.loads(digests.read_text())
+    return code, output.decode("utf-8").replace("\r\n", "\n"), json.loads(held.read_text())
 
 
 class FakeTerminal(io.StringIO):
@@ -189,7 +183,7 @@ def store(monkeypatch) -> MemoryKeyring:
 def test_set_saves_what_was_typed_and_no_output_holds_it(tmp_path):
     code, output, saved = secret_in_terminal(["set", "--connection", "shop", "database-password"], tmp_path, typed=MADE_UP_PASSWORD)
     assert (code, output) == (0, f"{PROMPT}\nsaved database-password for connection shop in the test store\n")
-    assert saved == {"pseudogate/shop/database-password": digest(MADE_UP_PASSWORD)}
+    assert saved == {"pseudogate/shop/database-password": MADE_UP_PASSWORD}
 
 
 def test_set_again_replaces_the_value_and_warns_that_a_new_token_key_changes_the_tokens(tmp_path):
@@ -202,7 +196,7 @@ def test_set_again_replaces_the_value_and_warns_that_a_new_token_key_changes_the
         "token-key for connection shop (typing is hidden): \nreplaced token-key for connection shop in the test store; "
         "tokens made with the earlier key will not match tokens made with another key\n",
     )
-    assert saved == {"pseudogate/shop/token-key": digest(new_key)}
+    assert saved == {"pseudogate/shop/token-key": new_key}
 
 
 WITHOUT_A_TERMINAL = pytest.mark.parametrize(
@@ -378,7 +372,7 @@ def test_remove_without_a_terminal_refuses_and_deletes_nothing(tmp_path, stdin_t
         2,
         "pseudogate: pseudogate secret remove deletes a secret for good, so it runs only when its input and output "
         "are a terminal: run it yourself in a terminal, not through an agent's shell tool or a pipe\n",
-        {"pseudogate/shop/token-key": digest(MADE_UP_KEY)},
+        {"pseudogate/shop/token-key": MADE_UP_KEY},
     )
 
 
