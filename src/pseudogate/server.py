@@ -111,7 +111,7 @@ ZIP codes as 3 digits, and place and picture columns are removed. Text and JSON 
 in this process by a finder that can miss identifiers when the phi extra is installed, and
 withheld otherwise; you can select, group
 by, count and test them for NULL, and read a long cell in pieces with substr(column, 198,
-200) in the outermost select list, nothing else. PHI mode returns stand-ins for identifiers
+200) in the outermost select list. Other SQL that reads the raw text is refused. PHI mode returns stand-ins for identifiers
 it finds and can miss others. A year 90 or more years back comes back grouped. Other years, 3-digit ZIP codes, sex,
 clinical values, numbers no rule names and anything the finder missed come back as stored,
 except that a whole-number column whose values differ in nearly every row, such as a record
@@ -159,9 +159,8 @@ SEARCH_NOTE = (
     "A text column schema marks searchable takes a keyword search such as note ILIKE '%refund%': pseudogate "
     "matches it on the cleaned text, where only common English words and whole tokens are searched."
 )
-# PHI_USAGE says nothing else runs on text; this names the one thing that does.
 PHI_SEARCH_NOTE = (
-    "One more use runs on text: a column schema marks searchable takes a keyword search such as notes ILIKE "
+    "A text column schema marks searchable takes a keyword search such as notes ILIKE "
     "'%word%', matched on the cleaned text, where only common English words and whole stand-ins you were shown "
     "are searched."
 )

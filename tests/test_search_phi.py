@@ -29,9 +29,10 @@ from test_phi_text import Marks
 from test_search_checks import HELD
 from test_search_run import DIGEST, MATCHERS
 
+from pseudogate.backends import bind_mysql
 from pseudogate.cli import _close
 from pseudogate.demo import CLINIC_CONFIG, build_demo_duckdb
-from pseudogate.fakes import Fakes
+from pseudogate.fakes import SHAPES, Fakes
 from pseudogate.gateway import GatewayError
 from pseudogate.server import build_server, tool_descriptions
 from pseudogate.tokens import TOKEN_IN_TEXT
@@ -202,20 +203,94 @@ def test_a_search_gives_no_stand_in_so_one_the_run_never_showed_stays_refused(no
     assert names == expected
 
 
+def test_a_stand_in_past_the_reply_cut_is_refused_until_a_piece_shows_it(noted_duckdb, monkeypatch):
+    # Review: allocating a stand-in while cleaning a clipped cell does not show it.
+    prefix = "After discharge, walking was advised. " * 6
+    with duckdb.connect(noted_duckdb) as con:
+        con.execute("UPDATE visits SET diagnosis_notes = ? || diagnosis_notes WHERE id = 'VS-0009'", [prefix])
+    gateway = open_clinic("duckdb", noted_duckdb, monkeypatch=monkeypatch, finder=finder())
+    try:
+        reply = gateway.run_query("SELECT diagnosis_notes FROM visits")
+        stand_in = gateway.phi.fakes.for_token(gateway.key.token("PERSON", "Corvina Ozwin"))
+        assert stand_in not in reply
+        search = f"diagnosis_notes ILIKE '%{stand_in}%'"
+        with pytest.raises(GatewayError) as refused:
+            count(gateway, search)
+        assert refused.value.reason == "phi-unknown-stand-in"
+        piece = gateway.run_query("SELECT substr(diagnosis_notes, 198, 200) FROM visits")
+        assert stand_in in piece
+        assert count(gateway, search) == 1
+    finally:
+        _close(gateway)
+
+
+def test_whole_stand_in_matches_even_when_the_cleaned_span_touches_prose(noted_duckdb, monkeypatch):
+    # Review: two templated fields can run together in a note without becoming one identifier.
+    with duckdb.connect(noted_duckdb) as con:
+        con.execute("UPDATE visits SET diagnosis_notes = 'Contact:Corvina Ozwinvisited today' WHERE id = 'VS-0009'")
+    gateway = open_clinic("duckdb", noted_duckdb, monkeypatch=monkeypatch, finder=finder())
+    try:
+        reply = gateway.run_query("SELECT diagnosis_notes FROM visits")
+        stand_in = shown(gateway, reply, "PERSON", "Corvina Ozwin")
+        assert f"{stand_in}visited" in reply
+        assert count(gateway, f"diagnosis_notes LIKE '%{stand_in}%'") == 1
+    finally:
+        _close(gateway)
+
+
+def test_a_shown_stand_in_takes_precedence_over_an_allowed_word(noted_duckdb, monkeypatch):
+    # Review: an exact shown stand-in is a search for its identifier, not also for prose.
+    monkeypatch.setitem(SHAPES, "FIRST_NAME", lambda rng, wide: "Rose")
+    with duckdb.connect(noted_duckdb) as con:
+        con.execute("UPDATE visits SET diagnosis_notes = 'Corvina visited; discharge papers signed' WHERE id = 'VS-0009'")
+        con.execute("UPDATE visits SET diagnosis_notes = 'Blood pressure rose during admission' WHERE id = 'VS-0005'")
+    gateway = open_clinic("duckdb", noted_duckdb, monkeypatch=monkeypatch, finder=Marks(Corvina="FIRST_NAME"))
+    try:
+        [[stand_in]] = table_rows(gateway.run_query("SELECT first_name FROM patients WHERE state = 'OR' AND NOT deceased"))
+        assert stand_in == "Rose"
+        matched = table_rows(gateway.run_query("SELECT diagnosis_notes FROM visits WHERE diagnosis_notes ILIKE '%Rose%'"))
+        assert matched == [["Rose visited; discharge papers signed"]]
+    finally:
+        _close(gateway)
+
+
+def test_case_when_search_only_exempts_its_pattern_from_the_typed_output_check(duckdb_clinic):
+    # Plan: CASE WHEN takes a search. Review: the admitted pattern is not an output value.
+    stand_in = shown(duckdb_clinic, duckdb_clinic.run_query("SELECT full_name FROM patients"), "PERSON", "Corvina Ozwin")
+    duckdb_clinic.phi_cleaner.finder.kinds[stand_in] = "PERSON"
+    branch = f"sum(CASE WHEN diagnosis_notes LIKE '%{stand_in}%' THEN 1 ELSE 0 END)"
+    assert table_rows(duckdb_clinic.run_query(f"SELECT {branch} FROM visits")) == [["1"]]
+    with pytest.raises(GatewayError) as refused:
+        duckdb_clinic.run_query(f"SELECT {branch}, 'Corvina Ozwin' FROM visits")
+    assert refused.value.reason == "typed-value"
+
+
 # ---- What leaves the process -------------------------------------------------------------------
 
 
 def test_the_database_never_receives_a_term_a_stand_in_or_its_token(clinic, monkeypatch):
     # Goal: the database never receives the term.
     stand_in = shown(clinic, clinic.run_query("SELECT full_name FROM patients"), "PERSON", "Corvina Ozwin")
-    sent = watch_database(clinic, monkeypatch)
+    sent = []
+    execute = clinic.backend.execute
+
+    def watch(query, key, max_rows):
+        if clinic.catalog.dialect == "mysql":
+            bound = bind_mysql(query.sql, key.params() if query.uses_key else [], query.digests)
+        else:
+            bound = (query.sql, query.params(key))
+        sent.append(bound)
+        return execute(query, key, max_rows)
+
+    monkeypatch.setattr(clinic.backend, "execute", watch)
     for term in ("asthma", "march", "readmitted", stand_in):
         clinic.run_query(f"SELECT count(*) FROM visits WHERE diagnosis_notes ILIKE '%{term}%'")
     assert len(sent) == 8  # each search's first query, then the agent's with digests in its place
     token = clinic.key.token("PERSON", "Corvina Ozwin")
-    for sql in sent:
-        assert not any(term in sql.lower() for term in ("asthma", "march", "readmitted"))
-        assert stand_in not in sql and token not in sql
+    for sql, binds in sent:
+        outgoing = f"{sql} {binds!r}"
+        assert not any(term in outgoing.lower() for term in ("asthma", "march", "readmitted"))
+        assert stand_in not in outgoing and token not in outgoing
         assert not MATCHERS.search(sql)
 
 
@@ -269,10 +344,10 @@ class Clock:
         return self.now
 
 
-def test_a_search_stops_at_query_timeout_between_the_runs_it_hands_the_model(noted_duckdb, monkeypatch):
+@pytest.mark.parametrize(("batch_chars", "done"), [(1, 1), (20_000, 7)])
+def test_a_search_stops_at_query_timeout_even_if_the_last_batch_runs_past_it(noted_duckdb, monkeypatch, batch_chars, done):
     # README, PHI mode: a search's cleaning runs within query_timeout, which the model, reading
-    # texts in runs, is checked against between runs. One character per run puts each of the 7
-    # different notes in a run of its own.
+    # texts in runs, is checked after each batch. The seven cleaned notes fit in one large batch.
     clock = Clock()
     model = finder()
     find_batch = model.find_batch
@@ -284,14 +359,16 @@ def test_a_search_stops_at_query_timeout_between_the_runs_it_hands_the_model(not
     monkeypatch.setattr(model, "find_batch", slow)
     gateway = open_clinic("duckdb", noted_duckdb, monkeypatch=monkeypatch, finder=model)
     monkeypatch.setattr("pseudogate.gateway.time", clock)
-    monkeypatch.setattr("pseudogate.gateway.SEARCH_CLEAN_CHARS", 1)
+    monkeypatch.setattr("pseudogate.gateway.SEARCH_CLEAN_CHARS", batch_chars)
+    sent = watch_database(gateway, monkeypatch)
     try:
         with pytest.raises(GatewayError) as stopped:
             gateway.run_query("SELECT count(*) FROM visits WHERE diagnosis_notes ILIKE '%asthma%'")
     finally:
         _close(gateway)
+    assert len(sent) == 1
     assert str(stopped.value) == (
-        f"The search on diagnosis_notes was stopped after {gateway.backend.timeout:g} s: it had cleaned 1 of the 7 "
+        f"The search on diagnosis_notes was stopped after {gateway.backend.timeout:g} s: it had cleaned {done} of the 7 "
         "different texts in diagnosis_notes, and a search cleans them all before it matches. Answer without the "
         "search, or ask the person running pseudogate to raise query_timeout."
     )

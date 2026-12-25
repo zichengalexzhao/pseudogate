@@ -28,9 +28,12 @@ from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
-from .tokens import TOKEN_HEX_DIGITS, TOKEN_IN_TEXT, TOKEN_PATTERN, TokenKey
+from .tokens import TOKEN_HEX_DIGITS, TOKEN_IN_TEXT, TokenKey
 
 DATA = Path(__file__).parent / "data"
+# A cleaner's own placeholder can touch a word; the brackets are not part of the reply.
+DEFERRED_TOKEN = "⟦{}⟧"
+_REPLY_TOKEN = re.compile(r"⟦(" + TOKEN_IN_TEXT.pattern + r")⟧|" + TOKEN_IN_TEXT.pattern)
 # A token in any spelling, for the last check before a reply leaves: upper-case hex and a
 # token glued to other letters are still tokens.
 LOOSE_TOKEN = re.compile(r"[A-Z][A-Z0-9_]{0,31}_[0-9a-fA-F]{%d}" % TOKEN_HEX_DIGITS)
@@ -171,6 +174,35 @@ SHAPES: dict[str, Callable[[random.Random, int], str]] = {
 DEFAULT_SHAPE = _code(10)
 
 
+class StandInText(str):
+    """Reply text that knows which spans are stand-ins, even when the same word occurs as prose."""
+
+    def __new__(cls, text: str, spans: list[tuple[int, int, str]]):
+        value = super().__new__(cls, text)
+        value.spans = spans
+        return value
+
+    def cut(self, start: int, end: int | None):
+        limit = len(self) if end is None else end
+        spans = [(left - start, right - start, token) for left, right, token in self.spans
+                 if start <= left and right <= limit]
+        text = self[start:end]
+        return StandInText(text, spans) if spans else text
+
+
+def shown_tokens(value):
+    """Tokens of whole stand-ins in the given reply fields, never allocated but unshown ones."""
+    if isinstance(value, StandInText):
+        yield from (token for _, _, token in value.spans)
+    elif isinstance(value, (tuple, list)):
+        for cell in value:
+            yield from shown_tokens(cell)
+    elif isinstance(value, dict):
+        for key, cell in value.items():
+            yield from shown_tokens(key)
+            yield from shown_tokens(cell)
+
+
 class Fakes:
     """The run's table of keyed tokens and their fakes, safe across threads."""
 
@@ -180,6 +212,7 @@ class Fakes:
         self._lock = threading.Lock()
         self._fake_by_token: dict[str, str] = {}
         self._token_by_fake: dict[tuple[str, str], str] = {}
+        self._shown: dict[str, set[str]] = {}
         self._seen: set[str] = set()  # digests of every token read from the database
         self._issued: set[str] = set()  # digests a fake would get as a value, for each fake given out
         self.late_matches = 0  # values first read after a fake equal to them was given out
@@ -215,22 +248,22 @@ class Fakes:
         with self._lock:
             return self._token_by_fake.get((kind, fake))
 
-    def tokens_for(self, fake: str) -> frozenset[str]:
-        """The keyed token behind ``fake`` for each kind it was given out for, none if it never was."""
+    def show(self, tokens) -> None:
+        """Record stand-ins only after the reply carrying them has passed its last checks."""
         with self._lock:
-            return frozenset(token for (_, given), token in self._token_by_fake.items() if given == fake)
+            for token in tokens:
+                self._shown.setdefault(self._fake_by_token[token], set()).add(token)
 
-    def gave_out(self, fake: str) -> bool:
-        """Whether this run gave ``fake`` out as the stand-in of a value of any kind."""
+    def shown_tokens_for(self, fake: str) -> frozenset[str]:
+        """The keyed tokens whose stand-in this run actually showed."""
         with self._lock:
-            return any(given == fake for _, given in self._token_by_fake)
+            return frozenset(self._shown.get(fake, ()))
 
     def swap_text(self, text: str) -> str:
         """Text with every keyed token in it replaced by its fake."""
         with self._lock:
-            tokens = {match.group(0) for match in TOKEN_IN_TEXT.finditer(text)}
-            self._seen.update(token[-TOKEN_HEX_DIGITS:] for token in tokens)
-            return TOKEN_IN_TEXT.sub(lambda match: self._fake(match.group(0)), text)
+            self._note_tokens([text])
+            return self._swap(text)
 
     def swap_rows(self, columns: list[str], rows: list[tuple]) -> tuple[list[str], list[tuple]]:
         """Column names and rows with every keyed token replaced by its fake.
@@ -261,9 +294,20 @@ class Fakes:
 
     def _swap(self, value):
         if isinstance(value, str):
-            if TOKEN_PATTERN.match(value):
-                return self._fake(value)
-            return TOKEN_IN_TEXT.sub(lambda match: self._fake(match.group(0)), value)
+            spans = []
+            offset = 0
+
+            def swap(match: re.Match) -> str:
+                nonlocal offset
+                token = match[1] or match[0]
+                fake = self._fake(token)
+                start = match.start() + offset
+                spans.append((start, start + len(fake), token))
+                offset += len(fake) - len(match[0])
+                return fake
+
+            text = _REPLY_TOKEN.sub(swap, value)
+            return StandInText(text, spans) if spans else text
         if isinstance(value, (list, tuple)):
             return type(value)(self._swap(v) for v in value)
         if isinstance(value, dict):

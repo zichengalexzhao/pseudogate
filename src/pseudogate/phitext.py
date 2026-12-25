@@ -26,7 +26,7 @@ from functools import lru_cache
 
 from .backends import Result
 from .detect import name_words
-from .fakes import SHAPES, Fakes, names
+from .fakes import DEFERRED_TOKEN, SHAPES, Fakes, names
 from .freetext import MAX_CELL_CHARS, WALK_ON, WITHHELD, outside_tokens, walk
 from .phi import (
     AGE,
@@ -44,6 +44,7 @@ from .phi import (
     json_key_change,
     large_zip_areas,
 )
+from .search import MASK
 from .tokens import TOKEN_PATTERN
 
 MODEL = "OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1"
@@ -491,6 +492,7 @@ def _as_text(value) -> str:
 
 # Passed down as the mark by clean_keyed: an identifier found becomes its keyed token, not a mark.
 _KEYED = object()
+_DEFERRED = object()
 
 
 class Cleaner:
@@ -511,10 +513,10 @@ class Cleaner:
     def cutoff(self) -> int:
         return self._cutoff() if callable(self._cutoff) else self._cutoff
 
-    def clean_text(self, text: str, mark: str | None = None) -> str:
-        return self.clean_value(text, mark)
+    def clean_text(self, text: str, mark: str | None = None, *, defer: bool = False) -> str:
+        return self.clean_value(text, _DEFERRED if defer else mark)
 
-    def clean_value(self, value, mark: str | None = None):
+    def clean_value(self, value, mark: str | object | None = None):
         """A cell cleaned. With ``mark``, each identifier found becomes the mark instead of its
         stand-in; dates, ages and ZIP codes still get their changes."""
         cell = self._prepare(value, msgpack=False)
@@ -536,6 +538,7 @@ class Cleaner:
         *,
         mark: str | None = None,
         mark_at: frozenset[int] | None = frozenset(),
+        defer: bool = False,
     ) -> Result:
         """Clean every column, or only the columns at the positions in ``only``. At the positions
         in ``mark_at``, all of them when it is None, each identifier found becomes ``mark``."""
@@ -546,9 +549,10 @@ class Cleaner:
             msgpack = any(isinstance(cell, str) and cell == "msgpack" for cell in row)
             rows.append([self._prepare(cell, msgpack) if only is None or i in only else cell for i, cell in enumerate(row)])
         found = self._found(cell for row in rows for i, cell in enumerate(row) if only is None or i in only)
+        unmarked = _DEFERRED if defer else None
         cleaned = [
             tuple(
-                self._finish(cell, found, mark if mark_at is None or i in mark_at else None)
+                self._finish(cell, found, mark if mark_at is None or i in mark_at else unmarked)
                 if only is None or i in only
                 else cell
                 for i, cell in enumerate(row)
@@ -669,7 +673,12 @@ class Cleaner:
         """What an identifier found becomes: its stand-in, ``mark``, or with _KEYED its keyed token."""
         if mark is None:
             return self.fakes.for_value(kind, text)
-        return self.fakes.keyed(kind, text) if mark is _KEYED else mark
+        if mark is _DEFERRED:
+            return DEFERRED_TOKEN.format(self.fakes.keyed(kind, text))
+        if mark is _KEYED:
+            # A bare token can merge with adjoining prose and stop looking like a whole token.
+            return MASK + self.fakes.keyed(kind, text) + MASK
+        return mark
 
 
 def unpack_msgpack(data: bytes):

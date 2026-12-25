@@ -542,7 +542,9 @@ class Session:
             # typed values, so only a Describe run again tells whether the columns changed.
             if self._columns(prepared) != described:
                 raise PgError("0A000", "cached plan must not change result type", routine="RevalidateCachedQuery")
-        return self._rows(result, dialect, described)
+        outcome = self._rows(result, dialect, described)
+        self.gateway.show_query_values(outcome.fields, outcome.rows)
+        return outcome
 
     def _catalog(self, sql: str, tree) -> Outcome:
         entry = Entry(TOOL_CATALOG, sql, self.client)

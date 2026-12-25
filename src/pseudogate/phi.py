@@ -792,6 +792,7 @@ class Search:
     negated: bool
     ilike: bool
     node: exp.Expression | None = field(default=None, compare=False, repr=False)
+    stand_in_tokens: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -1383,8 +1384,10 @@ def _search(
             else "A search pattern holds a term between its two % signs, with no % inside it and _ only inside one "
             "whole token, such as EMAIL_0123456789abcdef."
         )
+    stand_in_tokens = ()
     if fakes is not None:
-        if not fakes.gave_out(term) and words.check(term) is not None:
+        stand_in_tokens = tuple(sorted(fakes.shown_tokens_for(term)))
+        if not stand_in_tokens and words.check(term) is not None:
             raise Refused(
                 "phi-unknown-stand-in",
                 f"The term of a search on {name} is neither 1 to 3 common English words nor one of the made-up "
@@ -1393,7 +1396,7 @@ def _search(
     elif (reason := words.check(term)) is not None:
         raise Refused(SEARCH_TERM, f"{name} is text that {rules.who} cleans after the query runs. {reason}")
     return Search(
-        name, table, catalog_column, term, bool(node.args.get("negate")), isinstance(node, exp.ILike), node
+        name, table, catalog_column, term, bool(node.args.get("negate")), isinstance(node, exp.ILike), node, stand_in_tokens
     )
 
 

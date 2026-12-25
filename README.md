@@ -1020,7 +1020,8 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   as a list of quoted strings. The database computes the digests of both queries the same
   way, so they agree in any character set, such as a `latin1` column or a Postgres database
   whose encoding is not UTF-8. The reply adds a line saying the column was matched after
-  cleaning and that only common English words and whole tokens are searched; through
+  cleaning and that only common English words and whole tokens (whole stand-ins in PHI mode)
+  are searched; through
   `serve-pg` the client gets that line as a notice, and a Describe of a prepared statement
   reads no text. Neither the digests nor the cleaned texts reach the reply or the audit log,
   and a MySQL or MariaDB error that quotes them comes back without its details.
@@ -1495,10 +1496,9 @@ removed. Base64 images and audio are removed.
 
 The database holds the raw text, and the finder reads it only after the query runs, so SQL
 cannot compute on a text, JSON or binary column in PHI mode. The agent can select it,
-`GROUP BY`, `PARTITION BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`. Anything else, such
-as `LIKE`, `=`, a join on it, a function, a cast, sorting, JSON operators or a struct field such
-as `intake.name`, is refused with what it can do instead, since a filter such as
-`notes LIKE '%Lovelace%'` would pick a person's rows by their raw text.
+`GROUP BY`, `PARTITION BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`. Apart from the
+cleaned keyword search below, comparisons, joins on the text, functions, casts, sorting,
+JSON operators and struct fields such as `intake.name` are refused. They would read raw text.
 
 The one filter that runs on such a text column is a keyword search, such as `diagnosis_notes
 ILIKE '%asthma%'`, in the two queries and with the settings Free text describes. Its term must
@@ -1509,7 +1509,8 @@ the cleaned text says `Readmitted 2025`, and `%march%` does not match it. In the
 reads, each identifier the finder found is the keyed token behind its stand-in, so a search
 draws no stand-in for a note no reply has shown, and a stand-in term matches every note that
 names the value it stands for, as `=` does on a stand-in column: the stand-in a reply showed
-in `patients.full_name` matches the notes that name that patient, shown or not. A word never
+in `patients.full_name` matches the notes that name that patient, shown or not. If the
+stand-in is also a common word, it still matches only the identifier. A word never
 matches inside a stand-in, whose words are drawn at random for each run, so `%lane%` does not
 match a note showing the address stand-in `1833 Elm Lane`. A condition the first query copies
 from the `WHERE` compares a stand-in as its keyed token, and the audit log keeps the stand-in.

@@ -33,7 +33,7 @@ from .search import SearchWords
 from .tokens import TOKEN_HEX_DIGITS, TOKEN_PATTERN, TokenKey, key_params, token_sql
 
 DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery", "mysql": "MySQL"}
-# Outside PHI mode a keyword search on cleaned text runs as two queries (gateway.py), and the
+# A keyword search on cleaned text runs as two queries (gateway.py), and the
 # second becomes a test of the column's md5 digest against a list of digests, never written into
 # the SQL by the rewrite. The list always holds the empty string, which no digest equals, so the
 # test is NULL for a NULL cell, as the LIKE was, even when no cell matched. Both queries compute
@@ -171,7 +171,7 @@ class SearchRead:
     # It holds conditions copied from the search's WHERE, so it reads only the rows they choose.
     narrowed: bool = False
     # In PHI mode, the same query naming the stand-ins its copied conditions compare with, where
-    # ``select`` has the keyed tokens the database compares, which no log may hold; None when
+    # ``select`` has the keyed tokens the database compares, which the audit log must not hold; None when
     # the two agree.
     log_select: exp.Select | None = None
 
@@ -299,7 +299,6 @@ def rewrite(
             return ""
         return part_rules.refusal_hint(owners.get(id(found)), found)
 
-    typed_text = _typed_text(tree)
     swaps: list[tuple[exp.Literal, str]] = []
     typed_tokens: list[Column] = []
     settled_outputs = None
@@ -335,6 +334,7 @@ def rewrite(
         if text_columns is not None:
             text_columns |= json_key_columns
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
+    typed_text = _typed_text(tree, {id(search.node.expression) for search in searches if search.node is not None})
     # After cut_pieces, which leaves a piece's whole column where its start and length were,
     # and before the token subqueries, whose own SQL holds literals the client did not type.
     built_outputs = _built_outputs(tree, sources, dialect, pseudo, phi=phi is not None)
@@ -577,11 +577,11 @@ def _references(sources: list[tuple[exp.Table, Table]]) -> dict[str, Table]:
 _FILTER_CLAUSES = (exp.Where, exp.Having, exp.Qualify, exp.Limit, exp.Offset)
 
 
-def _typed_text(tree: exp.Expression) -> tuple[str, ...]:
+def _typed_text(tree: exp.Expression, search_patterns: set[int]) -> tuple[str, ...]:
     """The distinct text literals of a query that sit outside a filter, in the order typed."""
     found: dict[str, None] = {}
     for node in tree.find_all(exp.Literal):
-        if not node.is_string or not str(node.this).strip():
+        if id(node) in search_patterns or not node.is_string or not str(node.this).strip():
             continue
         if node.find_ancestor(*_FILTER_CLAUSES) is not None:
             continue

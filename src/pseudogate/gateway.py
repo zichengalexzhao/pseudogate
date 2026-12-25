@@ -18,7 +18,7 @@ from .backends import QUERY_CANCELED, DatabaseError, MissingColumn, QueryTimeout
 from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table, ascii_lower
 from .config import DEFAULT_MAX_ROWS, DEFAULT_SEARCH_ROWS
 from .detect import JSON_KEYS, is_nested_type, is_text_type
-from .fakes import has_token
+from .fakes import StandInText, has_token, shown_tokens
 from .freetext import CLEANING_KINDS, JSON_WITHHELD, NAMES_NEED_PRESIDIO, Cleaner, PatternDetector, finds_names
 from .freetext import MAX_CELL_CHARS as CLEANED_CELL_CHARS
 from .freetext import WITHHELD as TEXT_WITHHELD
@@ -91,6 +91,7 @@ class GatewayError(Exception):
         super().__init__(message)
         self.reason = reason
         self.sqlstate = sqlstate
+        self.shown: set[str] = set()
 
 
 class _ReadAgain(Exception):
@@ -261,7 +262,8 @@ class Gateway:
         if not catalog.tables:
             return "No tables you can read."
         waiting = self.scan.waiting() if self.scan else frozenset()
-        lines = [_schema_line(table, self, waiting, self._note, self._hints(table, waiting)) for table in catalog.tables]
+        shown: set[str] = set()
+        lines = [_schema_line(table, self, waiting, self._note, self._hints(table, waiting), shown) for table in catalog.tables]
         if self._cleans_text(catalog) and not self.names_in_text:
             lines.append(f"tokens-inside: {NAMES_NEED_PRESIDIO}")
         if not self.phi and any(c.detected == JSON_KEYS for t in catalog.tables for c in t.columns):
@@ -272,7 +274,7 @@ class Gateway:
         if off:
             lines.append(part_rules.off_note(off))
         logger.info("schema ok tables=%d", len(catalog.tables))
-        return self._checked("\n".join(lines))
+        return self._reply("\n".join(lines), shown)
 
     def describe_table(self, table: str, client: str | None = None, user: dict | None = None) -> str:
         catalog = self.catalog
@@ -294,6 +296,7 @@ class Gateway:
         lines.append("| column | type | comes back as | description |")
         lines.append("| --- | --- | --- | --- |")
         cutoff = self.phi.cutoff() if self.phi else 0
+        stand_ins: set[str] = set()
         for column in found.columns:
             if self.phi:
                 shown = phi_rules.describe(column, cutoff)
@@ -310,7 +313,7 @@ class Gateway:
                 )
                 if self.searchable(found, column):
                     shown += ", searchable"
-            lines.append(f"| {column.name} | {column.type} | {shown} | {_cell(self._note(column.description))} |")
+            lines.append(f"| {column.name} | {column.type} | {shown} | {_cell(self._note(column.description), stand_ins)} |")
             if not self.phi and column in found.parts:
                 part_type = part_rules.type_name(column.part, catalog.dialect)
                 lines.append(f"| {column.part_name} | {part_type} | {part_rules.describe(column)} | |")
@@ -323,8 +326,8 @@ class Gateway:
         lines += ["", heading]
         if entry.stored_text:
             lines.append(STORED_TEXT_NOTE)
-        lines.append(_table(result))
-        return self._checked("\n".join(lines))
+        lines.append(_table(result, stand_ins))
+        return self._reply("\n".join(lines), stand_ins)
 
     def _list_phi_tables(self, catalog: Catalog) -> str:
         cutoff = self.phi.cutoff()
@@ -339,7 +342,7 @@ class Gateway:
             + (
                 "Text and JSON are cleaned in this process after the query runs, by a finder that can miss "
                 "identifiers; SQL can select, group, count and test them for NULL, and read a long cell in "
-                "pieces with substr in the outermost select list, nothing else."
+                "pieces with substr in the outermost select list. Other SQL that reads the raw text is refused."
                 if self.phi_cleaner
                 else f"Text and JSON are withheld; to clean them, {self.phi.fix}."
             )
@@ -383,7 +386,8 @@ class Gateway:
         entry = Entry("run_query", sql, client, user, phi=self.phi is not None)
         result = self._run(entry.sql, entry.tool, entry=entry)
         lines = [STORED_TEXT_NOTE] if entry.stored_text else []
-        lines.append(_table(result))
+        shown: set[str] = set()
+        lines.append(_table(result, shown))
         if result.truncated:
             lines.append(
                 f"Showing the first {self.max_rows} rows; more rows were cut. "
@@ -397,7 +401,18 @@ class Gateway:
             lines.append(search_note(result.searched, phi=self.phi is not None))
         if result.bytes_scanned is not None:
             lines.append(f"Scanned {human_bytes(result.bytes_scanned)}.")
-        return self._checked("\n".join(lines))
+        return self._reply("\n".join(lines), shown)
+
+    def _reply(self, text: str, shown: set[str]) -> str:
+        self._checked(text)
+        if self.phi and shown:
+            self.phi.fakes.show(shown)
+        return text
+
+    def show_query_values(self, fields, rows) -> None:
+        """The Postgres endpoint has accepted these fields and rows for its reply."""
+        if self.phi:
+            self.phi.fakes.show(shown_tokens((fields, rows)))
 
     def query(self, sql: str, tool: str, client: str | None = None, *, max_rows: int | None = None) -> Result:
         """Run one query for a client that takes rows rather than text, such as the Postgres endpoint.
@@ -433,8 +448,10 @@ class Gateway:
         entry = entry or Entry(tool, sql, client, user, phi=self.phi is not None)
         try:
             result = self._query(entry, self.max_rows if max_rows is None else max_rows)
-        except Exception:
+        except Exception as error:
             self._audit(entry)
+            if self.phi and isinstance(error, GatewayError) and error.shown:
+                self.phi.fakes.show(error.shown)
             raise
         self._audit(entry)
         return result
@@ -583,9 +600,9 @@ class Gateway:
                 message = self.phi.fakes.swap_text(message)
             else:
                 message = self._clean_error(message, cleaner)
-            raise GatewayError(
-                self._checked(f"The database rejected the query: {message}"), sqlstate=error.sqlstate
-            ) from None
+            failure = GatewayError(self._checked(f"The database rejected the query: {message}"), sqlstate=error.sqlstate)
+            failure.shown.update(shown_tokens(message))
+            raise failure from None
         if query.searches:
             result = replace(result, searched=tuple(dict.fromkeys(search.column.name for search in query.searches)))
         logger.info(
@@ -625,7 +642,7 @@ class Gateway:
         hold is masked, and the term is matched there as the search's LIKE or ILIKE would on this
         database, a word never inside a token (SearchWords.matches, search.like_folds). In PHI
         mode the text holds each identifier as its keyed token, where a reply shows its stand-in,
-        and a stand-in term is matched as that token (_search_terms). What reaches the database,
+        and a stand-in term is matched as that token. What reaches the database,
         how long the cleaning takes and each refusal depend on the column and those conditions
         alone, never on the term.
         """
@@ -637,7 +654,7 @@ class Gateway:
         deadline = time.monotonic() + self.backend.timeout
         entry.search_sql = []
         found: list[set[str]] = [set() for _ in query.searches]
-        terms = [self._search_terms(search) for search in query.searches]
+        terms = [search.stand_in_tokens or (search.term,) for search in query.searches]
         # Searches whose first queries are the same read the texts once. Each first query's SQL
         # maps to the SQL the audit log keeps for it and the searches it reads for.
         by_read: dict[str, tuple[str, list[int]]] = {}
@@ -655,30 +672,35 @@ class Gateway:
             # The searches of one first query read one column, so one collation.
             unaccented = like_folds(catalog.dialect, first.column.collation, ilike=False)[1]
             done = 0
+            self._check_search_deadline(first, deadline, done, len(texts), entry)
             for chunk in self._search_batches(texts):
-                if time.monotonic() > deadline:
-                    entry.outcome, entry.reason = "error", "timeout"
-                    logger.info("%s timeout seconds=%g cleaning a search", entry.tool, self.backend.timeout)
-                    raise GatewayError(
-                        self._checked(
-                            f"The search on {first.name} was stopped after {self.backend.timeout:g} s: it had cleaned "
-                            f"{done:,} of the {len(texts):,} different texts in {first.column.name}, and a search "
-                            "cleans them all before it matches. Answer without the search, or ask the person "
-                            "running pseudogate to raise query_timeout."
-                        ),
-                        sqlstate=QUERY_CANCELED,
-                    )
-                for (_, digest), cleaned in zip(chunk, self._search_cleaned([text for text, _ in chunk], entry)):
+                cleaned_texts = self._search_cleaned([text for text, _ in chunk], entry)
+                done += len(chunk)
+                self._check_search_deadline(first, deadline, done, len(texts), entry)
+                for (_, digest), cleaned in zip(chunk, cleaned_texts):
                     masked = self.search.mask(cleaned, accents=unaccented)
                     for index in indexes:
                         search = query.searches[index]
-                        case, accents = like_folds(catalog.dialect, search.column.collation, ilike=search.ilike)
+                        case, accents = like_folds(catalog.dialect, first.column.collation, ilike=search.ilike)
                         if any(self.search.matches(term, masked, case=case, accents=accents) for term in terms[index]):
                             found[index].add(digest)
-                done += len(chunk)
         digests = tuple(("", *sorted(digests)) for digests in found)
         read_bytes = None if scanned is None else sum(scan or 0 for scan in reads_scan)
         return replace(query, digests=digests, scanned=scanned), read_bytes
+
+    def _check_search_deadline(self, search, deadline: float, done: int, total: int, entry: Entry) -> None:
+        if time.monotonic() > deadline:
+            entry.outcome, entry.reason = "error", "timeout"
+            logger.info("%s timeout seconds=%g cleaning a search", entry.tool, self.backend.timeout)
+            raise GatewayError(
+                self._checked(
+                    f"The search on {search.name} was stopped after {self.backend.timeout:g} s: it had cleaned "
+                    f"{done:,} of the {total:,} different texts in {search.column.name}, and a search "
+                    "cleans them all before it matches. Answer without the search, or ask the person "
+                    "running pseudogate to raise query_timeout."
+                ),
+                sqlstate=QUERY_CANCELED,
+            )
 
     def _search_batches(self, texts: list[tuple[str, str]]) -> Iterator[list[tuple[str, str]]]:
         """``texts`` in the runs _search_cleaned cleans at once: in PHI mode, whose model reads
@@ -697,15 +719,6 @@ class Gateway:
             chars += len(text[0])
         if chunk:
             yield chunk
-
-    def _search_terms(self, search: phi_rules.Search) -> tuple[str, ...]:
-        """What ``search`` looks for in the masked text: its term, or in PHI mode, for a stand-in
-        this run gave out, the keyed token behind it for each kind it stands for, as an = comparison
-        takes a stand-in; and then the term as well when it is also common words, as Grace can be."""
-        if self.phi is None:
-            return (search.term,)
-        tokens = sorted(self.phi.fakes.tokens_for(search.term))
-        return (*tokens, search.term) if not tokens or self.search.check(search.term) is None else tuple(tokens)
 
     def _search_cleaned(self, texts: list[str], entry: Entry) -> list[str]:
         """``texts`` cleaned as a reply cleans them, in PHI mode with keyed tokens for stand-ins; the
@@ -822,7 +835,8 @@ class Gateway:
         if cleaner is None or not query.typed_text:
             return
         try:
-            changed = any(cleaner.clean_text(text) != text for text in query.typed_text)
+            mark = PERSONAL_MARK if self.phi else None
+            changed = any(cleaner.clean_text(text, mark) != text for text in query.typed_text)
         except Exception as error:
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
             raise Refused(
@@ -851,7 +865,7 @@ class Gateway:
             if cleaner:
                 if self.phi:
                     self.phi.fakes.note_tokens([text])
-                text = cleaner.clean_text(text)
+                text = cleaner.clean_text(text, defer=True) if cleaner is self.phi_cleaner else cleaner.clean_text(text)
             if self.phi:
                 text = self.phi.fakes.swap_text(text)
         except Exception as error:
@@ -909,6 +923,8 @@ class Gateway:
             # The JSON trace only lets stored documents reach these positions, even through a star or CTE.
             marks["mark_at"] = (frozenset(range(len(result.columns))) if built is None else built) - json_keys_at
         try:
+            if self.phi:
+                marks["defer"] = True
             cleaned = cleaner.clean(result, only, **marks)
         except Exception as error:
             # Fail closed, and say only the error's class: its message may quote the text.
@@ -948,13 +964,13 @@ _PHI_MARK = {
 }
 
 
-def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda text: text, hints=None) -> str:
+def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda text: text, hints=None, shown=None) -> str:
     hints = hints or {}
     served = [] if gateway.phi else table.parts
     shown = []
     for column in table.columns:
         shown.append(
-            _schema_column(table, column, gateway, note, hints.get(column.name, ""), gateway.searchable(table, column))
+            _schema_column(table, column, gateway, note, hints.get(column.name, ""), gateway.searchable(table, column), shown)
         )
         if column in served:
             part_type = part_rules.type_name(column.part, gateway.catalog.dialect).lower()
@@ -983,16 +999,20 @@ def _load_time_note(table: Table) -> str:
     return "partitioned by load time: filter on " + " or ".join(table.pseudo_columns) + " to read fewer partitions"
 
 
-def _schema_note(text: str) -> str:
+def _schema_note(text: str, shown: set[str] | None) -> str:
     """A column's note on one line, cut at SCHEMA_NOTE_CHARS, in double quotes that the note cannot close."""
-    text = " ".join(text.replace('"', "'").split())
-    if len(text) > SCHEMA_NOTE_CHARS:
-        text = text[: SCHEMA_NOTE_CHARS - 3] + "..."
-    return f'"{text}"' if text else ""
+    normalized = " ".join(text.replace('"', "'").split())
+    limit = SCHEMA_NOTE_CHARS - 3 if len(normalized) > SCHEMA_NOTE_CHARS else len(normalized)
+    if shown is not None and isinstance(text, StandInText):
+        shown.update(token for _, end, token in text.spans if len(" ".join(text[:end].split())) <= limit)
+    if limit < len(normalized):
+        normalized = normalized[:limit] + "..."
+    return f'"{normalized}"' if normalized else ""
 
 
 def _schema_column(
-    table: Table, column: Column, gateway: Gateway, note=lambda text: text, hint: str = "", searchable: bool = False
+    table: Table, column: Column, gateway: Gateway, note=lambda text: text, hint: str = "", searchable: bool = False,
+    shown: set[str] | None = None,
 ) -> str:
     parts = [column.name, column.type.lower().replace(" ", "")]
     if column.kind:
@@ -1018,9 +1038,9 @@ def _schema_column(
             parts.append("searchable")
     if hint:
         parts.append(hint)
-    shown = _schema_note(note(column.description))
-    if shown:
-        parts.append(shown)
+    description = _schema_note(note(column.description), shown)
+    if description:
+        parts.append(description)
     return " ".join(parts)
 
 
@@ -1239,7 +1259,8 @@ def _piece(cell, piece: phi_rules.Piece, *, native_json: bool):
     if not isinstance(cell, str) or cell == TEXT_WITHHELD:
         return cell
     begin = piece.start - 1
-    return cell[begin:] if piece.length is None else cell[begin : begin + piece.length]
+    end = None if piece.length is None else begin + piece.length
+    return cell.cut(begin, end) if isinstance(cell, StandInText) else cell[begin:end]
 
 
 def _listed(column) -> str:
@@ -1251,7 +1272,7 @@ def _listed(column) -> str:
     return f"{column.name} ({column.kind}{how})"
 
 
-def _cell(value) -> str:
+def _cell(value, shown: set[str] | None = None) -> str:
     if value is None:
         text = "NULL"
     elif isinstance(value, (datetime.date, datetime.datetime, datetime.time)):
@@ -1265,17 +1286,20 @@ def _cell(value) -> str:
     text = text.replace("\r", " ").replace("\n", " ")
     # Cut before escaping: the 197 characters shown are the cell's own, so a piece read on with
     # substr(column, 198, 200) starts right after them however many backslashes or pipes they hold.
-    if len(text) > MAX_CELL_CHARS:
-        text = text[: MAX_CELL_CHARS - 3] + "..."
+    limit = MAX_CELL_CHARS - 3 if len(text) > MAX_CELL_CHARS else len(text)
+    if shown is not None and isinstance(value, StandInText):
+        shown.update(shown_tokens(value.cut(0, limit)))
+    if limit < len(text):
+        text = text[:limit] + "..."
     return text.replace("\\", "\\\\").replace("|", "\\|")
 
 
-def _table(result: Result) -> str:
+def _table(result: Result, shown: set[str] | None = None) -> str:
     if not result.columns:
         return "(no columns)"
     lines = [
-        "| " + " | ".join(_cell(c) for c in result.columns) + " |",
+        "| " + " | ".join(_cell(c, shown) for c in result.columns) + " |",
         "| " + " | ".join("---" for _ in result.columns) + " |",
     ]
-    lines += ["| " + " | ".join(_cell(v) for v in row) + " |" for row in result.rows]
+    lines += ["| " + " | ".join(_cell(v, shown) for v in row) + " |" for row in result.rows]
     return "\n".join(lines)
