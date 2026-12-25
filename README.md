@@ -2378,10 +2378,11 @@ those are installed, and skip those checks when not. Optional suites:
   works). The tests load the demo tables, and two copies of `orders` partitioned by
   `customer_id` ranges and by load day, into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
   (default `pseudogate_demo`), create a view `order_tickets` over `orders` there, and leave
-  the dataset in place for the next run. They use
+  the dataset in place for the next run. The token-preview test uses a fresh dataset for just
+  `customers` and `orders`, then deletes it and checks that it is gone. The tests use
   Application Default Credentials, or an access token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
 
-The leak fuzzer, `tests/test_leak_fuzz.py`, generates SELECT statements over the demo shop and clinic from a grammar and runs them through the gateway in four setups (name rules only, value detection, strict and PHI mode). It fails on a raw value of a column the setup tokenizes or withholds, on anything but a refusal raised by the gateway, and on a refusal with no reason code, and prints the seed and a minimized statement. The default run uses a fixed seed and 2,000 statements on DuckDB. Set `PSEUDOGATE_FUZZ_SEED`, `PSEUDOGATE_FUZZ_COUNT` and `PSEUDOGATE_FUZZ_BACKENDS` (`duckdb`, `postgres`, `mysql`, comma-separated) to run another seed or database; the weekly `leak-fuzz` workflow draws a fresh seed and prints it in its log.
+The leak fuzzer, `tests/test_leak_fuzz.py`, generates SELECT statements over the demo shop and clinic from a grammar and runs them through the gateway in four setups (name rules only, value detection, strict and PHI mode). It fails on a raw value of a column the setup tokenizes or withholds, on anything but a refusal raised by the gateway, and on a refusal with no reason code, and prints the seed and a minimized statement. A separate seeded stream checks exact whole-token answers and public cells for the shop previews, refusals before database calls, and names or email fragments in replies, errors and audit lines. The default run uses a fixed seed and 2,000 grammar statements on DuckDB. Set `PSEUDOGATE_FUZZ_SEED`, `PSEUDOGATE_FUZZ_COUNT` and `PSEUDOGATE_FUZZ_BACKENDS` (`duckdb`, `postgres`, `mysql`, `mariadb`, comma-separated) to run another seed or database; the weekly `leak-fuzz` workflow draws a fresh seed and prints it in its log.
 
 The PHI accuracy bench measures, for each of the 18 Safe Harbor identifier kinds, how many
 identifiers free-text cleaning leaves raw in text and JSON, on public synthetic health records

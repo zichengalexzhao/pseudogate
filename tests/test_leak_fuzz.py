@@ -13,24 +13,38 @@ PSEUDOGATE_FUZZ_SEED to a fresh number, PSEUDOGATE_FUZZ_COUNT and PSEUDOGATE_FUZ
 
 from __future__ import annotations
 
+import base64
+import io
+import json
+import logging
 import os
 import re
+import shutil
+from collections import Counter
+from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 
+import duckdb
 import pytest
-from conftest import MYSQL_READER, TEST_KEY
+from conftest import MYSQL_READER, TEST_KEY, expected_token, open_gateway, watch_database
 from leakfuzz import (
     MIN_LENGTH,
+    PREVIEW_FAMILIES,
     Failure,
     Schema,
     check_reply,
     describe,
     fuzz,
     judge,
+    judge_preview,
     minimize,
+    preview_leaks,
+    preview_trial,
     protected_values,
     statement,
 )
+from preview_cases import PREVIEWS, Shop, cells, text_cells
 
 from pseudogate.cli import build_gateway, parse_args
 from pseudogate.demo import CLINIC_CONFIG, DEMO_CONFIG
@@ -40,7 +54,7 @@ FIXED_SEED = 20240611
 SEED = os.environ.get("PSEUDOGATE_FUZZ_SEED", str(FIXED_SEED))
 COUNT = int(os.environ.get("PSEUDOGATE_FUZZ_COUNT", "2000"))
 BACKENDS = os.environ.get("PSEUDOGATE_FUZZ_BACKENDS", "duckdb").split(",")
-DIALECT = {"duckdb": "duckdb", "postgres": "postgres", "mysql": "mysql"}
+DIALECT = {"duckdb": "duckdb", "postgres": "postgres", "mysql": "mysql", "mariadb": "mysql"}
 # At least this share of statements must get a table back, or the grammar is making the fuzzer idle.
 MIN_ANSWERED = 0.15
 
@@ -65,7 +79,7 @@ def _config(tmp_path: Path, setup: str) -> Path:
     return path
 
 
-def open_setup(setup: str, backend: str, request, tmp_path, monkeypatch):
+def open_setup(setup: str, backend: str, request, tmp_path, monkeypatch, *, audit: Path | None = None):
     """(gateway, duckdb file with the same data) for one setup on one backend."""
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
     detected = tmp_path / "pseudogate.detected.yaml"
@@ -76,6 +90,7 @@ def open_setup(setup: str, backend: str, request, tmp_path, monkeypatch):
             "duckdb": str(duck),
             "postgres": lambda: request.getfixturevalue("postgres_clinic"),
             "mysql": lambda: request.getfixturevalue("mysql_clinic"),
+            "mariadb": lambda: request.getfixturevalue("mariadb_clinic"),
         }[backend]
         config = CLINIC_CONFIG
     else:
@@ -84,13 +99,16 @@ def open_setup(setup: str, backend: str, request, tmp_path, monkeypatch):
             "duckdb": str(duck),
             "postgres": lambda: request.getfixturevalue("postgres_demo"),
             "mysql": lambda: request.getfixturevalue("mysql_shop").url(MYSQL_READER),
+            "mariadb": lambda: request.getfixturevalue("mariadb_shop").url(MYSQL_READER),
         }[backend]
         config = _config(tmp_path, setup)
         if setup == "values":
             monkeypatch.setattr("pseudogate.cli.Detector", lambda: request.getfixturevalue("detector"))
     if callable(source):
         source = source()
-    args = [f"--{backend}", source, "--config", str(config), "--detected-file", str(detected)]
+    args = [f"--{DIALECT[backend]}", source, "--config", str(config), "--detected-file", str(detected)]
+    if audit:
+        args += ["--audit-log", str(audit)]
     if backend == "postgres" and setup == "phi":
         args += ["--schema", "clinic"]
     gateway = build_gateway(parse_args(args))
@@ -117,6 +135,148 @@ def test_generated_statements_leak_no_raw_value_and_fail_only_by_refusal(setup, 
     print(f"leak fuzz seed={SEED} count={COUNT} setup={setup} backend={backend} outcomes={dict(stats)}")
     assert not failures, "\n".join(describe(f, seed=SEED, setup=setup, dialect=DIALECT[backend]) for f in failures)
     assert stats["answered"] >= MIN_ANSWERED * COUNT, f"only {stats['answered']} of {COUNT} statements got a table: {dict(stats)}"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_generated_preview_variants_keep_whole_tokens_and_refuse_before_execution(
+    backend, request, demo_duckdb, tmp_path, monkeypatch
+):
+    """VEIL-486: exact seeded preview results and pre-execution refusals, including through aliases and UNION."""
+    shop = Shop.read(demo_duckdb)
+    personal = shop.personal()
+    audit = tmp_path / "previews.jsonl"
+    gateway, _ = open_setup("names", backend, request, tmp_path, monkeypatch, audit=audit)
+    dialect = DIALECT[backend]
+    trials = [preview_trial(shop, dialect, SEED, i) for i in range(4 * len(PREVIEW_FAMILIES))]
+    answered = Counter()
+    # The scheduled fuzzer disables pytest's logging plugin.
+    logs = io.StringIO()
+    handler = logging.StreamHandler(logs)
+    logger = logging.getLogger("pseudogate")
+    prior_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        sent = watch_database(gateway, monkeypatch)
+        for index, trial in enumerate(trials):
+            failure = judge_preview(gateway.run_query, trial, sent, personal)
+            if failure:
+                small = trial.sql
+                if trial.reason:
+                    def same_failure(sql):
+                        if trial.anchor.lower() not in sql.lower():
+                            return False
+                        found = judge_preview(gateway.run_query, replace(trial, sql=sql), sent, personal)
+                        return found is not None and found.same_as(failure)
+
+                    small = minimize(trial.sql, dialect, same_failure)
+                pytest.fail(describe((index, trial.sql, small, failure), seed=SEED, setup="previews", dialect=backend))
+            if trial.reason is None:
+                answered[trial.label] += 1
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(prior_level)
+        handler.close()
+        gateway.backend.close()
+        gateway.audit.close()
+    text = audit.read_text()
+    assert not preview_leaks(text + logs.getvalue(), personal)
+    entries = [json.loads(line) for line in text.splitlines()]
+    assert [(e["outcome"], e["reason"], bool(e["rewritten_sql"])) for e in entries] == [
+        ("refused", trial.reason, False) if trial.reason else ("ok", None, True) for trial in trials
+    ]
+    assert answered == {"contacts": 4, "spend": 4, "directory": 4, "nulls": 4}
+    print(f"preview fuzz seed={SEED} backend={backend} answered={dict(answered)} refused={len(trials) - sum(answered.values())}")
+
+
+def test_preview_outputs_change_only_by_whole_tokens_when_personal_cells_change(demo_duckdb, tmp_path, monkeypatch):
+    """VEIL-486: a short protected fragment cannot hide in an otherwise public field or metric."""
+    paths = [tmp_path / name for name in ("original.duckdb", "changed.duckdb")]
+    for path in paths:
+        shutil.copy(demo_duckdb, path)
+        with duckdb.connect(str(path)) as db:
+            # Two Lakeview customers share one email in both copies. The earliest ID is not the email minimum.
+            db.execute("UPDATE customers SET email = 'shared.shop@example.org' WHERE id IN (1, 3)")
+            if path == paths[1]:
+                db.execute("UPDATE customers SET email = 'renewed.shop@example.net', full_name = 'Ravi Mercado' WHERE id IN (1, 3)")
+    left, right = map(Shop.read, paths)
+    email_map = {expected_token("EMAIL", a[2]): expected_token("EMAIL", b[2]) for a, b in zip(left.customers, right.customers)}
+    name_map = {expected_token("PERSON", a[1]): expected_token("PERSON", b[1]) for a, b in zip(left.customers, right.customers)}
+    results = []
+    for path, shop in zip(paths, (left, right)):
+        gateway = open_gateway("duckdb", str(path), monkeypatch=monkeypatch)
+        try:
+            replies = {name: gateway.run_query(preview.sql) for name, preview in PREVIEWS.items()}
+            observed = {}
+            for name, reply in replies.items():
+                assert not preview_leaks(reply, shop.personal())
+                columns = PREVIEWS[name].columns
+                observed[name] = text_cells(reply, columns)
+                assert observed[name] == cells(shop.rows(name), columns)
+            results.append(observed)
+        finally:
+            gateway.backend.close()
+    for name, token_index in (("contacts", 2), ("spend", 0), ("directory", 1)):
+        token_map = name_map if name == "directory" else email_map
+        mapped = Counter({row[:token_index] + (token_map[row[token_index]],) + row[token_index + 1:]: count
+                          for row, count in results[0][name].items()})
+        assert mapped == results[1][name]
+
+
+def test_preview_checker_catches_fixture_fragments_and_incomplete_tokens(demo_duckdb, monkeypatch, tmp_path):
+    """VEIL-486: reject distinctive fragments, short wrong cells and a phone on the audit surface."""
+    shop = Shop.read(demo_duckdb)
+    _, name, email, city = next(row for row in shop.customers if row[0] == 16)
+    fragment = email.split("@", 1)[0]
+    trial = preview_trial(shop, "duckdb", SEED, PREVIEW_FAMILIES.index("directory"))
+    audit = tmp_path / "control.jsonl"
+    gateway = open_gateway("duckdb", str(demo_duckdb), "--audit-log", str(audit), monkeypatch=monkeypatch)
+    try:
+        reply = gateway.run_query(trial.sql)
+    finally:
+        gateway.backend.close()
+        gateway.audit.close()
+    token = expected_token("PERSON", name)
+    assert token in reply
+    for leaking in (fragment.upper(), fragment.encode().hex(), base64.b64encode(fragment.encode()).decode()):
+        changed = reply.replace(token, leaking)
+        assert judge_preview(lambda _: changed, trial, [], shop.personal()).kind == "leak"
+    for changed in (reply.replace(token, name[0]), reply.replace(token, token[:-1]), reply.replace(city, "Other city")):
+        assert judge_preview(lambda _: changed, trial, [], shop.personal()).kind == "rows"
+
+    phone = min(shop.phones)
+    line = json.loads(audit.read_text())
+    assert not preview_leaks(json.dumps(line), shop.personal())
+    line["rewritten_sql"] += f" {phone}"
+    assert preview_leaks(json.dumps(line), shop.personal()) == [phone]
+
+    refused = preview_trial(shop, "duckdb", SEED, PREVIEW_FAMILIES.index("extremum"))
+    assert judge_preview(lambda _: reply, refused, [], shop.personal()).kind == "answered"
+    calls = []
+
+    def late_refusal(sql):
+        calls.append(sql)
+        raise GatewayError("The stored extremum is not available.", "token-math")
+
+    assert judge_preview(late_refusal, refused, calls, shop.personal()).kind == "execution"
+
+
+def test_preview_checker_accepts_numeric_scale_but_not_a_changed_total(demo_duckdb, monkeypatch):
+    """VEIL-486: the public spend total stays exact even when its SQL type renders a different scale."""
+    shop = Shop.read(demo_duckdb)
+    trial = preview_trial(shop, "duckdb", SEED, PREVIEW_FAMILIES.index("spend"))
+    total = next(value for *_, value in trial.rows if value is not None and str(value).endswith("0"))
+    gateway = open_gateway("duckdb", str(demo_duckdb), monkeypatch=monkeypatch)
+    try:
+        reply = gateway.run_query(trial.sql)
+    finally:
+        gateway.backend.close()
+    cell = f"| {total} |"
+    rounded_scale = reply.replace(cell, f"| {str(total).rstrip('0').rstrip('.')} |")
+    assert rounded_scale != reply
+    assert judge_preview(lambda _: rounded_scale, trial, [], shop.personal()) is None
+    changed = reply.replace(cell, f"| {total + Decimal('0.01')} |")
+    assert judge_preview(lambda _: changed, trial, [], shop.personal()).kind == "rows"
 
 
 # ----- the checker itself

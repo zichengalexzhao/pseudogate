@@ -65,6 +65,8 @@ READS_THE_TOKEN = {
         ("SELECT lower(email) FROM customers", "email", "lower"),
         ("SELECT md5(email) FROM customers", "email", "md5"),
         ("SELECT min(COLUMNS('email')) FROM customers", "email", "min"),
+        ("SELECT arg_min(id, email) FROM customers", "email", "arg_min"),
+        ("SELECT arg_max(id, email) FROM customers", "email", "arg_max"),
         ("SELECT lower(#3) FROM customers", "email", "lower"),
         ("SELECT lower(e) FROM (SELECT * RENAME (email AS e) FROM customers) s", "email", "lower"),
         ("SELECT lower(city) FROM (SELECT * REPLACE (email AS city) FROM customers) s", "email", "lower"),
@@ -83,6 +85,7 @@ READS_THE_TOKEN = {
         ("SELECT (string_to_array(full_name, ' '))[1] FROM customers", "full_name", "string_to_array"),
         ("SELECT lower(email) FROM customers", "email", "lower"),
         ("SELECT md5(email) FROM customers", "email", "md5"),
+        ("SELECT sha384(email) FROM customers", "email", "sha384"),
         # A cast to text cuts the value to its length with no error; CHAR with no length is CHAR(1).
         ("SELECT CAST(email AS VARCHAR(5)) FROM customers", "email", "a cast to VARCHAR(5)"),
         ("SELECT email::char FROM customers", "email", "a cast to CHAR"),
@@ -97,6 +100,8 @@ READS_THE_TOKEN = {
         ("SELECT substring_index(email, '@', -1) FROM customers", "email", "substring_index"),
         ("SELECT regexp_substr(email, '@.*$') FROM customers", "email", "regexp_substr"),
         ("SELECT lower(email) FROM customers", "email", "lower"),
+        ("SELECT LCASE(email) FROM customers", "email", "LCASE"),
+        ("SELECT UCASE(email) FROM customers", "email", "UCASE"),
         ("SELECT md5(email) FROM customers", "email", "md5"),
         ("SELECT CAST(email AS CHAR(5)) FROM customers", "email", "a cast to CHAR(5)"),
     ],
@@ -133,9 +138,15 @@ def assert_token_refusal(reason: str, message: str, column: str, operation: str)
         f"{column} comes back as a token ({kind}_...), so {operation} would read the token, not the stored value, "
         "and is not run."
     )
-    assert f"Send {column} as it is, GROUP BY {column}, COUNT(DISTINCT {column}), a join on {column}" in message
-    # The one token in the message is the made-up example of a token from an earlier result.
-    assert TOKEN_IN_TEXT.findall(message) == [f"{kind}_0123456789abcdef"]
+    if operation.upper() in {"MIN", "ARG_MIN", "ARG_MAX", "HAVING MAX"}:
+        assert "Ask for a count instead." in message
+    elif operation.upper() in {"MD5", "SHA384", "TO_HEX"}:
+        assert "not the unkeyed digest" in message
+    elif operation.upper() in {"LOWER", "LCASE", "UCASE"}:
+        assert f"Select the whole {column} token instead." in message
+    else:
+        assert f"Send {column} as it is, GROUP BY {column}, COUNT(DISTINCT {column}), a join on {column}" in message
+        assert TOKEN_IN_TEXT.findall(message) == [f"{kind}_0123456789abcdef"]
 
 
 @pytest.mark.parametrize(
