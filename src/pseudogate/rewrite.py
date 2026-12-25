@@ -219,6 +219,10 @@ class Rewritten:
     search_reads: tuple[SearchRead, ...] = ()
     # The parts the query reads (parts.py), each as its table and the column it is a part of.
     parts: list[tuple[Table, Column]] = field(default_factory=list)
+    # Each domain part the query tests with =, <> or IN against typed text, as its table, the
+    # column it is a part of and that text, in order. The gateway refuses the query when the part
+    # holds no such domain, which only the database can tell.
+    domain_tests: tuple[tuple[Table, Column, tuple[str, ...]], ...] = ()
     # BigQuery: the bytes a dry run already made for this SQL said it scans, so the backend need
     # not make another. None when no dry run was made.
     scanned: int | None = None
@@ -292,6 +296,7 @@ def rewrite(
     settled_outputs = None
     text_pieces = None
     searches: list[phi_rules.Search] = []
+    domain_tests: tuple[tuple[Table, Column, tuple[str, ...]], ...] = ()
     # Before PHI's own hidden-column check: a secret name is hidden in both modes, and the
     # database's missing-column error would not say the owner hid it.
     _refuse_owner_hidden(tree, sources)
@@ -304,6 +309,7 @@ def rewrite(
         token_column = _token_column_finder(sources)
         _refuse_typed_filters(tree, token_column, dialect, hint)
         _refuse_small_areas(tree, sources, named_parts)
+        domain_tests = _domain_tests(tree, sources, named_parts)
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
         pieces, searches = phi_rules.check_text(tree, sources, words, searchable, dialect=dialect)
@@ -375,6 +381,7 @@ def rewrite(
         searches=tuple(searches),
         search_reads=search_reads,
         parts=list({id(c): (t, c) for t, listed in served_parts.values() for c in listed}.values()),
+        domain_tests=domain_tests,
     )
 
 
@@ -1208,45 +1215,67 @@ def _relation_qualifier(relation: exp.Expression) -> exp.Identifier | None:
 
 
 # Tests of a value against one or more others, which cannot pick out the rows of a 3-digit area
-# a ZIP part never holds.
+# or a domain a part never holds.
 _EQUALITY_TESTS = (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.NullSafeNEQ, exp.In)
 
 
-def _refuse_small_areas(tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str]) -> None:
-    """Refuse testing a ZIP part with =, <> or IN against a 3-digit area it never holds
-    (parts.small_area_refusal). The literal is a ZIP area, which names no one."""
+def _part_literal_tests(
+    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str], kind: str
+) -> list[tuple[Table, Column, str]]:
+    """Each test of a ``kind`` part with =, <>, IN or a null-safe test against typed text, as the
+    part's table and column and the text, in the order the SQL holds them."""
     if not named_parts:
-        return
+        return []
     by_reference = {ascii_lower(node.alias_or_name): table for node, table in sources}
-    by_name: dict[str, Column] = {}
+    by_name: dict[str, tuple[Table, Column]] = {}
     for _, table in sources:
         for column in table.parts:
-            if column.part == part_rules.ZIP3:
-                by_name.setdefault(ascii_lower(column.part_name), column)
+            if column.part == kind:
+                by_name.setdefault(ascii_lower(column.part_name), (table, column))
     if not by_name:
-        return
+        return []
 
-    def zip_part(side: exp.Expression | None) -> Column | None:
+    def part(side: exp.Expression | None) -> tuple[Table, Column] | None:
         if not isinstance(side, exp.Column) or not isinstance(side.this, exp.Identifier):
             return None
         name = ascii_lower(side.name)
         table = by_reference.get(ascii_lower(side.table)) if side.table else None
         if table is None:
             return by_name.get(name)
-        return next((c for c in table.parts if c.part == part_rules.ZIP3 and ascii_lower(c.part_name) == name), None)
+        column = next((c for c in table.parts if c.part == kind and ascii_lower(c.part_name) == name), None)
+        return None if column is None else (table, column)
 
+    found = []
     for node in tree.find_all(*_EQUALITY_TESTS):
         if isinstance(node, exp.In):
             pairs = [(node.this, other) for other in node.expressions]
         else:
             pairs = [(node.this, node.expression), (node.expression, node.this)]
         for side, other in pairs:
-            column = zip_part(side)
-            if column is None or not (isinstance(other, exp.Literal) and other.is_string):
-                continue
-            message = part_rules.small_area_refusal(column, str(other.this))
-            if message:
-                raise Refused("small-area", message)
+            tested = part(side)
+            if tested is not None and isinstance(other, exp.Literal) and other.is_string:
+                found.append((*tested, str(other.this)))
+    return found
+
+
+def _refuse_small_areas(tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str]) -> None:
+    """Refuse testing a ZIP part with =, <> or IN against a 3-digit area it never holds
+    (parts.small_area_refusal). The literal is a ZIP area, which names no one."""
+    for _, column, literal in _part_literal_tests(tree, sources, named_parts, part_rules.ZIP3):
+        message = part_rules.small_area_refusal(column, literal)
+        if message:
+            raise Refused("small-area", message)
+
+
+def _domain_tests(
+    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str]
+) -> tuple[tuple[Table, Column, tuple[str, ...]], ...]:
+    """The domain parts tested with =, <> or IN against typed text, each once with every text it
+    is tested against (Rewritten.domain_tests)."""
+    found: dict[int, tuple[Table, Column, dict[str, None]]] = {}
+    for table, column, literal in _part_literal_tests(tree, sources, named_parts, part_rules.DOMAIN):
+        found.setdefault(id(column), (table, column, {}))[2][literal] = None
+    return tuple((table, column, tuple(literals)) for table, column, literals in found.values())
 
 
 def _token_column_finder(sources: list[tuple[exp.Table, Table]]):

@@ -23,6 +23,7 @@ from .freetext import NAMES_NEED_PRESIDIO
 from .gateway import SAMPLE_ROWS, Gateway, GatewayError
 from .hints import MAX_VALUES
 from .oauth import TokenChecker, caller
+from .parts import DOMAIN, FEW_ADDRESSES, OTHER
 from .phi import STAND_IN_RULE
 from .rewrite import DIALECT_NAMES
 from .source import NO_DATABASE, not_serving
@@ -201,13 +202,15 @@ def tool_descriptions(gateway: Gateway | None, *, http: bool = False) -> dict[st
             if searches
             else ""
         )
-        + (f"A column marked part-of, such as {example}, is the year or first 3 ZIP digits of a token column, "
-           "worked out in the database. " if served else "")
+        + (f"A column marked part-of, such as {example}, is the year, first 3 ZIP digits or email domain of a token "
+           "column, worked out in the database. " if served else "")
+        + (f"An email domain part holds {OTHER} for a domain that fewer than {FEW_ADDRESSES} different addresses in "
+           "its table share. " if any(c.part == DOMAIN for c in served) else "")
         + ("" if names else f"{NAMES_NEED_PRESIDIO} ")
         + SCHEMA_ROUTES,
         "list_tables": "List every table you can read, one line each: its name, column count, description, "
         "which columns come back as tokens, "
-        + ("which serve a year or 3-digit ZIP as a part, " if served else "")
+        + ("which serve a year, 3-digit ZIP or email domain as a part, " if served else "")
         + "which the owner hid"
         + (", and which text columns are searchable. " if searches else ". ")
         + LIST_TABLES_ROUTES,

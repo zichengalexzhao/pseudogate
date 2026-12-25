@@ -27,7 +27,7 @@ class Column:
     key: bool = False  # part of a primary or foreign key; PHI mode treats it as an identifier
     primary: bool = False  # part of a primary key; separate from key so a column that is both still shows its foreign key
     references: tuple[str, str, str] | None = None  # schema, table and column a foreign key points to
-    part: str = ""  # outside PHI mode, the part parts: in pseudogate.yaml serves beside it: "year" or "zip3"
+    part: str = ""  # outside PHI mode, the part parts: in pseudogate.yaml serves beside it: "year", "zip3" or "domain"
     # MySQL and MariaDB: the text column's collation, such as utf8mb4_0900_ai_ci, which sets how
     # its LIKE compares letters (search.like_folds). Empty elsewhere.
     collation: str = ""

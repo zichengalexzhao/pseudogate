@@ -476,6 +476,8 @@ class Gateway:
             if query.searches:
                 query, read_bytes = self._match_searches(query, catalog, entry, max_rows)
                 entry.query = query
+            if query.domain_tests and max_rows:
+                self._refuse_unheld_domains(query, catalog, entry)
             result = self.backend.execute(query, self.key, max_rows)
             if read_bytes is not None and result.bytes_scanned is not None:
                 result = replace(result, bytes_scanned=result.bytes_scanned + read_bytes)
@@ -571,6 +573,31 @@ class Gateway:
                     f"{search.name} is text that pseudogate cleans after the query runs, and the person running "
                     f"pseudogate turned keyword search off for it. {phi_rules.TEXT_USES}",
                 )
+
+    def _refuse_unheld_domains(self, query: Rewritten, catalog: Catalog, entry: Entry) -> None:
+        """Refuse a test of a domain part against a domain it does not hold (parts.domain_refusal).
+
+        Such a domain is one that fewer than parts.FEW_ADDRESSES addresses have, or none, and the
+        test would count 0 rows with no word that its rows came back as other. Only the database
+        can tell which domains the part holds, so a query of its own asks, naming only the
+        domains the agent typed, before the agent's query runs.
+        """
+        for table, column, literals in query.domain_tests:
+            asked = []
+            for literal in literals:
+                if literal != literal.lower():
+                    raise Refused("small-domain", part_rules.domain_refusal(table, column, literal))
+                if literal != part_rules.OTHER:
+                    asked.append(literal)
+            if not asked:
+                continue
+            sql = part_rules.held_sql(column, asked, catalog.table_ref(table), catalog.dialect)
+            entry.domain_sql.append(sql)
+            read = Rewritten(sql=sql, tables=[table], uses_key=False, log_sql=sql)
+            held = {row[0] for row in self.backend.execute(read, self.key, len(asked)).rows}
+            for literal in asked:
+                if literal not in held:
+                    raise Refused("small-domain", part_rules.domain_refusal(table, column, literal))
 
     def _match_searches(
         self, query: Rewritten, catalog: Catalog, entry: Entry, max_rows: int

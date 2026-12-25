@@ -10,6 +10,7 @@ import yaml
 
 from .detect import DETECT_MODES
 from .labels import GENERIC_KIND, labels_from_config
+from .parts import KIND_LIST as PART_KIND_LIST
 from .parts import KINDS as PART_KINDS
 from .search import owner_word
 from .tokens import check_kind
@@ -36,7 +37,7 @@ MAX_REFRESH_MINUTES = 1_440
 @dataclass
 class Settings:
     personal: dict[str, str] = field(default_factory=dict)
-    parts: dict[str, str] = field(default_factory=dict)  # column: year or zip3, served beside its token (parts.py)
+    parts: dict[str, str] = field(default_factory=dict)  # column: year, zip3 or domain, served beside its token (parts.py)
     schemas: list[str] = field(default_factory=list)
     dbt_manifest: Path | None = None
     max_rows: int = DEFAULT_MAX_ROWS
@@ -187,7 +188,7 @@ def _detect(value) -> str:
 
 def _part(value, key) -> str:
     if value not in PART_KINDS:
-        raise ValueError(f"parts: {key} must be {' or '.join(PART_KINDS)}")
+        raise ValueError(f"parts: {key} must be {PART_KIND_LIST}")
     return value
 
 

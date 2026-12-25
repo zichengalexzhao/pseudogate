@@ -303,7 +303,7 @@ def test_a_catalog_reload_reads_new_policy_tags_and_keeps_names_in_the_startup_d
     gateway.query("SELECT buyer FROM orders", "postgres", max_rows=0)
     read = sqlglot.parse_one(client.sent[-1], read="bigquery")
     assert (changes.added_tables, changes.added_columns) == (["a_ci.orders"], ["shop.orders.buyer"])
-    assert "shop.orders(id int64, total numeric, buyer string token:EMAIL)" in gateway.schema()
+    assert "shop.orders(id int64, total numeric, buyer string token:EMAIL part-off:buyer_domain)" in gateway.schema()
     assert "a_ci.orders(id int64 pk, total numeric)" in gateway.schema()  # a new table's keys, as at startup
     assert {(table.catalog, table.db, table.name) for table in read.find_all(sqlglot.exp.Table)} == {
         ("demo-project", "shop", "orders")

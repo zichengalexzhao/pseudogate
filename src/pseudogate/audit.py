@@ -48,6 +48,8 @@ class Entry:
     token: str | None = None  # the token a reveal lookup looks for; never the value it finds
     # The query that read each searched column whole before a keyword search on cleaned text.
     search_sql: list[str] = field(default_factory=list)
+    # The query that read which typed domains a domain part holds, before a test against them.
+    domain_sql: list[str] = field(default_factory=list)
     at: datetime.datetime = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
     started: float = field(default_factory=time.monotonic)
 
@@ -90,6 +92,8 @@ class Entry:
             fields["token"] = self.token
         if self.search_sql:
             fields["search_sql"] = self.search_sql
+        if self.domain_sql:
+            fields["domain_sql"] = self.domain_sql
         return fields
 
 

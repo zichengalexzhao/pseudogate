@@ -577,9 +577,9 @@ The agent can:
 - follow one person across queries: `WHERE email = 'EMAIL_46f07896c99f4c28'`
 - rank rows within each person, such as each customer's latest order:
   `QUALIFY row_number() OVER (PARTITION BY email ORDER BY ordered_on DESC) = 1`
-- work out an age, or group people by birth year or 3-digit ZIP area, when the owner serves
-  a part beside the token (see
-  [A year or 3-digit ZIP beside a token](#a-year-or-3-digit-zip-beside-a-token))
+- work out an age, or group people by birth year, 3-digit ZIP area or email domain, when the
+  owner serves a part beside the token (see
+  [A year, 3-digit ZIP or email domain beside a token](#a-year-3-digit-zip-or-email-domain-beside-a-token))
 
 pseudogate refuses, with a message saying what to do instead:
 
@@ -658,17 +658,18 @@ email, birth_date.
 Any other database error is passed on in the database's words, without the lines that
 quote the SQL it ran: that SQL is the rewritten query, not the one the agent wrote.
 
-### A year or 3-digit ZIP beside a token
+### A year, 3-digit ZIP or email domain beside a token
 
 A personal date comes back as a token, so the agent cannot work out an age or count people
-by birth year from it, and a ZIP code token cannot group people by area. When the owner lists
-the column under `parts:` in the config file, pseudogate serves a part beside the token,
-worked out in the database with the SQL PHI mode uses:
+by birth year from it, a ZIP code token cannot group people by area, and an email token cannot
+group people by email domain. When the owner lists the column under `parts:` in the config
+file, pseudogate serves a part beside the token, worked out in the database:
 
 ```yaml
 parts:
   customers.birth_date: year   # serves customers.birth_date_year
   patients.zip: zip3           # serves patients.zip_zip3
+  customers.email: domain      # serves customers.email_domain
 ```
 
 - `year`, on a date or timestamp column, serves `<column>_year`: the year as a whole number,
@@ -680,6 +681,22 @@ parts:
   Census comes back as `000`. A query that tests the part with `=`, `<>`, `IN` or a null-safe
   test against such an area's digits, such as `zip_zip3 = '821'`, is refused (reason
   `small-area`), since no row holds them; compare it with `'000'` to count those areas together.
+  The year and ZIP parts are worked out with the SQL PHI mode uses.
+- `domain`, on a text column, serves `<column>_domain`: the text after the address's last `@`,
+  in lowercase, or `NULL` where the column is `NULL` or holds no `@` with text after it. A
+  domain that fewer than 10 different addresses in the table share comes back as `other`, so a
+  part never singles out an address at a small domain, such as a person's own. The database
+  counts the addresses over the whole table, each in lowercase with its spaces trimmed, so a
+  query's filter cannot shrink a domain below 10, and a collation that compares case or accents
+  as equal, as MySQL's and MariaDB's defaults do, cannot join two domains into one. A query that
+  tests the part with `=`, `<>`, `IN` or a null-safe test against a domain it does not hold, such
+  as `email_domain = 'gmail.com'` where fewer than 10 addresses have it, is refused (reason
+  `small-domain`), in the same words whether no address or a few have it; compare it with
+  `'other'` to count the small domains together. To tell, pseudogate first runs a query of its own
+  that reads which of the domains the query names the part holds, and the audit log keeps it.
+  A domain typed with a capital letter is refused with its lowercase spelling. Counting the
+  addresses reads every row of the table, so a query that names the part does too, whatever
+  its filter.
 
 No part exists until the owner lists its column. The column itself still comes back as its
 token, and its stored value never leaves the database. A part is read only by name: `SELECT *`
@@ -692,19 +709,22 @@ subquery, such as a `VALUES` list or `UNNEST`; `t.*` never does. `schema` marks 
 names it on its table's line, and the Postgres endpoint's catalog copy lists it after the
 table's columns.
 
-When the agent treats such a column as a date or ZIP code, as in `year(birth_date)`,
-`birth_date > DATE '1990-01-01'` or a query the database rejects for comparing the token with a
-date, the answer names the part to use; with no part listed, it says the owner can serve one
-by adding the column under `parts:`, and so does the answer to a query that names a part not
-listed. An agent asked for an age may read `schema` and stop before sending a query, so while
-no part is listed, `schema` marks a token date or timestamp column, and a token column named
-like a ZIP code, with the part it could serve, as in
-`birth_date date token:DATE part-off:birth_date_year`, and ends with a line saying the owner
-can serve it under `parts:`. `pseudogate check` lists each part served, and warns about an entry that matches no
-column, a column of the wrong type, a column hidden by its name, or a part whose name a
-column of the table already has. PHI mode serves no part, since its years and 3-digit ZIPs
-already come back in place of their columns, and warns that `parts:` is not used. The audit
-log names the parts each query read.
+When the agent treats such a column as a date, ZIP code or email address, as in
+`year(birth_date)`, `birth_date > DATE '1990-01-01'`, `split_part(email, '@', 2)` or a query the
+database rejects for comparing the token with a date, the answer names the part to use; with
+no part listed, it says the owner can serve one by adding the column under `parts:`, and so
+does the answer to a query that names a part not listed. An agent asked for an age or for
+people per email domain may read `schema` and stop before sending a query, so while no part
+is listed, `schema` marks a token date or timestamp column, a token column named like a ZIP
+code and an `EMAIL` token text column with the part it could serve, as in
+`birth_date date token:DATE part-off:birth_date_year` or
+`email varchar token:EMAIL part-off:email_domain`, and ends with a line saying the owner can
+serve it under `parts:`, naming one column of each part as an example. `pseudogate check` lists
+each part served, and warns about an entry that matches no column, a column of the wrong type,
+a column hidden by its name, or a part whose name a column of the table already has. PHI mode
+serves no part, since its years and 3-digit ZIPs already come back in place of their columns
+and its emails as made-up stand-ins, and warns that `parts:` is not used. The audit log names
+the parts each query read.
 
 ## Tokens
 
@@ -1648,7 +1668,7 @@ personal:                    # column: token kind
   customers.full_name: PERSON
   sales.customers.phone: PHONE   # schema.table.column
   "*.email": EMAIL               # this column in any table
-parts:                       # column: year or zip3, served beside its token
+parts:                       # column: year, zip3 or domain, served beside its token
   customers.birth_date: year     # serves customers.birth_date_year
 dbt_manifest: target/manifest.json   # relative to this file
 max_rows: 100                # row cap per result
@@ -2129,10 +2149,11 @@ ranges, get no line. It is off unless set. A line holds:
 | `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in; null for `reveal` and `token` |
 | `token` | for `reveal`, the token looked up; absent otherwise |
 | `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
+| `domain_sql` | for a test of an email domain part against typed domains, the query that read which of them the part holds, one per tested part; absent otherwise |
 | `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, with any conditions copied from the search's `WHERE`, one per different query; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql`, which on MySQL and MariaDB writes them into the statement the server receives, and never written here |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |
-| `parts` | the parts it read (see [A year or 3-digit ZIP beside a token](#a-year-or-3-digit-zip-beside-a-token)), each with its `table`, `column`, the `part_of` column and the `part`, `year` or `zip3`; absent when it read none |
+| `parts` | the parts it read (see [A year, 3-digit ZIP or email domain beside a token](#a-year-3-digit-zip-or-email-domain-beside-a-token)), each with its `table`, `column`, the `part_of` column and the `part`, `year`, `zip3` or `domain`; absent when it read none |
 | `token_kinds` | the token kinds in the result, such as `EMAIL`; in PHI mode, the kinds of its stand-ins; for `token`, the kind it printed tokens of |
 | `rows`, `truncated` | how many rows the agent received, and whether they were cut at the row cap; for `reveal`, how many values matched the token; for `token`, how many values it was given |
 | `ms` | how long it took |

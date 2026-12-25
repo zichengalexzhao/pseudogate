@@ -163,7 +163,7 @@ def test_a_token_column_and_a_free_text_column_get_no_hint(backend_source, monke
         text_type, _ = _types(gateway)
         text = gateway.schema()
         customers = _line(text, "customers")
-        assert f'email {text_type} token:EMAIL "{DBT_EMAIL_NOTE}"' in customers
+        assert f'email {text_type} token:EMAIL part-off:email_domain "{DBT_EMAIL_NOTE}"' in customers
         assert f"city {text_type} {CITY_VALUES} " in customers  # the table's hints were read
         assert f'note {text_type} tokens-inside searchable "{NOTE_COMMENT}"' in _line(text, "support_notes")
     finally:
@@ -185,7 +185,7 @@ def test_a_token_column_with_three_short_values_still_gets_none(tmp_path, monkey
     gateway = open_gateway("duckdb", str(path), monkeypatch=monkeypatch)
     try:
         text = gateway.schema()
-        assert _line(text, "members") == "main.members(id integer, email varchar token:EMAIL)"
+        assert _line(text, "members") == "main.members(id integer, email varchar token:EMAIL part-off:email_domain)"
         assert not any(email in text for email in emails)
     finally:
         gateway.backend.close()
