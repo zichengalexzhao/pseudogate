@@ -63,7 +63,8 @@ Changes must keep these, or say why they change them in the pull request:
   leaves with its token. Text, JSON and binary columns are the one exception: PHI mode reads
   them raw and cleans them in pseudogate's process before any reply, because its finder is a
   model no database runs. SQL can only select, group, count and test them for `NULL` there,
-  and `substr` is cut from the cleaned text, so no filter, sort or function reads raw text.
+  `substr` is cut from the cleaned text, and a word search such as `ILIKE '%refund%'` is matched
+  in pseudogate's process on the cleaned text, so no filter, sort or function reads raw text.
   Outside PHI mode, a text or JSON column that value detection finds to hold personal data
   inside it is also read raw and cleaned in pseudogate's process, under the same SQL limits.
   The one way a personal value comes back raw is `pseudogate reveal`, which shows a person

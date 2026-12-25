@@ -165,7 +165,7 @@ def test_a_token_column_and_a_free_text_column_get_no_hint(backend_source, monke
         customers = _line(text, "customers")
         assert f'email {text_type} token:EMAIL "{DBT_EMAIL_NOTE}"' in customers
         assert f"city {text_type} {CITY_VALUES} " in customers  # the table's hints were read
-        assert f'note {text_type} tokens-inside "{NOTE_COMMENT}"' in _line(text, "support_notes")
+        assert f'note {text_type} tokens-inside searchable "{NOTE_COMMENT}"' in _line(text, "support_notes")
     finally:
         gateway.backend.close()
 

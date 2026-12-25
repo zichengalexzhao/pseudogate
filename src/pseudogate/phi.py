@@ -38,7 +38,7 @@ import datetime
 import logging
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
@@ -730,6 +730,14 @@ TEXT_USES = (
     "as an item of the outermost select list reads a piece of its cleaned text; nothing else is run on it, "
     "because a filter, sort, join or function would read the text before it is cleaned."
 )
+# The same for a column a keyword search runs on, which is matched in this process.
+TEXT_USES_SEARCH = (
+    "It can be selected, grouped by, counted and checked for NULL, substr(column, start, length) as an item "
+    "of the outermost select list reads a piece of its cleaned text, and a keyword search such as "
+    "{name} ILIKE '%word%' in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER is matched on its cleaned "
+    "text; nothing else is run on it, because a filter, sort, join or function would read the text before "
+    "it is cleaned."
+)
 # substr(text column, start, length) as an item of the outermost select list is a piece: the
 # database returns the whole cell and this process cuts the piece from the cleaned text, so a
 # long cell can be read past what one reply shows. Its alias holds this kind, which permits
@@ -764,7 +772,8 @@ class Search:
     ``column`` of ``table`` is the cleaned text column, ``name`` as the SQL spells it, and
     ``term`` the pattern's text between its two % signs. ``negated`` for NOT ILIKE and NOT LIKE
     (a NOT written before the column stays in the SQL), and ``ilike`` False for LIKE, which
-    matches case as the database's LIKE does.
+    matches case as the database's LIKE does. ``node`` is the LIKE or ILIKE in the SQL tree,
+    which the rewrite replaces with a test of the digests of the cells that match.
     """
 
     name: str
@@ -773,6 +782,7 @@ class Search:
     term: str
     negated: bool
     ilike: bool
+    node: exp.Expression | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -785,6 +795,8 @@ class TextRules:
     kind: str  # what the column holds
     where: str  # where the checks apply, as in "COLUMNS() are not run in PHI mode"
     held: str  # what ORDER BY ALL would sort on
+    # Folded names of the query's columns a keyword search runs on, which a refusal names as such.
+    searchable: frozenset[str] = frozenset()
 
     def refused(self, reason: str, message: str) -> Refused:
         return Refused(self.reason or reason, message)
@@ -829,10 +841,16 @@ def check_query(
     return list(swaps.values()), pieces, searches
 
 
-def check_text(tree: exp.Expression, sources: list, words: SearchWords) -> tuple[list[exp.Substring], list[Search]]:
+def check_text(
+    tree: exp.Expression,
+    sources: list,
+    words: SearchWords,
+    searchable: Callable[[Table, Column], bool] = lambda table, column: False,
+) -> tuple[list[exp.Substring], list[Search]]:
     """Outside PHI mode, refuse SQL that computes on a column found to hold personal data inside
     text, and return each substr that reads a piece of one, for cut_pieces, and each keyword
-    search on one whose term ``words`` accepts.
+    search on one whose term ``words`` accepts. ``searchable`` tells which columns a search runs
+    on, for the wording of a refusal.
 
     Such a column is read raw and cleaned only once the rows come back, so the database may run
     on it only what reads none of its text, as for a cleaned text column in PHI mode: a filter,
@@ -847,9 +865,15 @@ def check_text(tree: exp.Expression, sources: list, words: SearchWords) -> tuple
     }
     if not names:
         return [], []
-    _refuse_shapes(tree, FREE_TEXT)
+    rules = replace(
+        FREE_TEXT,
+        searchable=frozenset(
+            ascii_lower(column.name) for _, table in sources for column in table.columns if searchable(table, column)
+        ),
+    )
+    _refuse_shapes(tree, rules)
     return _check_names(
-        tree, sources, _identifier_names(tree, names, FREE_TEXT), None, {}, FREE_TEXT,
+        tree, sources, _identifier_names(tree, names, rules), None, {}, rules,
         words, lambda column: column.clean_text and not column.kind,
     )  # fmt: skip
 
@@ -1185,9 +1209,8 @@ def _refuse_text_fields(tree: exp.Expression, sources: list, names: dict[str, se
 
 def text_refusal(name: str, rules: TextRules) -> Refused:
     """The refusal of SQL that reads the text of the cleaned text column ``name``."""
-    return rules.refused(
-        "phi-text", f"{name} is {rules.kind} that {rules.who} cleans after the query runs. {TEXT_USES}"
-    )
+    uses = TEXT_USES_SEARCH.format(name=name) if ascii_lower(name) in rules.searchable else TEXT_USES
+    return rules.refused("phi-text", f"{name} is {rules.kind} that {rules.who} cleans after the query runs. {uses}")
 
 
 def _refuse_text(name: str, rules: TextRules) -> None:
@@ -1308,7 +1331,9 @@ def _search(
             )
     elif (reason := words.check(term)) is not None:
         raise Refused(SEARCH_TERM, f"{name} is text that {rules.who} cleans after the query runs. {reason}")
-    return Search(name, table, catalog_column, term, bool(node.args.get("negate")), isinstance(node, exp.ILike))
+    return Search(
+        name, table, catalog_column, term, bool(node.args.get("negate")), isinstance(node, exp.ILike), node
+    )
 
 
 def _search_place(node: exp.Expression) -> bool:

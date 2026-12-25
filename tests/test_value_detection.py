@@ -216,7 +216,7 @@ def test_describe_table_waits_for_the_check_and_describes_what_it_found(shop, mo
         described = gateway.describe_table("main.support_notes")
     finally:
         gateway.scan.join()
-    assert "| note | VARCHAR | text, personal data replaced |" in described
+    assert "| note | VARCHAR | text, personal data replaced, searchable |" in described
     assert expected_token("PERSON", "Kenji Bauer") in described
     assert not [value for value in raw_personal_values if value in described]
 
@@ -1078,7 +1078,7 @@ def test_a_short_free_text_column_gets_no_value_hint_and_hints_are_never_saved(t
     first.scan.join()
     deliveries = next(line for line in first.schema().splitlines() if line.startswith("main.deliveries("))
     assert "instruction varchar tokens-inside" in deliveries
-    assert deliveries.endswith("instruction varchar tokens-inside)")
+    assert deliveries.endswith("instruction varchar tokens-inside searchable)")
     assert "carrier varchar values:courier|post, " in deliveries
     assert threads == {"pseudogate-value-scan"}
     saved = DETECTED_FILE[0].read_text(encoding="utf-8")

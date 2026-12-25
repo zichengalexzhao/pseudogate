@@ -380,7 +380,7 @@ class DuckDBBackend:
         _mark_keys(catalog, keys)
 
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
-        params = key.params() if query.uses_key else None
+        params = query.params(key)
         deadline = _Deadline(self._con, self.timeout)
         with self._lock:
             try:
@@ -622,12 +622,12 @@ class PostgresBackend:
         _mark_keys(catalog, rows)
 
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
-        params = key.params() if query.uses_key else None
+        params = query.params(key)
         with self._lock:
             started = time.monotonic()
             try:
-                # RawCursor sends the SQL with $1 placeholders as is and the pads as bind
-                # parameters, so the SQL text never carries them.
+                # RawCursor sends the SQL with $1 placeholders as is and the pads, and a keyword
+                # search's digests, as bind parameters, so the SQL text never carries them.
                 with self._psycopg.RawCursor(self._open()) as cursor:
                     cursor.execute(query.sql, params)
                     columns = [d.name for d in cursor.description]

@@ -27,7 +27,7 @@ from .freetext import PATTERN_FINDS, Cleaner, Detector, PatternDetector, finds_n
 from .gateway import Gateway
 from .hints import ValueHints
 from .catalog import Catalog
-from .labels import apply_labels, labels_from_config, read_dbt_manifest
+from .labels import GENERIC_KIND, apply_labels, labels_from_config, read_dbt_manifest
 from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, PgServer, open_tls
 from .refresh import Refresh, Rules
 from .search import OWNER_NAMES_WARNING, names_among
@@ -975,6 +975,10 @@ def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gate
         random_key=generated,
         hints=hints,
         search_words=settings.search_words,
+        search_rows=settings.search_rows,
+        search_columns=None if settings.search is None else labels_from_config(
+            dict.fromkeys(settings.search, GENERIC_KIND), "search"
+        ),
     )
     gateway.refresh = _refresh(gateway, args, settings)
     return gateway

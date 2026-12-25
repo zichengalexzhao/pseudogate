@@ -44,6 +44,9 @@ class Entry:
     # before stand-ins replace them, and for a token run, the kind the person asked for.
     kinds: set[str] | None = None
     token: str | None = None  # the token a reveal lookup looks for; never the value it finds
+    # The query that read each searched column whole before a keyword search on cleaned text.
+    search_sql: list[str] = field(default_factory=list)
+    searched: tuple[str, ...] = ()  # the columns whose cleaned text keyword searches matched
     at: datetime.datetime = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
     started: float = field(default_factory=time.monotonic)
 
@@ -79,6 +82,8 @@ class Entry:
             fields["phi"] = "safe_harbor"
         if self.token is not None:
             fields["token"] = self.token
+        if self.search_sql:
+            fields["search_sql"] = self.search_sql
         return fields
 
 

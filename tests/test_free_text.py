@@ -397,7 +397,7 @@ def test_the_refusal_and_list_tables_say_what_runs_on_a_detected_text_column(det
     with pytest.raises(GatewayError) as refusal:
         detected_gateway.run_query("SELECT reverse(note) FROM support_notes WHERE id = 1")
     assert str(refusal.value).startswith("note is text or JSON that pseudogate cleans after the query runs.")
-    assert "It can be selected, grouped by, counted and checked for NULL, and substr(column, start, length)" in str(
+    assert "It can be selected, grouped by, counted and checked for NULL, substr(column, start, length)" in str(
         refusal.value
     )
     assert "SQL can select, group, count and test them for NULL" in detected_gateway.list_tables()

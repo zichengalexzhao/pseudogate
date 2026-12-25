@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
@@ -26,9 +27,21 @@ from . import phi as phi_rules
 from .catalog import Catalog, Column, Table, ascii_lower, normalize
 from .refusal import Refused
 from .search import SearchWords
-from .tokens import TOKEN_HEX_DIGITS, TOKEN_PATTERN, token_sql
+from .tokens import TOKEN_HEX_DIGITS, TOKEN_PATTERN, TokenKey, key_params, token_sql
 
 DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery", "mysql": "MySQL"}
+# Where a keyword search on cleaned text runs outside PHI mode, as two queries (gateway.py); on
+# the others the gateway refuses it.
+SEARCH_DIALECTS = frozenset({"duckdb", "postgres"})
+# A keyword search becomes a test of md5(column) against a list of digests bound as one array,
+# never written into the SQL. The array always holds the empty string, which no md5 digest
+# equals, so the test is NULL for a NULL cell, as the LIKE was, even when no cell matched.
+_DIGEST_TESTS = {
+    # IN over a subquery is a hash join in DuckDB, also when negated.
+    "duckdb": "md5(c) IN (SELECT unnest(CAST($9 AS VARCHAR[])))",
+    # Postgres hashes = ANY over an array the planner sees as a constant, which a bound array is.
+    "postgres": "md5(c) = ANY(CAST($9 AS TEXT[]))",
+}
 
 # Functions sqlglot does not recognise arrive as Anonymous. Those can read files,
 # settings or other tables by name (query_to_xml, pg_read_file, getenv, query, ...),
@@ -175,8 +188,17 @@ class Rewritten:
     references: dict[str, Table] = field(default_factory=dict)
     # The column names the client's SQL itself writes, folded.
     named_columns: frozenset[str] = frozenset()
-    # Each keyword search on cleaned text the query holds, as in note ILIKE '%refund%'.
+    # Each keyword search on cleaned text the query holds, as in note ILIKE '%refund%'. Where
+    # searches run, ``sql`` tests md5(column) in its place against a bound array of digests.
     searches: tuple[phi_rules.Search, ...] = ()
+    # For each search, in order, the md5 digests of the cells it matches, bound after the key's
+    # pads; the gateway fills them in once it has matched the cleaned text.
+    digests: tuple[tuple[str, ...], ...] = ()
+
+    def params(self, key: TokenKey) -> list | None:
+        """The bind parameters for ``sql`` on DuckDB or Postgres, or None when it takes none."""
+        params = [*(key.params() if self.uses_key else ()), *(list(found) for found in self.digests)]
+        return params or None
 
 
 @lru_cache(maxsize=1)
@@ -193,8 +215,10 @@ def rewrite(
     allow_functions: frozenset[str] = frozenset(),
     phi: phi_rules.Mode | None = None,
     search_words: SearchWords | None = None,
+    searchable: Callable[[Table, Column], bool] = lambda table, column: False,
 ) -> Rewritten:
-    """``search_words`` is the term check a keyword search on cleaned text is held to."""
+    """``search_words`` is the term check a keyword search on cleaned text is held to, and
+    ``searchable`` tells which cleaned text columns a search runs on."""
     dialect = catalog.dialect
     words = _strictest_search_words() if search_words is None else search_words
     tree = _parse_one(sql, catalog)
@@ -237,7 +261,7 @@ def rewrite(
         _refuse_typed_filters(tree, token_column, dialect)
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
-        pieces, searches = phi_rules.check_text(tree, sources, words)
+        pieces, searches = phi_rules.check_text(tree, sources, words, searchable)
         text_pieces = phi_rules.cut_pieces(tree, pieces)
         _refuse_token_math(tree, token_column, sources, dialect, pseudo, sql)
         text_columns = _text_output_columns(tree, sources)
@@ -264,6 +288,11 @@ def rewrite(
         else:
             uses_key = uses_key or bool(table.personal)
 
+    if searches and not phi and dialect in SEARCH_DIALECTS:
+        first = len(key_params(dialect)) + 1 if uses_key else 1
+        for index, search in enumerate(searches):
+            search.node.replace(_digest_test(search, first + index, dialect))
+
     _cap_rows(tree, max_rows + 1)
     unique = list({id(t): t for _, t in sources}.values())
     log_sql = _generate(tree, dialect)
@@ -286,6 +315,23 @@ def rewrite(
         named_columns=named_columns,
         searches=tuple(searches),
     )
+
+
+def digest_sql(column: exp.Expression) -> exp.Expression:
+    """md5 of a text column, as both of a search's queries compute it, so their digests agree."""
+    return exp.Anonymous(this="md5", expressions=[column])
+
+
+def _digest_test(search: phi_rules.Search, parameter: int, dialect: str) -> exp.Expression:
+    """The test that takes the place of ``search``: md5 of its column is among the digests bound
+    as parameter number ``parameter``, or for NOT LIKE and NOT ILIKE is not."""
+    test = sqlglot.parse_one(_DIGEST_TESTS[dialect], read=dialect)
+    column = search.node.this
+    while isinstance(column, exp.Paren):
+        column = column.this
+    test.find(exp.MD5).replace(digest_sql(column))
+    test.find(exp.Placeholder, exp.Parameter).replace(exp.maybe_parse(f"${parameter}", dialect=dialect))
+    return exp.Paren(this=exp.Not(this=exp.Paren(this=test)) if search.negated else test)
 
 
 def _generate(tree: exp.Expression, dialect: str) -> str:

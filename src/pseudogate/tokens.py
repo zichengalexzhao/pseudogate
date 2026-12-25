@@ -110,6 +110,11 @@ def check_kind(kind: str) -> str:
     return kind
 
 
+def key_params(dialect: str) -> tuple[str, ...]:
+    """The key's pad parameters as ``dialect`` writes them, in the order TokenKey.params gives them."""
+    return _PARAMS[dialect]
+
+
 def _param(dialect: str, index: int) -> exp.Expression:
     # Parsing keeps each dialect's own parameter node, so the generator writes it back verbatim.
     return exp.maybe_parse(_PARAMS[dialect][index], dialect=dialect)
