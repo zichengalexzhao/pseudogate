@@ -167,9 +167,9 @@ On [Glama](https://glama.ai/mcp/servers/zichengalexzhao/pseudogate), Try in Brow
 ## Docker
 
 The image `ghcr.io/zichengalexzhao/pseudogate` runs pseudogate without Python on the host. It
-holds the released package with the Postgres and BigQuery extras, runs as a user that is not
-root, and starts the MCP server over stdio. Tags are a version such as `0.3.1`, and `latest`,
-for `linux/amd64` and `linux/arm64`. It holds no key and no password: pass them with `-e` or
+holds the released package with the Postgres, MySQL (which serves MariaDB too) and BigQuery
+extras, runs as a user that is not root, and starts the MCP server over stdio. Tags are a
+version such as `0.4.0`, the first published, and `latest`, for `linux/amd64` and `linux/arm64`. It holds no key and no password: pass them with `-e` or
 `--env-file`, as the entry below does.
 
 The made-up demo shop, which needs no database and no key:

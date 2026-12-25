@@ -1,5 +1,5 @@
 # Installs a released pseudogate from PyPI, not this checkout, so the image holds what
-# `pip install pseudogate` gives. Build with --build-arg PSEUDOGATE_VERSION=0.3.1 for one
+# `pip install pseudogate` gives. Build with --build-arg PSEUDOGATE_VERSION=0.4.0 for one
 # version; the default takes the newest.
 FROM python:3.12-slim
 
