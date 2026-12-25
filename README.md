@@ -1700,6 +1700,60 @@ It posts one comment on the pull request and updates it on later runs. Inputs:
 The check is static: it does not read data, and it cannot see a column that was
 copied without a label on the way in. Label the columns at the source.
 
+## Python editor API
+
+`pseudogate.editor` is for a trusted local editor that keeps its agent on a separate
+wire. It uses `PSEUDOGATE_SOURCE`, `PSEUDOGATE_CONFIG`, and the same token and database
+settings as the server. An explicit `config=` takes the place of `PSEUDOGATE_CONFIG`.
+No MCP transport starts. Load `await gateway.tool_specs()` inside the context to get
+exactly the four MCP definitions, including their input schemas.
+
+```python
+from pseudogate.editor import API_VERSION, CAPABILITIES, open_gateway
+
+if API_VERSION != 1 or not {"mcp_tools", "structured_refusals"} <= set(CAPABILITIES):
+    raise RuntimeError("Install a pseudogate wheel with Python editor API v1")
+
+with open_gateway() as gateway:
+    reply = gateway.run_query("SELECT count(*) AS orders FROM orders")
+```
+
+The four calls are `list_tables()`, `schema()`, `describe_table(table)` and
+`run_query(sql)`. A successful reply has `ok: true` and `text`, exactly as MCP shows
+it. An unsuccessful reply has `ok: false`, `reason` (the gateway refusal code, or
+`null` when there is none), and `message`. Use the message as given; never rerun a
+refusal through another connection. `EditorStartupError` means the editor cannot
+start its gateway. Close the context only after calls have finished.
+
+`pseudogate.editor_person` is a separate v1 import for the trusted person's code,
+not an agent tool. It advertises `bounded_duckdb_read`, `pattern_cleaning` and
+`known_value_token` in `CAPABILITIES`:
+
+- `read_duckdb(sql, config=...)` reads one `SELECT` against the local file in
+  `PSEUDOGATE_SOURCE=duckdb:PATH`, using the configured `max_rows` and `query_timeout`.
+  It returns `columns`, `rows` and `truncated`, never a connection. Rows may hold
+  stored values. Use only current-model SQL from the trusted editor and do not
+  serialize these results to the agent, disk or logs.
+- `token_for_value(kind, value, config=...)` computes the same token as the gateway
+  for a known value with the same text spelling. `clean_prompt(text, config=...)`
+  uses pseudogate's fixed patterns to replace recognized values with matching
+  tokens. The patterns can miss names and other personal values. Neither call
+  opens a database.
+
+The person utilities refuse in PHI mode and without a configured token key. Use the
+same settings for both imports. `PersonError.code` identifies local refusals such
+as `phi`, `configured-key`, `select-only` and `timeout`. These imports are not a
+sandbox: run the agent without access to the editor's files, environment, Python
+process or direct reader. The gateway itself still has no raw tool, and the
+terminal guards on `pseudogate reveal` and `pseudogate token` are unchanged.
+
+When testing a candidate before release, pin the wheel to both its source commit
+and SHA-256. Check the API versions and required capabilities at startup, not the
+package version alone. A wheel without them is not a compatible editor dependency.
+From a clean checked-out commit, `uv run python scripts/check_editor_wheel.py BASE OUTPUT`
+builds both the candidate and a pre-API `BASE` as a negative control, checks their
+wheel digests, and runs the v1 fixture from a clean candidate install.
+
 ## Configuration
 
 ```yaml

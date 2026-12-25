@@ -344,6 +344,13 @@ class _Deadline:
                 self._con.interrupt()
 
 
+def _open_duckdb(path: str):
+    import duckdb
+
+    # External access off: no file, URL or extension reads even if a path slips through.
+    return duckdb.connect(path, read_only=True, config={"enable_external_access": False, "lock_configuration": True})
+
+
 class DuckDBBackend:
     dialect = "duckdb"
 
@@ -357,12 +364,7 @@ class DuckDBBackend:
         self._hint_lock = threading.Lock()  # held by a hint query; close() waits for it
 
     def _connect(self, path: str):
-        # External access off: no file, URL or extension reads even if a path slips through.
-        return self._duckdb.connect(
-            path,
-            read_only=True,
-            config={"enable_external_access": False, "lock_configuration": True},
-        )
+        return _open_duckdb(path)
 
     def load_catalog(self, schemas: list[str]) -> Catalog:
         with self._lock:

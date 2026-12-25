@@ -1,0 +1,158 @@
+"""VEIL-487: local editors get the existing MCP tools and a separate guarded person path."""
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from mcp import Client, StdioServerParameters, stdio_client
+
+from pseudogate import editor, editor_person
+from pseudogate.demo import DEMO_CONFIG, build_demo_duckdb
+
+FIXTURE = json.loads(Path(__file__).with_name("fixtures").joinpath("editor-v1.json").read_text())
+TEST_KEY = "pseudogate-test-key-0123456789"
+TOTAL_SQL = "SELECT count(*) AS orders, sum(total) AS total FROM orders WHERE customer_id = 29"
+
+
+@pytest.fixture
+def shop(tmp_path, monkeypatch):
+    db = build_demo_duckdb(tmp_path / "shop.duckdb")
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(
+        DEMO_CONFIG.read_text().split("dbt_manifest:")[0]
+        + "detect: off\nvalue_hints: false\nrefresh_minutes: 0\nmax_rows: 2\naudit_log: audit.jsonl\n"
+    )
+    monkeypatch.setenv("PSEUDOGATE_SOURCE", f"duckdb:{db}")
+    monkeypatch.setenv("PSEUDOGATE_CONFIG", str(config))
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    return config
+
+
+async def _mcp(shop, calls):
+    variables = {name: os.environ[name] for name in ("PSEUDOGATE_SOURCE", "PSEUDOGATE_CONFIG", "PSEUDOGATE_TOKEN_KEY")}
+    params = StdioServerParameters(command=sys.executable, args=["-m", "pseudogate"], env=variables)
+    with shop.with_name("stdio.log").open("w") as log:
+        async with Client(stdio_client(params, errlog=log)) as client:
+            tools = (await client.list_tools()).tools
+            results = [await client.call_tool(name, args) for name, args in calls]
+    return [tool.model_dump(mode="json", by_alias=True, exclude_none=True) for tool in tools], results
+
+
+def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop):
+    expected = FIXTURE["gateway"]
+    assert editor.API_VERSION == expected["version"]
+    assert set(expected["capabilities"]) <= set(editor.CAPABILITIES)
+    requests = [
+        ("list_tables", {}),
+        ("schema", {}),
+        ("describe_table", {"table": "customers"}),
+        ("run_query", {"sql": expected["success"]["sql"]}),
+        ("run_query", {"sql": expected["refusal"]["sql"]}),
+        ("run_query", {"sql": TOTAL_SQL}),
+    ]
+    mcp_tools, mcp_replies = asyncio.run(_mcp(shop, requests))
+    with editor.open_gateway() as gateway:
+        tools = asyncio.run(gateway.tool_specs())
+        replies = [getattr(gateway, name)(**args) for name, args in requests]
+    assert tools == mcp_tools
+    assert [{"name": tool["name"], "inputSchema": tool["inputSchema"]} for tool in tools] == expected["tools"]
+    assert "customers" in replies[0]["text"]
+    assert "token:EMAIL" in replies[1]["text"]
+    assert "Sample rows" in replies[2]["text"]
+    assert replies[3:5] == [expected["success"]["reply"], expected["refusal"]["reply"]]
+    assert replies[5] == {"ok": True, "text": "| orders | total |\n| --- | --- |\n| 5 | 737.43 |\n1 row."}
+    for (name, _), reply, mcp_reply in zip(requests, replies, mcp_replies, strict=True):
+        assert reply["ok"] != bool(mcp_reply.is_error)
+        mcp_text = "\n".join(block.text for block in mcp_reply.content)
+        if reply["ok"]:
+            assert reply["text"] == mcp_text
+        else:
+            assert f"Error executing tool {name}: {reply['message']}" == mcp_text
+    audit = shop.with_name("audit.jsonl").read_text()
+    for private in (FIXTURE["person"]["known_value"]["value"], TEST_KEY):
+        assert private not in audit and private not in json.dumps(replies)
+    entries = [json.loads(line) for line in audit.splitlines()]
+    refusals = [entry for entry in entries if entry["sql"] == expected["refusal"]["sql"]]
+    assert len(refusals) == 2
+    assert all(entry["outcome"] == "refused" and entry["rewritten_sql"] is None for entry in refusals)
+    assert gateway.run_query(TOTAL_SQL)["ok"] is False
+    print(json.dumps({"tools": [tool["name"] for tool in tools], "success": replies[3],
+                      "refusal": replies[4], "orders": replies[5], "refused_before_execution": len(refusals)}))
+
+
+def test_person_v1_reads_current_rows_with_the_real_connection_limits(shop):
+    person = FIXTURE["person"]
+    assert editor_person.API_VERSION == person["version"]
+    assert set(person["capabilities"]) <= set(editor_person.CAPABILITIES)
+    result = editor_person.read_duckdb(
+        "WITH current AS (SELECT id, city, email FROM customers WHERE id >= 29) SELECT * FROM current ORDER BY id"
+    )
+    assert result.columns == ("id", "city", "email")
+    assert result.rows[0] == (29, "Brookside", person["known_value"]["value"])
+    assert len(result.rows) == 2 and result.truncated is True
+    settings = editor_person.read_duckdb(
+        "SELECT current_setting('access_mode'), current_setting('enable_external_access'), "
+        "current_setting('lock_configuration')"
+    )
+    assert settings.rows == (("read_only", False, True),)
+    for sql in ("DELETE FROM customers", "SELECT id FROM customers; SELECT email FROM customers", "SHOW TABLES"):
+        with pytest.raises(editor_person.PersonError) as error:
+            editor_person.read_duckdb(sql)
+        assert error.value.code == "select-only"
+    count = editor_person.read_duckdb("SELECT count(*) FROM customers").rows[0][0]
+    assert count == 40
+    assert not shop.with_name("audit.jsonl").exists()
+    print(json.dumps({"preview_columns": result.columns, "rows_returned": len(result.rows),
+                      "truncated": result.truncated, "connection_settings": settings.rows[0], "customers_left": count}))
+
+
+def test_person_v1_times_out_on_the_duckdb_query(shop):
+    shop.write_text(shop.read_text() + "query_timeout: 0.02\n")
+    with pytest.raises(editor_person.PersonError) as error:
+        editor_person.read_duckdb("SELECT sum(sin(i + customer_id)) FROM orders CROSS JOIN range(100000) AS n(i)")
+    assert error.value.code == "timeout"
+    assert editor_person.read_duckdb("SELECT 1").rows == ((1,),)
+    print(f"Over-budget person read: {error.value.code}; subsequent read succeeded.")
+
+
+def test_person_cleaning_matches_the_known_value_fixture_and_checks_mode_and_key(shop, monkeypatch):
+    value = FIXTURE["person"]["known_value"]
+    prompt = FIXTURE["person"]["prompt"]
+    assert editor_person.token_for_value(value["kind"], value["value"]) == value["token"]
+    cleaned = editor_person.clean_prompt(prompt["input"])
+    assert cleaned == prompt["cleaned"]
+    with pytest.raises(editor_person.PersonError) as error:
+        editor_person.clean_prompt(f"My token key is {TEST_KEY}")
+    assert error.value.code == "cleaning" and TEST_KEY not in str(error.value)
+    calls = (
+        (editor_person.token_for_value, (value["kind"], value["value"])),
+        (editor_person.clean_prompt, (prompt["input"],)),
+        (editor_person.read_duckdb, ("SELECT email FROM customers",)),
+    )
+    phi = shop.with_name("phi.yaml")
+    phi.write_text(shop.read_text() + "phi: safe_harbor\n")
+    for call, args in calls:
+        with pytest.raises(editor_person.PersonError) as error:
+            call(*args, config=phi)
+        assert error.value.code == "phi"
+    monkeypatch.delenv("PSEUDOGATE_TOKEN_KEY")
+    for call, args in calls:
+        with pytest.raises(editor_person.PersonError) as error:
+            call(*args)
+        assert error.value.code == "configured-key"
+    assert not shop.with_name("audit.jsonl").exists()
+    print(json.dumps({"cleaned_prompt": cleaned, "phi_refusals": len(calls), "missing_key_refusals": len(calls)}))
+
+
+@pytest.mark.parametrize("command,args", [("token", ["EMAIL"]), ("reveal", [FIXTURE["person"]["known_value"]["token"]])])
+def test_cli_still_requires_a_terminal(shop, command, args):
+    result = subprocess.run([sys.executable, "-m", "pseudogate", command, *args], input="", capture_output=True, text=True)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "runs only when its input and output are a terminal" in result.stderr
+    assert not shop.with_name("audit.jsonl").exists()
+    print(f"{command}: exit {result.returncode}, empty stdout, terminal-only refusal.")

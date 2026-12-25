@@ -24,6 +24,7 @@
 - [PHI mode](https://github.com/zichengalexzhao/pseudogate#phi-mode): an opt-in mode that changes columns it classifies, drawn from the HIPAA Safe Harbor list, not that method in full, and, with the phi extra, cleans text and JSON in process; it can miss PHI, and it sets no minimum group size, so it warns at startup when a small table or a public: column can single out one person
 - [Suggesting labels](https://github.com/zichengalexzhao/pseudogate#suggesting-labels): proposing a personal: block for pseudogate.yaml
 - [Checking dbt models](https://github.com/zichengalexzhao/pseudogate#checking-dbt-models): follow personal columns and preview how unsaved SQL changes columns and leaks with `flow --what-if`
+- [Python editor API](https://github.com/zichengalexzhao/pseudogate#python-editor-api): the four gateway tools in Python, structured refusals and separate guarded person utilities
 - [Configuration](https://github.com/zichengalexzhao/pseudogate#configuration): the settings of pseudogate.yaml and where personal columns are labelled
 - [Checking a setup](https://github.com/zichengalexzhao/pseudogate#checking-a-setup): pseudogate check, which says what the server would serve with the same options and environment, and exits 0 when ready
 - [Seeing the value behind a token](https://github.com/zichengalexzhao/pseudogate#seeing-the-value-behind-a-token): pseudogate reveal, which prints the value behind a token in the user's own terminal, refuses without a terminal, in PHI mode and without the key, and logs each lookup with the token, never the value
