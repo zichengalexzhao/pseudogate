@@ -288,6 +288,24 @@ def test_the_name_field_rule_replaces_only_the_name_a_name_field_holds():
     assert clean("Name: Dr. Odile Banks") == f"Name: Dr. {banks}"
 
 
+def test_a_sentence_period_after_a_name_the_model_found_stays_outside_the_name_field():
+    # Intent (a review finding): the name keeps the full-name column's stand-in and the line keeps
+    # its period. Where the model misses the name, an abbreviation's period stays part of it.
+    shared = fakes()
+    clean = Cleaner(shared, Marks(Odile="FIRST_NAME", Banks="LAST_NAME")).clean_text
+    assert clean("Patient Name: Odile Banks.") == f"Patient Name: {shared.for_token(KEY.token('PERSON', 'Odile Banks'))}."
+    company = shared.for_token(KEY.token("COMPANY", "Harrow Lane Co."))
+    assert clean("**Company Name:** Harrow Lane Co.") == f"**Company Name:** {company}"
+
+
+def test_a_company_the_model_names_in_a_person_name_field_keeps_the_company_stand_in():
+    # Intent (a review finding): where the model's span is the field's span, the model's kind
+    # stays, so a clinic under Provider Name takes the employer column's stand-in, not a person's.
+    shared = fakes()
+    cleaned = Cleaner(shared, Marks(**{"Harrow Clinic": "COMPANY"})).clean_text("Provider Name: Harrow Clinic")
+    assert cleaned == f"Provider Name: {shared.for_token(KEY.token('COMPANY', 'Harrow Clinic'))}"
+
+
 def test_a_value_written_right_after_a_keyed_token_is_still_replaced():
     # The model and the code rule can read a token and the identifier after it as one span. The
     # token stays for the swap, and the identifier gets the fake its column gets.

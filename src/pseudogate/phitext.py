@@ -230,7 +230,7 @@ def age_spans(text: str) -> list[Span]:
     return [Span(m.start(), m.end(), "AGE") for m in _AGE.finditer(text)]
 
 
-def field_spans(text: str) -> list[Span]:
+def field_spans(text: str, finder: list[Span] = ()) -> list[Span]:
     """The name a field holds, on a line or a two-cell table row whose label names a person's or
     an employer's name as a column's name would, such as "Patient Name: Ada Price". The span takes
     that column's kind.
@@ -238,8 +238,11 @@ def field_spans(text: str) -> list[Span]:
     The model can miss a name it reads as an ordinary word, such as the surname Fields, and its
     labels change with the text around a name. A field's label says what its value is, as a JSON
     key or a column name does. A title before the name, such as Dr., stays, so the name takes the
-    stand-in a name column gives it.
+    stand-in a name column gives it. So does a period after it where one of the ``finder``'s spans
+    ends right before it, as at the end of a sentence; otherwise the period stays in the span,
+    since it can end a name such as Harrow Lane Co.
     """
+    ends = {span.end for span in finder}
     found = []
     for pattern in (_FIELD_LINE, _FIELD_ROW):
         for match in pattern.finditer(text):
@@ -256,6 +259,8 @@ def field_spans(text: str) -> list[Span]:
             title = _TITLE.match(text, start, end)
             if title:
                 start = title.end()
+            if text[end - 1 : end] == "." and end - 1 in ends:
+                end -= 1
             if start < end and _NAME_VALUE.fullmatch(text, start, end):
                 found.append(Span(start, end, kind))
     return found
@@ -394,7 +399,7 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
         return []
     # The finder's spans come first, so where a field's span is the same span the model named,
     # the model's kind stays: a company under Provider Name keeps the company stand-in.
-    spans = list(found) + field_spans(text) + code_spans(text) + date_spans(text) + year_spans(text) + age_spans(text)
+    spans = list(found) + field_spans(text, found) + code_spans(text) + date_spans(text) + year_spans(text) + age_spans(text)
     return _join_names(text, _merge(outside_tokens(spans, text)))
 
 
