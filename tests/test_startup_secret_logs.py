@@ -175,3 +175,53 @@ def test_check_does_not_print_a_connection_label_matching_the_environment_key(st
     report = cli.run_check(args, {"PSEUDOGATE_TOKEN_KEY": key}, tmp_path, tmp_path)
     assert key not in report.text() and key not in report.json()
     assert "[hidden]" in report.text() and "[hidden]" in report.json()
+
+
+@pytest.mark.parametrize("state", ["empty", "short-key"])
+@pytest.mark.parametrize("sensitive_name", [True, False])
+def test_check_gives_usable_key_recovery_for_connection_label(state, sensitive_name, monkeypatch, tmp_path):
+    from memory_keyring import MemoryKeyring
+
+    credential = "madeupconnectionkey3848abcd123456"
+    name = credential if sensitive_name else "shop"
+    backend = MemoryKeyring()
+    monkeypatch.setitem(keystore.SYSTEM_STORES, "memory_keyring.MemoryKeyring", "the test store")
+    monkeypatch.setattr(keystore, "_backend", lambda: backend)
+    if state == "short-key":
+        backend.set_password("pseudogate", f"{name}/token-key", "short")
+    args = cli.parse_args(["--demo", "--connection", name], check=True)
+    report = cli.run_check(args, {"PGPASSWORD": credential}, tmp_path, tmp_path)
+    text = report.text()
+    assert credential not in text and credential not in report.json()
+    if sensitive_name:
+        assert "pseudogate secret set --connection YOUR_CONNECTION_NAME token-key" in text
+        assert "replace YOUR_CONNECTION_NAME with the connection name from your settings" in text
+    else:
+        assert "pseudogate secret set --connection shop token-key" in text
+        assert "YOUR_CONNECTION_NAME" not in text
+
+
+@pytest.mark.parametrize("database", ["postgres", "mysql"])
+@pytest.mark.parametrize("sensitive_name", [True, False])
+def test_startup_password_advice_explains_a_hidden_connection_name(database, sensitive_name):
+    from argparse import Namespace
+
+    credential = "madeupconnectionkey3848abcd123456"
+    name = credential if sensitive_name else "shop"
+    if database == "postgres":
+        psycopg = pytest.importorskip("psycopg")
+        error = psycopg.OperationalError("no password supplied")
+        source = Source("postgres", "host=localhost dbname=shop")
+    else:
+        pymysql = pytest.importorskip("pymysql")
+        error = pymysql.err.OperationalError(1045, "Access denied (using password: NO)")
+        source = Source("mysql", "mysql://reader@localhost/shop")
+    args = Namespace(connection=name)
+    text = cli.startup_failure(error, source, args, {"PSEUDOGATE_TOKEN_KEY": credential})
+    assert credential not in text
+    if sensitive_name:
+        assert "pseudogate secret set --connection YOUR_CONNECTION_NAME database-password" in text
+        assert "replace YOUR_CONNECTION_NAME with the connection name from your settings" in text
+    else:
+        assert "pseudogate secret set --connection shop database-password" in text
+        assert "YOUR_CONNECTION_NAME" not in text

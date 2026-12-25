@@ -410,7 +410,7 @@ def startup_failure(error: BaseException, source: Source, args: argparse.Namespa
         message = explain(error, source, environ, name)
     if message is None and isinstance(error, (ValueError, RuntimeError, OSError, DatabaseError)):
         message = str(error)
-    return None if message is None else hide_secrets(message, source, environ, getattr(args, "database_password", None))
+    return None if message is None else hide_secrets(message, source, environ, getattr(args, "database_password", None), name)
 
 
 def store_can_fix(error: BaseException, source: Source, args: argparse.Namespace, environ=os.environ) -> bool:
@@ -745,7 +745,7 @@ def _check_key(report: Report, args, source: Source | None, environ) -> None:
     try:
         _, generated = connection.token_key(environ, name)
     except ValueError as error:
-        report.add("problem", "key", hide_secrets(str(error), source, environ, stored), set=True)
+        report.add("problem", "key", hide_secrets(str(error), source, environ, stored, name), set=True)
         return
     except keystore.StoreError as error:
         text = hide_secrets(connection.unreadable(name, error), source, environ, getattr(args, "database_password", None))
@@ -753,12 +753,11 @@ def _check_key(report: Report, args, source: Source | None, environ) -> None:
             report.add("problem", "secrets", text, connection=safe_name)
         return
     if generated and name is not None:
-        report.add(
-            "warn", "key",
-            f"{KEY_ENV} is not set and connection {safe_name} has no token-key saved, so tokens change each time the server "
-            f"restarts; save a key with {connection.save_step(safe_name, keystore.TOKEN_KEY)} in your own terminal",
-            set=False,
+        text = (
+            f"{KEY_ENV} is not set and connection {name} has no token-key saved, so tokens change each time the server "
+            f"restarts; save a key with {connection.save_step(name, keystore.TOKEN_KEY)} in your own terminal"
         )
+        report.add("warn", "key", hide_secrets(text, source, environ, stored, name), set=False)
     elif generated:
         report.add(
             "warn", "key",
