@@ -277,6 +277,7 @@ class FilesBackend(DuckDBBackend):
                 address = f"{_ExportReader.protocol}://{index}{suffix}"
                 reader, options = _READERS[suffix]
                 source = f"{reader}('{address}'{options})"
+                agent_view_created = False
                 try:
                     with _ExportFile(export) as file:
                         export.fingerprints = file.fingerprints()
@@ -285,10 +286,12 @@ class FilesBackend(DuckDBBackend):
                     con.execute(f"SELECT count(COLUMNS(*)) FROM {source}")
                     view = f'CREATE VIEW "{table}" AS SELECT * FROM {source}'
                     con.execute(view)
+                    agent_view_created = True
                     self._hint_con.execute(view)
                 except (OSError, self._duckdb.Error) as error:
                     exports.pop(address, None)
-                    con.execute(f'DROP VIEW IF EXISTS "{table}"')
+                    if agent_view_created:
+                        con.execute(f'DROP VIEW main."{table}"')
                     # Reader errors can quote rows from the file; only log the filename and error class.
                     logger.warning("Skipping %r: DuckDB could not read it (%s)", export.path.name, type(error).__name__)
                 else:

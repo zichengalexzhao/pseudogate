@@ -55,7 +55,7 @@ def test_files_backend_serves_supported_direct_exports(tmp_path, export_shop):
 def test_files_backend_skips_unreadable_exports(tmp_path, export_shop, caplog):
     """Intent (files-backend): skip an unreadable export with one problem line and serve the rest."""
     export_shop("customers", tmp_path / "customers.csv")
-    export_shop("orders", tmp_path / "orders.parquet", "(FORMAT CSV)")
+    export_shop("orders", tmp_path / "sqlite_master.parquet", "(FORMAT CSV)")
     with closing(FilesBackend(str(tmp_path))) as backend:
         catalog = backend.load_catalog([])
         assert [table.name for table in catalog.tables] == ["customers"]
@@ -63,7 +63,7 @@ def test_files_backend_skips_unreadable_exports(tmp_path, export_shop, caplog):
         assert rows == [(40,)]
         assert backend.hint_rows("SELECT current_setting('allowed_paths')", 1) == [(["pseudogate-export://0.csv"],)]
     warnings = [r.getMessage() for r in caplog.records if r.name == "pseudogate"]
-    assert len(warnings) == 1 and warnings[0].startswith("Skipping 'orders.parquet': DuckDB could not read it")
+    assert len(warnings) == 1 and warnings[0].startswith("Skipping 'sqlite_master.parquet': DuckDB could not read it")
     print(warnings[0], "; customers count:", rows[0][0])
 
 
@@ -119,8 +119,8 @@ def test_files_backend_locks_external_access_to_served_paths(tmp_path, export_sh
             conn.execute("COPY customers TO 'pseudogate-export://0.csv'")
         print("DuckDB refused writing to a served reader address")
         assert not output.exists() and not attachment.exists()
-        assert backend.hint_rows("SELECT count(*) FROM customers", 1) == [(40,)]
-        print("No output or attached database created; customers count: 40")
+        assert conn.execute("SELECT count(*) FROM customers").fetchone() == (CUSTOMER_COUNT,)
+        print(lane, "created neither output nor attached database and still counted 40 customers")
 
 
 def test_files_backend_binds_bracketed_export_as_a_literal(tmp_path, export_shop):
