@@ -274,6 +274,11 @@ def parse_flow_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--strict", action="store_true", help="also fail when a model could not be followed")
     parser.add_argument("--sarif", metavar="FILE", help="write the findings as SARIF 2.1.0")
     parser.add_argument("--comment", metavar="FILE", help="write the findings as a pull request comment in markdown")
+    parser.add_argument(
+        "--graph",
+        metavar="FILE",
+        help="write every node, edge and personal column of --manifest as JSON, masked or not, with the nodes that could not be followed",
+    )
     return parser.parse_args(argv)
 
 
@@ -754,6 +759,8 @@ def _warn_about_credentials(args: argparse.Namespace) -> None:
 
 def run_flow(args: argparse.Namespace) -> tuple[str, int]:
     """The text report and the exit code (1 when a personal column reaches an AI-facing table)."""
+    import json
+
     from . import flow, flow_report
 
     labels = labels_from_config(load_settings(args.config).personal)
@@ -770,9 +777,14 @@ def run_flow(args: argparse.Namespace) -> tuple[str, int]:
     result = check(args.manifest)
     diff = bool(args.base_manifest)
     shown = flow.new_findings(result, check(args.base_manifest)) if diff else result.findings
+    graph = flow.graph(result.lineage)
     if args.path_prefix:
         prefix = args.path_prefix.strip("/")
         shown = [replace(f, file=f"{prefix}/{f.file}") for f in shown]
+        for node in graph["nodes"]:
+            node["file"] = f"{prefix}/{node['file']}"
+    if args.graph:
+        Path(args.graph).write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8")
     if args.sarif:
         Path(args.sarif).write_text(flow_report.sarif(shown), encoding="utf-8")
     if args.comment:

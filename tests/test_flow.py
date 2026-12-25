@@ -3,8 +3,11 @@
 Intent: a check over dbt models that follows sensitive columns
 and fails when one reaches an AI-facing table unmasked, reusing the gateway's labels;
 masking functions and COUNT clear a label, MIN and MAX do not; diff mode, a pull
-request comment and SARIF. The fixtures are manifests that `dbt compile` wrote for
-examples/shop_dbt (made-up shop); variants change one model's SQL in them.
+request comment and SARIF. And a graph of the whole project as JSON for a lineage
+view: every node, edge and personal column, masked or not, with names and kinds
+only, whose leaks are exactly the check's findings. The fixtures are manifests that
+`dbt compile` wrote for examples/shop_dbt (made-up shop); variants change one model's
+SQL in them.
 """
 
 from __future__ import annotations
@@ -249,6 +252,118 @@ def test_strict_fails_when_a_model_could_not_be_followed(tmp_path, capsys):
     assert cli("--manifest", str(path)) == 0
     assert "WARN customer_directory: could not read its SQL" in capsys.readouterr().out
     assert cli("--manifest", str(path), "--strict") == 1
+
+
+CUSTOMERS = "source.shop_demo.shop.customers"
+
+
+def graph(manifest: dict, path: Path = HEAD, **options) -> dict:
+    return flow.graph(flow.follow(manifest, read_dbt_manifest(path).labels, **options))
+
+
+def entries(document: dict, unique_id: str) -> dict[str, dict]:
+    """Column -> its personal column entry, for one node of the graph."""
+    node = next(n for n in document["nodes"] if n["id"] == unique_id)
+    return {entry["column"]: entry for entry in node["personal_columns"]}
+
+
+def leaks(document: dict) -> set[tuple]:
+    """Each leak the graph marks, in the terms of a finding."""
+    names = {n["id"]: n["name"] for n in document["nodes"]}
+    return {
+        (n["name"], e["column"], names[e["from"]["node"]], e["from"]["column"], e["from"]["kind"],
+         tuple(names[i] for i in e["path"]), n["why_ai_facing"])
+        for n in document["nodes"] for e in n["personal_columns"] if e["leak"]
+    }
+
+
+@pytest.mark.parametrize("path", [HEAD, BASE])
+def test_the_graph_marks_exactly_the_leaks_the_check_reports(path):
+    findings = {
+        (f.table, f.column, f.origin.node, f.origin.column, f.origin.kind, f.origin.path, f.why_ai_facing)
+        for f in run(load(path), path).findings
+    }
+    assert findings
+    assert leaks(graph(load(path), path)) == findings
+
+
+def test_the_example_graph_has_the_email_leaking_into_contacts_and_hashed_into_spend():
+    document = graph(load())
+    path = [CUSTOMERS, STG]
+    assert entries(document, CONTACTS)["sample_email"] == {
+        "column": "sample_email", "from": {"node": CUSTOMERS, "column": "email", "kind": "EMAIL"},
+        "path": path + [CONTACTS], "masked": False, "leak": True,
+    }
+    assert entries(document, SPEND)["customer_key"] == {
+        "column": "customer_key", "from": {"node": CUSTOMERS, "column": "email", "kind": "EMAIL"},
+        "path": path + [SPEND], "masked": True, "leak": False,
+    }
+
+
+def test_the_graph_lists_every_node_and_edge_with_names_and_kinds_only():
+    document = graph(load())
+    assert set(document) == {"version", "nodes", "edges", "not_followed"}
+    assert document["version"] == 1
+    assert {key for n in document["nodes"] for key in n} == {
+        "id", "name", "kind", "file", "ai_facing", "why_ai_facing", "personal_columns"}
+    assert {key for n in document["nodes"] for e in n["personal_columns"] for key in e} == {
+        "column", "from", "path", "masked", "leak"}
+    assert sorted((n["name"], n["kind"], n["file"], n["ai_facing"], n["why_ai_facing"]) for n in document["nodes"]) == [
+        ("ai_customer_contacts", "model", "models/ai/ai_customer_contacts.sql", True, "tagged for AI"),
+        ("ai_customer_spend", "model", "models/ai/ai_customer_spend.sql", True, "tagged for AI"),
+        ("customer_directory", "model", "models/customer_directory.sql", True, "read by the support_agent exposure"),
+        ("customers", "source", "models/sources.yml", False, None),
+        ("newsletter_signups", "source", "models/sources.yml", False, None),
+        ("orders", "source", "models/sources.yml", False, None),
+        ("stg_customers", "model", "models/staging/stg_customers.sql", False, None),
+        ("stg_orders", "model", "models/staging/stg_orders.sql", False, None),
+    ]
+    stg_orders = "model.shop_demo.stg_orders"
+    assert sorted((e["from"], e["to"]) for e in document["edges"]) == sorted([
+        (CUSTOMERS, STG), ("source.shop_demo.shop.orders", stg_orders), (STG, CONTACTS), (STG, SPEND),
+        (stg_orders, SPEND), (STG, "model.shop_demo.customer_directory"),
+    ])
+    assert document["not_followed"] == []
+
+
+@pytest.mark.parametrize(("expression", "masked"), [
+    ("c.email", False), ("min(c.email)", False), ("sha256(c.email)", True), ("upper(md5(c.email))", True),
+    ("count(c.email)", None), ("c.email is null", None),
+])
+def test_a_hash_masks_a_label_and_a_count_or_a_test_clears_it(expression, masked):
+    document = graph(contacts(f"{expression} as v"))
+    assert entries(document, CONTACTS).get("v", {}).get("masked") == masked
+
+
+def test_an_unmasked_copy_of_a_column_wins_over_a_hashed_one():
+    manifest = contacts("coalesce(sha256(c.email), c.email) as v")
+    assert reached(run(manifest)) == {"v": "customers.email"}
+    assert entries(graph(manifest), CONTACTS)["v"]["masked"] is False
+
+
+def test_the_graph_lists_a_model_it_could_not_follow_with_the_reason():
+    manifest = load()
+    del manifest["nodes"][CONTACTS]["compiled_code"]
+    document = graph(manifest)
+    assert document["not_followed"] == [
+        {"node": CONTACTS, "reason": "no compiled SQL; run `dbt compile` and use its manifest.json"}
+    ]
+    assert {"from": STG, "to": CONTACTS} in document["edges"]
+
+
+def test_the_command_writes_the_whole_graph_in_diff_mode_too(tmp_path, capsys):
+    options = ("--manifest", str(HEAD), "--base-manifest", str(BASE), "--path-prefix", "examples/shop_dbt/")
+    cli(*options)
+    report = capsys.readouterr().out
+    out = tmp_path / "graph.json"
+    assert cli(*options, "--graph", str(out)) == 1
+    assert capsys.readouterr().out == report
+    document = json.loads(out.read_text())
+    # Diff mode reports only the new leak; the graph keeps the one the base already had.
+    assert {(table, column) for table, column, *_ in leaks(document)} == {
+        ("ai_customer_contacts", "sample_email"), ("customer_directory", "display_name")}
+    assert {n["file"] for n in document["nodes"] if n["name"] == "ai_customer_spend"} == {
+        "examples/shop_dbt/models/ai/ai_customer_spend.sql"}
 
 
 def test_a_missing_manifest_says_how_to_make_one(caplog):
