@@ -1245,9 +1245,9 @@ claude mcp add pseudogate-clinic -- uvx --python 3.12 --from 'pseudogate[phi]' p
 
 The finder is [OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1](https://huggingface.co/OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1)
 (Apache-2.0), pinned to revision `a2360d3f42526fc660ac3b2b2301e1c2d94eba61`, run on the CPU
-through transformers as a Presidio recognizer, plus Presidio's pattern recognizers, plus four
+through transformers as a Presidio recognizer, plus Presidio's pattern recognizers, plus five
 rules: a word with 5 or more digits, or 3 or more digits and a letter, except a year or a unit;
-a date kept as its year, and a year 90 or more years back kept as one group such as `1936 or earlier`; an age over 89 kept as `90 or older`; a cell or JSON string that is a
+a name written as the value of a name field, described below; a date kept as its year, and a year 90 or more years back kept as one group such as `1936 or earlier`; an age over 89 kept as `90 or older`; a cell or JSON string that is a
 short code alone, kept as it is. A short code is one letter, such as a sex code `F`; two
 letters in one case, such as a state code `DC` or `wa` or a blood type `AB`; or three ASCII
 letters in one case, such as a currency `USD`, an airport `SFO` or a unit `mcg`, unless they
@@ -1260,6 +1260,15 @@ name and still go to the model, and a code inside longer text is still cleaned. 
 for initials, such as `initials` or `middle_initial`, is a name stand-in. Initials under another
 name, such as `signed_by`, and a three-letter name missing from the Census lists come back as
 written unless you label the column. Strings are sent to the model in batches.
+
+A line or a two-cell table row whose label names a person's or an employer's name, read the way
+a column's name is, is a name field: `Patient Name: ...`, `- **Last Name:** ...`,
+`| **Company Name** | ... |`. Its value takes the stand-in a column of that name gets, even when
+the model misses it, as it can miss a surname that is also a common word. `Test Name` and
+`Medication Name` name no person, so they are not name fields. A title before the name, such
+as `Dr.`, stays. A table's header row, a value in brackets such as `[Provider Name]` and a value
+holding a digit are left to the model and the other rules. A phrase in a name field, such as
+`Not Provided`, also comes back as a made-up name.
 
 The model cannot tell an employer from another company, so a company name it finds in text or
 JSON, such as a hospital, clinic, insurer or pharmacy, also comes back as a company stand-in.
@@ -1281,17 +1290,18 @@ code or a row number, and number columns of its name, which come back as made-up
 It is not a promise that none is missed.
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
-Nemotron-PII and on 200 made-up agent traces. PHI mode left 48 of 6,143 identifiers raw on the
-health records (0.8%) and 0 of 6,002 on the traces. Of the 48, 7 are years alone (a year 90 or more years back is grouped, a later year is kept), 35 are labels in the test set that are not
-identifiers in the text, such as `Date of Service`, `Dr.` or a blank string, and 6 are
-identifiers the finder missed, one of them among the 183 company names. The
+Nemotron-PII and on 200 made-up agent traces. PHI mode left 45 of 6,143 identifiers raw on the
+health records (0.7%) and 0 of 6,002 on the traces. Of the 45, 7 are years alone (a year 90 or more years back is grouped, a later year is kept), 35 are labels in the test set that are not
+identifiers in the text, such as `Date of Service`, `Dr.` or a blank string, and 3 are labeled
+as cities: `New York`, which the model read as the state, and two rooms, `Medical Clinic` and
+`Nurse's Office`. The
 bench fails when a change leaves more raw than that (`bench/phi/phi-ceiling.json`). Per kind,
 the share removed on the health records by free-text cleaning (`clean_free_text`), then by PHI
 mode:
 
 | Identifier | In a column | In text and JSON | Removed by free-text cleaning → by PHI mode |
 | --- | --- | --- | --- |
-| Names, company names | stand-in | model | 82% → 99.5% |
+| Names, company names | stand-in | model, name field rule | 82% → 99.6% |
 | Places smaller than a state | street, city and county removed; ZIP to 3 digits | model | 49% → 99% |
 | Dates other than the year, ages over 89 | year; a year 90 or more years back grouped; age over 89 grouped | model; a year 90 or more years back grouped | 1% → 97% |
 | Phone | stand-in | pattern, model | 99.5% → 100% |
