@@ -453,7 +453,7 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 596 tokens of tool definitions: 2,383 characters of tool names, parameter names and
+- About 632 tokens of tool definitions: 2,526 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
 - About 1283 characters of server instructions.
 
@@ -600,9 +600,10 @@ pseudogate refuses, with a message saying what to do instead:
   compared with `=`, `<>`, `IN` or `IS NULL` against a token, passed through `COALESCE`, a
   `CASE` result, `ANY_VALUE` or another function that picks one row's token, such as
   `FIRST_VALUE` or `LAG`, gathered by a list or string aggregate, put in a list such as
-  `[email, phone]`, cast to text and concatenated. Anything else is refused: `ORDER BY`, `MIN`, `MAX`, `<`, `LIKE`, arithmetic,
-  date functions, an index such as `full_name[1]`, and string functions such as
-  `split_part(email, '@', 2)`, `lower(email)` or `md5(email)`. This holds also through a
+  `[email, phone]`, cast to text and concatenated. Anything else is refused: `ORDER BY`,
+  `MIN`, `MAX`, `<`, `LIKE`, arithmetic, date functions, an index such as `full_name[1]`,
+  and string functions such as `split_part(email, '@', 2)`, `lower(email)` or
+  `md5(email)`. This holds also through a
   position into `*`, such as `SELECT * FROM customers ORDER BY 3`, and through a name a CTE,
   subquery, column list or `UNION` gives the column, wrapped in one of the uses above or
   not. A sort position it cannot follow, such as into `*` over a `USING` join, is refused
