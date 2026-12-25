@@ -62,7 +62,6 @@ class Count:
     """A people count the rewrite added as an output column."""
 
     table: str  # the marked table's display name
-    person: str  # its person column, as the catalog spells it
     minimum: int
     name: str  # the output column's name, lower case
     # Counted from the end of the output columns, -1 being the last: a star's width is known only
@@ -121,6 +120,13 @@ def check(
             )
         if reference.node.args.get("pivots"):
             raise refuse("PIVOT and UNPIVOT are not run on a table that answers only in groups.")
+        alias = reference.node.args.get("alias")
+        if isinstance(alias, exp.TableAlias) and alias.args.get("columns"):
+            # The people count reads the person column by its name, which the list can give another column.
+            raise refuse(
+                f"Column alias lists such as {alias.sql(dialect=dialect)} are not run on a table that answers only "
+                "in groups; name each column with AS."
+            )
     if tree.args.get("kind"):
         raise refuse(f"SELECT AS {tree.args['kind']} is not run on a table that answers only in groups.")
     if tree.find(exp.Window):
@@ -153,10 +159,16 @@ def check(
         raise refuse("The outermost SELECT reads rows without grouping them.")
     # MariaDB answers such a column with one row's value: its default sql_mode allows it, and its
     # ONLY_FULL_GROUP_BY misses a column read through a derived table, as the rewrite reads each table.
-    ungrouped = _ungrouped(tree)
+    ungrouped = _ungrouped(tree, sources)
     if ungrouped is not None:
+        node, inside = ungrouped
+        if inside:
+            raise refuse(
+                f"{node.sql(dialect=dialect)} is read inside a subquery of the select list, HAVING or ORDER BY, "
+                "where it could be one row's value."
+            )
         raise refuse(
-            f"{ungrouped.sql(dialect=dialect)} is read outside an aggregate and is not in GROUP BY, so it could "
+            f"{node.sql(dialect=dialect)} is read outside an aggregate and is not in GROUP BY, so it could "
             "return one row's value."
         )
     return marked
@@ -170,7 +182,7 @@ def add_counts(tree: exp.Select, marked: list[Marked]) -> tuple[Count, ...]:
         person = exp.Column(this=exp.to_identifier(reference.person.name, quoted=True), table=reference.qualifier.copy())
         counted = exp.Count(this=exp.Distinct(expressions=[person]))
         tree.append("expressions", exp.alias_(counted, name, quoted=True))
-        counts.append(Count(reference.table.display_name, reference.person.name, reference.rule.minimum, name, index - len(marked)))
+        counts.append(Count(reference.table.display_name, reference.rule.minimum, name, index - len(marked)))
     return tuple(counts)
 
 
@@ -231,11 +243,19 @@ def _aggregates(select: exp.Select) -> bool:
     return False
 
 
-def _ungrouped(select: exp.Select) -> exp.Expression | None:
-    """The first column or star the select list, HAVING or ORDER BY reads outside an aggregate and
-    outside every expression GROUP BY names; None when there is none."""
+def _ungrouped(
+    select: exp.Select, sources: list[tuple[exp.Table, Table]]
+) -> tuple[exp.Expression, bool] | None:
+    """The first column or star the select list, HAVING or ORDER BY reads outside every expression
+    GROUP BY names and outside every aggregate of this SELECT, with whether it stands inside a
+    subquery; None when there is none."""
     items = [item.this if isinstance(item, exp.Alias) else item for item in select.expressions]
-    aliases = {ascii_lower(item.alias) for item in select.expressions if isinstance(item, exp.Alias)}
+    aliases = frozenset(ascii_lower(item.alias) for item in select.expressions if isinstance(item, exp.Alias))
+    # GROUP BY and HAVING look a name up in the FROM before the select list, on MySQL and MariaDB
+    # as on Postgres, so an output name counts there only when no relation in the FROM can hold
+    # a column of that name. ORDER BY looks in the select list first.
+    held = _held_names(select, sources)
+    named = frozenset(alias for alias in aliases if held is not None and alias not in held)
     group = select.args.get("group")
     grouped: list[exp.Expression] = []
     if group is not None and group.args.get("all"):
@@ -243,35 +263,62 @@ def _ungrouped(select: exp.Select) -> exp.Expression | None:
     elif group is not None:
         for node in group.expressions:
             grouped.append(node)
-            # GROUP BY 2 and GROUP BY an output name group by that item of the select list.
             if isinstance(node, exp.Literal) and not node.is_string and node.name.isdigit():
-                if 0 < int(node.name) <= len(items):
+                # GROUP BY 2 groups by that item of the select list; by a star's position MariaDB
+                # groups by one of its columns only.
+                if 0 < int(node.name) <= len(items) and not _is_star(items[int(node.name) - 1]):
                     grouped.append(items[int(node.name) - 1])
-            elif isinstance(node, exp.Column) and not node.table:
+            elif isinstance(node, exp.Column) and not node.table and ascii_lower(node.name) in named:
                 grouped.extend(
                     item.this for item in select.expressions
                     if isinstance(item, exp.Alias) and ascii_lower(item.alias) == ascii_lower(node.name)
                 )  # fmt: skip
     having, order = select.args.get("having"), select.args.get("order")
-    pending = [(node, False) for node in items]
-    pending += [(node, True) for node in (having, order) if node is not None]
+    pending: list[tuple[exp.Expression, frozenset[str], bool]] = [(node, frozenset(), False) for node in items]
+    pending += [(node, outputs, False) for node, outputs in ((having, named), (order, aliases)) if node is not None]
     while pending:
-        node, named_output = pending.pop(0)
+        node, outputs, inside = pending.pop(0)
         if any(_same(node, other) for other in grouped):
             continue
-        if isinstance(node, (exp.AggFunc, exp.Filter)) or (
-            isinstance(node, exp.Anonymous) and ascii_lower(str(node.name)) in SAME_AGGREGATES
+        # An aggregate of this SELECT reads every row of the group. One inside a subquery belongs to
+        # the subquery, where a column of this SELECT is one row's value.
+        if not inside and (
+            isinstance(node, (exp.AggFunc, exp.Filter))
+            or (isinstance(node, exp.Anonymous) and ascii_lower(str(node.name)) in SAME_AGGREGATES)
         ):
             continue
-        if isinstance(node, exp.Star) or (isinstance(node, exp.Column) and isinstance(node.this, exp.Star)):
-            return node
+        if _is_star(node):
+            return node, inside
         if isinstance(node, exp.Column):
-            # HAVING and ORDER BY can name an item of the select list by its output name.
-            if not (named_output and not node.table and ascii_lower(node.name) in aliases):
-                return node
+            if node.table or ascii_lower(node.name) not in outputs:
+                return node, inside
             continue
-        pending.extend((child, named_output) for child in node.iter_expressions())
+        query = isinstance(node, exp.Query)
+        pending.extend(
+            (child, frozenset() if query else outputs, inside or query) for child in node.iter_expressions()
+        )
     return None
+
+
+def _held_names(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> frozenset[str] | None:
+    """The column names the relations in this SELECT's own FROM and JOIN can hold, lower case; None
+    when one could hold any name, as a subquery, a CTE, a table function or a renamed table can."""
+    tables = {id(node): table for node, table in sources}
+    from_ = select.args.get("from_")
+    names: set[str] = set()
+    for relation in [from_.this if from_ else None, *(join.this for join in select.args.get("joins") or [])]:
+        if relation is None:
+            continue
+        table = tables.get(id(relation))
+        alias = relation.args.get("alias")
+        if table is None or (isinstance(alias, exp.TableAlias) and alias.args.get("columns")):
+            return None
+        names.update(ascii_lower(column.name) for column in table.columns)
+    return None if select.args.get("laterals") else frozenset(names)
+
+
+def _is_star(node: exp.Expression) -> bool:
+    return isinstance(node, exp.Star) or (isinstance(node, exp.Column) and isinstance(node.this, exp.Star))
 
 
 def _same(one: exp.Expression, other: exp.Expression) -> bool:

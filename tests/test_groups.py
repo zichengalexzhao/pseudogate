@@ -111,6 +111,26 @@ def test_people_are_counted_not_order_rows(shop):
     )
 
 
+def test_tables_with_different_minimums_each_name_their_own(shop):
+    # Both tables count the same customers per city here, so a group is kept only with 6 or more.
+    mark(shop, orders=Rule("customer_id", 6), customers=Rule("id", 2))
+    text = shop.run_query(
+        "SELECT c.city, count(*) AS orders FROM orders o JOIN customers c ON c.id = o.customer_id "
+        "GROUP BY c.city ORDER BY orders DESC, c.city"
+    )
+    assert table_rows(text) == [["Milltown", "35"], ["Riverton", "24"], ["Lakeview", "23"], ["Fairview", "19"]]
+    assert text.endswith(
+        f"4 groups were left out for holding fewer people than a table's minimum: {name(shop, 'orders')} answers "
+        f"only in groups of at least 6 people; {name(shop, 'customers')} answers only in groups of at least 2 people."
+    )
+
+
+def test_a_group_by_an_output_name_is_counted_like_its_column(shop):
+    mark(shop, customers=Rule("id", 2))
+    text = shop.run_query("SELECT city AS place, count(*) AS customers FROM customers GROUP BY place ORDER BY place")
+    assert table_rows(text) == [row for row in CUSTOMERS_BY_CITY if row[0] != "Brookside"]
+
+
 def test_a_null_person_counts_as_no_one_and_a_token_column_counts_people(shop):
     # phone comes back as a PHONE token. Customer 40, in Fairview, gave none, so Fairview's six
     # customers are five people by phone.
@@ -145,6 +165,25 @@ def test_the_counts_are_removed_and_the_cut_flag_kept(shop):
     assert result.hidden_groups == 1
 
 
+def test_a_result_whose_counts_cannot_be_found_is_withheld(shop, monkeypatch):
+    # A database that renamed the count column would leave the gateway unable to tell which
+    # groups are too small, so nothing of the result is shown.
+    execute = shop.backend.execute
+
+    def renamed(query, key, max_rows):
+        result = execute(query, key, max_rows)
+        return replace(result, columns=[*result.columns[:-1], "renamed"])
+
+    monkeypatch.setattr(shop.backend, "execute", renamed)
+    mark(shop, customers=Rule("id", 2))
+    with pytest.raises(GatewayError) as withheld:
+        shop.run_query(BY_CITY)
+    assert str(withheld.value) == (
+        "The result was withheld because pseudogate could not find the people counts it adds to a query on a "
+        "table that answers only in groups. Ask the person running pseudogate to check it."
+    )
+
+
 def test_the_audit_line_counts_the_groups_left_out(shop_source, monkeypatch, tmp_path):
     log = tmp_path / "audit.jsonl"
     gateway = open_gateway(*shop_source, "--audit-log", str(log), monkeypatch=monkeypatch)
@@ -162,23 +201,37 @@ def test_the_audit_line_counts_the_groups_left_out(shop_source, monkeypatch, tmp
 
 
 def test_groups_are_left_out_before_phi_mode_swaps_in_stand_ins(clinic_source, monkeypatch):
-    # Typed from src/pseudogate/demo/clinic.sql: of its 8 patients, 2 live in OR and every
-    # other state, and no state, holds one. PHI mode serves patients.id as stand-ins and
-    # state unchanged, as clinic.yaml lists it public.
+    # Typed from src/pseudogate/demo/clinic.sql: provider PR-01 and provider PR-02 each have 3 of
+    # the 8 patients, PR-03 has 1 and 1 has none. PHI mode serves primary_provider_id as stand-ins.
     backend, source = clinic_source
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
     monkeypatch.setattr("pseudogate.phitext.available", lambda: False)
     args = [f"--{backend}", source, "--config", str(CLINIC_CONFIG), "--detected-file", str(DETECTED_FILE[0])]
     gateway = build_gateway(parse_args(args + (["--schema", CLINIC_SCHEMA] if backend == "postgres" else [])))
+    swapped = []
+    swap_rows = gateway.phi.fakes.swap_rows
+
+    def watched(columns, rows):
+        swapped.append((list(columns), list(rows)))
+        return swap_rows(columns, rows)
+
+    monkeypatch.setattr(gateway.phi.fakes, "swap_rows", watched)
     try:
         if gateway.scan:
             gateway.scan.join()
         mark(gateway, patients=Rule("id", 2))
-        text = gateway.run_query("SELECT state, count(*) AS patients FROM patients GROUP BY state ORDER BY state")
+        text = gateway.run_query(
+            "SELECT primary_provider_id AS provider, count(*) AS patients FROM patients GROUP BY primary_provider_id"
+        )
+        columns = gateway.catalog.find("patients").columns
+        kind = next(column.kind for column in columns if column.name == "primary_provider_id")
+        providers = [gateway.phi.fakes.for_token(gateway.key.token(kind, value)) for value in ("PR-01", "PR-02")]
     finally:
         gateway.backend.close()
-    assert table_rows(text) == [["OR", "2"]]
-    assert "6 groups held fewer than 2 people each and were left out" in text
+    # The swap draws a stand-in for each token it is handed: it saw only the kept groups, with no count.
+    assert [(columns, len(rows)) for columns, rows in swapped] == [(["provider", "patients"], 2)]
+    assert sorted(table_rows(text)) == sorted([provider, "3"] for provider in providers)
+    assert "2 groups held fewer than 2 people each and were left out" in text
 
 
 @pytest.fixture(scope="module")
@@ -204,6 +257,57 @@ def test_a_column_left_out_of_group_by_is_refused(shop):
         "full_name is read outside an aggregate and is not in GROUP BY, so it could return one row's value. "
         f"{name(shop, 'customers')} answers only in groups of at least 2 people, counted by id. {WAY_FORWARD}"
     )
+
+
+def test_a_column_list_on_a_marked_tables_alias_is_refused(shop):
+    # o(customer_id, b) gives the order id the person column's name, so the people count would
+    # count orders and each customer with enough of them would come back as a group of their own.
+    mark(shop, orders=Rule("customer_id", 2))
+    with pytest.raises(GatewayError) as refused:
+        shop.run_query("SELECT o.b, count(*), sum(o.total) FROM orders AS o(customer_id, b) GROUP BY o.b")
+    assert refused.value.reason == "groups-only"
+    assert str(refused.value) == (
+        "Column alias lists such as o(customer_id, b) are not run on a table that answers only in groups; name each "
+        f"column with AS. {name(shop, 'orders')} answers only in groups of at least 2 people, counted by "
+        f"customer_id. {WAY_FORWARD}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("sql", "problem"),
+    [
+        pytest.param(
+            "SELECT signed_up_on AS city, count(*) FROM customers GROUP BY city",
+            "signed_up_on is read outside an aggregate and is not in GROUP BY",
+            id="output-name-of-a-table-column",
+        ),
+        pytest.param(
+            "SELECT city AS signed_up_on, count(*) FROM customers GROUP BY city "
+            "HAVING signed_up_on > DATE '2024-01-01'",
+            "signed_up_on is read outside an aggregate and is not in GROUP BY",
+            id="having-name-of-a-table-column",
+        ),
+        pytest.param(
+            "SELECT *, count(*) FROM (SELECT 1 AS k) AS one JOIN customers ON TRUE GROUP BY 1",
+            "* is read outside an aggregate and is not in GROUP BY",
+            id="ordinal-of-a-star",
+        ),
+        pytest.param(
+            "SELECT city, (SELECT sum(c.id + z.n) FROM (SELECT 0 AS n) AS z), count(*) FROM customers AS c "
+            "GROUP BY city",
+            "c.id is read inside a subquery of the select list, HAVING or ORDER BY",
+            id="aggregate-in-a-subquery",
+        ),
+    ],
+)
+def test_a_column_mariadb_reads_from_one_row_of_a_group_is_refused(shop, sql, problem):
+    # MariaDB answered each of these with one customer's values in groups of enough people: the
+    # signup date the city's first row holds, a whole customer row, a customer id for each city.
+    mark(shop, customers=Rule("id", 2))
+    with pytest.raises(GatewayError) as refused:
+        shop.run_query(sql)
+    assert refused.value.reason == "groups-only"
+    assert str(refused.value).startswith(problem)
 
 
 @pytest.mark.parametrize(
@@ -249,6 +353,51 @@ def test_each_shape_that_could_return_one_row_is_refused(shop_catalog, sql):
     )
 
 
+@pytest.mark.parametrize(
+    ("sql", "problem"),
+    [
+        pytest.param(
+            "SELECT DISTINCT city, count(*) FROM customers GROUP BY city",
+            "SELECT DISTINCT is not run on a table that answers only in groups; GROUP BY gives one row per group.",
+            id="distinct",
+        ),
+        pytest.param(
+            "SELECT * FROM customers PIVOT (count(*) FOR city IN ('Fairview', 'Lakeview'))",
+            "PIVOT and UNPIVOT are not run on a table that answers only in groups.",
+            id="pivot",
+        ),
+    ],
+)
+def test_a_shape_that_reads_rows_another_way_is_refused_for_what_it_is(shop_catalog, sql, problem):
+    with pytest.raises(Refused) as refused:
+        rewrite(sql, shop_catalog, max_rows=100, groups_only=MARKED)
+    assert refused.value.reason == "groups-only"
+    assert refused.value.message.startswith(problem)
+
+
+def test_a_function_the_owner_allowed_is_refused_on_a_marked_table(shop_catalog):
+    # pseudogate cannot tell whether an owner-added function is an aggregate that returns one row.
+    with pytest.raises(Refused) as refused:
+        rewrite("SELECT city, my_agg(id) FROM customers GROUP BY city", shop_catalog, max_rows=100,
+                allow_functions=frozenset({"my_agg"}), groups_only=MARKED)  # fmt: skip
+    assert refused.value.reason == "groups-only"
+    assert refused.value.message.startswith(
+        "my_agg() is not run on a table that answers only in groups: pseudogate cannot tell whether it returns "
+        "one row's value."
+    )
+
+
+def test_a_person_column_pseudogate_does_not_serve_stops_every_query_on_the_table(shop_catalog):
+    with pytest.raises(Refused) as refused:
+        rewrite("SELECT count(*) FROM customers", shop_catalog, max_rows=100,
+                groups_only={"main.customers": Rule("loyalty_id", 11)})  # fmt: skip
+    assert refused.value.reason == "groups-only"
+    assert refused.value.message == (
+        "main.customers answers only in groups of people counted by loyalty_id, a column pseudogate does not "
+        "serve, so no query on it runs. Ask the person running pseudogate to name a column it serves."
+    )
+
+
 def test_rollup_written_the_mysql_way_is_refused(shop_catalog):
     tables = [replace(table, schema="shop") for table in shop_catalog.tables]
     catalog = Catalog("mysql", tables, ["shop"])
@@ -268,11 +417,12 @@ def test_rollup_written_the_mysql_way_is_refused(shop_catalog):
         "SELECT city AS place, count(*) AS n FROM customers GROUP BY 1 HAVING count(*) > 1 ORDER BY n DESC, place",
         "SELECT upper(CITY), count(*) FROM customers GROUP BY customers.city",
         "SELECT city, count(*) FROM customers GROUP BY ALL",
+        "SELECT city AS place, count(*) FROM customers GROUP BY place",
     ],
 )
 def test_a_grouped_query_runs_with_a_people_count_after_its_own_columns(shop_catalog, sql):
     query = rewrite(sql, shop_catalog, max_rows=100, groups_only=MARKED)
-    assert query.group_counts == (Count("main.customers", "id", 11, "pseudogate_people_1", -1),)
+    assert query.group_counts == (Count("main.customers", 11, "pseudogate_people_1", -1),)
     outputs = sqlglot.parse_one(query.sql, read="duckdb").selects
     assert len(outputs) == len(sqlglot.parse_one(sql, read="duckdb").selects) + 1
     assert outputs[-1].sql("duckdb") == 'COUNT(DISTINCT customers."id") AS "pseudogate_people_1"'
