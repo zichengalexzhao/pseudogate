@@ -9,9 +9,10 @@ from pathlib import Path
 import yaml
 
 from .detect import DETECT_MODES
+from .search import owner_word
 from .tokens import check_kind
 
-KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes"}
+KNOWN_KEYS = {"schemas", "personal", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes", "search_words"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 DEFAULT_MAX_ROWS = 100
 # Seconds: well under the minute after which MCP clients give up on a tool call and leave
@@ -44,6 +45,7 @@ class Settings:
     phi: bool = False  # PHI mode (phi.py): `phi: safe_harbor`
     value_hints: bool = True  # schema's value lists and date ranges (hints.py)
     refresh_minutes: int = DEFAULT_REFRESH_MINUTES  # how often the catalog is read again (refresh.py); 0 never
+    search_words: frozenset[str] = frozenset()  # words keyword search may use beyond the bundled list (search.py)
     bigquery_datasets: list[str] = field(default_factory=list)
     bigquery_location: str | None = None
     bigquery_policy_tags: dict[str, str] = field(default_factory=dict)
@@ -85,6 +87,7 @@ def load_settings(path: str | Path | None) -> Settings:
             phi=_phi(data.get("phi")),
             value_hints=_flag(data.get("value_hints", True), "value_hints"),
             refresh_minutes=_minutes(data.get("refresh_minutes", DEFAULT_REFRESH_MINUTES), "refresh_minutes"),
+            search_words=_search_words(data.get("search_words")),
             bigquery_datasets=_strings(bigquery.get("datasets"), "bigquery.datasets"),
             bigquery_location=bigquery.get("location"),
             bigquery_policy_tags={str(k): check_kind(v) for k, v in policy_tags.items()},
@@ -107,6 +110,14 @@ def _strings(value, name: str) -> list[str]:
     if not isinstance(value, list):
         raise ValueError(f"{name} must be a list, such as [{value}]")
     return [str(item) for item in value]
+
+
+def _search_words(value) -> frozenset[str]:
+    if value is None:
+        return frozenset()
+    if not isinstance(value, list):
+        raise ValueError(f"search_words must be a list, such as [{value}]")
+    return frozenset(owner_word(item) for item in value)
 
 
 def positive_int(value, name: str) -> int:

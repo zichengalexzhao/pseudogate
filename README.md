@@ -929,6 +929,15 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   `detect: names` or `detect: off`, that is every text column. Database error messages
   that quote a cell are cleaned too, with `[personal data]` in place of each value found
   rather than its token.
+- A keyword search such as `note ILIKE '%refund%'` is still refused on cleaned text. The
+  word list such a search is to be held to ships with pseudogate: the 61,612 lower-case words
+  of letters in [SCOWL](http://wordlist.aspell.net/) size 50, American spelling. A term is 1
+  to 3 of these words or one whole token, and every other word in the text is hidden before a
+  match, so a name cleaning missed cannot be searched for. Where names inside text are not
+  found, as without the presidio extra, the 1,163 listed words that are also first names or
+  surnames on the bundled Census and Social Security lists, such as grace, lee, price and
+  person, are left out too. List words of your own, such as product names, under
+  `search_words:` in the config; startup logs a warning for each one on those name lists.
 - Dict keys, lists and structs are cleaned.
 - A personal value found in a result column whose value the query builds shows
   `[personal data]`, never its token, since the query could have spelled a value it chose
@@ -1470,6 +1479,7 @@ phi: off                     # safe_harbor: PHI mode, see PHI mode
 max_bytes: 1000000000        # BigQuery: bytes one query may scan
 allow_functions: [jaro_similarity]   # extra functions sqlglot does not know
 value_hints: true            # false: schema shows no value lists or date ranges
+search_words: [acme]         # your own words for keyword search on cleaned text; see Free text
 bigquery:
   datasets: [shop]
   location: US
@@ -2080,3 +2090,7 @@ Each release is listed in [CHANGELOG.md](https://github.com/zichengalexzhao/pseu
 ## License
 
 Apache-2.0
+
+The search word list, `src/pseudogate/data/search_words.txt`, is drawn from SCOWL, copyright
+Kevin Atkinson, under the permission notice in `src/pseudogate/data/scowl_copyright.txt`. The
+name lists come from the US Census Bureau and the US Social Security Administration.

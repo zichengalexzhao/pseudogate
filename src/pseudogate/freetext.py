@@ -290,6 +290,7 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
         ),
     ),
 ]
+CLEANING_KINDS = frozenset(CLEANING_ENTITY_KINDS.values()) | frozenset(kind for kind, _ in _PATTERNS)
 
 # A JSON object key that looks like a field name, such as role, content or tool_calls, is kept as it
 # is. Any other key, such as a person's name used as a key, is cleaned like a value.
