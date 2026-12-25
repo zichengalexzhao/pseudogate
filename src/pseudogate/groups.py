@@ -176,6 +176,13 @@ def check(
     ungrouped = _ungrouped(tree, sources)
     if ungrouped is not None:
         node, inside = ungrouped
+        if isinstance(node, exp.Query):
+            raise refuse(
+                "GROUP BY groups by a subquery, written there or through an ordinal, an output name or GROUP BY ALL, "
+                "which is not run on a table that answers only in groups: a name inside a subquery can read another "
+                "table than the same name outside it, so a column could return one row's value. Group by columns, "
+                "and join the table the subquery reads."
+            )
         if inside:
             raise refuse(
                 f"{node.sql(dialect=dialect)} is read inside a subquery of the select list, HAVING or ORDER BY, "
@@ -274,9 +281,10 @@ def _aggregates(select: exp.Select) -> bool:
 def _ungrouped(
     select: exp.Select, sources: list[tuple[exp.Table, Table]]
 ) -> tuple[exp.Expression, bool] | None:
-    """The first column or star the select list, HAVING or ORDER BY reads outside every expression
-    GROUP BY names and outside every aggregate of this SELECT, with whether it stands inside a
-    subquery; None when there is none."""
+    """The first subquery GROUP BY groups by, written there or reached through an ordinal, an output
+    name or GROUP BY ALL; else the first column or star the select list, HAVING or ORDER BY reads
+    outside every expression GROUP BY names and outside every aggregate of this SELECT, with whether
+    it stands inside a subquery; None when there is none."""
     items = [item.this if isinstance(item, exp.Alias) else item for item in select.expressions]
     aliases = frozenset(ascii_lower(item.alias) for item in select.expressions if isinstance(item, exp.Alias))
     # In GROUP BY, HAVING and a sort expression a name counts as an output name only when no
@@ -308,6 +316,13 @@ def _ungrouped(
                     item.this for item in select.expressions
                     if isinstance(item, exp.Alias) and ascii_lower(item.alias) == ascii_lower(node.name)
                 )  # fmt: skip
+    for node in grouped:
+        # A name inside a subquery can read the subquery's own FROM, so _same would take
+        # (SELECT c.city FROM z) for (SELECT city FROM z), which reads z's city. Outside a subquery
+        # every name in GROUP BY reads this SELECT's FROM or its outputs.
+        query = node.find(exp.Query)
+        if query is not None:
+            return query, False
     having, order = select.args.get("having"), select.args.get("order")
     pending: list[tuple[exp.Expression, frozenset[str], bool]] = [(node, frozenset(), False) for node in items]
     pending += [(having, named, False)] if having is not None else []

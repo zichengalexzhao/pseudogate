@@ -517,6 +517,61 @@ def test_table_names_that_differ_only_in_case_are_refused(shop, sql):
 @pytest.mark.parametrize(
     "sql",
     [
+        pytest.param(
+            "SELECT (SELECT c.city FROM (SELECT 1 AS city) z) AS place, count(*) FROM customers c WHERE c.id >= 29 "
+            "GROUP BY (SELECT city FROM (SELECT 1 AS city) z)",
+            id="written-in-group-by",
+        ),
+        pytest.param(
+            "SELECT (SELECT city FROM (SELECT 1 AS city) z) AS g, (SELECT c.city FROM (SELECT 1 AS city) z) AS place, "
+            "count(*) FROM customers c WHERE c.id >= 29 GROUP BY 1",
+            id="ordinal",
+        ),
+        pytest.param(
+            "SELECT (SELECT city FROM (SELECT 1 AS city) z) AS g, (SELECT c.city FROM (SELECT 1 AS city) z) AS place, "
+            "count(*) FROM customers c WHERE c.id >= 29 GROUP BY g",
+            id="output-name",
+        ),
+        pytest.param(
+            "SELECT coalesce((SELECT c.city FROM (SELECT 'x' AS city) z), 'y') AS place, count(*) FROM customers c "
+            "WHERE c.id >= 29 GROUP BY coalesce((SELECT city FROM (SELECT 'x' AS city) z), 'y')",
+            id="inside-coalesce",
+        ),
+        pytest.param(
+            "SELECT (SELECT customer_id FROM orders o LEFT JOIN support_notes s USING (customer_id) "
+            "WHERE o.customer_id = c.id LIMIT 1) AS place, count(*) FROM customers c GROUP BY (SELECT s.customer_id "
+            "FROM orders o LEFT JOIN support_notes s USING (customer_id) WHERE o.customer_id = c.id LIMIT 1)",
+            id="using-name",
+        ),
+        pytest.param(
+            "SELECT (SELECT city FROM (SELECT 1 AS city) z) AS g, count(*) FROM customers c GROUP BY ALL "
+            "ORDER BY (SELECT c.city FROM (SELECT 1 AS city) z)",
+            id="group-by-all",
+        ),
+    ],
+)
+def test_a_subquery_group_by_reaches_is_refused(shop, sql):
+    # A name inside a subquery can read the subquery's own FROM where the same name outside it reads
+    # the customers. MySQL without ONLY_FULL_GROUP_BY and MariaDB answered the first four with
+    # customer 29's city, Brookside, for the twelve customers from id 29, grouped by the constant
+    # the bare city reads, and the fifth with one customer's id for a group of 36 customers. DuckDB
+    # and Postgres refused each ungrouped outer column themselves.
+    mark(shop, customers=Rule("id", 2))
+    with pytest.raises(GatewayError) as refused:
+        shop.run_query(sql)
+    assert refused.value.reason == "groups-only"
+    assert str(refused.value) == (
+        "GROUP BY groups by a subquery, written there or through an ordinal, an output name or GROUP BY ALL, which "
+        "is not run on a table that answers only in groups: a name inside a subquery can read another table than "
+        "the same name outside it, so a column could return one row's value. Group by columns, and join the table "
+        f"the subquery reads. {name(shop, 'customers')} answers only in groups of at least 2 people, counted by id. "
+        f"{WAY_FORWARD}"
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
         pytest.param("SELECT city FROM customers", id="no-grouping"),
         pytest.param("SELECT city, count(*) OVER () FROM customers GROUP BY city", id="window"),
         pytest.param("SELECT city, count(*) FROM customers GROUP BY ROLLUP (city)", id="rollup"),
