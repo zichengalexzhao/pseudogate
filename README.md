@@ -1871,6 +1871,28 @@ user can still read any file that user can, so keep the credentials out of the a
 reach in the first place, for example by running the agent as another user or in a
 container.
 
+## Right answers
+
+The answer bench runs 95 questions an analyst's agent would send, about the made-up demo shop
+(64) and demo clinic (31), straight on the database and through pseudogate, and puts each pair
+in a class. The clinic is served without PHI mode. On DuckDB:
+
+| Class | What it means | Queries |
+| --- | --- | ---: |
+| Same | the rows are equal | 45 |
+| Same through tokens | the rows are equal once each token is read as the one raw value it stands for | 30 |
+| Refused with a way forward | the refusal names what to send instead; where the list gives that follow-up, it is same or same through tokens | 20 |
+| Refused bare | the refusal names nothing to send instead | 0 |
+| Changed | the rows differ in any other way | 0 |
+
+Postgres gives the same classes. MySQL skips the four queries that use `percentile_cont`, and
+gives the same classes for the other 91. The refused queries run a function or a sort on a
+token column, compare a token column with a raw value, or filter or run a function on cleaned
+free text. A CI job runs the bench on DuckDB and fails when a query is changed or gets a worse
+class than its committed baseline. `uv run python -m bench.answers` runs it;
+[bench/answers/README.md](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/answers/README.md)
+lists how tokens are matched and what the numbers do not say.
+
 ## Known limits
 
 - A view is served like a table. Label the personal columns of a view too, or an
@@ -2006,6 +2028,13 @@ The PHI accuracy bench measures, for each of the 18 Safe Harbor identifier kinds
 identifiers free-text cleaning leaves raw in text and JSON, on public synthetic health records
 and made-up agent traces: `uv run python -m bench.phi`. It downloads its public data set when
 it runs. See [bench/README.md](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md).
+
+The answer bench runs a fixed list of questions about the demo shop and clinic straight on the
+database and through pseudogate, and puts each pair in a class: `uv run python -m bench.answers`.
+With `PSEUDOGATE_TEST_POSTGRES_DSN` or `PSEUDOGATE_TEST_MYSQL_URL` set it also runs there: it
+loads the demos into the schemas, or databases, `answer_bench_shop` and `answer_bench_clinic`,
+creates a reader `pseudogate_answer_bench` with a password made for the run, and drops them
+when it ends. See [bench/answers/README.md](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/answers/README.md).
 
 `src/pseudogate/demo/manifest.json` comes from the dbt project in
 `examples/shop_dbt`: run `dbt parse` there with a `shop_demo` profile for

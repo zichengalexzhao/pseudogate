@@ -1,0 +1,29 @@
+name: answer-bench
+# The answer bench (bench/answers): each query of a fixed list run straight on the demo shop and
+# clinic in DuckDB and through pseudogate, and whether any answer changed or got worse than the
+# committed baseline. It takes seconds, so it runs on every pull request and push to main.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  answers:
+    name: answer-bench
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - run: uv sync
+      - name: Run the bench on DuckDB against the committed baseline
+        run: uv run python -m bench.answers --databases duckdb --baseline bench/answers/baseline.json --out bench-results
+      - name: Add the report to the job summary
+        if: always() && hashFiles('bench-results/answer-bench.md') != ''
+        run: cat bench-results/answer-bench.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always() && hashFiles('bench-results/answer-bench.json') != ''
+        with:
+          name: answer-bench
+          path: bench-results/
