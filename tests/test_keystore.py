@@ -3,20 +3,23 @@
 Intent, from the secret-store part of the approved setup page plan: the token key sat in plain
 text in an MCP client's user file and a database password was pasted there by hand, where an
 agent's ordinary file read reaches both. `pseudogate secret set|remove|list --connection NAME
-[ITEM]` keeps them in the macOS Keychain, Windows Credential Manager or the Secret Service,
-under service pseudogate and account CONNECTION/ITEM. set reads the value with no echo and
+[ITEM]` keeps them in the macOS Keychain, Windows Credential Manager, or the Secret Service or
+KWallet on Linux, under service pseudogate and account CONNECTION/ITEM. set reads the value with no echo and
 refuses unless its input and output are a terminal, so an agent's shell tool cannot run it and
 no value is a command argument. list names each item and whether it is set. Where there is no
 system store, each command stops with one error, and a secret never goes to a file instead.
 Nothing prints, logs or returns a secret, also not in an error.
 
 Every test uses an in-memory keyring backend (tests/memory_keyring.py) and never a real store.
-The tests of set start the real command in a child process with its own session, stdin and
-stdout on a pseudo-terminal as in a person's terminal, and type the value once the prompt shows.
+The tests of set start the real command in a child process whose controlling terminal is a
+pseudo-terminal, with stdin and stdout on it as in a person's terminal, and type the value once
+the prompt shows.
 """
 
 from __future__ import annotations
 
+import fcntl
+import getpass
 import hashlib
 import io
 import json
@@ -25,6 +28,7 @@ import pty
 import select
 import subprocess
 import sys
+import termios
 import time
 from pathlib import Path
 
@@ -74,11 +78,20 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def controlling_terminal():
+    # The pseudo-terminal on stderr becomes the child's controlling terminal, as a person's terminal
+    # is, so getpass reads it through /dev/tty and Ctrl-C there interrupts the child. Without this,
+    # /dev/tty would be the terminal running the tests.
+    os.setsid()
+    fcntl.ioctl(2, termios.TIOCSCTTY, 0)
+
+
 def secret_in_terminal(
     args, tmp_path, *, typed=None, backend="MemoryKeyring", entries=None, stdin_terminal=True, stdout_terminal=True, timeout=60
 ):
     """Run `pseudogate secret ARGS` in a child process whose store holds ``entries`` (account to
-    value), and type ``typed`` once the prompt shows.
+    value), and type ``typed`` once the prompt shows: text is followed by Enter, bytes are sent as
+    they are.
 
     Returns the exit code, every byte it wrote (the pseudo-terminal, which shows anything echoed,
     and piped stdout), and the digests of what the store holds afterwards. With stdin piped,
@@ -94,14 +107,13 @@ def secret_in_terminal(
         stdout=slave if stdout_terminal else subprocess.PIPE,
         stderr=slave,
         env=env,
-        # No controlling terminal, so getpass reads the pseudo-terminal on stdin, not /dev/tty,
-        # which would be the terminal running the tests.
-        start_new_session=True,
+        preexec_fn=controlling_terminal,
     )
     os.close(slave)
+    keys = typed if isinstance(typed, bytes) or typed is None else f"{typed}\n".encode()
     if process.stdin is not None:
         try:
-            process.stdin.write(f"{typed}\n".encode())
+            process.stdin.write(keys)
             process.stdin.close()
         except BrokenPipeError:  # it refused and exited before reading
             pass
@@ -122,7 +134,7 @@ def secret_in_terminal(
                 break
             output += chunk
             if typed is not None and output.endswith(b"(typing is hidden): "):
-                os.write(master, f"{typed}\n".encode())
+                os.write(master, keys)
                 typed = None
         if process.stdout is not None:
             output += process.stdout.read()
@@ -215,6 +227,44 @@ def test_an_empty_answer_saves_nothing(tmp_path):
     assert (code, output, saved) == (2, f"{PROMPT}\npseudogate: an empty secret is not saved\n", {})
 
 
+def test_a_typed_value_that_is_not_text_is_refused_without_quoting_any_of_it(tmp_path):
+    # 0xe9 alone is not UTF-8; the codec's own error would name that byte and its position.
+    code, output, saved = secret_in_terminal(
+        ["set", "--connection", "shop", "database-password"], tmp_path, typed=b"made-up\xe9password\n"
+    )
+    assert (code, output, saved) == (
+        2,
+        f"{PROMPT}\npseudogate: what was typed could not be read as text, so nothing was saved\n",
+        {},
+    )
+
+
+@pytest.mark.parametrize("key", [b"\x04", b"\x03"], ids=["ctrl-d", "ctrl-c"])
+def test_ctrl_d_or_ctrl_c_at_the_prompt_saves_nothing(tmp_path, key):
+    code, output, saved = secret_in_terminal(["set", "--connection", "shop", "database-password"], tmp_path, typed=key)
+    assert (code, output, saved) == (2, f"{PROMPT}\npseudogate: stopped at the prompt, so nothing was saved\n", {})
+
+
+class FakeTerminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def test_a_terminal_that_cannot_hide_typing_is_refused_before_anything_is_read(store, monkeypatch, caplog, capsys):
+    # Where getpass can turn echo off on neither /dev/tty nor stdin, as on Windows when stdin is
+    # not the console, it calls its fallback, which warns and then reads with echo on.
+    monkeypatch.setattr(getpass, "getpass", lambda prompt: getpass.fallback_getpass(prompt))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(MADE_UP_PASSWORD + "\n"))
+    args, extra = parse_secret_args(["set", "--connection", "shop", "database-password"])
+    assert run_secret(args, extra, FakeTerminal(), FakeTerminal()) == 2
+    assert (store.entries, caplog.messages, capsys.readouterr().err) == (
+        {},
+        ["this terminal cannot hide what is typed, so the secret was not read. Nothing was saved"],
+        "",
+    )
+    assert sys.stdin.read() == MADE_UP_PASSWORD + "\n"
+
+
 def test_without_a_system_store_set_stops_before_asking_for_the_value(tmp_path):
     code, output, saved = secret_in_terminal(["set", "--connection", "shop", "database-password"], tmp_path, typed=MADE_UP_PASSWORD, backend="none")
     assert (code, output, saved) == (2, f"pseudogate: {NO_STORE}\n", {})
@@ -283,6 +333,23 @@ def test_each_secret_is_kept_under_service_pseudogate_and_account_connection_sla
     }
     assert (keystore.read("shop", "token-key"), keystore.read("shop", "database-password")) == (MADE_UP_KEY, None)
     assert (keystore.delete("shop", "token-key"), keystore.delete("shop", "token-key")) == (True, False)
+
+
+class AsciiOnlyStore(MemoryKeyring):
+    """A store whose backend encodes the value as ASCII; the codec's error names a character of it."""
+
+    def set_password(self, service, username, password):
+        super().set_password(service, username, password.encode("ascii").decode())
+
+
+def test_a_store_error_from_a_text_codec_gives_only_its_class(monkeypatch):
+    backend = AsciiOnlyStore()
+    monkeypatch.setitem(keystore.SYSTEM_STORES, "test_keystore.AsciiOnlyStore", "the test store")
+    monkeypatch.setattr(keyring.core, "_keyring_backend", backend)
+    with pytest.raises(keystore.StoreError) as refused:
+        keystore.save("shop", "database-password", "made-up-pässword")
+    assert str(refused.value) == "the test store could not save database-password for connection shop: UnicodeEncodeError"
+    assert backend.entries == {}
 
 
 class PlainFileStandIn(MemoryKeyring):

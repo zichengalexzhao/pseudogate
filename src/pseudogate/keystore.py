@@ -151,9 +151,10 @@ def _refused(backend, verb: str, where: str, error: Exception, value: str | None
 
 
 def _detail(error: Exception, value: str | None = None) -> str:
-    """The error's own words, or only its class when they hold the value being saved."""
+    """The error's own words, or only its class when they could quote the secret: when they hold
+    the value, or come from a text codec, whose words name one character of it and its position."""
     text = str(error).strip()
-    if not text or (value and value in text):
+    if not text or isinstance(error, UnicodeError) or (value and value in text):
         return type(error).__name__
     return text
 

@@ -1326,7 +1326,8 @@ SECRET_EXTRA = (
     "Nothing was changed"
 )
 _ECHO_ON = "this terminal cannot hide what is typed, so the secret was not read. Nothing was saved"
-_STOPPED = "nothing was typed, so nothing was saved"
+_STOPPED = "stopped at the prompt, so nothing was saved"
+_NOT_TEXT = "what was typed could not be read as text, so nothing was saved"
 _OTHER_KEY = "tokens made with the earlier key will not match tokens made with another key"
 
 
@@ -1406,7 +1407,8 @@ def run_secret(args: argparse.Namespace, extra: list[str], stdin, stdout) -> int
 
 
 def _read_hidden(prompt: str) -> str | None:
-    """What the person types, with echo off, or None after logging why nothing was read."""
+    """What the person types, with echo off and encodable as UTF-8, or None after logging why
+    nothing was read. No message quotes what was typed."""
     import getpass
     import warnings
 
@@ -1414,12 +1416,24 @@ def _read_hidden(prompt: str) -> str | None:
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         try:
-            return getpass.getpass(prompt)
+            value = getpass.getpass(prompt)
         except getpass.GetPassWarning:
             logger.error("%s", _ECHO_ON)
-        except (EOFError, KeyboardInterrupt):
-            logger.error("%s", _STOPPED)
-    return None
+            return None
+        # A byte the terminal's encoding cannot read raises an error that names the byte and its
+        # position in the secret.
+        except (UnicodeError, EOFError, KeyboardInterrupt) as stopped:
+            print(file=sys.stderr)  # getpass ends the prompt's line only after it read a value
+            logger.error("%s", _NOT_TEXT if isinstance(stopped, UnicodeError) else _STOPPED)
+            return None
+    # Read through stdin's surrogateescape, as in a C locale, such a byte arrives as a character
+    # that encoding the value later would name in the same way.
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        logger.error("%s", _NOT_TEXT)
+        return None
+    return value
 
 
 def prepare_sign_in(args: argparse.Namespace):
