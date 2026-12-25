@@ -363,7 +363,9 @@ def test_a_domain_is_served_from_10_different_addresses_counted_in_lowercase(tmp
         [f"buyer{n}@example.org" for n in range(10)]
         # Nine addresses, one written twice in other case and spacing, so ten rows.
         + [f"buyer{n}@example.net" for n in range(9)] + [" BUYER0@Example.NET "]
-        + [None, "no address", "trailing@"]
+        + [None, "no address", "trailing@", '"sales@desk"@example.org']
+        + [f"contact{n}@other" for n in range(10)]
+        + [f"delivery note {n}@example.net" for n in range(10)]
     )
     with duckdb.connect(str(source)) as con:
         con.execute("CREATE TABLE mailing (id INTEGER, email VARCHAR)")
@@ -378,7 +380,7 @@ def test_a_domain_is_served_from_10_different_addresses_counted_in_lowercase(tmp
         first = gateway.run_query("SELECT email_domain FROM mailing WHERE id = 0")
     finally:
         gateway.backend.close()
-    assert table_rows(grouped) == [["example.org", "10"], ["other", "10"], ["NULL", "3"]]
+    assert table_rows(grouped) == [["example.org", "11"], ["other", "10"], ["NULL", "23"]]
     assert table_rows(first) == [["example.org"]]
 
 
@@ -398,6 +400,16 @@ def test_a_domain_that_differs_only_in_an_accent_is_counted_apart(mysql_server, 
         gateway = open_gateway("mysql", mysql_server.url(MYSQL_READER), "--config", str(config), monkeypatch=monkeypatch)
         try:
             rows = table_rows(gateway.run_query("SELECT DISTINCT email_domain FROM pseudogate_mailing"))
+            with conn.cursor() as cursor:
+                more = ["buyer9@example.org"] + [f"buyer{i}@exämple.org" for i in range(10, 20)]
+                cursor.executemany("INSERT INTO pseudogate_mailing VALUES (%s, %s)", list(enumerate(more, 10)))
+            grouped = table_rows(gateway.run_query(
+                "SELECT email_domain, count(*) FROM pseudogate_mailing GROUP BY 1 ORDER BY 1"
+            ))
+            filtered = table_rows(gateway.run_query(
+                "SELECT count(*) FROM pseudogate_mailing WHERE email_domain IN ('example.org', 'exämple.org') "
+                "AND email_domain = 'exämple.org'"
+            ))
         finally:
             gateway.backend.close()
     finally:
@@ -405,6 +417,8 @@ def test_a_domain_that_differs_only_in_an_accent_is_counted_apart(mysql_server, 
             cursor.execute("DROP TABLE IF EXISTS pseudogate_mailing")
         conn.close()
     assert rows == [["other"]]
+    assert grouped == [["example.org", "10"], ["exämple.org", "11"]]
+    assert filtered == [["11"]]
 
 
 @pytest.mark.parametrize(
@@ -428,6 +442,52 @@ def test_a_domain_part_tested_against_a_domain_it_does_not_hold_is_refused(shop_
     assert refused.reason == "small-domain"
     assert str(refused) == small_domain(shop_with_domains, domain)
     assert (small, large) == ([["24"]], [["14"]])
+
+
+def test_domain_comparisons_follow_a_scoped_column_not_its_spelling(duckdb_with_domains):
+    # Review: only the pass-through alias refers to the protected part; a local same-named
+    # column from another relation must not inherit the newsletter's domain restrictions.
+    renamed = refusal(
+        duckdb_with_domains,
+        "WITH signups(domain) AS (SELECT email_domain FROM newsletter_signups) "
+        "SELECT count(*) FROM signups WHERE ((domain)) = ('example.com')",
+    )
+    unrelated = duckdb_with_domains.run_query(
+        "WITH summary AS (SELECT email_domain, count(*) AS n FROM newsletter_signups GROUP BY 1) "
+        "SELECT (SELECT email_domain FROM (SELECT 'example.com' AS email_domain) AS note "
+        "WHERE email_domain = 'example.com'), n FROM summary"
+    )
+    assert str(renamed) == small_domain(duckdb_with_domains, "example.com")
+    assert table_rows(unrelated) == [["example.com", "24"]]
+
+
+def test_domain_parts_require_email_tokens_and_config_hints_qualify_ambiguous_tables(tmp_path, monkeypatch):
+    # Review: the opt-in only serves the part of a protected email column, and an example
+    # must not silently opt a same-named table in from another schema.
+    source = build_demo_duckdb(tmp_path / "shop.duckdb")
+    with duckdb.connect(str(source)) as con:
+        con.execute("CREATE SCHEMA archive")
+        con.execute("CREATE TABLE archive.customers AS SELECT id, email FROM customers")
+    settings = yaml.safe_load(DEMO_CONFIG.read_text())
+    settings.pop("dbt_manifest")
+    settings["personal"].pop("*.email")
+    settings["personal"].pop("customers.email")
+    settings["personal"]["main.customers.email"] = "EMAIL"
+    settings["public"] = ["archive.customers.email"]
+    settings["parts"] = {"archive.customers.email": "domain"}
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(yaml.safe_dump(settings))
+    gateway = open_gateway("duckdb", str(source), "--schema", "main", "--schema", "archive", "--config", str(config),
+                           monkeypatch=monkeypatch)
+    try:
+        schema = gateway.schema()
+        archive = next(line for line in schema.splitlines() if line.startswith("archive.customers("))
+        assert "email_domain" not in archive
+        assert "main.customers.email: domain" in schema.splitlines()[-1]
+        assert "main.customers.email: domain" in str(refusal(gateway, "SELECT email_domain FROM main.customers"))
+        assert "main.customers.email: domain" in str(refusal(gateway, "SELECT split_part(email, '@', 2) FROM main.customers"))
+    finally:
+        gateway.backend.close()
 
 
 def test_a_domain_typed_with_a_capital_is_refused_with_its_lowercase(duckdb_with_domains):
@@ -561,14 +621,17 @@ def test_the_audit_line_keeps_the_query_that_read_which_typed_domains_the_part_h
     try:
         gateway.run_query("SELECT count(*) FROM customers WHERE email_domain IN ('example.com', 'other')")
         gateway.run_query("SELECT count(*) FROM customers WHERE email_domain = 'other'")
+        refusal(gateway, "SELECT count(*) FROM newsletter_signups WHERE email_domain = 'example.com'")
     finally:
         gateway.backend.close()
         gateway.audit.close()
-    first, second = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+    first, second, stopped = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
     assert first["parts"] == [{"table": "main.customers", "column": "email_domain", "part_of": "email", "part": "domain"}]
     assert [sql.split(" FROM (SELECT ")[0] for sql in first["domain_sql"]] == ['SELECT DISTINCT "part"']
     assert first["domain_sql"][0].endswith(""" AS "part" FROM "main"."customers") AS t WHERE "part" IN ('example.com')""")
     assert "domain_sql" not in second  # 'other' is always held, so nothing is read for it
+    assert stopped["reason"] == "small-domain" and stopped["domain_sql"]
+    assert stopped["rewritten_sql"] is None
 
 
 def test_serve_pg_lists_the_domain_part_as_text_and_refuses_a_bound_domain_it_does_not_hold(shop_with_domains):

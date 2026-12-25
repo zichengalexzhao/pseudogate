@@ -8,7 +8,7 @@ import difflib
 import logging
 import re
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from . import parts as part_rules
 from . import phi as phi_rules
@@ -102,6 +102,12 @@ class _OnDemand:
         self._used = True
         refresh.on_demand()
         return self._gateway.catalog is not catalog
+
+
+@dataclass
+class _DomainBudget:
+    deadline: float | None = None
+    scanned: int = 0
 
 
 class Gateway:
@@ -249,7 +255,7 @@ class Gateway:
         # here, not only in the refusal a query on the token would get.
         off = [(t, c) for t in catalog.tables for c in t.columns if part_rules.unlisted(t, c)]
         if off:
-            lines.append(part_rules.off_note(off))
+            lines.append(part_rules.off_note(off, catalog.tables))
         logger.info("schema ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
@@ -422,13 +428,14 @@ class Gateway:
 
     def _query(self, entry: Entry, max_rows: int) -> Result:
         on_demand = _OnDemand(self)
+        budget = _DomainBudget()
         while True:
             try:
-                return self._query_once(entry, max_rows, on_demand)
+                return self._query_once(entry, max_rows, on_demand, budget)
             except _ReadAgain:
                 continue
 
-    def _query_once(self, entry: Entry, max_rows: int, on_demand: _OnDemand) -> Result:
+    def _query_once(self, entry: Entry, max_rows: int, on_demand: _OnDemand, budget: _DomainBudget) -> Result:
         sql, tool = entry.sql, entry.tool
         cleaner = self.cleaner
         try:
@@ -473,11 +480,18 @@ class Gateway:
             # error shows PERSONAL_MARK, never a token or stand-in.
             self._refuse_typed_personal_data(query, self.phi_cleaner if self.phi else cleaner)
             read_bytes = None
+            if query.domain_tests and max_rows and budget.deadline is None:
+                budget.deadline = time.monotonic() + self.backend.timeout
+            if budget.deadline is not None:
+                query = replace(query, deadline=budget.deadline, prior_scan_bytes=budget.scanned)
             if query.searches:
                 query, read_bytes = self._match_searches(query, catalog, entry, max_rows)
                 entry.query = query
             if query.domain_tests and max_rows:
-                self._refuse_unheld_domains(query, catalog, entry)
+                entry.main_not_attempted = True
+                self._refuse_unheld_domains(query, catalog, entry, budget)
+                query = replace(query, prior_scan_bytes=budget.scanned)
+            entry.main_not_attempted = False
             result = self.backend.execute(query, self.key, max_rows)
             if read_bytes is not None and result.bytes_scanned is not None:
                 result = replace(result, bytes_scanned=result.bytes_scanned + read_bytes)
@@ -524,12 +538,13 @@ class Gateway:
                 # The database's own error would quote the rewritten SQL and suggest a cast,
                 # which fails on a token too.
                 raise GatewayError(
-                    self._checked(token_type_error(entry.query.typed_tokens, entry.query.tables)),
+                    self._checked(token_type_error(entry.query.typed_tokens, entry.query.tables, catalog.tables)),
                     sqlstate=error.sqlstate,
                 ) from None
             if error.missing_column and entry.query is not None:
                 answer = missing_column_answer(
-                    error.missing_column, entry.query, phi=self.phi is not None, refresh=self.refresh is not None
+                    error.missing_column, entry.query, phi=self.phi is not None, refresh=self.refresh is not None,
+                    catalog_tables=catalog.tables,
                 )
                 if answer:
                     raise GatewayError(self._checked(answer), sqlstate=error.sqlstate) from None
@@ -574,7 +589,7 @@ class Gateway:
                     f"pseudogate turned keyword search off for it. {phi_rules.TEXT_USES}",
                 )
 
-    def _refuse_unheld_domains(self, query: Rewritten, catalog: Catalog, entry: Entry) -> None:
+    def _refuse_unheld_domains(self, query: Rewritten, catalog: Catalog, entry: Entry, budget: _DomainBudget) -> None:
         """Refuse a test of a domain part against a domain it does not hold (parts.domain_refusal).
 
         Such a domain is one that fewer than parts.FEW_ADDRESSES addresses have, or none, and the
@@ -593,8 +608,11 @@ class Gateway:
                 continue
             sql = part_rules.held_sql(column, asked, catalog.table_ref(table), catalog.dialect)
             entry.domain_sql.append(sql)
-            read = Rewritten(sql=sql, tables=[table], uses_key=False, log_sql=sql)
-            held = {row[0] for row in self.backend.execute(read, self.key, len(asked)).rows}
+            read = Rewritten(sql=sql, tables=[table], uses_key=False, log_sql=sql,
+                             deadline=budget.deadline, prior_scan_bytes=budget.scanned)
+            result = self.backend.execute(read, self.key, len(asked))
+            budget.scanned += result.bytes_scanned or 0
+            held = {row[0] for row in result.rows}
             for literal in asked:
                 if literal not in held:
                     raise Refused("small-domain", part_rules.domain_refusal(table, column, literal))
@@ -620,7 +638,7 @@ class Gateway:
             # Columns alone, as a Postgres client's Describe asks: no row is read, so no text is either.
             return replace(query, digests=unmatched), None
         cleaner = self.cleaner or self.column_cleaner
-        deadline = time.monotonic() + self.backend.timeout
+        deadline = query.deadline or time.monotonic() + self.backend.timeout
         entry.search_sql = []
         found: list[set[str]] = [set() for _ in query.searches]
         # Searches whose first queries are the same read the texts once.
@@ -949,7 +967,7 @@ def _schema_column(
     return " ".join(parts)
 
 
-def token_type_error(columns: list[Column], tables: list[Table] = ()) -> str:
+def token_type_error(columns: list[Column], tables: list[Table] = (), catalog_tables: list[Table] = ()) -> str:
     """The answer when the database rejects a query that needs a token column's stored type.
     ``tables`` are the query's, which say which part, if any, each column serves."""
     names = " and ".join(c.name for c in columns)
@@ -973,7 +991,7 @@ def token_type_error(columns: list[Column], tables: list[Table] = ()) -> str:
             f"returns {names} only as tokens."
         )
     hints = "".join(
-        part_rules.refusal_hint(next((t for t in tables if any(c is column for c in t.columns)), None), column)
+        part_rules.refusal_hint(next((t for t in tables if any(c is column for c in t.columns)), None), column, catalog_tables)
         for column in columns
     )
     return f"The database rejected the query. {facts}{hints}"
@@ -997,7 +1015,9 @@ def without_quoted_sql(message: str) -> str:
     return "\n".join(line for line in lines if line.strip())
 
 
-def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool, refresh: bool = False) -> str | None:
+def missing_column_answer(
+    missing: MissingColumn, query: Rewritten, *, phi: bool, refresh: bool = False, catalog_tables: list[Table] = (),
+) -> str | None:
     """The answer when the database reports a column that does not exist: which table lacks it,
     that table's columns, and the database's own close matches, or when it names none, the
     columns spelled most like the name.
@@ -1046,7 +1066,7 @@ def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool
         # DuckDB names no candidate for a column after the name of a subquery, as in o.totl, and
         # every table is read through one.
         answer += " The closest matches: " + ", ".join(near) + "."
-    return answer + ("" if phi else part_rules.unserved_hint(name, tables))
+    return answer + ("" if phi else part_rules.unserved_hint(name, tables, catalog_tables))
 
 
 def _changed_table_answer(name: str, query: Rewritten, *, phi: bool, refresh: bool) -> str | None:

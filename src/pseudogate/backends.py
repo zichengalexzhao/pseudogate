@@ -78,6 +78,15 @@ class QueryTimeout(DatabaseError):
         self.seconds = seconds
 
 
+def _remaining(query: Rewritten, seconds: float) -> float:
+    if query.deadline is None:
+        return seconds
+    remaining = query.deadline - time.monotonic()
+    if remaining <= 0:
+        raise QueryTimeout(seconds)
+    return min(seconds, remaining)
+
+
 def _milliseconds(seconds: float) -> int:
     # Postgres, BigQuery and MySQL take whole milliseconds. Postgres, MySQL and MariaDB read 0
     # as no limit, and MariaDB keeps whole microseconds, so a shorter limit would become none.
@@ -383,8 +392,8 @@ class DuckDBBackend:
 
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         params = query.params(key)
-        deadline = _Deadline(self._con, self.timeout)
         with self._lock:
+            deadline = _Deadline(self._con, _remaining(query, self.timeout))
             try:
                 with deadline:
                     cursor = self._con.execute(query.sql, params)
@@ -626,17 +635,20 @@ class PostgresBackend:
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         params = query.params(key)
         with self._lock:
+            seconds = _remaining(query, self.timeout)
             started = time.monotonic()
             try:
                 # RawCursor sends the SQL with $1 placeholders as is and the pads, and a keyword
                 # search's digests, as bind parameters, so the SQL text never carries them.
                 with self._psycopg.RawCursor(self._open()) as cursor:
+                    if query.deadline is not None:
+                        cursor.execute(f"SET LOCAL statement_timeout = {_milliseconds(seconds)}")
                     cursor.execute(query.sql, params)
                     columns = [d.name for d in cursor.description]
                     types = [d.type_code for d in cursor.description]
                     rows = cursor.fetchmany(max_rows + 1)
             except self._psycopg.Error as error:
-                if self._timed_out(error, started):
+                if self._timed_out(error, started, seconds):
                     raise QueryTimeout(self.timeout) from None
                 raise DatabaseError(
                     str(error).strip(),
@@ -694,11 +706,11 @@ class PostgresBackend:
             finally:
                 self._end_transaction()
 
-    def _timed_out(self, error, started: float) -> bool:
+    def _timed_out(self, error, started: float, seconds: float | None = None) -> bool:
         # An administrator's cancel gives 57014 too, so only a statement that ran the whole
         # limit counts as stopped by statement_timeout. This clock starts before the server's,
         # so it never reads less than the time the server counted.
-        return error.sqlstate == QUERY_CANCELED and time.monotonic() - started >= self.timeout
+        return error.sqlstate == QUERY_CANCELED and time.monotonic() - started >= (self.timeout if seconds is None else seconds)
 
     def _sample_percent(self, cursor, table: Table, rows: int) -> float | None:
         """The share of a table's pages to sample for ``rows`` rows, or None for a view or foreign table.
@@ -1087,7 +1099,19 @@ class MySQLBackend:
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         sql, args = bind_mysql(query.sql, key.params() if query.uses_key else [], query.digests)
         with self._lock:
+            seconds = _remaining(query, self.timeout)
+            conn = None
+            timer = "max_statement_time" if self.mariadb else "max_execution_time"
+
+            def limit(duration):
+                ms = _milliseconds(duration)
+                return ms / 1000 if self.mariadb else ms
+
             try:
+                if query.deadline is not None:
+                    conn = self._open()
+                    with conn.cursor() as settings:
+                        settings.execute(f"SET SESSION {timer} = %s", [limit(seconds)])
                 cursor = self._begin()
                 cursor.execute(sql, args)
                 columns = [d[0] for d in cursor.description or ()]
@@ -1101,6 +1125,9 @@ class MySQLBackend:
                 raise self._error(error) from None
             finally:
                 self._end_transaction()
+                if conn is not None and conn.open:
+                    with conn.cursor() as settings:
+                        settings.execute(f"SET SESSION {timer} = %s", [limit(self.timeout)])
         return Result(columns, list(rows[:max_rows]), truncated=len(rows) > max_rows, types=types)
 
     def sample(
@@ -1229,6 +1256,10 @@ class BigQueryBackend:
         self._client = client or bigquery.Client(project=settings.project, location=settings.location)
         self._constraints: dict[tuple[str, str], object] = {}
 
+    @property
+    def timeout(self) -> float:
+        return self.settings.query_timeout
+
     def _kind(self, field) -> str | None:
         names = list(getattr(field.policy_tags, "names", None) or []) if field.policy_tags else []
         if names:
@@ -1333,6 +1364,13 @@ class BigQueryBackend:
         cap = self.settings.max_bytes
         seconds = self.settings.query_timeout
         started = None
+
+        def call_limits():
+            if query.deadline is None:
+                return {}
+            remaining = _remaining(query, seconds)
+            return {"timeout": remaining, "retry": self._bigquery.DEFAULT_RETRY.with_deadline(remaining)}
+
         try:
             if query.scanned is None or max_rows == 0:
                 dry = self._dry_run(query, key)
@@ -1357,11 +1395,13 @@ class BigQueryBackend:
                 query.sql,
                 job_config=self._job_config(key, query, maximum_bytes_billed=cap, job_timeout_ms=_milliseconds(seconds)),
             )
-            columns, types, rows = self._read_until(job, max_rows + 1, started + seconds)
+            columns, types, rows = self._read_until(job, max_rows + 1, query.deadline or started + seconds)
         except GoogleAPICallError as error:
             # BigQuery stops a job at job_timeout_ms itself and reports it failed. This clock
             # started before the job was created, so it never reads less than BigQuery's.
-            if started is not None and time.monotonic() - started >= seconds:
+            now = time.monotonic()
+            if ((query.deadline is not None and now >= query.deadline)
+                    or (started is not None and now - started >= seconds)):
                 raise QueryTimeout(seconds) from None
             raise _bigquery_error(error) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, bytes_scanned=scanned, types=types)

@@ -682,8 +682,8 @@ parts:
   test against such an area's digits, such as `zip_zip3 = '821'`, is refused (reason
   `small-area`), since no row holds them; compare it with `'000'` to count those areas together.
   The year and ZIP parts are worked out with the SQL PHI mode uses.
-- `domain`, on a text column, serves `<column>_domain`: the text after the address's last `@`,
-  in lowercase, or `NULL` where the column is `NULL` or holds no `@` with text after it. A
+- `domain`, on a text column that serves tokens, serves `<column>_domain`: the DNS-style
+  domain after the address's last `@`, in lowercase, or `NULL` for a missing or malformed address. A
   domain that fewer than 10 different addresses in the table share comes back as `other`, so a
   part never singles out an address at a small domain, such as a person's own. The database
   counts the addresses over the whole table, each in lowercase with its spaces trimmed, so a
@@ -694,7 +694,8 @@ parts:
   `small-domain`), in the same words whether no address or a few have it; compare it with
   `'other'` to count the small domains together. To tell, pseudogate first runs a query of its own
   that reads which of the domains the query names the part holds, and the audit log keeps it.
-  A domain typed with a capital letter is refused with its lowercase spelling. Counting the
+  These reads share the request's time limit and, on BigQuery, its byte limit. BigQuery replies
+  count both scans. A domain typed with a capital letter is refused with its lowercase spelling. Counting the
   addresses reads every row of the table, so a query that names the part does too, whatever
   its filter.
 
@@ -2148,8 +2149,8 @@ ranges, get no line. It is off unless set. A line holds:
 | `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter`; for a statement `serve-pg` refuses itself, why, such as `statements`, `setting`, `transaction`, `failed-transaction` or `function-call`; for `error`, `timeout` when the query ran past `query_timeout` and was stopped |
 | `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in; null for `reveal` and `token` |
 | `token` | for `reveal`, the token looked up; absent otherwise |
-| `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
-| `domain_sql` | for a test of an email domain part against typed domains, the query that read which of them the part holds, one per tested part; absent otherwise |
+| `rewritten_sql` | the result query as rewritten; null when no result query was rewritten or a domain check stopped it before the backend attempted it |
+| `domain_sql` | the auxiliary queries the backend attempted to check which typed domains a part holds, one per tested part; absent otherwise |
 | `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, with any conditions copied from the search's `WHERE`, one per different query; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql`, which on MySQL and MariaDB writes them into the statement the server receives, and never written here |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |
@@ -2386,9 +2387,10 @@ those are installed, and skip those checks when not. Optional suites:
   services.
 - BigQuery: set `PSEUDOGATE_TEST_BIGQUERY_PROJECT` to a project (a free sandbox
   works). The tests load the demo tables, and two copies of `orders` partitioned by
-  `customer_id` ranges and by load day, into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
-  (default `pseudogate_demo`), create a view `order_tickets` over `orders` there, and leave
-  the dataset in place for the next run. They use
+  `customer_id` ranges and by load day, into a scratch dataset with the prefix from
+  `PSEUDOGATE_TEST_BIGQUERY_DATASET` (default `pseudogate_demo`) and a unique suffix. They
+  create a view `order_tickets` over `orders` there, then delete the scratch dataset and verify
+  it is gone, even if a test fails. They use
   Application Default Credentials, or an access token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
 
 The leak fuzzer, `tests/test_leak_fuzz.py`, generates SELECT statements over the demo shop and clinic from a grammar and runs them through the gateway in four setups (name rules only, value detection, strict and PHI mode). It fails on a raw value of a column the setup tokenizes or withholds, on anything but a refusal raised by the gateway, and on a refusal with no reason code, and prints the seed and a minimized statement. The default run uses a fixed seed and 2,000 statements on DuckDB. Set `PSEUDOGATE_FUZZ_SEED`, `PSEUDOGATE_FUZZ_COUNT` and `PSEUDOGATE_FUZZ_BACKENDS` (`duckdb`, `postgres`, `mysql`, comma-separated) to run another seed or database; the weekly `leak-fuzz` workflow draws a fresh seed and prints it in its log.

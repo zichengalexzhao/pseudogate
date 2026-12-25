@@ -60,9 +60,12 @@ class Table:
 
     @property
     def parts(self) -> list[Column]:
-        """The columns whose part is served: a hidden column serves none, and neither does one whose
-        part's name the table already has, which a query would read instead."""
-        return [c for c in self.columns if c.part and not c.hidden and not self.has_name(c.part_name)]
+        """Use the current kind: a value scan can tokenize a domain source after its rule is loaded."""
+        return [
+            c for c in self.columns
+            if c.part and not c.hidden and not self.has_name(c.part_name)
+            and (c.part != "domain" or c.kind)
+        ]
 
     def has_name(self, name: str) -> bool:
         """Whether a column or pseudo-column of the table has this name."""

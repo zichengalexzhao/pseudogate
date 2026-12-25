@@ -20,7 +20,8 @@ from functools import lru_cache
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import ParseError, TokenError
+from sqlglot.errors import OptimizeError, ParseError, TokenError
+from sqlglot.optimizer.scope import Scope, traverse_scope
 from sqlglot.tokens import TokenType
 
 from . import parts as part_rules
@@ -223,6 +224,8 @@ class Rewritten:
     # column it is a part of and that text, in order. The gateway refuses the query when the part
     # holds no such domain, which only the database can tell.
     domain_tests: tuple[tuple[Table, Column, tuple[str, ...]], ...] = ()
+    deadline: float | None = None  # shared monotonic deadline when a domain answer needs several reads
+    prior_scan_bytes: int = 0  # BigQuery bytes that earlier domain reads spent
     # BigQuery: the bytes a dry run already made for this SQL said it scans, so the backend need
     # not make another. None when no dry run was made.
     scanned: int | None = None
@@ -288,7 +291,7 @@ def rewrite(
         # A whole row read as one value, as in to_json(c), gets no part: its refusal names the row.
         if not isinstance(found, Column):
             return ""
-        return part_rules.refusal_hint(owners.get(id(found)), found)
+        return part_rules.refusal_hint(owners.get(id(found)), found, catalog.tables)
 
     typed_text = _typed_text(tree)
     swaps: list[tuple[exp.Literal, str]] = []
@@ -309,7 +312,7 @@ def rewrite(
         token_column = _token_column_finder(sources)
         _refuse_typed_filters(tree, token_column, dialect, hint)
         _refuse_small_areas(tree, sources, named_parts)
-        domain_tests = _domain_tests(tree, sources, named_parts)
+        domain_tests = _domain_tests(tree, sources, named_parts, dialect)
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
         pieces, searches = phi_rules.check_text(tree, sources, words, searchable, dialect=dialect)
@@ -1098,7 +1101,7 @@ def _token_subquery(
             projection.append(exp.alias_(exp.column(name), pseudo_column_alias(name), quoted=True))
     for column in table.parts:
         if birth_cutoff is None and ascii_lower(column.part_name) in named_parts:
-            part = part_rules.sql(column, exp.column(column.name, quoted=True))
+            part = part_rules.sql(column, exp.column(column.name, quoted=True), dialect)
             projection.append(exp.alias_(part, column.part_name, quoted=True))
     subquery = exp.Subquery(this=exp.select(*projection).from_(inner))
     alias = node.args.get("alias") or exp.TableAlias(this=node.this.copy())
@@ -1267,14 +1270,107 @@ def _refuse_small_areas(tree: exp.Expression, sources: list[tuple[exp.Table, Tab
             raise Refused("small-area", message)
 
 
+_DomainOwner = tuple[Table, Column]
+_DomainLayout = list[tuple[str, _DomainOwner | None]]
+
+
 def _domain_tests(
-    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str]
+    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str], dialect: str
 ) -> tuple[tuple[Table, Column, tuple[str, ...]], ...]:
-    """The domain parts tested with =, <> or IN against typed text, each once with every text it
-    is tested against (Rewritten.domain_tests)."""
+    """Resolve literal tests against the domain part a scope actually reads, not a like-named column."""
+    if not any(c.part == part_rules.DOMAIN and ascii_lower(c.part_name) in named_parts
+               for _, table in sources for c in table.parts):
+        return ()
+    physical = {id(node): table for node, table in sources}
+    scopes = traverse_scope(tree)
+    by_select = {id(scope.expression): scope for scope in scopes}
+    layouts: dict[Scope, _DomainLayout | None] = {}
+    relations: dict[Scope, dict[str, tuple[_DomainLayout | None, Table | None]]] = {}
+    fold = (lambda name: name) if dialect == "postgres" else ascii_lower
+
+    def name(identifier: exp.Identifier) -> str:
+        return normalize(identifier, dialect) if dialect == "postgres" else ascii_lower(identifier.name)
+
+    def resolve(side: exp.Expression, scope: Scope) -> _DomainOwner | None:
+        side = side.unnest()
+        if not isinstance(side, exp.Column) or not isinstance(side.this, exp.Identifier):
+            return None
+        key = name(side.this)
+        visible = relations.get(scope, {})
+        if side.table:
+            qualifier = name(side.args["table"])
+            if qualifier not in visible and scope.can_be_correlated and scope.parent:
+                return resolve(side, scope.parent)
+            candidates = [visible[qualifier]] if qualifier in visible else []
+        else:
+            candidates = list(visible.values())
+        if not candidates or any(layout is None for layout, _ in candidates):
+            return None
+        matched = [owner for layout, _ in candidates for column, owner in layout if column == key]
+        return matched[0] if len(matched) == 1 else None
+
+    for scope in scopes:
+        visible = relations[scope] = {}
+        try:
+            selected = scope.selected_sources
+        except OptimizeError:
+            layouts[scope] = None
+            continue  # The database can report ambiguous source aliases.
+        for alias, (node, source) in selected.items():
+            table = physical.get(id(source))
+            if table is None:
+                layout = layouts.get(source) if isinstance(source, Scope) else None
+            else:
+                layout = [(fold(c.name), None) for c in table.columns if not c.hidden]
+                layout += [(fold(n), None) for n in table.pseudo_columns]
+                layout += [(fold(c.part_name), (table, c) if c.part == part_rules.DOMAIN else None)
+                           for c in table.parts if ascii_lower(c.part_name) in named_parts]
+            if layout is not None and node.alias_column_names:
+                layout = [(fold(key), owner) for key, (_, owner) in zip(node.alias_column_names, layout)] + layout[len(node.alias_column_names):]
+            node_alias = node.args.get("alias")
+            identifier = node_alias.this if node_alias is not None else node.this
+            key = name(identifier) if isinstance(identifier, exp.Identifier) else fold(alias)
+            visible[key] = layout, table
+        if not isinstance(scope.expression, exp.Select) or scope.expression.args.get("kind"):
+            layouts[scope] = None
+            continue
+        output: _DomainLayout = []
+        for item in scope.expression.expressions:
+            if _is_star(item):
+                star = item.this if isinstance(item, exp.Column) else item
+                if any(star.args.values()) or any(j.args.get("using") or j.args.get("method")
+                                                 for j in scope.expression.args.get("joins") or []):
+                    break
+                choices = ([visible[name(item.args["table"])]] if isinstance(item, exp.Column)
+                           and name(item.args["table"]) in visible else list(visible.values()))
+                if any(layout is None for layout, _ in choices):
+                    break
+                for layout, table in choices:
+                    output.extend((key, owner) for key, owner in layout
+                                  if table is None or table.has_name(key))
+            else:
+                operand = item.this if isinstance(item, exp.Alias) else item
+                identifier = item.args.get("alias") if isinstance(item, exp.Alias) else getattr(operand.unnest(), "this", None)
+                key = name(identifier) if isinstance(identifier, exp.Identifier) else fold(item.output_name)
+                output.append((key, resolve(operand, scope)))
+        else:
+            layouts[scope] = [(fold(key), owner) for key, (_, owner) in zip(scope.outer_columns, output)] + output[len(scope.outer_columns):]
+            continue
+        layouts[scope] = None
+
     found: dict[int, tuple[Table, Column, dict[str, None]]] = {}
-    for table, column, literal in _part_literal_tests(tree, sources, named_parts, part_rules.DOMAIN):
-        found.setdefault(id(column), (table, column, {}))[2][literal] = None
+    for test in tree.find_all(*_EQUALITY_TESTS):
+        scope = by_select.get(id(test.find_ancestor(exp.Select)))
+        if scope is None:
+            continue
+        pairs = ((test.this, other) for other in test.expressions) if isinstance(test, exp.In) else (
+            (test.this, test.expression), (test.expression, test.this),
+        )
+        for side, literal in pairs:
+            literal = literal.unnest()
+            if isinstance(literal, exp.Literal) and literal.is_string and (owner := resolve(side, scope)):
+                table, column = owner
+                found.setdefault(id(column), (table, column, {}))[2][literal.this] = None
     return tuple((table, column, tuple(literals)) for table, column, literals in found.values())
 
 

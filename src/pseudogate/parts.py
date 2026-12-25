@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 
 from sqlglot import exp
 
@@ -108,6 +109,8 @@ def problems(tables: list[Table], rules: list[Label]) -> list[str]:
                 found.append(f"{name} is {column.type}, and a {part} part needs {NEEDS[part]}, so it serves none")
             elif column.hidden:
                 found.append(f"{name} is hidden by its name, so it serves no part")
+            elif part == DOMAIN and not column.kind:
+                found.append(f"{name} does not serve tokens, so it serves no domain part")
             elif column not in table.parts:
                 found.append(
                     f"{table.display_name} already has a column named {column.part_name}, so {column.name}'s "
@@ -129,13 +132,13 @@ def log_parts(tables: list[Table], rules: list[Label]) -> None:
         logger.warning("%s", problem)
 
 
-def sql(column: Column, value: exp.Expression) -> exp.Expression:
+def sql(column: Column, value: exp.Expression, dialect: str) -> exp.Expression:
     """The part, computed in the database from the stored value: a whole-number year, the first 3
     ZIP digits as text, 000 for a small area, or the email domain as text, other for a small one."""
     if column.part == YEAR:
         return exp.Cast(this=phi_rules.year_of(value), to=exp.DataType.build("INT"))
     if column.part == DOMAIN:
-        return _domain(value)
+        return _domain(value, dialect)
     return phi_rules.zip3_of(value, phi_rules.type_class(column.type) == "number")
 
 
@@ -143,19 +146,31 @@ def _address(value: exp.Expression) -> exp.Expression:
     return exp.Lower(this=exp.Trim(this=exp.Cast(this=value, to=exp.DataType.build("TEXT"))))
 
 
-def domain_of(value: exp.Expression) -> exp.Expression:
-    """The text after an address's last @, in lowercase; NULL for NULL, for text with no @ and for
-    text that ends with one. An address's local part may hold a quoted @, its domain never does."""
-    backwards = exp.Reverse(this=_address(value))
+def domain_of(value: exp.Expression, dialect: str) -> exp.Expression:
+    """Only DNS-style domains of addresses count. The last @ can follow a quoted local part."""
+    address = _address(value)
+    chars = "[:alnum:]" if dialect == "postgres" else r"\p{L}\p{N}"
+    label = f"[{chars}]([{chars}-]{{0,61}}[{chars}])?"
+    atom = f"[{chars}!#$%&'*+/=?^_`{{|}}~-]+"
+    local = rf'({atom}(\.{atom})*|"([^"\\[:cntrl:]]|\\[^[:cntrl:]])+")'
+    end = r"\Z" if dialect == "postgres" else r"\z"
+    pattern = exp.Literal.string(rf"^{local}@({label}\.)+{label}{end}")
+    if dialect == "mysql":
+        # MariaDB has REGEXP_INSTR but not MySQL's REGEXP_LIKE.
+        valid = exp.GT(this=exp.Anonymous(this="REGEXP_INSTR", expressions=[address.copy(), pattern]),
+                       expression=exp.Literal.number(0))
+    else:
+        valid = exp.RegexpLike(this=address.copy(), expression=pattern)
+    backwards = exp.Reverse(this=address)
     at = exp.StrPosition(this=backwards.copy(), substr=exp.Literal.string("@"))
-    before_at = exp.Sub(this=at.copy(), expression=exp.Literal.number(1))
-    return exp.Case().when(
-        exp.GT(this=at, expression=exp.Literal.number(1)),
-        exp.Reverse(this=exp.Substring(this=backwards, start=exp.Literal.number(1), length=before_at)),
-    )
+    before_at = exp.Sub(this=at, expression=exp.Literal.number(1))
+    domain = exp.Reverse(this=exp.Substring(
+        this=backwards, start=exp.Literal.number(1), length=before_at,
+    ))
+    return exp.Case().when(valid, domain)
 
 
-def _domain(value: exp.Expression) -> exp.Expression:
+def _domain(value: exp.Expression, dialect: str) -> exp.Expression:
     """The domain, or OTHER where fewer than FEW_ADDRESSES different addresses in the table share it.
 
     The count is the two dense ranks of the address within its domain, one in each direction,
@@ -165,7 +180,7 @@ def _domain(value: exp.Expression) -> exp.Expression:
     count. Both are partitioned and ordered by md5, so a case- or accent-blind collation, as MySQL's
     default is, cannot count two domains as one and serve the smaller.
     """
-    domain = domain_of(value)
+    domain = domain_of(value, dialect)
 
     def rank(descending: bool) -> exp.Expression:
         order = exp.Ordered(this=exp.MD5(this=_address(value.copy())), desc=descending)
@@ -174,12 +189,17 @@ def _domain(value: exp.Expression) -> exp.Expression:
         )
 
     addresses = exp.Sub(this=exp.Add(this=rank(False), expression=rank(True)), expression=exp.Literal.number(1))
-    return (
+    part = (
         exp.Case()
         .when(exp.Is(this=domain.copy(), expression=exp.Null()), exp.Null())
         .when(exp.GTE(this=addresses, expression=exp.Literal.number(FEW_ADDRESSES)), domain)
         .else_(exp.Literal.string(OTHER))
     )
+    if dialect == "mysql":
+        # Keep the wire type text while making both domain reads compare accents exactly.
+        text = exp.DataType(this=exp.DType.CHARACTER_SET, kind=exp.var("utf8mb4"))
+        return exp.Collate(this=exp.Cast(this=part, to=text), expression=exp.var("utf8mb4_bin"))
+    return part
 
 
 def listed(column: Column) -> str:
@@ -228,12 +248,17 @@ def unlisted(table: Table, column: Column) -> str:
     return f"{column.name}_{part}" if part and not table.has_name(f"{column.name}_{part}") else ""
 
 
-def off_note(columns: list[tuple[Table, Column]]) -> str:
+def _config_key(table: Table, column: Column, tables: Sequence[Table]) -> str:
+    ambiguous = any(t is not table and ascii_lower(t.name) == ascii_lower(table.name) for t in tables)
+    return f"{table.display_name if ambiguous else table.name}.{column.name}"
+
+
+def off_note(columns: list[tuple[Table, Column]], tables: Sequence[Table] = ()) -> str:
     """The line schema ends with when it marks columns part-off:, naming the first column of each
     part as its example, as an agent asked for an email domain stops at a line that names only a year."""
     examples = {}
     for table, column in columns:
-        examples.setdefault(could_take(column), f"{table.name}.{column.name}")
+        examples.setdefault(could_take(column), _config_key(table, column, tables))
     kinds = [kind for kind in KINDS if kind in examples]
     holds = _either([HOLDS[kind] for kind in kinds])
     named = _either([f"{examples[kind]}: {kind}" for kind in kinds])
@@ -248,7 +273,7 @@ def _either(items: list[str]) -> str:
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " or " + items[-1]
 
 
-def refusal_hint(table: Table | None, column: Column) -> str:
+def refusal_hint(table: Table | None, column: Column, tables: Sequence[Table] = ()) -> str:
     """The sentence a refusal on a token column ends with: the part to use instead, or how the
     owner can turn one on. Empty when the column can take no part, when the table already has the
     name its part would take, and when its part is listed but not served, which pseudogate check
@@ -271,14 +296,14 @@ def refusal_hint(table: Table | None, column: Column) -> str:
         )
     if table is None or not unlisted(table, column):
         return ""
-    return _turn_on(table, column, could_take(column))
+    return _turn_on(table, column, could_take(column), tables)
 
 
-def _turn_on(table: Table, column: Column, part: str) -> str:
+def _turn_on(table: Table, column: Column, part: str, tables: Sequence[Table]) -> str:
     """The sentence saying how the owner turns on a part pseudogate does not serve yet."""
     return (
         f" pseudogate serves the {HOLDS[part]} of {column.name} beside its token as {column.name}_{part} "
-        f"when the owner adds {table.name}.{column.name}: {part} under parts: in pseudogate.yaml; "
+        f"when the owner adds {_config_key(table, column, tables)}: {part} under parts: in pseudogate.yaml; "
         "tell the user if the question needs it."
     )
 
@@ -302,14 +327,14 @@ def missing_answer(name: str, tables: list[Table]) -> str | None:
     return None
 
 
-def unserved_hint(name: str, tables: list[Table]) -> str:
+def unserved_hint(name: str, tables: Sequence[Table], catalog_tables: Sequence[Table] = ()) -> str:
     """The sentence a missing-column answer ends with when the name is the part a token column of
     these tables could serve, which the owner has not listed under ``parts:``; empty otherwise."""
     folded = ascii_lower(name)
     for table in tables:
         for column in table.columns:
             if ascii_lower(unlisted(table, column)) == folded:
-                return _turn_on(table, column, could_take(column))
+                return _turn_on(table, column, could_take(column), catalog_tables)
     return ""
 
 
@@ -349,7 +374,7 @@ def domain_refusal(table: Table, part: Column, literal: str) -> str:
 
 def held_sql(part: Column, literals: list[str], table_ref: exp.Expression, dialect: str) -> str:
     """The query that reads which of ``literals`` the domain part holds, each at most once."""
-    value = exp.alias_(sql(part, exp.column(part.name, quoted=True)), "part", quoted=True)
+    value = exp.alias_(sql(part, exp.column(part.name, quoted=True), dialect), "part", quoted=True)
     inner = exp.select(value).from_(table_ref).subquery("t")
     found = exp.column("part", quoted=True)
     test = exp.In(this=found.copy(), expressions=[exp.Literal.string(literal) for literal in literals])

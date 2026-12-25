@@ -33,8 +33,7 @@ class Entry:
     sql: str | None  # None for a reveal lookup or a token run, which take a token or values, not SQL
     client: str | None = None
     user: dict | None = None  # who signed in over HTTP: subject, name and client_id; None over stdio
-    # ok; refused, before the database except for a keyword search refused after its first query;
-    # error, by the database or query_timeout; or withheld
+    # A refusal can follow an auxiliary keyword or domain read without running the result query.
     outcome: str = "error"
     reason: str | None = None  # why pseudogate refused it, or timeout for an error at query_timeout
     query: Rewritten | None = None  # set once the query is sent to the database
@@ -50,6 +49,7 @@ class Entry:
     search_sql: list[str] = field(default_factory=list)
     # The query that read which typed domains a domain part holds, before a test against them.
     domain_sql: list[str] = field(default_factory=list)
+    main_not_attempted: bool = False
     at: datetime.datetime = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
     started: float = field(default_factory=time.monotonic)
 
@@ -63,7 +63,7 @@ class Entry:
             "outcome": self.outcome,
             "reason": self.reason,
             "sql": self.sql,
-            "rewritten_sql": (query.log_sql or query.sql) if query else None,
+            "rewritten_sql": (query.log_sql or query.sql) if query and not self.main_not_attempted else None,
             "tables": [table.display_name for table in query.tables] if query else [],
             "columns": [
                 {

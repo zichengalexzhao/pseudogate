@@ -18,7 +18,7 @@ only against a throwaway database or sandbox project:
 - MySQL and MariaDB: `PSEUDOGATE_TEST_MYSQL_URL` and `PSEUDOGATE_TEST_MARIADB_URL` (root of a
   scratch server, with its database in the URL).
 - BigQuery: `PSEUDOGATE_TEST_BIGQUERY_PROJECT`, and `PSEUDOGATE_TEST_BIGQUERY_DATASET`
-  if you do not want the default `pseudogate_demo`.
+  if you want a scratch dataset prefix other than `pseudogate_demo`.
 
 README.md, under Development, says what each suite creates and drops.
 
