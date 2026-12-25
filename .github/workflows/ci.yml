@@ -6,6 +6,16 @@ on:
 permissions:
   contents: read
 jobs:
+  # Commits on this repository's own branches name GitHub noreply addresses only. A fork's pull
+  # request is skipped: its author's address is theirs to choose.
+  identity:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/check_commit_identity.py "origin/${{ github.base_ref }}..HEAD"
   test:
     runs-on: ubuntu-latest
     strategy:

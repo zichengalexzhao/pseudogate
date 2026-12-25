@@ -36,6 +36,11 @@ projects.
 - Add a line under **Unreleased** in [CHANGELOG.md](CHANGELOG.md) for anything a user
   would notice.
 - Update the README when a command, option or setting changes.
+- Commit as your GitHub noreply address (`ID+login@users.noreply.github.com`, shown under
+  Settings, Emails), as author and committer: `git config user.email ADDRESS`. A pull request
+  from this repository fails the `identity` check when a commit uses another address; fix it
+  with `git rebase --exec 'git commit --amend --no-edit --reset-author' BASE`. History already
+  on `main` and in tags is not rewritten.
 - Use a title like `feat: ...`, `fix: ...`, `docs: ...` or `chore: ...`.
 - Run `uv run pytest` before you push. A pull request runs the same tests on Python 3.11,
   3.12 and 3.13.
