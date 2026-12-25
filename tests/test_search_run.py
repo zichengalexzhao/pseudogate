@@ -1,12 +1,15 @@
-"""Keyword searches on cleaned text, answered in two queries on DuckDB and Postgres.
+"""Keyword searches on cleaned text, answered in two queries on DuckDB, Postgres, MySQL and MariaDB.
 
 Intent: from the plan for keyword search on cleaned text, the step that runs a search the SQL
-checks accept (tests/test_search_checks.py owns which shapes those are). The first query reads
-each different text of the column with no term and no LIKE, and past search_rows the search is
-refused whatever the term. Each text is cleaned as a reply cleans it, every word the search word
-list does not take is masked, and the term is matched there by ILIKE's or LIKE's rule. The
-second query is the agent's, with each search replaced by a test of the md5 digests of the
-matching texts, so NULL notes behave as SQL's ILIKE. The database never receives the term or a
+checks accept (tests/test_search_checks.py owns which shapes those are), and the step that
+carries it to every database pseudogate serves (BigQuery's tests are in tests/test_bigquery.py).
+The first query reads each different text of the column with no term and no LIKE, and past
+search_rows the search is refused whatever the term. Each text is cleaned as a reply cleans it,
+every word the search word list does not take is masked, and the term is matched there by the
+database's own ILIKE or LIKE rule: on MySQL and MariaDB by the column's collation, so LIKE
+'%Refund%' matches as the server itself would. The second query is the agent's, with each search
+replaced by a test of the md5 digests of the matching texts, so NULL notes behave as SQL's ILIKE,
+and a latin1 column or a database that is not UTF-8 gets digests that match. The database never receives the term or a
 LIKE, ILIKE or regex on the column; digests never reach a reply or the audit log; the reply, and a
 Postgres client in a notice, is told the column was matched after cleaning. A word never matches
 inside a token. A text too long to clean refuses the search and a cleaning
@@ -19,22 +22,25 @@ Made-up notes stand in for text holding a password, a street address and a name.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
+from dataclasses import replace
 
 import duckdb
 import pytest
-from conftest import POSTGRES_DSN, READER_ROLE, open_gateway, table_rows
+from conftest import MYSQL_READER, POSTGRES_DSN, READER_ROLE, MySQLServer, open_gateway, table_rows
 from test_free_text import KENJI, KENJI_PHONE
 from test_pg_endpoint import described_types
 from test_pg_endpoint import serve as serve_pg
 from test_search_checks import ACCEPTED, HELD, SEARCHABLE
 
-from pseudogate.backends import QueryTimeout
+from pseudogate.backends import DatabaseError, QueryTimeout
 from pseudogate.cli import _close, build_gateway, parse_args
 from pseudogate.demo import DEMO_CONFIG
 from pseudogate.gateway import GatewayError
+from pseudogate.rewrite import rewrite
 from pseudogate.server import build_server, tool_descriptions
 
 DIGEST = re.compile(r"\b[0-9a-f]{32}\b")
@@ -72,8 +78,8 @@ def count(gateway, sql: str) -> int:
 
 
 @pytest.fixture
-def shop(backend_source, monkeypatch):
-    gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
+def shop(shop_source, monkeypatch):
+    gateway = open_gateway(*shop_source, monkeypatch=monkeypatch)
     yield gateway
     _close(gateway)
 
@@ -86,13 +92,15 @@ def presidio_shop(backend_source, monkeypatch, detector):
     _close(gateway)
 
 
-@pytest.fixture(params=["duckdb", "postgres"])
+@pytest.fixture(params=["duckdb", "postgres", "mysql", "mariadb"])
 def notes_table(request, tmp_path, monkeypatch):
     """Serve a made-up notes(id, note) table on each database: call it with the notes and the
-    lines of pseudogate.yaml, and it returns the gateway, closed after the test."""
+    lines of pseudogate.yaml, and it returns the gateway, closed after the test. On MySQL and
+    MariaDB ``note_type`` sets the column's type, character set and collation."""
     opened = []
+    servers: list[MySQLServer] = []
 
-    def make(notes: list[str | None], config: str = ""):
+    def make(notes: list[str | None], config: str = "", note_type: str = "MEDIUMTEXT"):
         rows = list(enumerate(notes, 1))
         if request.param == "duckdb":
             path = tmp_path / f"notes{len(opened)}.duckdb"
@@ -100,8 +108,11 @@ def notes_table(request, tmp_path, monkeypatch):
                 con.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, note VARCHAR)")
                 con.executemany("INSERT INTO notes VALUES (?, ?)", rows)
             source = ["--duckdb", str(path)]
-        else:
+        elif request.param == "postgres":
             source = ["--postgres", postgres_notes(request, rows), "--schema", "search_run"]
+        else:
+            servers[:] = [request.getfixturevalue(f"{request.param}_shop")]
+            source = ["--mysql", mysql_notes(servers[0], rows, note_type)]
         file = tmp_path / f"pseudogate{len(opened)}.yaml"
         file.write_text(config, encoding="utf-8")
         monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "test-key-for-search-run-0123456789")
@@ -120,10 +131,44 @@ def notes_table(request, tmp_path, monkeypatch):
 
         with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
             conn.execute("DROP SCHEMA IF EXISTS search_run CASCADE")
+    if servers:
+        conn = servers[0].admin()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("DROP DATABASE IF EXISTS search_run")
+        finally:
+            conn.close()
 
 
-# How a refusal names the notes table on each database.
-TABLE = {"duckdb": "main.notes", "postgres": "search_run.notes"}
+# How a refusal names the notes table on each database: MySQL and MariaDB name it by its database.
+TABLE = {"duckdb": "main.notes", "postgres": "search_run.notes", "mysql": "search_run.notes"}
+
+
+def mysql_notes(server: MySQLServer, rows, note_type: str) -> str:
+    """The notes in the search_run database of a MySQL or MariaDB server, readable by the reader
+    user; its URL."""
+    conn = server.admin()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("DROP DATABASE IF EXISTS search_run")
+            cursor.execute("CREATE DATABASE search_run DEFAULT CHARACTER SET utf8mb4")
+            cursor.execute(f"CREATE TABLE search_run.notes (id INTEGER PRIMARY KEY, note {note_type})")
+            cursor.executemany("INSERT INTO search_run.notes VALUES (%s, %s)", rows)
+            cursor.execute(f"GRANT SELECT ON search_run.* TO '{MYSQL_READER}'@'%'")
+    finally:
+        conn.close()
+    return server.url(MYSQL_READER, "search_run")
+
+
+def mysql_count(server: MySQLServer, where: str) -> int:
+    """The count the server itself gives for ``where`` on the raw notes, signed in as root."""
+    conn = server.admin()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(f"SELECT count(*) FROM search_run.notes WHERE {where}")
+            return cursor.fetchone()[0]
+    finally:
+        conn.close()
 
 
 def postgres_notes(request, rows) -> str:
@@ -162,21 +207,33 @@ ANSWERS = {
     "joined": [["3"], ["5"]],
     "qualified": [["3"], ["5"]],
 }
+# On MySQL and MariaDB, whose demo note column has the server's default collation, LIKE ignores
+# case as the server's own LIKE does there: '%parcel%' also matches note 4's "Parcel", and
+# '%refund%' note 5's "Refund".
+MYSQL_ANSWERS = {
+    **ANSWERS,
+    "where-like": [["1"], ["4"]],
+    "where-not-like": [["2"], ["3"], ["5"]],
+    "case-when": [["1"]],
+}
 
 
 @pytest.mark.parametrize("case", ACCEPTED, ids=lambda case: case.id)
 def test_an_accepted_search_answers_without_its_term_or_a_matcher_reaching_the_database(
-    backend_source, shop, monkeypatch, case
+    shop_source, shop, monkeypatch, case
 ):
-    database = backend_source[0]
+    database = shop_source[0]
     if database not in case.sql:
         pytest.skip(f"{database} has no such form")
     sent = watch(shop, monkeypatch)
     reply = shop.run_query(case.sql[database])
-    assert sorted(table_rows(reply)) == ANSWERS[case.id]
+    assert sorted(table_rows(reply)) == (MYSQL_ANSWERS if database == "mysql" else ANSWERS)[case.id]
     first, *rest = sent
-    assert re.fullmatch(r'SELECT DISTINCT "note", MD5\("note"\) FROM \S+ WHERE NOT "note" IS NULL LIMIT 100001', first[0])
-    assert len(rest) == 1 and re.search(r"MD5\((\w+\.)?note\)", rest[0][0].replace('"', ""))
+    q = "`" if database == "mysql" else '"'
+    assert re.fullmatch(
+        rf"SELECT DISTINCT {q}note{q}, MD5\({q}note{q}\) FROM \S+ WHERE NOT {q}note{q} IS NULL LIMIT 100001", first[0]
+    )
+    assert len(rest) == 1 and re.search(r"MD5\((\w+\.)?note\)", rest[0][0].replace(q, ""))
     for statement, digests in sent:
         assert not MATCHERS.search(statement), statement
         literals = re.findall(r"'((?:[^']|'')*)'", statement)
@@ -275,6 +332,162 @@ def test_a_null_note_matches_neither_a_search_nor_its_not_as_in_sql(notes_table)
     assert count(gateway, "SELECT count(*) FROM notes WHERE note NOT ILIKE '%zebra%'") == 4
 
 
+# ---- LIKE by the database's own rules, and digests in any encoding ------------------------------
+
+# Made-up notes whose words cleaning leaves as they are, beside an email address, which makes the
+# value scan clean the column. The first three differ only in case or in the spaces after them,
+# which a MySQL _ci or PAD SPACE collation takes for one text.
+COLLATION_NOTES = [
+    "Refund approved for the late order.",
+    "refund approved for the late order.",
+    "refund approved for the late order.   ",
+    "REFUND declined, write to help@example.com about it.",
+    "The débutante asked for a gift receipt.",
+    "Café order left at the door.",
+    "cafe order left at the door.",
+    None,
+]
+# Each search, as pseudogate takes it and as the server itself would write it on the raw text:
+# pseudogate reads ILIKE on MySQL and MariaDB as LOWER(column) LIKE LOWER(pattern).
+COLLATION_SEARCHES = [
+    ("note LIKE '%Refund%'", "note LIKE '%Refund%'"),
+    ("note LIKE '%refund%'", "note LIKE '%refund%'"),
+    ("note LIKE '%REFUND%'", "note LIKE '%REFUND%'"),
+    ("note NOT LIKE '%refund%'", "note NOT LIKE '%refund%'"),
+    ("note ILIKE '%Refund%'", "LOWER(note) LIKE LOWER('%Refund%')"),
+    ("note LIKE '%debut%'", "note LIKE '%debut%'"),
+    ("note LIKE '%café%'", "note LIKE '%café%'"),
+    ("note LIKE '%order%'", "note LIKE '%order%'"),
+]
+
+
+@pytest.fixture
+def notes_server(request) -> MySQLServer:
+    """The MySQL or MariaDB server the test's notes_table serves the notes from."""
+    return request.getfixturevalue(f"{request.node.callspec.params['notes_table']}_shop")
+
+
+@pytest.mark.parametrize("notes_table", ["mysql", "mariadb"], indirect=True)
+@pytest.mark.parametrize(
+    ("note_type", "products"),
+    [
+        ("MEDIUMTEXT", ("MySQL", "MariaDB")),  # the server's default: utf8mb4_0900_ai_ci, utf8mb4_general_ci
+        ("MEDIUMTEXT COLLATE utf8mb4_bin", ("MySQL", "MariaDB")),
+        ("MEDIUMTEXT COLLATE utf8mb4_0900_as_ci", ("MySQL",)),
+        ("MEDIUMTEXT COLLATE utf8mb4_0900_as_cs", ("MySQL",)),
+        ("VARCHAR(200) CHARACTER SET latin1", ("MySQL", "MariaDB")),  # latin1_swedish_ci
+    ],
+    ids=["default", "bin", "as-ci", "as-cs", "latin1"],
+)
+def test_a_mysql_search_counts_what_the_servers_own_like_counts_on_the_raw_text(
+    notes_table, notes_server, note_type, products
+):
+    # The plan: MySQL's LIKE follows the column collation, case- and accent-insensitive by default.
+    if notes_server.product not in products:
+        pytest.skip(f"{notes_server.product} has no such collation")
+    gateway = notes_table(COLLATION_NOTES, note_type=note_type)
+    for search, raw in COLLATION_SEARCHES:
+        found = count(gateway, f"SELECT count(*) FROM notes WHERE {search}")
+        assert found == mysql_count(notes_server, raw), search
+
+
+@pytest.mark.parametrize("notes_table", ["mysql", "mariadb"], indirect=True)
+def test_the_default_collation_matches_refund_in_any_case_and_debut_in_debutante(notes_table):
+    # On utf8mb4_0900_ai_ci and utf8mb4_general_ci: the four refund notes, and the accent ignored.
+    gateway = notes_table(COLLATION_NOTES)
+    assert count(gateway, "SELECT count(*) FROM notes WHERE note LIKE '%Refund%'") == 4
+    assert count(gateway, "SELECT count(*) FROM notes WHERE note LIKE '%debut%'") == 1
+    assert count(gateway, "SELECT count(*) FROM notes WHERE note LIKE '%café%'") == 2
+    # The digests are bound as %s, each other % in the statement doubled, as PyMySQL fills them.
+    reply = gateway.run_query("SELECT '100%' AS share, count(*) AS n FROM notes WHERE note LIKE '%Refund%'")
+    assert table_rows(reply) == [["100%", "4"]]
+
+
+@pytest.mark.parametrize("notes_table", ["mysql", "mariadb"], indirect=True)
+def test_a_collation_changed_while_pseudogate_runs_counts_as_the_server_after_a_reload(notes_table, notes_server):
+    gateway = notes_table(COLLATION_NOTES)
+    assert count(gateway, "SELECT count(*) FROM notes WHERE note LIKE '%Refund%'") == 4
+    conn = notes_server.admin()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("ALTER TABLE search_run.notes MODIFY note MEDIUMTEXT COLLATE utf8mb4_bin")
+    finally:
+        conn.close()
+    gateway.refresh.reload()
+    # utf8mb4_bin compares exactly: "Refund approved ..." alone.
+    assert count(gateway, "SELECT count(*) FROM notes WHERE note LIKE '%Refund%'") == 1
+
+
+@pytest.mark.parametrize("notes_table", ["mysql", "mariadb"], indirect=True)
+def test_a_latin1_columns_digests_are_md5_of_its_latin1_bytes(notes_table, monkeypatch):
+    # The plan: a latin1 column's digests match. The database computes both queries' digests.
+    gateway = notes_table(COLLATION_NOTES, note_type="VARCHAR(200) CHARACTER SET latin1")
+    sent = watch(gateway, monkeypatch)
+    assert count(gateway, "SELECT count(*) FROM notes WHERE note LIKE '%café%'") == 2
+    matched = ["Café order left at the door.", "cafe order left at the door."]
+    assert sent[1][1] == (("", *sorted(hashlib.md5(text.encode("latin-1")).hexdigest() for text in matched)),)
+
+
+@pytest.mark.parametrize("notes_table", ["mysql", "mariadb"], indirect=True)
+def test_a_mysql_error_that_quotes_a_searchs_digests_comes_back_without_its_details(notes_table, notes_server):
+    # The second query writes the digests of the matched raw texts into the statement, and an
+    # out-of-range error quotes the expression that failed. The checks refuse arithmetic on
+    # cleaned text, so the expression goes to the backend as one the checks missed would.
+    gateway = notes_table(COLLATION_NOTES)
+    query = rewrite("SELECT id FROM notes WHERE note LIKE '%refund%'", gateway.catalog, max_rows=10,
+                    search_words=gateway.search, searchable=gateway.searchable)  # fmt: skip
+    digest = hashlib.md5(COLLATION_NOTES[0].encode()).hexdigest()
+    test = re.compile(r"\((MD5\(\S+\) IN \(:pseudogate_digests_1\))\)")
+    assert test.search(query.sql)
+    past_the_check = replace(
+        query, sql=test.sub(r"(CAST(\1 AS UNSIGNED) - 2 > 0)", query.sql), digests=(("", digest),)
+    )
+    with pytest.raises(DatabaseError) as rejected:
+        gateway.backend.execute(past_the_check, gateway.key, 10)
+    assert str(rejected.value) == (
+        f"{notes_server.product} error 1690 (details withheld because they quote the SQL of a keyword search)."
+    )
+
+
+@pytest.fixture
+def latin1_postgres(postgres_demo):
+    """A scratch Postgres database whose encoding is LATIN1, holding the made-up notes in
+    public.notes, readable by the reader role; its DSN for that role."""
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    database, reader = sql.Identifier("search_run_latin1"), sql.Identifier(READER_ROLE)
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
+        conn.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(database))
+        conn.execute(
+            sql.SQL("CREATE DATABASE {} ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0").format(database)
+        )
+    with psycopg.connect(make_conninfo(POSTGRES_DSN, dbname="search_run_latin1"), autocommit=True) as conn:
+        conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, note TEXT)")
+        with conn.cursor() as cur:
+            cur.executemany("INSERT INTO notes VALUES (%s, %s)", list(enumerate(COLLATION_NOTES, 1)))
+        conn.execute(sql.SQL("GRANT SELECT ON notes TO {}").format(reader))
+    yield make_conninfo(postgres_demo, dbname="search_run_latin1")
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
+        conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(database))
+
+
+def test_a_search_in_a_latin1_postgres_database_counts_as_postgres_does(latin1_postgres, monkeypatch):
+    # The plan named md5(convert_to(note, 'UTF8')) for a database that is not UTF8; both queries
+    # compute md5(note) on the database's own bytes instead, so the digests agree without it.
+    gateway = open_gateway("postgres", latin1_postgres, monkeypatch=monkeypatch)
+    try:
+        sent = watch(gateway, monkeypatch)
+        # LIKE keeps case: Café alone. ILIKE folds the C, and keeps the accent, as Postgres does.
+        assert count(gateway, "SELECT count(*) FROM notes WHERE note LIKE '%Café%'") == 1
+        assert count(gateway, "SELECT count(*) FROM notes WHERE note ILIKE '%café%'") == 1
+        assert count(gateway, "SELECT count(*) FROM notes WHERE note LIKE '%refund%'") == 2
+    finally:
+        _close(gateway)
+    assert sent[1][1] == (("", hashlib.md5("Café order left at the door.".encode("latin-1")).hexdigest()),)
+
+
 # ---- Checks that still come first -------------------------------------------------------------
 
 
@@ -289,9 +502,9 @@ def test_a_typed_personal_value_beside_a_search_is_refused_before_the_database(s
 # ---- The audit log -----------------------------------------------------------------------------
 
 
-def test_the_audit_line_holds_the_first_query_and_no_digest(backend_source, tmp_path, monkeypatch):
+def test_the_audit_line_holds_the_first_query_and_no_digest(shop_source, tmp_path, monkeypatch):
     log = tmp_path / "audit.jsonl"
-    gateway = open_gateway(*backend_source, "--audit-log", str(log), monkeypatch=monkeypatch)
+    gateway = open_gateway(*shop_source, "--audit-log", str(log), monkeypatch=monkeypatch)
     try:
         gateway.run_query("SELECT id FROM support_notes WHERE note ILIKE '%refund%'")
     finally:
@@ -300,8 +513,9 @@ def test_the_audit_line_holds_the_first_query_and_no_digest(backend_source, tmp_
     entry = json.loads(line)
     assert entry["outcome"] == "ok" and entry["rows"] == 1
     [first] = entry["search_sql"]
-    assert first.startswith('SELECT DISTINCT "note", MD5("note") FROM ')
-    assert "MD5(note)" in entry["rewritten_sql"].replace('"', "")
+    q = "`" if shop_source[0] == "mysql" else '"'
+    assert first.startswith(f"SELECT DISTINCT {q}note{q}, MD5({q}note{q}) FROM ")
+    assert "MD5(note)" in entry["rewritten_sql"].replace(q, "")
     assert not DIGEST.search(line)
     assert "approved by the shop team" not in line  # note 5's text
 

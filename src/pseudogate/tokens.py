@@ -35,7 +35,7 @@ _BLOCK = 64  # SHA-256 block size in bytes, fixed by RFC 2104
 
 # Parameter names as each dialect writes them. DuckDB and Postgres use numbered
 # parameters, BigQuery and MySQL named ones. MySQL's driver takes only positional %s
-# parameters, so the MySQL backend swaps each name for one (backends.bind_mysql_pads).
+# parameters, so the MySQL backend swaps each name for one (backends.bind_mysql).
 _PARAMS = {
     "duckdb": ("$1", "$2"),
     "postgres": ("$1", "$2"),

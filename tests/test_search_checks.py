@@ -4,10 +4,10 @@ Intent: from the plan for keyword search on cleaned text, the step that teaches 
 find a search. The checks take column ILIKE, LIKE, NOT ILIKE or NOT LIKE with one quoted pattern
 holding % at both ends and no other wildcard, on a cleaned text column read straight from its
 table in the same SELECT, in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER, with a term the
-search word list accepts, and return each such search on the rewritten query. On DuckDB and
-Postgres outside PHI mode the gateway runs such a search (tests/test_search_run.py); on MySQL and
-MariaDB, and in PHI mode, where later steps of the plan run it, the gateway refuses a query holding
-one with the refusal it gave before, so nothing reaches the database. Every other search shape is refused with reason search-term,
+search word list accepts, and return each such search on the rewritten query. Outside PHI mode
+the gateway runs such a search on every database (tests/test_search_run.py, tests/test_bigquery.py);
+in PHI mode, where a later step of the plan runs it, the gateway refuses a query holding one with
+the refusal it gave before, so nothing reaches the database. Every other search shape is refused with reason search-term,
 whose message says what to send and never repeats the term, and other matchers keep their
 earlier refusal. No refused query reaches the database, on any database pseudogate serves.
 
@@ -34,11 +34,12 @@ from pseudogate.cli import _close
 from pseudogate.demo import CLINIC_CONFIG, DEMO_CONFIG, build_demo_duckdb
 from pseudogate.gateway import GatewayError
 from pseudogate.rewrite import rewrite
+from pseudogate.server import tool_descriptions
 
 DATABASES = ("duckdb", "postgres", "mysql")  # MySQL and MariaDB share one dialect
 
 # What a query reading support_notes.note's text got before searches were found, as main gave it
-# for note ILIKE '%refund%'. An accepted search gets it word for word where searches do not run yet.
+# for note ILIKE '%refund%'. Where keyword search is off, a filter on the column gets it word for word.
 HELD = (
     "note is text or JSON that pseudogate cleans after the query runs. It can be selected, grouped by, "
     "counted and checked for NULL, and substr(column, start, length) as an item of the outermost select "
@@ -57,11 +58,13 @@ SEARCHABLE = (
 PHI_HELD = HELD.replace("note is", "notes is").replace("pseudogate cleans", "PHI mode cleans")
 
 
-def send(name: str = "note") -> str:
-    """The way forward every shape refusal on the column the SQL calls ``name`` ends with."""
+def send(name: str = "note", database: str = "duckdb") -> str:
+    """The way forward every shape refusal on the column the SQL calls ``name`` ends with. MySQL
+    and MariaDB have no aggregate FILTER."""
+    places = "WHERE, JOIN ON or CASE WHEN" if database == "mysql" else "WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER"
     return (
         f"Send a search on it as {name} ILIKE '%word%', or LIKE, NOT ILIKE or NOT LIKE, with one quoted pattern "
-        "holding % at both ends and no other wildcard, in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER."
+        f"holding % at both ends and no other wildcard, in {places}."
     )
 
 
@@ -77,11 +80,9 @@ class Accepted:
 
 
 ACCEPTED = [
-    Accepted("where-ilike", {"duckdb": "SELECT count(*) FROM support_notes WHERE note ILIKE '%refund%'",
-                             "postgres": "SELECT count(*) FROM support_notes WHERE note ILIKE '%refund%'"},
+    Accepted("where-ilike", every("SELECT count(*) FROM support_notes WHERE note ILIKE '%refund%'"),
              [("refund", False, True)]),
-    Accepted("where-not-ilike", {"duckdb": "SELECT count(*) FROM support_notes WHERE note NOT ILIKE '%refund%'",
-                                 "postgres": "SELECT count(*) FROM support_notes WHERE note NOT ILIKE '%refund%'"},
+    Accepted("where-not-ilike", every("SELECT count(*) FROM support_notes WHERE note NOT ILIKE '%refund%'"),
              [("refund", True, True)]),
     Accepted("where-like", every("SELECT id FROM support_notes WHERE note LIKE '%parcel%'"), [("parcel", False, False)]),
     Accepted("where-not-like", every("SELECT id FROM support_notes WHERE note NOT LIKE '%parcel%'"),
@@ -124,20 +125,6 @@ def any_shop(shop_source, monkeypatch):
     gateway = open_gateway(*shop_source, monkeypatch=monkeypatch)
     yield gateway, "mysql" if shop_source[0] == "mysql" else shop_source[0]
     gateway.backend.close()
-
-
-@pytest.mark.parametrize("shop_source", ["mysql", "mariadb"], indirect=True)
-@pytest.mark.parametrize("case", ACCEPTED, ids=lambda case: case.id)
-def test_an_accepted_search_is_held_on_mysql_and_mariadb_and_never_reaches_them(any_shop, monkeypatch, case):
-    gateway, database = any_shop
-    if database not in case.sql:
-        pytest.skip(f"{database} has no such form")
-    sent = watch_database(gateway, monkeypatch)
-    with pytest.raises(GatewayError) as refusal:
-        gateway.run_query(case.sql[database])
-    assert refusal.value.reason == "free-text"
-    assert str(refusal.value) == HELD
-    assert sent == []
 
 
 @dataclass(frozen=True)
@@ -267,7 +254,30 @@ def test_every_other_search_shape_is_refused_before_the_database_without_its_ter
         assert case.hidden.lower() not in message.lower()
     if case.reason == "search-term":
         assert message.startswith(f"{case.name} is text that pseudogate cleans after the query runs. ")
-    assert message.endswith(send(case.name)) == case.way, message
+    assert message.endswith(send(case.name, database)) == case.way, message
+
+
+@pytest.mark.parametrize("shop_source", ["mysql", "mariadb"], indirect=True)
+def test_mysql_and_mariadb_refuse_a_search_in_filter_with_the_case_when_form_and_never_offer_filter(
+    any_shop, monkeypatch
+):
+    # MySQL and MariaDB have no aggregate FILTER: the second query would fail with a syntax error
+    # after the first had read and cleaned every text.
+    gateway, _ = any_shop
+    sent = watch_database(gateway, monkeypatch)
+    with pytest.raises(GatewayError) as refusal:
+        gateway.run_query("SELECT count(*) FILTER (WHERE note ILIKE '%refund%') AS refunds FROM support_notes")
+    with pytest.raises(GatewayError) as other:
+        gateway.run_query("SELECT count(*) FROM support_notes WHERE length(note) > 40")
+    assert (refusal.value.reason, str(refusal.value)) == (
+        "search-term",
+        "note is text that pseudogate cleans after the query runs. MySQL and MariaDB have no aggregate FILTER: count "
+        "with CASE WHEN instead, as sum(CASE WHEN note ILIKE '%word%' THEN 1 ELSE 0 END). " + send("note", "mysql"),
+    )
+    assert sent == []
+    assert str(other.value) == SEARCHABLE.replace("JOIN ON, CASE WHEN or an aggregate's FILTER", "JOIN ON or CASE WHEN")
+    told = [gateway.list_tables(), tool_descriptions(gateway)["run_query"]]
+    assert [("searchable" in text or "ILIKE" in text, "FILTER" in text) for text in told] == [(True, False)] * 2
 
 
 def test_ilike_escape_keeps_the_text_refusal_once_allowed(shop, monkeypatch):

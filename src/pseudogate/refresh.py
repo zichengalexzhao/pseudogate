@@ -160,6 +160,11 @@ class Refresh:
                 continue
             # A column whose type changed is a new column: its type decides which rules apply.
             kept = {(c.name, c.type): c for c in old.columns}
+            # An ALTER can change a column's collation and keep its type, and the collation sets
+            # how a search compares letters (search.like_folds), so a kept column takes the fresh one.
+            for column in table.columns:
+                if (column.name, column.type) in kept:
+                    kept[(column.name, column.type)].collation = column.collation
             now = {(c.name, c.type) for c in table.columns}
             columns = [kept.get((c.name, c.type), c) for c in table.columns]
             added = [c for c in table.columns if (c.name, c.type) not in kept]

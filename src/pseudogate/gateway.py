@@ -25,8 +25,8 @@ from .hints import shape as hint_shape
 from .knowntoken import filter_note
 from .labels import Label
 from .refusal import Refused
-from .rewrite import DIALECT_NAMES, SEARCH_DIALECTS, Rewritten, SearchRead, pseudo_column_alias, rewrite
-from .search import SearchWords
+from .rewrite import DIALECT_NAMES, Rewritten, SearchRead, pseudo_column_alias, rewrite
+from .search import SearchWords, like_folds
 from .tokens import RANDOM_KEY_NOTE, TokenKey
 
 logger = logging.getLogger("pseudogate")
@@ -59,7 +59,7 @@ FREE_TEXT_USES = (
 )
 SEARCH_USES = (
     "A column marked searchable also takes a keyword search, such as note ILIKE '%refund%', or LIKE, NOT ILIKE or "
-    "NOT LIKE, in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER, with 1 to 3 common English words or one whole "
+    "NOT LIKE, in {places}, with 1 to 3 common English words or one whole "
     "token between the % signs; pseudogate matches it on the cleaned text."
 )
 
@@ -171,9 +171,9 @@ class Gateway:
 
     @property
     def runs_searches(self) -> bool:
-        """Whether a keyword search on cleaned text can run here: outside PHI mode, on DuckDB or
-        Postgres, unless the owner turned search off."""
-        return self.phi is None and self.catalog.dialect in SEARCH_DIALECTS and self.search_columns != []
+        """Whether a keyword search on cleaned text can run here: outside PHI mode, unless the
+        owner turned search off."""
+        return self.phi is None and self.search_columns != []
 
     def searchable(self, table: Table, column: Column) -> bool:
         """Whether a keyword search runs on ``column`` of ``table``: a text column cleaned after
@@ -198,13 +198,14 @@ class Gateway:
         catalog = self.catalog
         if self.phi:
             return self._list_phi_tables(catalog)
+        search_places = phi_rules.search_places(catalog.dialect != "mysql")
         lines = [
             f"Tables you can read ({DIALECT_NAMES[catalog.dialect]}). "
             "Columns marked as tokens come back as stable tokens such as EMAIL_0123456789abcdef: "
             "the same value always gives the same token, so you can join, group and count on them."
             + (f" {RANDOM_KEY_NOTE}" if self.random_key else "")
             + (f" {FREE_TEXT_USES}" if self._cleans_text(catalog) else "")
-            + (f" {SEARCH_USES}" if self._searches(catalog) else "")
+            + (f" {SEARCH_USES.format(places=search_places)}" if self._searches(catalog) else "")
             + (f" {NAMES_NEED_PRESIDIO}" if self._cleans_text(catalog) and not self.names_in_text else "")
             + (f" {part_rules.LIST_NOTE}" if any(t.parts for t in catalog.tables) else "")
         ]
@@ -471,9 +472,13 @@ class Gateway:
             # column the query builds, even from typed pieces or cut letters, and in a database
             # error shows PERSONAL_MARK, never a token or stand-in.
             self._refuse_typed_personal_data(query, self.phi_cleaner if self.phi else cleaner)
+            read_bytes = None
             if query.searches:
-                query = entry.query = self._match_searches(query, catalog, entry, max_rows)
+                query, read_bytes = self._match_searches(query, catalog, entry, max_rows)
+                entry.query = query
             result = self.backend.execute(query, self.key, max_rows)
+            if read_bytes is not None and result.bytes_scanned is not None:
+                result = replace(result, bytes_scanned=result.bytes_scanned + read_bytes)
             built = _built_positions(query.built_outputs, result.columns)
             if self.phi:
                 entry.kinds = token_kinds(result.rows)
@@ -557,9 +562,9 @@ class Gateway:
     def _refuse_held_searches(self, query: Rewritten) -> None:
         """Refuse a keyword search that does not run here, as the filter on cleaned text it is."""
         for search in query.searches:
-            if self.phi or self.catalog.dialect not in SEARCH_DIALECTS:
+            if self.phi:
                 # The database would match it on the raw text, where cleaning never ran.
-                raise phi_rules.text_refusal(search.name, phi_rules.PHI_TEXT if self.phi else phi_rules.FREE_TEXT)
+                raise phi_rules.text_refusal(search.name, phi_rules.PHI_TEXT)
             if not self.searchable(search.table, search.column):
                 raise Refused(
                     "free-text",
@@ -567,34 +572,43 @@ class Gateway:
                     f"pseudogate turned keyword search off for it. {phi_rules.TEXT_USES}",
                 )
 
-    def _match_searches(self, query: Rewritten, catalog: Catalog, entry: Entry, max_rows: int) -> Rewritten:
-        """``query`` with the digests of the cells each of its keyword searches matches.
+    def _match_searches(
+        self, query: Rewritten, catalog: Catalog, entry: Entry, max_rows: int
+    ) -> tuple[Rewritten, int | None]:
+        """``query`` with the digests of the cells each of its keyword searches matches, and the
+        bytes its first queries scanned, where the database counts them (BigQuery).
 
         Each searched column is read by a query of its own that holds no term and no LIKE, as
         SELECT DISTINCT note, md5(note) FROM support_notes WHERE NOT note IS NULL LIMIT
         search_rows + 1, with any conditions on the table's other columns that narrow it
         (rewrite.SearchRead). Each text is cleaned as a reply cleans it, every word a term may not
-        hold is masked, and the term is matched there as the search's LIKE or ILIKE would, a word
-        never inside a token (SearchWords.matches). What reaches the database, how long the
-        cleaning takes and each refusal depend on the column and those conditions alone, never on
-        the term.
+        hold is masked, and the term is matched there as the search's LIKE or ILIKE would on this
+        database, a word never inside a token (SearchWords.matches, search.like_folds). What
+        reaches the database, how long the cleaning takes and each refusal depend on the column
+        and those conditions alone, never on the term.
         """
         # The empty string first in every list, which no digest equals: see rewrite._DIGEST_TESTS.
+        unmatched = tuple(("",) for _ in query.searches)
         if max_rows == 0:
             # Columns alone, as a Postgres client's Describe asks: no row is read, so no text is either.
-            return replace(query, digests=tuple(("",) for _ in query.searches))
+            return replace(query, digests=unmatched), None
         cleaner = self.cleaner or self.column_cleaner
         deadline = time.monotonic() + self.backend.timeout
         entry.search_sql = []
         found: list[set[str]] = [set() for _ in query.searches]
         # Searches whose first queries are the same read the texts once.
         by_read: dict[str, list[int]] = {}
-        for index in range(len(query.searches)):
-            sql = query.search_reads[index].select.limit(self.search_rows + 1).sql(dialect=catalog.dialect)
-            by_read.setdefault(sql, []).append(index)
-        for sql, indexes in by_read.items():
+        for index, read in enumerate(query.search_reads):
+            by_read.setdefault(read.sql(self.search_rows + 1, catalog.dialect), []).append(index)
+        reads_scan: list[int | None] = [None] * len(by_read)
+        scanned = None
+        if hasattr(self.backend, "scan_bytes"):
+            reads_scan, scanned = self._search_bytes(replace(query, digests=unmatched), by_read)
+        for (sql, indexes), read_scan in zip(by_read.items(), reads_scan):
             first = query.searches[indexes[0]]
-            texts = self._search_texts(first, query.search_reads[indexes[0]], sql, entry)
+            texts = self._search_texts(first, query.search_reads[indexes[0]], sql, entry, read_scan)
+            # The searches of one first query read one column, so one collation.
+            unaccented = like_folds(catalog.dialect, first.column.collation, ilike=False)[1]
             for done, (text, digest) in enumerate(texts):
                 if time.monotonic() > deadline:
                     entry.outcome, entry.reason = "error", "timeout"
@@ -618,21 +632,53 @@ class Gateway:
                         "The result was withheld because pseudogate could not clean the free text a search "
                         "reads. Ask the person running pseudogate to check it."
                     ) from None
-                masked = self.search.mask(cleaned)
+                masked = self.search.mask(cleaned, accents=unaccented)
                 for index in indexes:
                     search = query.searches[index]
-                    if self.search.matches(search.term, masked, ilike=search.ilike):
+                    case, accents = like_folds(catalog.dialect, search.column.collation, ilike=search.ilike)
+                    if self.search.matches(search.term, masked, case=case, accents=accents):
                         found[index].add(digest)
-        return replace(query, digests=tuple(("", *sorted(digests)) for digests in found))
+        digests = tuple(("", *sorted(digests)) for digests in found)
+        read_bytes = None if scanned is None else sum(scan or 0 for scan in reads_scan)
+        return replace(query, digests=digests, scanned=scanned), read_bytes
+
+    def _search_bytes(self, query: Rewritten, by_read: dict[str, list[int]]) -> tuple[list[int], int]:
+        """The bytes each first query in ``by_read`` and ``query`` itself would scan, as the
+        backend's dry runs say; refuse before either runs when together they pass max_bytes, which
+        each query alone could stay under."""
+        reads: list[int] = []
+        for sql, indexes in by_read.items():
+            search, read = query.searches[indexes[0]], query.search_reads[indexes[0]]
+            first = Rewritten(sql=sql, tables=[search.table], uses_key=read.uses_key, log_sql=sql)
+            reads.append(self.backend.scan_bytes(first, self.key))
+        scanned = self.backend.scan_bytes(query, self.key)
+        cap = self.backend.max_bytes
+        total = sum(reads) + scanned
+        if total > cap:
+            parts = [
+                f"{human_bytes(scan)} to read the different texts in {query.searches[indexes[0]].name}"
+                for scan, indexes in zip(reads, by_read.values())
+            ]
+            count = "two" if len(reads) == 1 else f"{len(reads) + 1}"
+            searches = "search" if len(query.searches) == 1 else "searches"
+            raise Refused(
+                "byte-cap",
+                f"Refused before running: with its keyword {searches}, this query runs as {count} queries that "
+                f"would together scan {human_bytes(total)}, over the limit of {human_bytes(cap)}: "
+                f"{', '.join(parts)}, and {human_bytes(scanned)} for the query itself. Select fewer columns, "
+                "filter on a partition or date column, or answer without the search.",
+            )
+        return reads, scanned
 
     def _search_texts(
-        self, search: phi_rules.Search, read: SearchRead, sql: str, entry: Entry
+        self, search: phi_rules.Search, read: SearchRead, sql: str, entry: Entry, scanned: int | None = None
     ) -> list[tuple[str, str]]:
         """Each different text ``sql``, the first query ``read`` with its LIMIT, reads in the searched
         column, with its md5 digest as the database computes it; refuse the search when there are
-        more than search_rows of them, or one is too long to clean."""
+        more than search_rows of them, or one is too long to clean. ``scanned`` is the bytes a dry
+        run already said ``sql`` scans, if one was made."""
         entry.search_sql.append(sql)
-        first = Rewritten(sql=sql, tables=[search.table], uses_key=read.uses_key, log_sql=sql)
+        first = Rewritten(sql=sql, tables=[search.table], uses_key=read.uses_key, log_sql=sql, scanned=scanned)
         try:
             rows = self.backend.execute(first, self.key, self.search_rows + 1).rows
         except QueryTimeout as stopped:

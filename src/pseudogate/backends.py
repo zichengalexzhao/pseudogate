@@ -25,7 +25,7 @@ from .detect import is_json_type
 from .extras import MissingExtra
 from .labels import GENERIC_KIND
 from .refusal import Refused
-from .rewrite import Rewritten
+from .rewrite import Rewritten, digest_parameter
 from .tokens import BIGQUERY_PARAM_NAMES, MYSQL_PARAM_NAMES, TokenKey
 
 logger = logging.getLogger("pseudogate")
@@ -789,27 +789,32 @@ def mysql_connect_args(url: str, environ=os.environ) -> dict:
     }
 
 
-def bind_mysql_pads(sql: str, pads: list[bytes]) -> tuple[str, list[bytes]]:
-    """The SQL with each pad's name swapped for PyMySQL's %s, and the pads in that order.
+def bind_mysql(sql: str, pads: list[bytes], digests: tuple[tuple[str, ...], ...] = ()) -> tuple[str, list | None]:
+    """The SQL with each pad's name swapped for PyMySQL's %s, and each search's digest list name
+    for one %s per digest, with the values in that order; (sql, None) when it takes neither.
 
-    PyMySQL fills %s with Python's % operator over the whole statement, so every other % is
-    doubled. The names are found as SQL tokens, never as text, so a string literal or a quoted
-    name that spells one stays as written and is never filled with a pad.
+    PyMySQL fills %s with Python's % operator over the whole statement, quoting each value, so
+    every other % is doubled. The names are found as SQL tokens, never as text, so a string
+    literal or a quoted name that spells one stays as written and is never filled.
     """
     values = dict(zip(MYSQL_PARAM_NAMES, pads))
+    lists = {digest_parameter(index): found for index, found in enumerate(digests)}
+    if not values and not lists:
+        return sql, None
     tokens = MySQL().tokenize(sql)
     pieces: list[str] = []
-    args: list[bytes] = []
+    args: list = []
     at = 0
     for colon, name in zip(tokens, tokens[1:]):
         if (
             colon.token_type == TokenType.COLON
             and name.token_type == TokenType.VAR
             and name.start == colon.end + 1
-            and name.text in values
+            and (name.text in values or name.text in lists)
         ):
-            pieces += [sql[at : colon.start].replace("%", "%%"), "%s"]
-            args.append(values[name.text])
+            found = lists[name.text] if name.text in lists else (values[name.text],)
+            pieces += [sql[at : colon.start].replace("%", "%%"), ", ".join(["%s"] * len(found))]
+            args += found
             at = name.end + 1
     pieces.append(sql[at:].replace("%", "%%"))
     return "".join(pieces), args
@@ -828,6 +833,8 @@ MYSQL_QUOTED_SQL = re.compile(r" near '.*' at line \d+$", re.DOTALL)
 # (0x... on MySQL, X'... on MariaDB), always inside sha2(concat(...)). The server cuts a message
 # at 511 characters, so a pad can show only in part, which TokenKey.appears_in cannot see.
 MYSQL_PAD_TEXT = re.compile(r"_binary|\b0x[0-9a-f]|\bx'[0-9a-f]|sha2\(", re.IGNORECASE)
+# A keyword search's test, md5(...) IN (...), holds the digests of the raw texts it matched.
+MYSQL_DIGEST_TEXT = re.compile(r"md5\(|[0-9a-f]{32}", re.IGNORECASE)
 # sql_mode flags that change how the server reads SQL text: quotes, ||, backslashes, NOT, a space
 # after a function name, another database's syntax, or '' read as NULL. pseudogate writes SQL for
 # the default reading. MariaDB's ORACLE mode would also make CONCAT skip a NULL, so a NULL would
@@ -1024,7 +1031,7 @@ class MySQLBackend:
                     f"""
                     SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME,
                            CASE WHEN LOWER(COLUMN_TYPE) = 'tinyint(1)' THEN 'boolean' ELSE DATA_TYPE END,
-                           COLUMN_COMMENT
+                           COLUMN_COMMENT, COLLATION_NAME
                     FROM information_schema.COLUMNS
                     WHERE TABLE_SCHEMA IN ({marks})
                     ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION
@@ -1045,7 +1052,11 @@ class MySQLBackend:
             finally:
                 self._end_transaction()
         tables = _group_tables([row[:4] for row in rows])
-        _set_comments(tables, table_comments, [(s, t, c, comment) for s, t, c, _, comment in rows])
+        _set_comments(tables, table_comments, [(s, t, c, comment) for s, t, c, _, comment, _ in rows])
+        collations = {(s, t, c): collation for s, t, c, _, _, collation in rows}
+        for table in tables:
+            for column in table.columns:
+                column.collation = collations[(table.schema, table.name, column.name)] or ""
         return Catalog("mysql", tables, search_schemas=wanted)
 
     def load_keys(self, catalog: Catalog) -> None:
@@ -1074,7 +1085,7 @@ class MySQLBackend:
         _mark_keys(catalog, rows)
 
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
-        sql, args = bind_mysql_pads(query.sql, key.params()) if query.uses_key else (query.sql, None)
+        sql, args = bind_mysql(query.sql, key.params() if query.uses_key else [], query.digests)
         with self._lock:
             try:
                 cursor = self._begin()
@@ -1158,6 +1169,8 @@ class MySQLBackend:
                 f"{self.product} error {code} (details withheld because they quote the SQL that computes "
                 "tokens). Token columns hold text, so a cast or arithmetic on one is a likely cause."
             )
+        elif MYSQL_DIGEST_TEXT.search(message):
+            message = f"{self.product} error {code} (details withheld because they quote the SQL of a keyword search)."
         return DatabaseError(message, missing_column=missing)
 
     def close(self) -> None:
@@ -1276,15 +1289,43 @@ class BigQueryBackend:
                     keys.append((dataset, name, pair.referencing_column, target.dataset_id, target.table_id, pair.referenced_column))
         _mark_keys(catalog, keys)
 
-    def _job_config(self, key: TokenKey, uses_key: bool, **options):
+    @property
+    def timeout(self) -> float:
+        return self.settings.query_timeout
+
+    @property
+    def max_bytes(self) -> int:
+        return self.settings.max_bytes
+
+    def _job_config(self, key: TokenKey, query: Rewritten, **options):
         bigquery = self._bigquery
         params = []
-        if uses_key:
+        if query.uses_key:
             params = [
                 bigquery.ScalarQueryParameter(name, "BYTES", value)
                 for name, value in zip(BIGQUERY_PARAM_NAMES, key.params())
             ]
+        params += [
+            bigquery.ArrayQueryParameter(digest_parameter(index), "STRING", list(found))
+            for index, found in enumerate(query.digests)
+        ]
         return bigquery.QueryJobConfig(query_parameters=params, use_legacy_sql=False, **options)
+
+    def _dry_run(self, query: Rewritten, key: TokenKey):
+        dry = self._client.query(query.sql, job_config=self._job_config(key, query, dry_run=True, use_query_cache=False))
+        if dry.statement_type != "SELECT":
+            raise Refused("read-only", "pseudogate is read-only: only SELECT queries run.")
+        return dry
+
+    def scan_bytes(self, query: Rewritten, key: TokenKey) -> int:
+        """The bytes ``query`` would scan, as a dry run, which is not billed, says; refuse a
+        statement other than SELECT."""
+        from google.api_core.exceptions import GoogleAPICallError
+
+        try:
+            return self._dry_run(query, key).total_bytes_processed or 0
+        except GoogleAPICallError as error:
+            raise _bigquery_error(error) from None
 
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         from google.api_core.exceptions import GoogleAPICallError
@@ -1293,30 +1334,28 @@ class BigQueryBackend:
         seconds = self.settings.query_timeout
         started = None
         try:
-            dry = self._client.query(
-                query.sql, job_config=self._job_config(key, query.uses_key, dry_run=True, use_query_cache=False)
-            )
-            if dry.statement_type != "SELECT":
-                raise Refused("read-only", "pseudogate is read-only: only SELECT queries run.")
-            scanned = dry.total_bytes_processed or 0
-            if scanned > cap:
-                raise Refused(
-                    "byte-cap",
-                    f"Refused before running: this query would scan {human_bytes(scanned)}, over the "
-                    f"limit of {human_bytes(cap)}. Select fewer columns, filter on a partition or "
-                    "date column, or query a smaller table.",
-                )
-            if max_rows == 0:  # columns only: the dry run has them, and a dry run is not billed
-                schema = dry.schema or []
-                columns = [f.name for f in schema]
-                types = [f.field_type + ("[]" if f.mode == "REPEATED" else "") for f in schema]
-                return Result(columns, [], truncated=False, bytes_scanned=0, types=types)
+            if query.scanned is None or max_rows == 0:
+                dry = self._dry_run(query, key)
+                scanned = dry.total_bytes_processed or 0
+                if scanned > cap:
+                    raise Refused(
+                        "byte-cap",
+                        f"Refused before running: this query would scan {human_bytes(scanned)}, over the "
+                        f"limit of {human_bytes(cap)}. Select fewer columns, filter on a partition or "
+                        "date column, or query a smaller table.",
+                    )
+                if max_rows == 0:  # columns only: the dry run has them, and a dry run is not billed
+                    schema = dry.schema or []
+                    columns = [f.name for f in schema]
+                    types = [f.field_type + ("[]" if f.mode == "REPEATED" else "") for f in schema]
+                    return Result(columns, [], truncated=False, bytes_scanned=0, types=types)
+            else:
+                # The gateway made the dry run, checked it is a SELECT, and held the bytes to the cap.
+                scanned = query.scanned
             started = time.monotonic()
             job = self._client.query(
                 query.sql,
-                job_config=self._job_config(
-                    key, query.uses_key, maximum_bytes_billed=cap, job_timeout_ms=_milliseconds(seconds)
-                ),
+                job_config=self._job_config(key, query, maximum_bytes_billed=cap, job_timeout_ms=_milliseconds(seconds)),
             )
             columns, types, rows = self._read_until(job, max_rows + 1, started + seconds)
         except GoogleAPICallError as error:
@@ -1324,12 +1363,7 @@ class BigQueryBackend:
             # started before the job was created, so it never reads less than BigQuery's.
             if started is not None and time.monotonic() - started >= seconds:
                 raise QueryTimeout(seconds) from None
-            message = getattr(error, "message", None) or str(error)
-            raise DatabaseError(
-                message,
-                type_error=any(w in message for w in BIGQUERY_TYPE_ERRORS),
-                missing_column=_bigquery_missing_column(message),
-            ) from None
+            raise _bigquery_error(error) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, bytes_scanned=scanned, types=types)
 
     def _read_until(self, job, max_results: int, deadline: float) -> tuple[list, list, list]:
@@ -1514,6 +1548,15 @@ def _load_time_columns(partitioning) -> tuple[str, ...]:
     if partitioning is None or partitioning.field:
         return ()
     return LOAD_TIME_COLUMNS if partitioning.type_ == "DAY" else LOAD_TIME_COLUMNS[:1]
+
+
+def _bigquery_error(error) -> DatabaseError:
+    message = getattr(error, "message", None) or str(error)
+    return DatabaseError(
+        message,
+        type_error=any(w in message for w in BIGQUERY_TYPE_ERRORS),
+        missing_column=_bigquery_missing_column(message),
+    )
 
 
 def _bigquery_missing_column(message: str) -> MissingColumn | None:

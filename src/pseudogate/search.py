@@ -15,13 +15,18 @@ A cleaner that finds no names, as on a plain install, leaves every name in the t
 word on the bundled first-name and surname lists is neither a term nor kept by the mask, even
 when it is a common word such as grace, unless the owner listed it, and a PERSON token, which
 such a cleaner never writes, is not a term.
+
+The match compares letters as the database's own LIKE would (like_folds): exactly on DuckDB,
+Postgres and BigQuery, where ILIKE alone ignores case, and on MySQL and MariaDB by the column's
+collation, which by default ignores both case and accents.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable
-from functools import lru_cache
+from functools import cached_property, lru_cache
 
 from .fakes import names as data_lines
 from .tokens import TOKEN_HEX_DIGITS, TOKEN_IN_TEXT, TOKEN_PATTERN
@@ -107,6 +112,33 @@ def _kind(token: str) -> str:
     return token[: -(TOKEN_HEX_DIGITS + 1)]
 
 
+def like_folds(dialect: str, collation: str, *, ilike: bool) -> tuple[bool, bool]:
+    """Whether a search's LIKE or ILIKE on a column ignores case, and whether it ignores accents.
+
+    DuckDB, Postgres and BigQuery compare letters exactly, and ILIKE ignores case. pseudogate reads
+    ILIKE on MySQL and MariaDB, which lack it, as LOWER(column) LIKE LOWER(pattern), as sqlglot
+    writes it there. Their LIKE compares by the column's collation, whose name says how: _bin
+    compares exactly; _cs and _ci, case; _as and _ai, accents; and with no _as or _ai, a _ci
+    collation also ignores accents, as utf8mb4_general_ci does. A column whose collation is not
+    known compares as the servers' defaults do, ignoring both.
+    """
+    if dialect != "mysql":
+        return ilike, False
+    flags = set(collation.lower().split("_")[1:]) if collation else {"ai", "ci"}
+    if "bin" in flags or collation.lower() == "binary":
+        return ilike, False
+    case = ilike or "cs" not in flags
+    return case, "ai" in flags or ("as" not in flags and "ci" in flags)
+
+
+def fold(text: str, *, case: bool, accents: bool) -> str:
+    """``text`` as a comparison that ignores case, accents or both reads it, by Unicode's rules:
+    accents are the combining marks of each letter's canonical decomposition."""
+    if accents:
+        text = "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+    return text.casefold() if case else text
+
+
 class SearchWords:
     """What one server's keyword searches may match.
 
@@ -139,26 +171,34 @@ class SearchWords:
                 return UNLISTED if self.finds_names else UNLISTED_NO_NAMES
         return None
 
-    def mask(self, text: str) -> str:
+    def mask(self, text: str, *, accents: bool = False) -> str:
         """Cleaned text with every word a term may not hold replaced by MASK, and every whole
-        token of the server's kinds kept."""
-        return _PIECE.sub(self._piece, text)
+        token of the server's kinds kept. With ``accents``, for a search that ignores them, a word
+        is also kept when it is a listed word with other accents, as cafe for café."""
+        return _PIECE.sub(lambda match: self._piece(match, accents), text)
 
-    def matches(self, term: str, masked: str, *, ilike: bool) -> bool:
-        """Whether a search for ``term`` matches ``masked``, a text ``mask`` returned, by ILIKE's
-        rule or LIKE's. A token term matches a whole token there, and a term of words the listed
-        words alone: never a token's kind, as phone in PHONE_..., or letters among its hex digits."""
+    def matches(self, term: str, masked: str, *, case: bool, accents: bool = False) -> bool:
+        """Whether a search for ``term`` matches ``masked``, a text ``mask`` returned, ignoring case,
+        accents or neither, as like_folds says. A token term matches a whole token there, and a
+        term of words the listed words alone: never a token's kind, as phone in PHONE_..., or
+        letters among its hex digits."""
         if TOKEN_PATTERN.fullmatch(term):
             tokens = [token for token in TOKEN_IN_TEXT.findall(masked) if _kind(token) in self.kinds]
-            return term.lower() in (token.lower() for token in tokens) if ilike else term in tokens
+            return term.lower() in (token.lower() for token in tokens) if case else term in tokens
         words = TOKEN_IN_TEXT.sub(self._masked_token, masked)
-        return term.lower() in words.lower() if ilike else term in words
+        return fold(term, case=case, accents=accents) in fold(words, case=case, accents=accents)
+
+    @cached_property
+    def _unaccented(self) -> frozenset[str]:
+        return frozenset(fold(word, case=True, accents=True) for word in self.words)
 
     def _masked_token(self, match: re.Match) -> str:
         return MASK if _kind(match.group()) in self.kinds else match.group()
 
-    def _piece(self, match: re.Match) -> str:
+    def _piece(self, match: re.Match, accents: bool) -> str:
         piece = match.group()
         if match.lastgroup == "token":
-            return piece if _kind(piece) in self.kinds else _WORD.sub(self._piece, piece)
-        return piece if piece.lower() in self.words else MASK
+            return piece if _kind(piece) in self.kinds else _WORD.sub(lambda word: self._piece(word, accents), piece)
+        if piece.lower() in self.words or (accents and fold(piece, case=True, accents=True) in self._unaccented):
+            return piece
+        return MASK

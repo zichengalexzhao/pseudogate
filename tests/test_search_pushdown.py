@@ -10,7 +10,8 @@ Nothing is copied from under OR, or under a NOT that covers more than the search
 that reads another table, a subquery or a text column. Counts are the same with and without the
 copied conditions, and the database never receives the term.
 
-The demo shop and a made-up big_notes table are served as on a plain install.
+The demo shop is served on every database and a made-up big_notes table on DuckDB and Postgres,
+as on a plain install.
 """
 
 from __future__ import annotations
@@ -26,7 +27,11 @@ from test_search_run import MATCHERS, count, shop, watch  # noqa: F401 (shop is 
 from pseudogate.cli import _close, build_gateway, parse_args
 from pseudogate.gateway import GatewayError
 
-FIRST = re.compile(r'SELECT DISTINCT "note", MD5\("note"\) FROM (?P<source>.+) WHERE NOT "note" IS NULL(?P<rest>.*) LIMIT \d+')
+# MySQL and MariaDB quote names with backticks, the others with double quotes.
+FIRST = re.compile(
+    r'SELECT DISTINCT (?P<q>["`])note(?P=q), MD5\((?P=q)note(?P=q)\) FROM (?P<source>.+) '
+    r"WHERE NOT (?P=q)note(?P=q) IS NULL(?P<rest>.*) LIMIT \d+"
+)
 
 
 def first_query(sent: list[tuple[str, tuple]]) -> re.Match:
@@ -51,6 +56,9 @@ class Shape:
     answer: list[list[str]]
     pushed: str  # the conditions the first query holds, "" for none
     term: str
+    # The answer on MySQL and MariaDB where it differs: their LIKE ignores case under the demo
+    # shop's default collation.
+    mysql_answer: list[list[str]] | None = None
 
 
 # Worked out from the five demo notes: 1 (customer 7) "... a late parcel ...", 2 (customer 1),
@@ -75,7 +83,7 @@ PUSHED = [
     Shape(
         "like-keeps-case",
         "SELECT count(*) FROM support_notes WHERE note LIKE '%Parcel%' AND customer_id IN (3, 7)",
-        [["1"]], "customer_id IN (3, 7)", "Parcel",
+        [["1"]], "customer_id IN (3, 7)", "Parcel", mysql_answer=[["2"]],
     ),
     Shape(
         "nested-and",
@@ -151,7 +159,8 @@ def test_counts_are_the_same_with_and_without_pushdown(shop, monkeypatch, shape)
     without_pushdown(monkeypatch)
     plain_reply = table_rows(shop.run_query(shape.sql))
     assert pushed(sent) == ""
-    assert (narrowed, pushed_reply, plain_reply) == (shape.pushed, shape.answer, shape.answer)
+    answer = shape.mysql_answer if shop.catalog.dialect == "mysql" and shape.mysql_answer else shape.answer
+    assert (narrowed, pushed_reply, plain_reply) == (shape.pushed, answer, answer)
 
 
 @pytest.mark.parametrize("shape", PUSHED, ids=lambda shape: shape.id)
@@ -166,9 +175,9 @@ def test_a_narrowed_search_sends_neither_its_term_nor_a_matcher(shop, monkeypatc
         assert not [d for found in digests for d in found if shape.term.lower() in d.lower()]
 
 
-def test_a_date_postgres_reads_as_today_is_not_pushed(backend_source, shop, monkeypatch):
-    if backend_source[0] != "postgres":
-        pytest.skip("DuckDB reads no date from 'today'")
+def test_a_date_postgres_reads_as_today_is_not_pushed(shop_source, shop, monkeypatch):
+    if shop_source[0] != "postgres":
+        pytest.skip(f"{shop_source[0]} reads no date from 'today'")
     sent = watch(shop, monkeypatch)
     found = count(
         shop,

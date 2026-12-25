@@ -31,17 +31,21 @@ from .search import SearchWords
 from .tokens import TOKEN_HEX_DIGITS, TOKEN_PATTERN, TokenKey, key_params, token_sql
 
 DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery", "mysql": "MySQL"}
-# Where a keyword search on cleaned text runs outside PHI mode, as two queries (gateway.py); on
-# the others the gateway refuses it.
-SEARCH_DIALECTS = frozenset({"duckdb", "postgres"})
-# A keyword search becomes a test of md5(column) against a list of digests bound as one array,
-# never written into the SQL. The array always holds the empty string, which no md5 digest
-# equals, so the test is NULL for a NULL cell, as the LIKE was, even when no cell matched.
+# Outside PHI mode a keyword search on cleaned text runs as two queries (gateway.py), and the
+# second becomes a test of the column's md5 digest against a list of digests, never written into
+# the SQL by the rewrite. The list always holds the empty string, which no digest equals, so the
+# test is NULL for a NULL cell, as the LIKE was, even when no cell matched. Both queries compute
+# the digest with the same expression, so they agree in any column encoding.
 _DIGEST_TESTS = {
     # IN over a subquery is a hash join in DuckDB, also when negated.
     "duckdb": "md5(c) IN (SELECT unnest(CAST($9 AS VARCHAR[])))",
     # Postgres hashes = ANY over an array the planner sees as a constant, which a bound array is.
     "postgres": "md5(c) = ANY(CAST($9 AS TEXT[]))",
+    # BigQuery's MD5 gives bytes; the digests are bound as an ARRAY<STRING> named parameter.
+    "bigquery": "TO_HEX(MD5(c)) IN UNNEST(@d)",
+    # MySQL and MariaDB take no array: the backend writes the digests into the list as quoted
+    # strings when it binds the statement (backends.bind_mysql).
+    "mysql": "MD5(c) IN (:d)",
 }
 
 # Functions sqlglot does not recognise arrive as Anonymous. Those can read files,
@@ -165,6 +169,9 @@ class SearchRead:
     # It holds conditions copied from the search's WHERE, so it reads only the rows they choose.
     narrowed: bool = False
 
+    def sql(self, limit: int, dialect: str) -> str:
+        return _generate(self.select.limit(limit), dialect)
+
 
 @dataclass
 class Rewritten:
@@ -212,11 +219,20 @@ class Rewritten:
     search_reads: tuple[SearchRead, ...] = ()
     # The parts the query reads (parts.py), each as its table and the column it is a part of.
     parts: list[tuple[Table, Column]] = field(default_factory=list)
+    # BigQuery: the bytes a dry run already made for this SQL said it scans, so the backend need
+    # not make another. None when no dry run was made.
+    scanned: int | None = None
 
     def params(self, key: TokenKey) -> list | None:
         """The bind parameters for ``sql`` on DuckDB or Postgres, or None when it takes none."""
         params = [*(key.params() if self.uses_key else ()), *(list(found) for found in self.digests)]
         return params or None
+
+
+def digest_parameter(index: int) -> str:
+    """The name of the parameter that holds the digests of search number ``index``, from 0, on
+    BigQuery and MySQL, which take named parameters."""
+    return f"pseudogate_digests_{index + 1}"
 
 
 @lru_cache(maxsize=1)
@@ -280,7 +296,7 @@ def rewrite(
     # database's missing-column error would not say the owner hid it.
     _refuse_owner_hidden(tree, sources)
     if phi:
-        swaps, pieces, searches = phi_rules.check_query(tree, sources, phi.fakes, words)
+        swaps, pieces, searches = phi_rules.check_query(tree, sources, phi.fakes, words, dialect)
         text_pieces = phi_rules.cut_pieces(tree, pieces)
         text_columns: frozenset[int] | None = frozenset()
         settled_outputs = _settled_outputs(tree, sources)
@@ -290,7 +306,7 @@ def rewrite(
         _refuse_small_areas(tree, sources, named_parts)
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
-        pieces, searches = phi_rules.check_text(tree, sources, words, searchable)
+        pieces, searches = phi_rules.check_text(tree, sources, words, searchable, dialect=dialect)
         text_pieces = phi_rules.cut_pieces(tree, pieces)
         _refuse_token_math(tree, token_column, sources, dialect, pseudo, sql, hint)
         text_columns = _text_output_columns(tree, sources)
@@ -305,7 +321,7 @@ def rewrite(
         if ascii_lower(column.name) in pseudo:
             column.set("this", exp.to_identifier(pseudo_column_alias(column.name)))
 
-    runs_searches = bool(searches) and not phi and dialect in SEARCH_DIALECTS
+    runs_searches = bool(searches) and not phi
     # Before the tables become token subqueries, after which a column no longer finds its table.
     narrowing = [_narrowing(search, sources) for search in searches] if runs_searches else []
 
@@ -332,7 +348,8 @@ def rewrite(
         search_reads = tuple(_search_read(search, found, catalog, pseudo) for search, found in zip(searches, narrowing))
         first = len(key_params(dialect)) + 1 if uses_key else 1
         for index, search in enumerate(searches):
-            search.node.replace(_digest_test(search, first + index, dialect))
+            parameter = f"${first + index}" if dialect in ("duckdb", "postgres") else digest_parameter(index)
+            search.node.replace(_digest_test(search, parameter, dialect))
 
     _leave_parts_out_of_stars(tree, served_parts, dialect)
     _cap_rows(tree, max_rows + 1)
@@ -361,8 +378,11 @@ def rewrite(
     )
 
 
-def digest_sql(column: exp.Expression) -> exp.Expression:
-    """md5 of a text column, as both of a search's queries compute it, so their digests agree."""
+def digest_sql(column: exp.Expression, dialect: str) -> exp.Expression:
+    """The md5 digest of a text column in lower-case hex, as both of a search's queries compute
+    it, so their digests agree."""
+    if dialect == "bigquery":
+        return exp.Anonymous(this="TO_HEX", expressions=[exp.Anonymous(this="MD5", expressions=[column])])
     return exp.Anonymous(this="md5", expressions=[column])
 
 
@@ -465,7 +485,9 @@ def _search_read(
     """The first query of ``search``: the different texts of its column, with the conditions
     ``narrowing`` found, if any."""
     column = exp.column(search.column.name, quoted=True)
-    select = exp.select(column, digest_sql(column.copy())).distinct()
+    # The digest is part of DISTINCT: a MySQL _ci collation, or a PAD SPACE one, would otherwise
+    # take refund and Refund, or a text and the same text with spaces after it, for one text.
+    select = exp.select(column, digest_sql(column.copy(), catalog.dialect)).distinct()
     unread = exp.Not(this=exp.Is(this=column.copy(), expression=exp.Null()))
     if narrowing is None:
         return SearchRead(select.from_(catalog.table_ref(search.table)).where(unread))
@@ -479,15 +501,16 @@ def _search_read(
     return SearchRead(select, uses_key=bool(table.personal), narrowed=True)
 
 
-def _digest_test(search: phi_rules.Search, parameter: int, dialect: str) -> exp.Expression:
-    """The test that takes the place of ``search``: md5 of its column is among the digests bound
-    as parameter number ``parameter``, or for NOT LIKE and NOT ILIKE is not."""
+def _digest_test(search: phi_rules.Search, parameter: str, dialect: str) -> exp.Expression:
+    """The test that takes the place of ``search``: the digest of its column is among the digests
+    bound as ``parameter``, $3 or a name, or for NOT LIKE and NOT ILIKE is not."""
     test = sqlglot.parse_one(_DIGEST_TESTS[dialect], read=dialect)
     column = search.node.this
     while isinstance(column, exp.Paren):
         column = column.this
-    test.find(exp.MD5).replace(digest_sql(column))
-    test.find(exp.Placeholder, exp.Parameter).replace(exp.maybe_parse(f"${parameter}", dialect=dialect))
+    test.set("this", digest_sql(column, dialect))
+    marker = parameter if parameter.startswith("$") else ("@" if dialect == "bigquery" else ":") + parameter
+    test.find(exp.Placeholder, exp.Parameter).replace(exp.maybe_parse(marker, dialect=dialect))
     return exp.Paren(this=exp.Not(this=exp.Paren(this=test)) if search.negated else test)
 
 
