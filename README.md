@@ -769,7 +769,10 @@ skipped and logged. It checks only unlabelled text columns that you have not lis
   current folder, or where `--detected-file` says; when the current folder cannot be
   written, as when Claude Desktop starts the server in `/`, in the user cache folder, one
   file per database): table, column, kind and `how: values`, never a value. Later starts
-  read it and do not scan. A table or column that is new since is checked alone. A column
+  read it and do not scan, unless the other finder wrote it: a file the fixed patterns
+  wrote, which says `finder: patterns`, is checked again once the presidio extra is
+  installed, and a file Presidio wrote is checked again without it. A table or column that
+  is new since is checked alone. A column
   whose sampled rows held no text, such as one a migration has just added, is not saved as
   checked: each catalog read checks it again (see `refresh_minutes` under Configuration),
   and so does the next start. A catalog read checks it on the table's newest 20 rows by
@@ -840,7 +843,9 @@ among its sampled values; `--clean-free-text`, which cleans every text column, s
 extra. The phone pattern finds a number written with a country code (`+44 20 7946 0958`), a
 North American number with separators (`(202) 555-0142`, `202.555.0143`, `1-800-555-0199`)
 and a national number after a leading 0 (`020 7946 0959`). Ten digits with no separator, such
-as `2025550106`, are not found, and neither are dates, times or order numbers.
+as `2025550106`, are not found, and neither are dates such as `05.12.2024`, clock times or
+three-part versions. A number written the way a phone number is written, such as an order
+number `0123-456-789`, is taken for one.
 
 ```sh
 pip install 'pseudogate[presidio]'
@@ -1467,7 +1472,7 @@ pseudogate reads the catalog of Postgres, BigQuery, MySQL and MariaDB again ever
 minute, when a query names a table or column it lacks or fails on a column a table lost. A
 new table or column gets what startup gives one: the labels above, dbt meta (the manifest
 is read again when the file changed), BigQuery policy tags, the name rules, `strict`, PHI
-mode's classes and number check, and, with Presidio installed, the value check. A query
+mode's classes and number check, and the value check, by fixed patterns without Presidio. A query
 that names it waits for that check, as at startup (see Detection by values). In PHI mode a
 record number the check finds in a new table or column or in a column checked again, or one
 found before, gives its stand-ins to the number columns of its name in every table, new or
@@ -1861,8 +1866,8 @@ container.
 - Columns you do not label come back as they are, apart from columns whose names match
   a personal rule (a guess that misses `contact` or `c1`), a column named like a secret
   (left out, not tokenized), plain text columns whose sampled values look
-  like names, emails or phones when Presidio is installed (a guess from 20 rows that can miss
-  or hit wrongly, see Detection by values), every unlabelled column that can hold text when
+  like names, emails or phones, or emails and phones alone without Presidio (a guess from 20
+  rows that can miss or hit wrongly, see Detection by values), every unlabelled column that can hold text when
   `strict: true`, and the personal data and secrets that free-text cleaning finds in
   text cells. A city, a postcode and a date
   together can still point to one person.

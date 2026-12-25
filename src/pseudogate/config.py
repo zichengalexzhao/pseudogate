@@ -38,7 +38,7 @@ class Settings:
     allow_functions: frozenset[str] = frozenset()
     clean_free_text: bool = False
     public: list[str] = field(default_factory=list)
-    detect: str | None = None  # None: values when Presidio is installed, else names
+    detect: str | None = None  # None: values, by Presidio when it is installed, else by fixed patterns
     strict: bool = False
     audit_log: Path | None = None  # off unless set
     phi: bool = False  # PHI mode (phi.py): `phi: safe_harbor`

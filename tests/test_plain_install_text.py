@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import re
 
+import duckdb
 import pytest
-from conftest import TEST_KEY, table_rows, watch_database
+from conftest import TEST_KEY, expected_token, table_rows, watch_database
+from test_conversation_logs import DB_PASSWORD, INES_ADDRESS, INES_EMAIL, OPENAI_KEY, TOMASZ_ADDRESS, TOMASZ_EMAIL
 from test_free_text import ANA_EMAIL, KENJI_EMAIL, KENJI_PHONE
 
-from pseudogate.cli import main
+from pseudogate.cli import _close, build_gateway, main, parse_args
 from pseudogate.freetext import CLEANING_ENTITY_KINDS, Cleaner
 from pseudogate.gateway import GatewayError
 from pseudogate.server import build_server
@@ -63,6 +65,33 @@ def test_schema_list_tables_describe_table_and_instructions_say_names_need_the_e
     assert NAMES_CAVEAT in build_server(gateway).instructions
 
 
+def test_secrets_and_street_addresses_in_a_marked_column_come_back_as_tokens(tmp_path, monkeypatch):
+    # The secret and address patterns clean a column the value scan marked for its email
+    # addresses, as they do with the extra.
+    path = tmp_path / "tickets.duckdb"
+    rows = [
+        f"Ship to {INES_ADDRESS}. Reply to {INES_EMAIL}.",
+        f"Our developer pasted the api key {OPENAI_KEY} here; write to {TOMASZ_EMAIL}.",
+        f"Move {TOMASZ_ADDRESS} to the new account, password={DB_PASSWORD}",
+    ]
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE tickets (id INTEGER, body VARCHAR)")
+        con.executemany("INSERT INTO tickets VALUES (?, ?)", list(enumerate(rows, 1)))
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    gateway = build_gateway(parse_args(["--duckdb", str(path), "--detected-file", str(tmp_path / "detected.yaml")]))
+    try:
+        reply = gateway.run_query("SELECT body FROM tickets ORDER BY id")
+    finally:
+        _close(gateway)
+    assert [row[0] for row in table_rows(reply)] == [
+        f"Ship to {expected_token('ADDRESS', INES_ADDRESS)}. Reply to {expected_token('EMAIL', INES_EMAIL)}.",
+        f"Our developer pasted the api key {expected_token('SECRET', OPENAI_KEY)} here; "
+        f"write to {expected_token('EMAIL', TOMASZ_EMAIL)}.",
+        f"Move {expected_token('ADDRESS', TOMASZ_ADDRESS)} to the new account, "
+        f"password={expected_token('SECRET', DB_PASSWORD)}",
+    ]
+
+
 @pytest.mark.parametrize(
     ("text", "found"),
     [
@@ -70,6 +99,11 @@ def test_schema_list_tables_describe_table_and_instructions_say_names_need_the_e
         ("Office +44 20 7946 0958, home 020 7946 0959", [("PHONE", "+44 20 7946 0958"), ("PHONE", "020 7946 0959")]),
         ("Toll free on 1-800-555-0199 until 6", [("PHONE", "1-800-555-0199")]),
         ("Reply to rosa.ito+orders@mail.example.co.uk today", [("EMAIL", "rosa.ito+orders@mail.example.co.uk")]),
+        # A quote or code mark before an address stays out of it, as in the labeled column's value.
+        (
+            "Set 'kenji.bauer@example.com' or `ana.farah@example.com`",
+            [("EMAIL", "kenji.bauer@example.com"), ("EMAIL", "ana.farah@example.com")],
+        ),
         ("Card 4111 1111 1111 1111 was declined", [("CARD", "4111 1111 1111 1111")]),
         ("Signed in from 192.0.2.10 and 2001:db8::1.", [("IP", "192.0.2.10"), ("IP", "2001:db8::1")]),
         # Dates, times, order numbers, versions and ZIP codes are digits too, and none is a phone.
@@ -93,6 +127,7 @@ def test_the_patterns_give_the_tokens_the_presidio_extra_gives(detector):
         "Kenji Bauer called from +1-202-555-0106 about a late parcel. Send the update to kenji.bauer@example.com.",
         "Call me at (202) 555-0142 or 202.555.0143, or write to rosa.ito+orders@mail.example.co.uk.",
         "Office +44 20 7946 0958, home 020 7946 0959, toll free 1-800-555-0199.",
+        "Set 'kenji.bauer@example.com' as the reply address, or `ana.farah@example.com`.",
     ]
     for line in lines:
         tokens = re.compile(r"(?:EMAIL|PHONE)_[0-9a-f]{16}")

@@ -110,10 +110,14 @@ class Detector(_Finder):
 
 
 # PatternDetector's patterns. Each is written to keep a match whole and stop at a sentence's
-# end, and a candidate is checked before it counts, so a date, a version or an order number
-# is not taken for a phone number or an IP address.
+# end. A phone number must hold as many digits as one does, a card number must pass the Luhn
+# checksum and an IP address must parse, so dates such as 05.12.2024 or 2024-05-12, clock
+# times, three-part versions and bare runs of digits are not taken for one. A number written
+# the way a phone number or an IP address is written, such as 0123-456-789 or 1.0.0.1, is.
 _EMAIL = re.compile(
-    r"(?<![\w.!#$%&'*+/=?^`{|}~-])[\w!#$%&'*+/=?^`{|}~-]+(?:\.[\w!#$%&'*+/=?^`{|}~-]+)*"
+    # It starts at a word character after a non-word one, where Presidio's pattern starts, so a
+    # quote or other mark before an address stays out of its token.
+    r"(?<!\w)\w[\w!#$%&'*+/=?^`{|}~-]*(?:\.[\w!#$%&'*+/=?^`{|}~-]+)*"
     r"@\w(?:[\w-]*\w)?(?:\.\w(?:[\w-]*\w)?)*\.[^\W\d_]{2,}(?![\w-]|\.\w)"
 )
 _PHONE = re.compile(
