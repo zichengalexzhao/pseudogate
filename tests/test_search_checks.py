@@ -18,6 +18,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import shutil
+from pathlib import Path
+
 import psycopg
 import pytest
 from conftest import open_gateway, table_rows, watch_database
@@ -27,7 +30,7 @@ from test_pg_endpoint import serve as serve_pg
 from test_phi_text import Marks, _phi_gateway
 
 from pseudogate.cli import _close
-from pseudogate.demo import CLINIC_CONFIG, build_demo_duckdb
+from pseudogate.demo import CLINIC_CONFIG, DEMO_CONFIG, build_demo_duckdb
 from pseudogate.gateway import GatewayError
 from pseudogate.rewrite import rewrite
 
@@ -231,6 +234,8 @@ REFUSED = [
                             "HAVING note LIKE '%refund%'"), hidden="refund"),
     Refusal("compared", every("SELECT id FROM support_notes WHERE (note LIKE '%refund%') = (customer_id > 3)"),
             hidden="refund"),
+    Refusal("case-operand", every("SELECT sum(CASE customer_id > 3 WHEN note LIKE '%refund%' THEN 1 ELSE 0 END) AS n "
+                                  "FROM support_notes"), hidden="refund"),
     # 10. Part of a token.
     Refusal("partial-token", every("SELECT id FROM support_notes WHERE note LIKE '%EMAIL_41e2%'"), hidden="41e2"),
     Refusal("token-prefix", every("SELECT id FROM support_notes WHERE note LIKE '%EMAIL_%'"), hidden="EMAIL_%"),
@@ -267,14 +272,24 @@ def test_ilike_escape_keeps_the_text_refusal_once_allowed(shop, monkeypatch):
     assert sent == []
 
 
-def test_a_search_on_a_json_column_says_a_search_runs_only_on_text(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM docs WHERE body ILIKE '%billing%'",
+        # Any other shape gets the same answer, never an offer of a search that is then refused.
+        "SELECT id FROM docs WHERE body::text ILIKE '%billing%'",
+        "SELECT id FROM docs WHERE body ILIKE 'billing%'",
+        "SELECT id FROM docs WHERE '%billing%' ILIKE body",
+    ],
+)
+def test_a_search_on_a_json_column_says_a_search_runs_only_on_text(tmp_path, monkeypatch, sql):
     # A secret field marks the column on a plain install, as test_json_columns.py shows.
     path = json_table(tmp_path, ['{"service": "billing", "api_key": "q8Lr2mZt7Vb4Nx"}', '{"service": "mail"}'])
     gateway = serve("--duckdb", str(path), monkeypatch=monkeypatch)
     sent = watch_database(gateway, monkeypatch)
     try:
         with pytest.raises(GatewayError) as refusal:
-            gateway.run_query("SELECT id FROM docs WHERE body ILIKE '%billing%'")
+            gateway.run_query(sql)
     finally:
         _close(gateway)
     assert refusal.value.reason == "search-term"
@@ -282,6 +297,34 @@ def test_a_search_on_a_json_column_says_a_search_runs_only_on_text(tmp_path, mon
         "body holds JSON, which pseudogate cleans after the query runs, and a search runs only on a text column. "
         "Select body whole instead."
     )
+    assert sent == []
+
+
+def owner_config(tmp_path: Path, demo_config: Path) -> Path:
+    """A copy of a demo config that lists zorblax, a made-up product name, under search_words."""
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(demo_config.read_text() + "search_words: [zorblax]\n")
+    for beside in demo_config.parent.glob("manifest.json"):
+        shutil.copy(beside, tmp_path)
+    return config
+
+
+def test_a_word_listed_under_search_words_is_a_search_term(shop, demo_duckdb, tmp_path, monkeypatch):
+    sql = "SELECT count(*) FROM support_notes WHERE note LIKE '%zorblax%'"
+    with pytest.raises(GatewayError) as unlisted:
+        shop.run_query(sql)
+    listed = serve("--duckdb", str(demo_duckdb), "--config", str(owner_config(tmp_path, DEMO_CONFIG)),
+                   monkeypatch=monkeypatch)  # fmt: skip
+    sent = watch_database(listed, monkeypatch)
+    try:
+        query = rewrite(sql, listed.catalog, max_rows=listed.max_rows, search_words=listed.search)
+        with pytest.raises(GatewayError) as held:
+            listed.run_query(sql)
+    finally:
+        _close(listed)
+    assert unlisted.value.reason == "search-term"
+    assert [(s.column.name, s.term) for s in query.searches] == [("note", "zorblax")]
+    assert (held.value.reason, str(held.value)) == ("free-text", HELD)
     assert sent == []
 
 
@@ -382,4 +425,22 @@ def test_phi_mode_refuses_a_search_on_json_and_a_wildcard_term_with_search_term(
         "notes is text that PHI mode cleans after the query runs. A search pattern holds a term between its two % "
         f"signs, with no % or _ inside it. {send('notes')}"
     )
+    assert sent == []
+
+
+def test_phi_mode_takes_a_word_listed_under_search_words_as_a_search_term(clinic, tmp_path, monkeypatch):
+    sql = "SELECT count(*) FROM visits WHERE diagnosis_notes ILIKE '%zorblax%'"
+    with pytest.raises(GatewayError) as unlisted:
+        clinic.run_query(sql)
+    db = build_demo_duckdb(tmp_path / "listed.duckdb", "clinic")
+    listed = _phi_gateway(db, owner_config(tmp_path, CLINIC_CONFIG), Marks(), tmp_path / "listed.yaml", monkeypatch)
+    sent = watch_database(listed, monkeypatch)
+    try:
+        assert phi_searches(listed, sql) == [("visits", "diagnosis_notes", "zorblax", False, True)]
+        with pytest.raises(GatewayError) as held:
+            listed.run_query(sql)
+    finally:
+        listed.backend.close()
+    assert unlisted.value.reason == "phi-unknown-stand-in"
+    assert (held.value.reason, str(held.value)) == ("phi-text", PHI_HELD.replace("notes is", "diagnosis_notes is"))
     assert sent == []

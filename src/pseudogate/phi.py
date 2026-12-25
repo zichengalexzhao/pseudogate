@@ -1220,6 +1220,15 @@ def _find_searches(
         read = _read_column(named, sources)
         if read is not None and not cleaned(read[1]):
             continue
+        if read is not None and not (is_text_type(read[1].type) and not is_nested_type(read[1].type)):
+            # Before the shape checks, as no shape of search runs on it.
+            kind = read[1].type
+            held = "JSON" if is_json_type(kind) else "binary data" if type_class(kind) == "binary" else f"{kind} values"
+            raise Refused(
+                SEARCH_TERM,
+                f"{named.name} holds {held}, which {rules.who} cleans after the query runs, and a search runs only on a "
+                f"text column. Select {named.name} whole instead.",
+            )
         found.append((node, _search(node, named.name, sources, rules, words, fakes)))
     return found
 
@@ -1277,14 +1286,6 @@ def _search(
             "table's name or alias, not through a CTE, a subquery or another name given with AS."
         )
     table, catalog_column = read
-    if not (is_text_type(catalog_column.type) and not is_nested_type(catalog_column.type)):
-        kind = catalog_column.type
-        held = "JSON" if is_json_type(kind) else "binary data" if type_class(kind) == "binary" else f"{kind} values"
-        raise Refused(
-            SEARCH_TERM,
-            f"{name} holds {held}, which {rules.who} cleans after the query runs, and a search runs only on a text "
-            f"column. Select {name} whole instead.",
-        )
     value = pattern.this
     term = value[1:-1]
     if len(value) < 2 or not value.startswith("%") or not value.endswith("%"):
@@ -1317,8 +1318,11 @@ def _search_place(node: exp.Expression) -> bool:
     return (
         isinstance(parent, exp.Where)
         or (isinstance(parent, exp.Join) and child is parent.args.get("on"))
-        or (isinstance(parent, exp.If) and child is parent.this)
-    )
+        # CASE x WHEN search compares the search's value with x.
+        or (isinstance(parent, exp.If) and child is parent.this and not (
+            isinstance(parent.parent, exp.Case) and parent.parent.this is not None
+        ))
+    )  # fmt: skip
 
 
 def _read_column(column: exp.Column, sources: list) -> tuple[Table, Column] | None:
