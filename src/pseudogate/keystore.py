@@ -17,8 +17,8 @@ DATABASE_PASSWORD = "database-password"
 ITEMS = (TOKEN_KEY, DATABASE_PASSWORD)
 # keyring's own backends for the system stores, by module and class, each with the name a
 # person knows it by. keyring picks the backend with the highest priority it finds installed,
-# so where no system store runs, a plain-text backend installed beside it (Debian ships
-# keyrings.alt as a system package) would be picked; only these are used.
+# so where no system store runs, a plain-text backend installed in the same Python, such as
+# keyrings.alt's, would be picked; only these are used.
 SYSTEM_STORES = {
     "keyring.backends.macOS.Keyring": "the macOS Keychain",
     "keyring.backends.Windows.WinVaultKeyring": "Windows Credential Manager",

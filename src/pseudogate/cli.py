@@ -1337,7 +1337,7 @@ def parse_secret_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(
         prog="pseudogate secret",
         description="Keep a connection's token key and database password in the operating system's secret store: "
-        "the macOS Keychain, Windows Credential Manager or a Linux desktop session's Secret Service. Each is saved "
+        "the macOS Keychain, Windows Credential Manager or a Linux desktop session's Secret Service or KWallet. Each is saved "
         f"under service {SERVICE} and account CONNECTION/ITEM. Where there is no such store, as in a container, each "
         "command stops with an error; a secret is never saved to a file instead. No command prints a secret.",
     )
