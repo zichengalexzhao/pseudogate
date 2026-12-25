@@ -157,6 +157,18 @@ def check(
         )
     if tree.args.get("group") is None and not _aggregates(tree):
         raise refuse("The outermost SELECT reads rows without grouping them.")
+    names = [node.alias_or_name for node in _from_relations(tree)]
+    names += [lateral.alias_or_name for lateral in tree.args.get("laterals") or []]
+    for index, name in enumerate(names):
+        twin = next((other for other in names[:index] if other != name and _fold(other) == _fold(name)), None)
+        if twin is not None:
+            # _same takes table names in any case for one name, as DuckDB does; MySQL and MariaDB on
+            # Unix keep c and C apart, so GROUP BY C.city would pass for c.city.
+            raise refuse(
+                f"The FROM names {twin} and {name}, which differ only in case. MySQL and MariaDB can read them as "
+                "two tables where pseudogate reads one, so a column could return one row's value. Give each table "
+                "or subquery a name that differs in more than case."
+            )
     # MariaDB answers such a column with one row's value: its default sql_mode allows it, and its
     # ONLY_FULL_GROUP_BY misses a column read through a derived table, as the rewrite reads each table.
     ungrouped = _ungrouped(tree, sources)
@@ -339,8 +351,10 @@ def _read_two_ways(
     NATURAL is the left table's column under LEFT JOIN, so SELECT signed_up_on ... LEFT JOIN
     newsletter_signups s USING (signed_up_on) GROUP BY s.signed_up_on answers one customer's date,
     while _same takes the name for the grouped column. A name more than one relation could hold
-    counts wherever GROUP BY, the select list, HAVING or ORDER BY names it, except a sort key that is
-    an output name, which all four databases read from the select list first. With one relation
+    counts wherever GROUP BY, the select list, HAVING or ORDER BY names it, inside a subquery too,
+    except a sort key that _ungrouped reads as an output name, which all four databases read from the
+    select list first; MySQL and MariaDB kept an output spelled with the long s, ß or a ligature apart
+    from the sort key spelled with plain letters, as ascii_lower does. With one relation
     holding a bare GROUP BY name, in parentheses or not, MySQL groups SELECT signed_up_on AS city,
     city AS place ... GROUP BY city, signed_up_on by signed_up_on alone and answers one row's city in
     each group, where DuckDB, Postgres and MariaDB group by both columns. Names match by _fold."""
@@ -351,15 +365,15 @@ def _read_two_ways(
         return sum(names is None or name in names for names in relations)
 
     group, having, order = select.args.get("group"), select.args.get("having"), select.args.get("order")
-    outputs = frozenset(_fold(item.alias) for item in select.expressions if isinstance(item, exp.Alias))
+    outputs = frozenset(ascii_lower(item.alias) for item in select.expressions if isinstance(item, exp.Alias))
     places: list[tuple[str, exp.Expression]] = [("GROUP BY", node) for node in group.expressions] if group else []
     places += [("the select list", item) for item in select.expressions]
     places += [("HAVING", having)] if having is not None else []
     for key in order.expressions if order is not None else []:
-        if not (isinstance(key.this, exp.Column) and not key.this.table and _fold(key.this.name) in outputs):
+        if not (isinstance(key.this, exp.Column) and not key.this.table and ascii_lower(key.this.name) in outputs):
             places.append(("ORDER BY", key))
     for place, expression in places:
-        for node in expression.walk(prune=lambda child: isinstance(child, exp.Query)):
+        for node in expression.walk():
             if isinstance(node, exp.Column) and not node.table and not _is_star(node) and holders(node) > 1:
                 return node, place
     for expression in group.expressions if group else []:
@@ -393,14 +407,8 @@ def _relations(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> li
     None for one that could hold any name, as a subquery, a CTE, a table function, a LATERAL or a
     table renamed with a column list can."""
     tables = {id(node): table for node, table in sources}
-    from_ = select.args.get("from_")
-    pending = [from_.this] if from_ else []
-    pending += [join.this for join in select.args.get("joins") or []]
     relations: list[frozenset[str] | None] = []
-    while pending:
-        relation = pending.pop(0)
-        # sqlglot hangs c of a JOIN b JOIN c ON x ON y on b's own joins.
-        pending += [join.this for join in relation.args.get("joins") or []]
+    for relation in _from_relations(select):
         table = tables.get(id(relation))
         alias = relation.args.get("alias")
         if table is None or (isinstance(alias, exp.TableAlias) and alias.args.get("columns")):
@@ -408,6 +416,20 @@ def _relations(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> li
         else:
             relations.append(frozenset(_fold(column.name) for column in table.columns))
     return relations + [None] * len(select.args.get("laterals") or [])
+
+
+def _from_relations(select: exp.Select) -> list[exp.Expression]:
+    """The tables and subqueries in this SELECT's own FROM and JOIN, joins inside joins included."""
+    from_ = select.args.get("from_")
+    pending = [from_.this] if from_ else []
+    pending += [join.this for join in select.args.get("joins") or []]
+    found = []
+    while pending:
+        relation = pending.pop(0)
+        found.append(relation)
+        # sqlglot hangs c of a JOIN b JOIN c ON x ON y on b's own joins.
+        pending += [join.this for join in relation.args.get("joins") or []]
+    return found
 
 
 def _held_names(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> frozenset[str] | None:

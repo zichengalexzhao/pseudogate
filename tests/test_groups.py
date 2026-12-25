@@ -383,13 +383,39 @@ def test_a_group_by_name_mysql_reads_as_another_columns_output_is_refused(shop, 
             "the select list",
             id="natural-join-name-beside-a-qualified-group-by",
         ),
+        pytest.param(
+            "SELECT (SELECT signed_up_on FROM (SELECT 0 AS n) AS z) AS d, count(*) FROM customers c "
+            "LEFT JOIN newsletter_signups s USING (signed_up_on) GROUP BY s.signed_up_on",
+            "the select list",
+            id="using-name-inside-a-subquery",
+        ),
+        pytest.param(
+            "SELECT (SELECT signed_up_on) AS d, count(*) FROM customers c NATURAL LEFT JOIN newsletter_signups s "
+            "GROUP BY s.signed_up_on",
+            "the select list",
+            id="natural-join-name-inside-a-subquery",
+        ),
+        pytest.param(
+            "SELECT c.city, s.signed_up_on AS d, count(*) FROM customers c LEFT JOIN newsletter_signups s "
+            "USING (signed_up_on) GROUP BY c.city, s.signed_up_on ORDER BY (SELECT signed_up_on)",
+            "ORDER BY",
+            id="using-name-inside-an-order-by-subquery",
+        ),
+        pytest.param(
+            "SELECT c.city, s.signed_up_on AS \u017figned_up_on, count(*) FROM customers c LEFT JOIN "
+            "newsletter_signups s USING (signed_up_on) GROUP BY c.city, s.signed_up_on ORDER BY signed_up_on",
+            "ORDER BY",
+            id="sort-key-beside-an-output-spelled-with-the-long-s",
+        ),
     ],
 )
 def test_a_column_name_more_than_one_relation_can_hold_is_refused(shop, sql, place):
-    # MySQL without ONLY_FULL_GROUP_BY and MariaDB answered each of these with one customer's signup
-    # date per group, in groups of 38 to 146 rows: the first four grouped by the newsletter's dates,
-    # read as the output signed_up_on, and the last two read signed_up_on as the customers' column
-    # under the LEFT JOIN. DuckDB and Postgres refused each one.
+    # MySQL without ONLY_FULL_GROUP_BY and MariaDB answered the first eight with one customer's
+    # signup date per group, in groups of 38 to 146 rows: the first four grouped by the newsletter's
+    # dates, read as the output signed_up_on, and the next four read signed_up_on as the customers'
+    # column under the LEFT JOIN, inside a subquery or not. Both sorted the ninth by one customer's
+    # date per group, and read a bare sort key spelled with plain letters as the column, not as an
+    # output spelled with the long s, as in the last one. DuckDB and Postgres refused each one.
     mark(shop, customers=Rule("id", 2))
     with pytest.raises(GatewayError) as refused:
         shop.run_query(sql)
@@ -399,6 +425,37 @@ def test_a_column_name_more_than_one_relation_can_hold_is_refused(shop, sql, pla
         "databases read differently, so a column could return one row's value. Qualify the column with its table "
         f"wherever the query names it. {name(shop, 'customers')} answers only in groups of at least 2 people, "
         f"counted by id. {WAY_FORWARD}"
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param(
+            "SELECT c.signed_up_on AS joined, count(*) FROM customers c JOIN newsletter_signups C ON TRUE "
+            "GROUP BY C.signed_up_on",
+            id="two-tables",
+        ),
+        pytest.param(
+            "SELECT c.city, count(*) FROM customers c JOIN (SELECT 1 AS city) C ON TRUE GROUP BY C.city",
+            id="table-and-subquery",
+        ),
+    ],
+)
+def test_table_names_that_differ_only_in_case_are_refused(shop, sql):
+    # MySQL without ONLY_FULL_GROUP_BY and MariaDB, which keep the names c and C apart on Unix,
+    # answered the first with one customer's signup date beside each newsletter date and the second
+    # with one customer's city, each in groups holding every customer they read. DuckDB and Postgres
+    # refused both as naming one table twice.
+    mark(shop, customers=Rule("id", 2))
+    with pytest.raises(GatewayError) as refused:
+        shop.run_query(sql)
+    assert refused.value.reason == "groups-only"
+    assert str(refused.value) == (
+        "The FROM names c and C, which differ only in case. MySQL and MariaDB can read them as two tables where "
+        "pseudogate reads one, so a column could return one row's value. Give each table or subquery a name that "
+        f"differs in more than case. {name(shop, 'customers')} answers only in groups of at least 2 people, counted "
+        f"by id. {WAY_FORWARD}"
     )
 
 
@@ -443,6 +500,11 @@ def test_a_column_name_more_than_one_relation_can_hold_is_refused(shop, sql, pla
             "SELECT s.signed_up_on AS d, count(*) FROM customers c LEFT JOIN newsletter_signups s USING (signed_up_on) "
             "GROUP BY s.signed_up_on ORDER BY year(signed_up_on)",
             id="using-name-in-a-sort-expression",
+        ),
+        pytest.param(
+            "SELECT s.signed_up_on AS d, count(*) FROM customers c LEFT JOIN newsletter_signups s USING (signed_up_on) "
+            "GROUP BY s.signed_up_on HAVING (SELECT signed_up_on) > DATE '2024-01-01'",
+            id="using-name-inside-a-having-subquery",
         ),
         *(
             pytest.param(f"SELECT city, {aggregate} FROM customers GROUP BY city", id=aggregate.split("(")[0])
