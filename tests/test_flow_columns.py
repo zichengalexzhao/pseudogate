@@ -101,14 +101,14 @@ def test_inputs_pass_through_cte_aliases_and_union_positions():
     }
 
 
-def test_nested_pivot_does_not_turn_a_value_into_an_output_name():
+def test_nested_pivot_keeps_explicit_headings_but_does_not_turn_a_value_into_a_name():
     assert column_inputs(flow.read_manifest(SHOP), """
         with counts as (
             select * from (select city, email from "shop"."main"."stg_customers")
-            pivot (count(*) for email in ('ada@example.com')) as p
+            pivot (count(*) for email in ('ada@example.com', 'sam@example.com' as returning_contact)) as p
         )
         select counts.*, 1 as source_count from counts
-    """)[CONTACTS] == {"source_count": []}
+    """)[CONTACTS] == {"city": None, "returning_contact": None, "source_count": []}
 
 
 def test_a_qualified_table_reference_keeps_its_physical_binding():
@@ -183,3 +183,36 @@ def test_a_documented_column_and_equivalent_sql_spelling_emit_one_row():
     assert flow.graph(flow.follow(manifest, []))["columns"][CONTACTS] == [
         {"column": "City", "from": [{"node": STG_CUSTOMERS, "column": "city"}]},
     ]
+
+
+def test_a_schema_qualified_column_can_read_the_unaliased_catalog_table():
+    assert column_inputs(flow.read_manifest(SHOP), """
+        select main.stg_customers.city from "shop"."main"."stg_customers"
+    """)[CONTACTS] == {"city": [(STG_CUSTOMERS, "city")]}
+
+
+def test_bigquery_inner_using_outputs_the_left_key_not_its_match():
+    manifest = flow.read_manifest(SHOP)
+    manifest["metadata"]["adapter_type"] = "bigquery"
+    manifest["nodes"][STG_CUSTOMERS]["compiled_code"] = 'select city, email from `shop.main.customers`'
+    for projection in ('*', 'contact'):
+        assert column_inputs(manifest, f"""
+            with a as (select city as contact from `shop.main.stg_customers`),
+                 b as (select email as contact from `shop.main.stg_customers`)
+            select {projection} from a inner join b using (contact)
+        """)[CONTACTS] == {"contact": [(STG_CUSTOMERS, "city")]}
+
+
+def test_union_by_name_lists_columns_from_both_arms_without_guessing_inputs():
+    assert column_inputs(flow.read_manifest(SHOP), """
+        select city from "shop"."main"."stg_customers"
+        union all by name
+        select email as sample_email from "shop"."main"."stg_customers"
+    """)[CONTACTS] == {"city": None, "sample_email": None}
+
+
+def test_unpivot_keeps_named_outputs_while_leaving_inputs_unresolved():
+    assert column_inputs(flow.read_manifest(SHOP), """
+        select * from (select city, email, phone from "shop"."main"."stg_customers")
+        unpivot (contact for channel in (email, phone)) as p
+    """)[CONTACTS] == {"city": None, "channel": None, "contact": None}

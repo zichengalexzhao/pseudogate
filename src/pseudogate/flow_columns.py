@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import count, product
 from typing import TYPE_CHECKING
 
 import sqlglot
@@ -11,7 +12,7 @@ from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
-from sqlglot.optimizer.qualify import qualify
+from sqlglot.optimizer.qualify_columns import qualify_columns
 from sqlglot.optimizer.qualify_tables import qualify_tables
 from sqlglot.optimizer.scope import Scope, build_scope
 from sqlglot.schema import MappingSchema
@@ -92,13 +93,16 @@ class _QueryInputs:
             if isinstance(p.unnest(), (exp.Alias, exp.Column)) and not p.unnest().is_star
         )
         try:
-            tree = normalize_identifiers(tree, dialect=self.dialect)
-            self._hide_pivots(tree)
+            tree = normalize_identifiers(tree, dialect=self.dialect, store_original_column_identifiers=True)
+            for table in tree.find_all(exp.Table):
+                if not table.alias:
+                    table.meta["flow_implicit_alias"] = True
             # Resolve qualified column paths against their original table paths, before introducing placeholders.
             tree = qualify_tables(tree, dialect=self.dialect)
             scope = build_scope(tree)
             if scope is None:
                 return known
+            self._bind_short_qualifiers(scope)
             self._hide_unnamed(tree, scope)
             for column in tree.find_all(exp.Column):
                 if not column.table:
@@ -109,8 +113,7 @@ class _QueryInputs:
             for expression in tree.find_all(exp.Coalesce):
                 expression.meta["flow_explicit"] = True
             schema = self._bind_tables(scope)
-            tree = qualify(tree, dialect=self.dialect, schema=schema, allow_partial_qualification=True,
-                           validate_qualify_columns=False)
+            tree = qualify_columns(tree, schema, allow_partial_qualification=True)
             scope = build_scope(tree)
             if scope is None:
                 return known
@@ -125,29 +128,57 @@ class _QueryInputs:
         name = projection.output_name
         return name if not projection.is_star and name not in self.unnamed else ""
 
-    def _hide_pivots(self, tree: exp.Expr) -> None:
-        # Static pivot values become output identifiers in SQLGlot. Treat the pivoted relation as opaque.
-        used_names = {i.name for i in tree.find_all(exp.Identifier)}
-        relations = {id(pivot.parent): pivot.parent for pivot in tree.find_all(exp.Pivot) if pivot.arg_key == "pivots"}
-        index = 0
-        for relation in relations.values():
-            pivots = relation.args["pivots"]
-            alias = pivots[-1].args.get("alias") or relation.args.get("alias")
-            if not alias and isinstance(relation, exp.Table) and isinstance(relation.this, exp.Identifier):
-                alias = exp.TableAlias(this=relation.this.copy())
-            while (key := f"__flow_pivot_{index}") in used_names:
-                index += 1
-            index += 1
-            opaque = exp.Table(this=exp.to_identifier(key, quoted=True), alias=alias.copy() if alias else None)
-            opaque.meta["flow_opaque"] = True
-            relation.replace(opaque)
+    def _bind_short_qualifiers(self, scope: Scope) -> None:
+        for inner in scope.traverse():
+            paths: dict[tuple[str, str], exp.Identifier | None] = {}
+            for _, table in inner.selected_sources.values():
+                if isinstance(table, exp.Table) and table.meta.get("flow_implicit_alias"):
+                    path = (table.db, table.name)
+                    paths[path] = None if path in paths else table.args["alias"].this
+            for column in inner.local_columns:
+                if column.db and not column.catalog and (alias := paths.get((column.db, column.table))):
+                    column.set("db", None)
+                    column.set("table", alias.copy())
 
     def _hide_unnamed(self, tree: exp.Expr, scope: Scope) -> None:
         # The qualifier can use literal text as a default name, then expose it in a downstream star.
         used = {_column_key(self.dialect, i.name) for i in tree.find_all(exp.Identifier)}
         used.update(_column_key(self.dialect, name)
                     for parent in self.parents for name in self.names.get(parent.unique_id, []))
-        index = 0
+        keys = (f"__flow_unnamed_{index}" for index in count())
+
+        def hidden_name() -> exp.Identifier:
+            key = next(key for key in keys if key not in used)
+            self.unnamed.add(key)
+            return exp.to_identifier(key, quoted=True)
+
+        for pivot in tree.find_all(exp.Pivot):
+            headings = pivot.args.get("columns") or []
+            if not headings or pivot.unpivot:
+                continue
+            # SQLGlot orders pivot headings by the product of IN values, then aggregate names.
+            fields = [field.expressions for field in pivot.fields
+                      if field.expressions and not isinstance(field.expressions[0], exp.PivotAny)]
+            allowed = []
+            for values in product(*fields):
+                aliases = [value.alias for value in values if isinstance(value, exp.PivotAlias)
+                           and isinstance(value.args.get("alias"), exp.Identifier)]
+                names: set[str] = set()
+                if aliases and len(aliases) == len(values):
+                    label = "_".join(aliases)
+                    names.add(label)
+                    for aggregate in pivot.expressions:
+                        if aggregate.alias:
+                            parts = (aggregate.alias, label) if pivot.args.get("prefixed_pivot_columns") else (
+                                label, aggregate.alias
+                            )
+                            names.add("_".join(parts))
+                allowed.append(names)
+            repeats, remainder = divmod(len(headings), len(allowed))
+            pivot.set("columns", [
+                heading if repeats and not remainder and heading.name in allowed[index // repeats] else hidden_name()
+                for index, heading in enumerate(headings)
+            ])
         for inner in scope.traverse():
             if not isinstance(inner.expression, exp.Select):
                 continue
@@ -156,11 +187,7 @@ class _QueryInputs:
                     if projection.unnest() is not projection:
                         projection.replace(projection.unnest())
                     continue
-                while (key := f"__flow_unnamed_{index}") in used:
-                    index += 1
-                self.unnamed.add(key)
-                index += 1
-                replacement = exp.Alias(alias=exp.to_identifier(key, quoted=True))
+                replacement = exp.Alias(alias=hidden_name())
                 projection.replace(replacement)
                 replacement.set("this", projection)
 
@@ -195,7 +222,7 @@ class _QueryInputs:
             table.set("db", None)
             table.set("catalog", None)
             alias = table.args["alias"]
-            if len(matches) == 1 and not table.meta.get("flow_opaque") and not alias.columns:
+            if len(matches) == 1 and not alias.columns:
                 parent = matches[0].unique_id
                 columns = {_column_key(self.dialect, col): col for col in self.names.get(parent, [])}
                 self.relations[key] = (parent, columns)
@@ -209,7 +236,12 @@ class _QueryInputs:
             return cached
         query = scope.expression
         if isinstance(query, exp.SetOperation):
-            return self._selects(scope.set_operation_scopes[0])
+            if not query.args.get("by_name"):
+                return self._selects(scope.set_operation_scopes[0])
+            names = [name for name in query.named_selects if name and name != "*" and name not in self.unnamed]
+            projections = _Projections([exp.column(name) for name in names], dict.fromkeys(names), len(names))
+            self.projections[scope] = projections
+            return projections
         expressions = []
         for projection in query.selects:
             # One unknown star can stop the qualifier expanding unrelated, fully known stars.
@@ -297,7 +329,7 @@ class _QueryInputs:
                 return None
             if side == "RIGHT":
                 selected = [column]
-            elif side != "LEFT":
+            elif side == "FULL":
                 selected.append(column)
         return _merge(self._column(column, scope) for column in selected)
 
@@ -317,7 +349,7 @@ class _QueryInputs:
                     if index is None or projections.first_star < len(projections.expressions):
                         return None
                     return self._projection(source, index)
-                if isinstance(source, exp.Table) and source.name in self.relations:
+                if isinstance(source, exp.Table) and source.name in self.relations and not source.args.get("pivots"):
                     parent, names = self.relations[source.name]
                     name = names.get(column.name)
                     return frozenset({(parent, name)}) if name is not None else None
