@@ -136,3 +136,40 @@ def test_the_patterns_give_the_tokens_the_presidio_extra_gives(detector):
     for line in lines:
         tokens = re.compile(r"(?:EMAIL|PHONE)_[0-9a-f]{16}")
         assert tokens.findall(plain.clean_text(line)) == tokens.findall(extra.clean_text(line)), line
+
+
+SECRET_ONLY = [
+    f"deploy failed, retry with api_key={OPENAI_KEY}",
+    f"connection string uses password={DB_PASSWORD}",
+    "nothing to report",
+]
+ADDRESS_ONLY = [f"Parcel for {INES_ADDRESS} was left at the door", f"Return to {TOMASZ_ADDRESS}", "no notes"]
+
+
+@pytest.mark.parametrize("values", [SECRET_ONLY, ADDRESS_ONLY], ids=["secrets", "addresses"])
+def test_a_sample_holding_only_secrets_or_addresses_marks_the_column_in_both_modes(values, detector):
+    from pseudogate.freetext import PatternDetector
+    from pseudogate.suggest import classify_values
+
+    for finder in (PatternDetector(), detector):
+        assert classify_values(finder, values) == (None, 2)
+    assert classify_values(detector, ["nothing to report", "no notes"]) is None
+
+
+@pytest.mark.parametrize(("values", "kind"), [(SECRET_ONLY, "SECRET"), (ADDRESS_ONLY, "ADDRESS")])
+def test_a_plain_install_cleans_a_column_holding_only_secrets_or_addresses(presidio_missing, tmp_path, monkeypatch, values, kind):
+    path = tmp_path / "logs.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE logs (id INTEGER, line VARCHAR)")
+        con.executemany("INSERT INTO logs VALUES (?, ?)", list(enumerate(values, 1)))
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    gateway = build_gateway(parse_args(["--duckdb", str(path), "--detected-file", str(tmp_path / "detected.yaml")]))
+    try:
+        reply = gateway.run_query("SELECT line FROM logs ORDER BY id")
+        with pytest.raises(GatewayError):
+            gateway.run_query("SELECT id FROM logs WHERE line LIKE '%x%'")
+    finally:
+        _close(gateway)
+    secret = OPENAI_KEY if kind == "SECRET" else INES_ADDRESS
+    assert secret not in reply
+    assert re.search(rf"{kind}_[0-9a-f]{{16}}", reply)

@@ -747,9 +747,11 @@ skipped and logged. It checks only unlabelled text columns that you have not lis
   `EMAIL_ADDRESS` or `PHONE_NUMBER`, score 0.35 or more), the column becomes a token of
   that kind; without the extra, the kinds are `EMAIL_ADDRESS` and `PHONE_NUMBER`. If the
   sampled values only hold personal data inside longer text, that column's output is
-  cleaned as with `--clean-free-text`; without the extra, that takes an email address or
-  phone number in the sample, and cleaning then replaces everything the patterns under
-  Free text find, but no names. For a plain `SELECT`, pseudogate
+  cleaned as with `--clean-free-text`. A secret or a street address found by the patterns
+  under Free text in a sampled value counts too, with or without the extra, so a log column
+  holding only API keys or addresses comes back as `SECRET` and `ADDRESS` tokens. Without the
+  extra, an email address, phone number, secret or street address in the sample marks it, and
+  cleaning replaces everything the patterns under Free text find, but no names. For a plain `SELECT`, pseudogate
   follows each output column back to the columns it reads, through aliases, and cleans
   only the ones that read the detected column. For anything it cannot follow (`*`,
   `SELECT AS STRUCT`, subqueries, CTEs, `UNION`), it cleans every column of the result.

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from .backends import DatabaseError
 from .catalog import Catalog, Table
 from .detect import is_boolean_type, is_secret_name, is_text_type, kind_for_name
-from .freetext import Detector
+from .freetext import Detector, holds_pattern_find
 
 logger = logging.getLogger("pseudogate")
 
@@ -44,6 +44,9 @@ def classify_values(detector: Detector, values: list[str]) -> tuple[str | None, 
     inside = 0
     for value, spans in zip(values, detector.find_all(values)):
         if not spans:
+            # Secrets and addresses are found by pattern with or without Presidio, so a column
+            # holding only those is marked the same way in both modes.
+            inside += holds_pattern_find(value)
             continue
         inside += 1
         covered: dict[str, int] = {}
