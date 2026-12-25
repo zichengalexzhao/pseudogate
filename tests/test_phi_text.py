@@ -273,11 +273,15 @@ def test_a_company_name_the_model_misses_on_a_company_name_line_takes_the_employ
 
 def test_the_name_field_rule_replaces_only_the_name_a_name_field_holds():
     # Intent: text that holds no name stays as written: a label that names no person or employer,
-    # a table's header row, a placeholder, and the date beside a name, which keeps its year. A
-    # title stays, and the name after it takes the full-name column's stand-in.
+    # a label that names another identifier, a table's header row, a placeholder, and the date
+    # beside a name, which keeps its year. A title stays, and the name after it takes the
+    # full-name column's stand-in.
     shared = fakes()
     clean = Cleaner(shared, Marks(Odile="FIRST_NAME", Banks="LAST_NAME")).clean_text
-    kept = "Test Name: Complete Blood Count\n| Provider Name | Role |\n|---|---|\n- Provider Name: [Provider Name]"
+    kept = (
+        "Test Name: Complete Blood Count\nEmail: same as patient\n"
+        "| Provider Name | Role |\n|---|---|\n- Provider Name: [Provider Name]"
+    )
     assert clean(kept) == kept
     banks = shared.for_token(KEY.token("PERSON", "Odile Banks"))
     assert clean("Patient Name: Odile Banks, seen 2024-03-16") == f"Patient Name: {banks}, seen 2024"
