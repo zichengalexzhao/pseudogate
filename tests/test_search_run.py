@@ -252,9 +252,10 @@ def test_a_column_one_text_over_search_rows_is_refused_alike_for_a_present_and_a
     assert refusals[0] == refusals[1] == (
         "search-rows",
         f"A search on note cleans each different text it reads before it matches, at most 4, and note in {table} "
-        f"holds more. A condition on another column of {table}, joined to the search by AND in its WHERE, such as "
-        "a range of IDs or dates, narrows what it reads, unless it sits under OR or NOT or calls a function such as "
-        "now(). Otherwise answer without the search, or ask the person running pseudogate to raise search_rows.",
+        f"holds more. A condition AND-ed with the search at the top of its WHERE that reads only other columns of "
+        f"{table}, not cleaned text, such as a range of IDs or dates, narrows what it reads, unless it calls a "
+        "function such as now(). Otherwise answer without the search, or ask the person running pseudogate to raise "
+        "search_rows.",
     )
     assert len(sent) == 2 and sent[0][0] == sent[1][0]  # the first query alone, the same both times
 

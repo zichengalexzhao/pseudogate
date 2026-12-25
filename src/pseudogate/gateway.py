@@ -654,12 +654,13 @@ class Gateway:
                 f"A search on {search.name} cleans each different text it reads before it matches, at most "
                 f"{self.search_rows:,}, and "
                 + (
-                    f"the rows of {table} that the other conditions of its WHERE choose hold more. Narrow those "
-                    "conditions, answer"
+                    f"the rows of {table} that the conditions it copied choose hold more: those AND-ed with the "
+                    f"search at the top of its WHERE that read only columns of {table} other than cleaned text and "
+                    "call no function such as now(). Narrow those conditions, answer"
                     if read.narrowed
-                    else f"{search.column.name} in {table} holds more. A condition on another column of {table}, "
-                    "joined to the search by AND in its WHERE, such as a range of IDs or dates, narrows what it "
-                    "reads, unless it sits under OR or NOT or calls a function such as now(). Otherwise answer"
+                    else f"{search.column.name} in {table} holds more. A condition AND-ed with the search at the top "
+                    f"of its WHERE that reads only other columns of {table}, not cleaned text, such as a range of "
+                    "IDs or dates, narrows what it reads, unless it calls a function such as now(). Otherwise answer"
                 )
                 + " without the search, or ask the person running pseudogate to raise search_rows.",
             )

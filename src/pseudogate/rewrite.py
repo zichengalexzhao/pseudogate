@@ -380,7 +380,8 @@ _NARROWING_NODES = (
 )  # fmt: skip
 # Where a bare word such as YEAR or DAY is a unit, not a value.
 _UNIT_HOLDERS = (exp.Interval, exp.Extract, exp.DateTrunc, exp.TimestampTrunc)
-# Postgres reads these strings as a date or time the statement starts at, as in created_at < 'today'.
+# Postgres reads a string holding one of these words, alone or beside a time as in 'today 10:00',
+# as a date or time the statement starts at, so the two queries could read different dates.
 _NOW_WORDS = frozenset({"now", "today", "tomorrow", "yesterday"})
 
 
@@ -432,20 +433,27 @@ def _conjuncts(condition: exp.Expression) -> list[exp.Expression]:
 
 
 def _narrows(condition: exp.Expression, node: exp.Table, sources: list) -> bool:
-    """Whether ``condition`` can be copied into the first query of a search on the table ``node``."""
+    """Whether ``condition`` can be copied into the first query of a search on the table ``node``.
+
+    It must read a column of that table: one that reads none, such as 1 = 1, chooses no rows of it,
+    and a search-rows refusal would credit it with narrowing the read."""
+    reads = False
     for part in condition.walk():
         if isinstance(part, exp.Column):
             read = phi_rules.read_source(part, sources)
             if read is None or read[0] is not node or (read[2].clean_text and not read[2].kind):
                 return False
+            reads = True
         elif isinstance(part, exp.Var):
             if not isinstance(part.parent, _UNIT_HOLDERS):
                 return False
         elif not isinstance(part, _NARROWING_NODES) or (
-            isinstance(part, exp.Literal) and part.is_string and part.this.strip().lower() in _NOW_WORDS
+            isinstance(part, exp.Literal)
+            and part.is_string
+            and not _NOW_WORDS.isdisjoint(re.findall(r"[a-z]+", part.this.lower()))
         ):
             return False
-    return True
+    return reads
 
 
 def _search_read(

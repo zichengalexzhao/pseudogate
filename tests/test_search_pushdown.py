@@ -6,9 +6,9 @@ search is an AND-ed condition of the WHERE of the SELECT that reads its table, t
 AND-ed conditions are copied into the first query when they read only the same table's columns
 that are not cleaned text, a token column as the rewritten query sends it, so WHERE customer_id = 7
 AND note ILIKE '%refund%' reads only that customer's notes and fits the budget on a large table.
-Nothing is copied from under OR or NOT, and nothing that reads another table, a subquery or a
-text column. Counts are the same with and without the copied conditions, and the database never
-receives the term.
+Nothing is copied from under OR, or under a NOT that covers more than the search, and nothing
+that reads another table, a subquery or a text column. Counts are the same with and without the
+copied conditions, and the database never receives the term.
 
 The demo shop and a made-up big_notes table are served as on a plain install.
 """
@@ -172,8 +172,8 @@ def test_a_date_postgres_reads_as_today_is_not_pushed(backend_source, shop, monk
     sent = watch(shop, monkeypatch)
     found = count(
         shop,
-        "SELECT count(*) FROM support_notes WHERE CAST('today' AS DATE) > DATE '2000-01-01' AND customer_id = 7 "
-        "AND note ILIKE '%parcel%'",
+        "SELECT count(*) FROM support_notes WHERE id < EXTRACT(YEAR FROM CAST('today' AS DATE)) AND customer_id = 7 "
+        "AND id < EXTRACT(YEAR FROM CAST('yesterday 23:59' AS TIMESTAMP)) AND note ILIKE '%parcel%'",
     )
     assert (found, pushed(sent)) == (1, "customer_id = 7")
 
@@ -245,9 +245,15 @@ def big_notes(request, tmp_path, monkeypatch):
 
 def test_a_customer_filter_lifts_the_budget_refusal_on_a_large_table(big_notes, monkeypatch):
     table = TABLE[big_notes.catalog.dialect]
-    with pytest.raises(GatewayError) as whole:
-        big_notes.run_query("SELECT count(*) FROM big_notes WHERE note ILIKE '%refund%'")
-    assert whole.value.reason == "search-rows"
+    # A condition that reads no column, such as 1 = 1, chooses no rows and is not copied.
+    for sql in (
+        "SELECT count(*) FROM big_notes WHERE note ILIKE '%refund%'",
+        "SELECT count(*) FROM big_notes WHERE 1 = 1 AND note ILIKE '%refund%'",
+    ):
+        with pytest.raises(GatewayError) as whole:
+            big_notes.run_query(sql)
+        # The refusal for a read nothing narrowed; tests/test_search_run.py owns its whole wording.
+        assert (whole.value.reason, f"and note in {table} holds more." in str(whole.value)) == ("search-rows", True)
     sent = watch(big_notes, monkeypatch)
     assert count(big_notes, "SELECT count(*) FROM big_notes WHERE customer_id = 7 AND note ILIKE '%refund%'") == 100
     assert pushed(sent) == "customer_id = 7"
@@ -257,8 +263,10 @@ def test_a_customer_filter_lifts_the_budget_refusal_on_a_large_table(big_notes, 
     assert (wide.value.reason, str(wide.value)) == (
         "search-rows",
         "A search on note cleans each different text it reads before it matches, at most 100,000, and the rows of "
-        f"{table} that the other conditions of its WHERE choose hold more. Narrow those conditions, answer without "
-        "the search, or ask the person running pseudogate to raise search_rows.",
+        f"{table} that the conditions it copied choose hold more: those AND-ed with the search at the top of its "
+        f"WHERE that read only columns of {table} other than cleaned text and call no function such as now(). "
+        "Narrow those conditions, answer without the search, or ask the person running pseudogate to raise "
+        "search_rows.",
     )
 
 

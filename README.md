@@ -1003,12 +1003,13 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   as in the second query. A condition is copied whole, and only when it holds nothing but
   columns, constants, comparisons, `IN`, `BETWEEN`, `IS`, `LIKE`, `AND`, `OR`, `NOT`,
   arithmetic, `CAST`, `CASE`, `INTERVAL`, `lower`, `upper`, `coalesce`, `length`, `abs`,
-  `extract` and `date_trunc`. Nothing is copied for a search under `OR` or `NOT`, or in `JOIN
-  ON`, `CASE WHEN` or `FILTER`, and no condition that reads another table, a subquery or cleaned
+  `extract` and `date_trunc`, and reads at least one of the table's columns. Nothing is copied
+  for a search under `OR`, or under a `NOT` that covers more than the search, or in `JOIN ON`,
+  `CASE WHEN` or `FILTER`, and no condition that reads another table, a subquery or cleaned
   text, or calls a function that can answer differently in the two queries, such as `now()` or
-  `random()`, or holds a string Postgres reads as the date, such as `'today'`. A copied
-  condition changes no answer: a row the second query keeps meets it, so the first query read
-  its text.
+  `random()`, or holds a string Postgres reads as the date, such as `'today'` or `'today
+  10:00'`. A copied condition changes no answer: a row the second query keeps meets it, so the
+  first query read its text.
 - A search cleans every different text it reads before it matches, at most `search_rows` of
   them (100,000 by default). More is refused with reason `search-rows`, whatever the term, and
   the message says that a condition on another column of the table narrows it; a text over
