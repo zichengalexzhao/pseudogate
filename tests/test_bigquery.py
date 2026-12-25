@@ -47,6 +47,8 @@ from conftest import (
     stopped_after,
     table_rows,
 )
+from leakfuzz import preview_leaks
+from preview_cases import PREVIEWS, Shop, assert_originals_refused, assert_previews
 
 from pseudogate import backends, phi
 from pseudogate.audit import AuditLog
@@ -178,6 +180,23 @@ def stand_in_gateway(demo_duckdb):
         return Gateway(backend, catalog, TokenKey(TEST_KEY.encode()))
 
     return build
+
+
+def test_preview_sql_rewrites_and_originals_never_start_a_bigquery_dry_run(stand_in_gateway):
+    """VEIL-486: parser coverage only; hosted result parity needs the sandbox test."""
+    client = DryRunOnly(scanned=0)
+    gateway = stand_in_gateway(client)
+    assert_originals_refused(gateway, "bigquery", client.jobs)
+    with pytest.raises(GatewayError) as refused:
+        gateway.run_query("SELECT ANY_VALUE(email HAVING MIN email) FROM customers")
+    assert refused.value.reason == "token-math"
+    assert "HAVING MIN" in str(refused.value)
+    assert client.jobs == []
+    for preview in PREVIEWS.values():
+        ready = rewrite(preview.sql, gateway.catalog, max_rows=100)
+        parsed = sqlglot.parse_one(ready.sql, read="bigquery")
+        assert ready.uses_key
+        assert tuple(parsed.named_selects) == preview.columns
 
 
 def test_query_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway):
@@ -795,6 +814,28 @@ def live_gateway(client, max_bytes: int, **options) -> Gateway:
     catalog = backend.load_catalog([])
     labelled(catalog.tables)
     return Gateway(backend, catalog, TokenKey(TEST_KEY.encode()))
+
+
+def test_live_token_previews_match_the_demo_shop(bigquery_demo, demo_duckdb, monkeypatch, tmp_path, caplog):
+    """VEIL-486: exact typed and agent results, with no BigQuery client call on a refusal."""
+    shop = Shop.read(demo_duckdb)
+    gateway = live_gateway(bigquery_demo, max_bytes=10 * 1024 * 1024)
+    audit = tmp_path / "previews.jsonl"
+    gateway.audit = AuditLog(audit)
+    jobs = []
+    query = bigquery_demo.query
+
+    def watched(sql, *args, **kwargs):
+        jobs.append(kwargs["job_config"].dry_run)
+        return query(sql, *args, **kwargs)
+
+    monkeypatch.setattr(bigquery_demo, "query", watched)
+    try:
+        messages = assert_previews(gateway, "bigquery", shop, monkeypatch)
+        assert jobs == [True, False] * (2 * len(PREVIEWS))
+    finally:
+        gateway.audit.close()
+    assert not preview_leaks("\n".join([*messages, audit.read_text(), caplog.text]), shop.personal())
 
 
 def query_jobs_holding(client, marker: str) -> list:

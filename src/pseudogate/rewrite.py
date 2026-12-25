@@ -1509,7 +1509,7 @@ def _refuse_token_math(
                     "column it sorts on, and token columns are not sorted. Sort by a named column.",
                 )
             if found:
-                raise Refused("token-math", _token_math_message(found, "ORDER BY") + hint(found))
+                raise Refused("token-math", _token_math_message(found, "ORDER BY", dialect) + hint(found))
 
 
 def _check_token_use(
@@ -1518,7 +1518,7 @@ def _check_token_use(
     misuse = _token_use(start, found, dialect, trace)
     if misuse is not None:
         use, read = misuse
-        raise Refused("token-math", _token_math_message(read, _operation(use, sql, dialect)) + hint(read))
+        raise Refused("token-math", _token_math_message(read, _operation(use, sql, dialect), dialect) + hint(read))
 
 
 def _token_use(
@@ -1753,13 +1753,30 @@ def _operation(node: exp.Expression, sql: str, dialect: str) -> str:
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 
 
-def _token_math_message(found: Column | _Row, operation: str) -> str:
+def _token_math_message(found: Column | _Row, operation: str, dialect: str) -> str:
     if isinstance(found, _Row):
         return _row_math_message(found, operation)
     name, kind = found.name, found.kind
-    return (
+    refused = (
         f"{name} comes back as a token ({kind}_...), so {operation} would read the token, not the stored value, "
-        f"and is not run. Send {name} as it is, GROUP BY {name}, COUNT(DISTINCT {name}), a join on {name}, or "
+        "and is not run. "
+    )
+    op = operation.upper()
+    if op in {"MIN", "MAX", "HAVING MIN", "HAVING MAX"}:
+        alternative = "Ask for a count instead."
+        if dialect != "bigquery":
+            alternative += f" Or choose a row by a unique public key and select its whole {name} token in a separate query."
+        return refused + "Finding a stored minimum or maximum needs the stored value's order. " + alternative
+    if op in {"MD5", "SHA", "SHA1", "SHA2", "SHA256", "SHA512", "DIGEST"}:
+        if dialect == "bigquery":
+            alternative = f"Select the whole {name} token instead."
+        else:
+            alternative = f"Group by the whole {name} token in a separate query for a stable key within this gateway."
+        return refused + alternative + " The keyed token is not the unkeyed digest this query asks for."
+    if op in {"UPPER", "LOWER"}:
+        return refused + f"Select the whole {name} token instead. It cannot display the stored value."
+    return refused + (
+        f"Send {name} as it is, GROUP BY {name}, COUNT(DISTINCT {name}), a join on {name}, or "
         f"{name} = '{kind}_0123456789abcdef' with a token from an earlier result instead. If the question needs "
         f"the stored value, tell the user that pseudogate returns {name} only as a token."
     )

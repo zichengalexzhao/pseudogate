@@ -27,7 +27,8 @@ from pathlib import Path
 
 import duckdb
 import sqlglot
-from conftest import leaked_values
+from conftest import expected_token, leaked_values
+from preview_cases import CONTACTS, DIRECTORY, SPEND, PREVIEWS, Shop, cells, text_cells
 from sqlglot import exp
 
 from pseudogate import phi as phi_rules
@@ -714,6 +715,98 @@ def judge(run, sql: str, protected, stats: Counter | None = None) -> Failure | N
     stats["answered"] += 1
     leaks = check_reply(reply, protected)
     return Failure("leak", leaks[0]) if leaks else None
+
+
+def preview_leaks(text: str, personal: set[str]) -> list[str]:
+    """VEIL-486: scan names and email components, including case changes and encodings.
+
+    Short pieces are checked as exact result cells, not as substrings of unrelated words.
+    """
+    components = {piece for value in personal for piece in re.split(r"[ .@+-]+", value.split("@", 1)[0])}
+    local_parts = {value.split("@", 1)[0] for value in personal if "@" in value}
+    distinct = personal | {piece for piece in components | local_parts if len(piece) >= MIN_LENGTH}
+    variants = distinct | {piece.upper() for piece in distinct} | {piece.lower() for piece in distinct}
+    return check_reply(text, variants)
+
+
+@dataclass(frozen=True)
+class PreviewTrial:
+    label: str
+    sql: str
+    columns: tuple[str, ...] = ()
+    rows: tuple[tuple, ...] = ()
+    reason: str | None = None
+    anchor: str = ""
+
+
+PREVIEW_FAMILIES = (
+    "contacts", "spend", "directory", "nulls", "extremum", "digest", "group", "join", "sort", "window", "filter",
+)
+
+
+def preview_trial(shop: Shop, dialect: str, seed: int | str, index: int) -> PreviewTrial:
+    """An independent seeded stream that visits each supported and refused family once per cycle."""
+    rng = random.Random(f"previews:{seed}:{index}")
+    family = PREVIEW_FAMILIES[index % len(PREVIEW_FAMILIES)]
+    first, middle = rng.randint(1, 10), rng.randint(11, 25)
+    alias = rng.choice(("labelled", "selected_customers", "preview_rows"))
+    rows = (
+        f"WITH {alias} AS (SELECT id, full_name, email, city, phone FROM customers WHERE id BETWEEN {first} AND {middle} "
+        f"UNION ALL SELECT id, full_name, email, city, phone FROM customers WHERE id > {middle}) "
+    )
+    if family in PREVIEWS:
+        if family == "contacts":
+            sql = rows.rstrip() + ", " + CONTACTS.strip().removeprefix("WITH ").replace("FROM customers", f"FROM {alias}")
+        else:
+            model = SPEND if family == "spend" else DIRECTORY
+            sql = rows + model.replace("FROM customers", f"FROM {alias}")
+        return PreviewTrial(family, sql, PREVIEWS[family].columns, tuple(shop.rows(family, first_id=first)))
+    if family == "nulls":
+        # The demo shop's one missing phone belongs to customer 40.
+        want = tuple((i, expected_token("EMAIL", email)) for i, _, email, _ in shop.customers if i == 40)
+        return PreviewTrial(family, rows + f"SELECT id, email FROM {alias} WHERE phone IS NULL", ("id", "email"), want)
+    if family == "filter":
+        predicate = "email = 'visitor@example.net'"
+        sql = f"SELECT id FROM customers WHERE id >= {first} AND {predicate}"
+        return PreviewTrial(family, sql, reason="typed-filter", anchor=predicate)
+    digest = "SHA2(private_value, 256)" if dialect == "mysql" else "SHA256(private_value)"
+    extremum = f"{rng.choice(('MIN', 'MAX'))}(private_value)"
+    pieces = {
+        "extremum": (f"SELECT {extremum} FROM carried", extremum),
+        "digest": (f"SELECT {digest} FROM carried", digest),
+        "group": ("SELECT count(*) FROM carried GROUP BY substr(private_value, 1, 1)", "GROUP BY"),
+        "join": ("SELECT c.id FROM carried c JOIN carried d ON lower(c.private_value) = d.private_value", "ON LOWER"),
+        "sort": ("SELECT id FROM carried ORDER BY length(private_value)", "ORDER BY"),
+        "window": ("SELECT row_number() OVER (ORDER BY private_value) FROM carried", "OVER (ORDER BY"),
+    }
+    body, anchor = pieces[family]
+    sql = rows.rstrip() + f", carried AS (SELECT id, email AS private_value FROM {alias}) " + body
+    return PreviewTrial(family, sql, reason="token-math", anchor=anchor)
+
+
+def judge_preview(run, trial: PreviewTrial, sent: list[str], personal: set[str]) -> Failure | None:
+    """Known outcomes cannot pass by refusing the whole stream or returning only token fragments."""
+    before = len(sent)
+    try:
+        reply = run(trial.sql)
+    except GatewayError as error:
+        leaks = preview_leaks(str(error), personal)
+        if leaks:
+            return Failure("leak", leaks[0])
+        if trial.reason is None or error.reason != trial.reason:
+            return Failure("reason", f"expected {trial.reason}, got {error.reason}")
+        if before != len(sent):
+            return Failure("execution", "a refused statement reached the backend")
+        return None
+    leaks = preview_leaks(reply, personal)
+    if leaks:
+        return Failure("leak", leaks[0])
+    if trial.reason:
+        return Failure("answered", f"expected refusal {trial.reason}")
+    header = "| " + " | ".join(trial.columns) + " |"
+    if header not in reply.splitlines() or text_cells(reply) != cells(trial.rows):
+        return Failure("rows", f"{trial.label} did not return the expected whole tokens and public cells")
+    return None
 
 
 # ----- shrinking

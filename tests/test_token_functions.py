@@ -133,9 +133,15 @@ def assert_token_refusal(reason: str, message: str, column: str, operation: str)
         f"{column} comes back as a token ({kind}_...), so {operation} would read the token, not the stored value, "
         "and is not run."
     )
-    assert f"Send {column} as it is, GROUP BY {column}, COUNT(DISTINCT {column}), a join on {column}" in message
-    # The one token in the message is the made-up example of a token from an earlier result.
-    assert TOKEN_IN_TEXT.findall(message) == [f"{kind}_0123456789abcdef"]
+    if operation.upper() in {"MIN", "HAVING MAX"}:
+        assert "Ask for a count instead." in message
+    elif operation.upper() == "MD5":
+        assert f"Group by the whole {column} token in a separate query" in message
+    elif operation.upper() == "LOWER":
+        assert f"Select the whole {column} token instead." in message
+    else:
+        assert f"Send {column} as it is, GROUP BY {column}, COUNT(DISTINCT {column}), a join on {column}" in message
+        assert TOKEN_IN_TEXT.findall(message) == [f"{kind}_0123456789abcdef"]
 
 
 @pytest.mark.parametrize(
