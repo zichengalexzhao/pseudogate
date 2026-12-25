@@ -365,6 +365,11 @@ def outside_tokens(spans, text: str) -> list:
     return out
 
 
+def holds_pattern_find(text: str) -> bool:
+    """Whether a secret or a street address, which Cleaner finds by pattern in either mode, is in the text."""
+    return any(pattern.search(text) for _, pattern in _PATTERNS)
+
+
 def _merge(spans: list[Span], text: str) -> tuple[Span, ...]:
     """Spans with overlapping ones joined into one, so no part of either is left raw; tokens already in the text are cut out first."""
     merged: list[Span] = []
