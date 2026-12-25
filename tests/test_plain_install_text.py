@@ -27,7 +27,7 @@ from pseudogate.tokens import TokenKey
 NAMES_CAVEAT = "Names inside text are found only with the presidio extra"
 
 
-def test_the_demo_note_returns_tokens_for_the_phone_and_the_email(gateway):
+def test_the_demo_note_returns_tokens_for_the_phone_and_the_email(presidio_missing, gateway):
     reply = gateway.run_query("SELECT note FROM support_notes WHERE id IN (1, 2) ORDER BY id")
     assert [row[0] for row in table_rows(reply)] == [
         f"Kenji Bauer called from {KENJI_PHONE} about a late parcel. Send the update to {KENJI_EMAIL}.",
@@ -35,7 +35,7 @@ def test_the_demo_note_returns_tokens_for_the_phone_and_the_email(gateway):
     ]
 
 
-def test_check_no_longer_reports_the_note_as_stored(capsys, monkeypatch):
+def test_check_no_longer_reports_the_note_as_stored(presidio_missing, capsys, monkeypatch):
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
     with pytest.raises(SystemExit) as finished:
         main(["check", "--demo"])
@@ -49,7 +49,7 @@ def test_check_no_longer_reports_the_note_as_stored(capsys, monkeypatch):
     assert out[-1] == "ready: an MCP client can start pseudogate with these settings"
 
 
-def test_a_filter_on_the_note_is_refused_with_reason_free_text(gateway, monkeypatch):
+def test_a_filter_on_the_note_is_refused_with_reason_free_text(presidio_missing, gateway, monkeypatch):
     sent = watch_database(gateway, monkeypatch)
     with pytest.raises(GatewayError) as refusal:
         gateway.run_query("SELECT id FROM support_notes WHERE note LIKE '%kenji.bauer@example.com%'")
@@ -57,15 +57,18 @@ def test_a_filter_on_the_note_is_refused_with_reason_free_text(gateway, monkeypa
     assert sent == []
 
 
-def test_schema_list_tables_describe_table_and_instructions_say_names_need_the_extra(gateway):
-    assert f"tokens-inside: {NAMES_CAVEAT}" in gateway.schema()
+def test_schema_list_tables_describe_table_and_instructions_say_names_need_the_extra(presidio_missing, gateway):
+    schema = gateway.schema()
+    assert f"tokens-inside: {NAMES_CAVEAT}" in schema
+    # Table and column notes are cleaned text too, and come back whole.
+    assert "-- People who bought from the shop, one row each." in schema and "withheld" not in schema
     assert NAMES_CAVEAT in gateway.list_tables()
     described = {row[0]: row[2] for row in table_rows(gateway.describe_table("support_notes").split("\n\n")[0])}
     assert described["note"] == "text, personal data replaced except names"
     assert NAMES_CAVEAT in build_server(gateway).instructions
 
 
-def test_secrets_and_street_addresses_in_a_marked_column_come_back_as_tokens(tmp_path, monkeypatch):
+def test_secrets_and_street_addresses_in_a_marked_column_come_back_as_tokens(presidio_missing, tmp_path, monkeypatch):
     # The secret and address patterns clean a column the value scan marked for its email
     # addresses, as they do with the extra.
     path = tmp_path / "tickets.duckdb"

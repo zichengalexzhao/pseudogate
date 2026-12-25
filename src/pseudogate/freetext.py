@@ -421,6 +421,10 @@ class _Names:
         A word is matched in any casing ("ines" after "Ines Weber"), except a common word such as
         "will" or "may", which is matched only as the name spells it.
         """
+        if not self._full:
+            # No full name was found, as always with the fixed patterns. chatnames needs Presidio
+            # and spaCy, which a plain install lacks, so it is imported only when a name is.
+            return []
         if self._pattern is None:
             from .chatnames import NOT_A_NAME
 

@@ -878,7 +878,7 @@ def test_free_text_is_cleaned_through_the_endpoint(backend_source, monkeypatch, 
 # Intent: without the presidio extra, the value scan finds the email address and phone number in
 # the demo note by fixed patterns, and serve-pg returns their tokens, refuses a filter on the note
 # and describes it as text whose names come back as stored.
-def test_without_presidio_the_endpoint_cleans_the_note_and_says_names_stay(endpoint, gateway, monkeypatch):
+def test_without_presidio_the_endpoint_cleans_the_note_and_says_names_stay(presidio_missing, endpoint, gateway, monkeypatch):
     sent = watch_database(gateway, monkeypatch)
     with endpoint.connect() as conn:
         (note,) = conn.execute("SELECT note FROM support_notes WHERE id = 1").fetchone()

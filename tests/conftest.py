@@ -25,6 +25,7 @@ import hashlib
 import hmac
 import os
 import secrets
+import sys
 import threading
 import time
 from concurrent.futures import Future
@@ -440,6 +441,16 @@ def plain_install(monkeypatch):
         raise RuntimeError("presidio is not installed")
 
     monkeypatch.setattr("pseudogate.cli.Detector", missing)
+
+
+@pytest.fixture
+def presidio_missing(monkeypatch):
+    """presidio and spaCy cannot be imported, as on a plain install. They are installed here for
+    the tests that need them, so without this a plain-install path that imports them still passes."""
+    for name in ("presidio_analyzer", "presidio_anonymizer", "spacy"):
+        monkeypatch.setitem(sys.modules, name, None)
+    # Imported again under the lines above, as a person's server would import it.
+    monkeypatch.delitem(sys.modules, "pseudogate.chatnames", raising=False)
 
 
 @pytest.fixture(autouse=True)
