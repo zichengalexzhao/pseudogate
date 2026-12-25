@@ -279,8 +279,8 @@ def instructions(
     """The server instructions for a database of this dialect, a demo (shop or clinic), or no database (None).
 
     ``failed`` means a database is set but could not be served; it takes the place of the others.
-    ``random_key`` says PSEUDOGATE_TOKEN_KEY is unset, so tokens last only until a restart, and
-    neither pseudogate reveal nor pseudogate token works. ``http`` says people sign in over HTTP (serve-http).
+    ``random_key`` says no key was set or saved for the connection, so tokens last only until a
+    restart, and neither pseudogate reveal nor pseudogate token works. ``http`` says people sign in over HTTP (serve-http).
     ``names_in_text`` False says fixed patterns clean text, without the presidio extra. ``search``
     says a keyword search on cleaned text can run; None, as it can on every database.
     ``connection`` is the connection --connection names, whose saved key the random-key note names.
@@ -318,7 +318,8 @@ def instructions(
     return text
 
 
-# What retries a failed start: the gateway, or None with the new line and whether trying again can still help.
+# What retries a failed start: the gateway, or None with the new line (None when nothing new was tried)
+# and whether trying again can still help.
 Retry = Callable[[], tuple[Gateway | None, str | None, bool]]
 
 

@@ -11,10 +11,7 @@ text it sends, where the server's process list, statement history and query logs
 from __future__ import annotations
 
 import hashlib
-import os
 import re
-import secrets
-from collections.abc import Mapping
 
 from sqlglot import exp
 
@@ -80,14 +77,6 @@ class TokenKey:
         self.ipad = bytes(b ^ 0x36 for b in block_key)
         self.opad = bytes(b ^ 0x5C for b in block_key)
         self._secret_forms = (secret, self.ipad, self.opad)
-
-    @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None) -> tuple[TokenKey, bool]:
-        """Return the key from PSEUDOGATE_TOKEN_KEY, or a random one; the flag says which."""
-        value = (os.environ if environ is None else environ).get(KEY_ENV)
-        if value:
-            return cls(value.encode("utf-8")), False
-        return cls(secrets.token_bytes(32)), True
 
     def params(self) -> list[bytes]:
         return [self.ipad, self.opad]

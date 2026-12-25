@@ -561,10 +561,14 @@ def _dotenv_entries(path: Path):
         yield number, key, value
 
 
-def _read(path: Path) -> str:
-    """The file's text, or empty when it is missing, unreadable or too large to be a credentials file."""
+def _read(path: Path, whole: bool = False) -> str:
+    """The file's text, or empty when it is missing, unreadable or too large to be a credentials file.
+
+    ``whole`` reads an MCP client's settings file at any size: Claude Code's ~/.claude.json keeps
+    its history and grows past the limit, and it still holds each server's env.
+    """
     try:
-        if not path.is_file() or path.stat().st_size > MAX_FILE_BYTES:
+        if not path.is_file() or (not whole and path.stat().st_size > MAX_FILE_BYTES):
             return ""
         return path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -608,7 +612,7 @@ def key_exposure(folder: Path, home: Path) -> list[Finding]:
 
     for relative in CLIENT_SETTINGS:
         path = folder / relative
-        text = _read(path)
+        text = _read(path, whole=True)
         if text and _sets_key(text):
             add(f"the client settings file {shown(path)}", advice, path)
     # The credential walk leaves PSEUDOGATE_TOKEN_KEY out: an MCP client may set it for
@@ -664,7 +668,7 @@ def plain_client_secrets(home: Path) -> list[PlainSecret]:
 def _client_servers(path: Path) -> list[tuple[str, dict]]:
     """The (name, entry) of every MCP server the file holds: mcpServers, Claude Code's projects'
     mcpServers, or Codex's mcp_servers."""
-    text = _read(path)
+    text = _read(path, whole=True)
     if not text:
         return []
     try:

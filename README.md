@@ -720,7 +720,11 @@ claude mcp add pseudogate-tokens -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32
   uvx --python 3.12 pseudogate --duckdb "$HOME/data/shop.duckdb" --config pseudogate.yaml
 ```
 
-Without it pseudogate makes a random key, so tokens change when the server restarts.
+Or save the key in the system's [secret store](#secret-store) with
+`pseudogate secret set --connection NAME token-key` and give the server `--connection NAME`,
+so that no client file holds it; `PSEUDOGATE_TOKEN_KEY` wins when both are set.
+
+Without a key pseudogate makes a random key, so tokens change when the server restarts.
 It warns in its log, and since an agent does not see that log, the server's instructions
 and `list_tables` say so too. The key reaches the database only as two bind parameters (the
 HMAC inner and outer pads), never in the SQL pseudogate writes, and pseudogate withholds any
@@ -1727,7 +1731,7 @@ Command line options override the file:
 
 ```
 pseudogate [--duckdb PATH | --postgres DSN | --mysql URL | --bigquery PROJECT | --demo [shop|clinic]]
-        [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
+        [--connection NAME] [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
         [--max-rows N] [--max-bytes N] [--query-timeout SECONDS] [--clean-free-text] [--phi]
         [--rescan] [--detected-file FILE] [--audit-log FILE]
 pseudogate serve-http <same options> --issuer URL --public-url URL
@@ -1746,9 +1750,13 @@ pseudogate flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-t
              [--sarif FILE] [--comment FILE]
 ```
 
-Give pseudogate its credentials in the environment of a user-level MCP entry (for Claude
-Code, `claude mcp add --scope user -e ...`), not in a project file such as `.mcp.json`,
-which sits in the agent's folder:
+Keep the token key and the Postgres or MySQL password in the system's
+[secret store](#secret-store), saved with `pseudogate secret set` and read with
+`--connection NAME`, so that no client file holds them. Otherwise give pseudogate its
+credentials in the environment of a user-level MCP entry (for Claude Code,
+`claude mcp add --scope user -e ...`), not in a project file such as `.mcp.json`, which sits
+in the agent's folder; `pseudogate check` warns that the user-level file holds them in plain
+text:
 
 - Postgres: `PGPASSWORD`, or `PGPASSFILE` naming a password file outside the agent's
   folder. Not in the DSN, the agent's shell or `~/.pgpass`, where psql and other tools
@@ -1843,10 +1851,11 @@ pseudogate: cannot reach Postgres at localhost:5432 (connection refused); start 
 
 It keeps running all the same, because an agent cannot see a server that exits but reads
 what its tools answer. Each tool answers with an error that holds the same line, until the
-cause is fixed and the server restarts. With `--connection`, a password or a store it could not
-read is tried again at a later tool call, with no restart (see [Secret store](#secret-store)). This covers a missing extra, a wrong password, an
+cause is fixed and the server restarts. This covers a missing extra, a wrong password, an
 unreachable host, a missing DuckDB file, missing Google credentials, an unreadable
-`PSEUDOGATE_SOURCE` and every other startup failure that has such a line. A command line
+`PSEUDOGATE_SOURCE` and every other startup failure that has such a line. With
+`--connection`, a missing or refused saved password and a locked store are tried again at a
+later tool call, with no restart (see [Secret store](#secret-store)). A command line
 it cannot read, such as an unknown option, still stops it with a usage message.
 `serve-http`, `serve-pg` and `suggest` print the line and exit with 2, since a person runs
 them and reads it.
@@ -2009,12 +2018,18 @@ and it reads that connection's token key and database password from the store. `
 - With no key in the environment or the store, the server draws a new key at each start, as
   without `--connection`, and its instructions and `list_tables` give the agent the command
   that saves one, to pass on to you.
-- When the server over stdio cannot read the store, finds no password, or the database refuses
-  the saved one, it keeps running, and each tool answers with the cause and
-  `pseudogate secret set --connection NAME database-password` as the step to run in your own
-  terminal, never in the chat. At a tool call at least five seconds after its last try, it
-  reads the store and signs in again, so the tools start working once you save the password,
-  with no restart. Other startup failures still need a restart.
+- When the server over stdio finds no saved password, the database refuses the saved one, or
+  the store refuses a read, as a locked keychain does, it keeps running, and each tool answers
+  with the cause and, for a password, `pseudogate secret set --connection NAME database-password`
+  as the step to run in your own terminal, never in the chat. At a tool call at least five
+  seconds after its last try, it reads the store again and signs in only when the saved
+  password changed, so the tools start working once you save the right password, with no
+  restart, and a refused password is not sent to the database again. A password fixed only at
+  the database, a refused `PGPASSWORD`, `MYSQL_PWD` or password in the address, a missing store
+  and every other startup failure still need a restart.
+- A server that starts serving this way keeps the instructions and tool descriptions it gave
+  the agent at its start, which say that no database could be served, until the agent's next
+  session. Its tool replies are those of the database it now serves.
 - `check --connection NAME` adds a `secrets` line for each item saved for the connection, and
   says when the environment or the address wins over it, never the value. A store it cannot
   read is a problem.

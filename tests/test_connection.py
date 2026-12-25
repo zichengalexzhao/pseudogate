@@ -44,7 +44,7 @@ from memory_keyring import MemoryKeyring, hold
 from mcp import Client, StdioServerParameters, stdio_client
 from terminal import environment, run
 
-from pseudogate import keystore
+from pseudogate import credentials, keystore
 from pseudogate.cli import (
     apply_source,
     build_endpoint,
@@ -64,12 +64,13 @@ MADE_UP_PASSWORD = "made-up-db-password-Qz81"
 TOP_EMAIL_SQL = f"SELECT email FROM customers WHERE id = {TOP_CUSTOMER['id']}"
 CALLS = [("schema", {}), ("list_tables", {}), ("describe_table", {"table": "customers"}), ("run_query", {"sql": TOP_EMAIL_SQL})]
 # A started server: the stand-in store kept in the file argv[1] names, counted as a system store,
-# the retry wait argv[2] sets, then the real command line.
+# or no system store when argv[1] is empty; the retry wait argv[2] sets; then the real command line.
 CHILD = """
 import sys, keyring, memory_keyring
+from keyring.backends import fail
 from pseudogate import keystore, server
 keystore.SYSTEM_STORES["memory_keyring.FileKeyring"] = "the test store"
-keyring.set_keyring(memory_keyring.FileKeyring(sys.argv[1]))
+keyring.set_keyring(memory_keyring.FileKeyring(sys.argv[1]) if sys.argv[1] else fail.Keyring())
 server.RETRY_SECONDS = float(sys.argv[2])
 from pseudogate.cli import main
 main(sys.argv[3:])
@@ -101,12 +102,12 @@ def child_env(**changes) -> dict:
     return env
 
 
-def serve(store_file: Path, args: list[str], steps, *, env: dict, retry_seconds: float = 5, log: Path):
-    """Start the server with the stand-in store in ``store_file``, as an MCP client does; return the
-    instructions and what ``steps(call)`` returns, where ``call(name, arguments)`` gives (is_error, text)."""
-    params = StdioServerParameters(
-        command=sys.executable, args=["-c", CHILD, str(store_file), str(retry_seconds), *args], env=env
-    )
+def serve(store_file: Path | None, args: list[str], steps, *, env: dict, retry_seconds: float = 5, log: Path):
+    """Start the server with the stand-in store in ``store_file``, or no system store for None, as an
+    MCP client does; return the instructions and what ``steps(call)`` returns, where
+    ``call(name, arguments)`` gives (is_error, text)."""
+    store = "" if store_file is None else str(store_file)
+    params = StdioServerParameters(command=sys.executable, args=["-c", CHILD, store, str(retry_seconds), *args], env=env)
 
     async def session():
         with log.open("a", encoding="utf-8") as errlog, anyio.fail_after(120):
@@ -248,6 +249,22 @@ def test_a_store_that_cannot_be_read_keeps_the_server_running_and_a_call_after_t
     assert after_the_wait[0] is False
     assert only_cell(after_the_wait[1]) == expected_token("EMAIL", TOP_CUSTOMER["email"], MADE_UP_KEY)
     assert MADE_UP_KEY not in instructions + "".join(text for _, text in (first, after_the_wait)) + log.read_text()
+
+
+def test_with_no_system_store_every_tool_says_so_and_waits_for_a_restart(tmp_path):
+    """Nothing saved can fix a missing store: the person keeps the variables in the server's settings,
+    which the server reads only at its start."""
+
+    async def steps(call):
+        return await call("run_query", {"sql": TOP_EMAIL_SQL})
+
+    _, reply = serve(
+        None, ["--demo", "--connection", "shop"], steps, env=child_env(), retry_seconds=0, log=tmp_path / "server.log"
+    )
+    assert tool_error(reply) == (
+        "pseudogate could not start serving its database, so every tool gives this answer until the cause is fixed "
+        f"and this server restarts: could not read the secrets of connection shop: {keystore.NO_STORE}"
+    )
 
 
 def test_reveal_reads_the_key_saved_for_the_connection(tmp_path):
@@ -418,6 +435,16 @@ def write_client_files(home: Path) -> None:
     }))
 
 
+def warning(where, server, variable, connection, item):
+    return (
+        "warn", "secrets",
+        f"{where} holds {variable} in plain text for the pseudogate server {server}, where any program that reads "
+        f"the file can read it; save it with pseudogate secret set --connection {connection} {item} in your own "
+        f"terminal, add --connection {connection} to that server's args, and delete {variable} from the file. "
+        "This check does not move it",
+    )
+
+
 def test_check_warns_for_each_secret_a_clients_user_file_holds_in_plain_text_and_never_shows_it(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
@@ -425,16 +452,6 @@ def test_check_warns_for_each_secret_a_clients_user_file_holds_in_plain_text_and
     folder = tmp_path / "project"
     folder.mkdir()
     report, lines = check_lines(["--demo"], {"PSEUDOGATE_TOKEN_KEY": TEST_KEY}, folder, home)
-
-    def warning(where, server, variable, connection, item):
-        return (
-            "warn", "secrets",
-            f"{where} holds {variable} in plain text for the pseudogate server {server}, where any program that reads "
-            f"the file can read it; save it with pseudogate secret set --connection {connection} {item} in your own "
-            f"terminal, add --connection {connection} to that server's args, and delete {variable} from the file. "
-            "This check does not move it",
-        )
-
     assert [line for line in lines if line[1] == "secrets"] == [
         warning("~/.claude.json", "pseudogate-postgres", "PSEUDOGATE_TOKEN_KEY", "pseudogate-postgres", "token-key"),
         warning("~/.claude.json", "pseudogate-postgres", "PGPASSWORD", "pseudogate-postgres", "database-password"),
@@ -453,6 +470,25 @@ def test_check_run_in_the_home_folder_names_a_key_in_a_client_file_once(tmp_path
     _, lines = check_lines(["--demo"], {"PSEUDOGATE_TOKEN_KEY": TEST_KEY}, home, home)
     gemini = [line for line in lines if ".gemini/settings.json" in line[2]]
     assert [(status, item) for status, item, _ in gemini] == [("warn", "key")]
+
+
+def test_check_reads_a_claude_code_file_past_the_size_of_a_credentials_file(tmp_path):
+    """Claude Code keeps its history in ~/.claude.json, which grows past the size check reads of a
+    credentials file; the server entries in it are still there to warn about."""
+    home = tmp_path / "home"
+    home.mkdir()
+    history = [{"display": "made-up prompt " * 60} for _ in range(credentials.MAX_FILE_BYTES // 800)]
+    (home / ".claude.json").write_text(json.dumps({
+        "projects": {"/made-up/project": {"history": history}},
+        "mcpServers": {"pseudogate": {"command": "uvx", "args": ["pseudogate", "--demo"], "env": {"PSEUDOGATE_TOKEN_KEY": MADE_UP_KEY}}},
+    }))
+    assert (home / ".claude.json").stat().st_size > credentials.MAX_FILE_BYTES
+    folder = tmp_path / "project"
+    folder.mkdir()
+    _, lines = check_lines(["--demo"], {"PSEUDOGATE_TOKEN_KEY": TEST_KEY}, folder, home)
+    assert [line for line in lines if line[1] == "secrets"] == [
+        warning("~/.claude.json", "pseudogate", "PSEUDOGATE_TOKEN_KEY", "pseudogate", "token-key")
+    ]
 
 
 # Postgres: run when PSEUDOGATE_TEST_POSTGRES_DSN names a scratch server (conftest.py).
@@ -509,6 +545,97 @@ def test_a_missing_password_names_the_save_step_and_a_call_after_it_is_saved_ser
     everything = instructions + "".join(text for _, text in [*missing, wrong, right]) + log.read_text(encoding="utf-8")
     for secret in (MADE_UP_KEY, READER_PASSWORD, "made-up-wrong-password-55"):
         assert secret not in everything
+
+
+def test_a_refused_saved_password_is_not_sent_again_until_the_saved_one_changes(tmp_path, postgres_demo):
+    """The review's question, answered "sign in again only when the saved password has changed": an
+    agent calling tools must not send the database a failed sign-in every few seconds, where the
+    database or its directory may lock the role after several. Seen here by making the refused
+    password the right one at the database alone: the server does not try it again."""
+    import psycopg
+    from psycopg import sql
+
+    wrong = "made-up-wrong-password-55"
+    store_file = tmp_path / "store.json"
+    hold(store_file, {"shop/token-key": MADE_UP_KEY, "shop/database-password": wrong})
+    wait = 2
+
+    def set_reader_password(password: str) -> None:
+        with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
+            conn.execute(sql.SQL("ALTER ROLE {} PASSWORD {}").format(sql.Identifier(READER_ROLE), password))
+
+    async def steps(call):
+        refused = await call("run_query", {"sql": TOP_EMAIL_SQL})
+        set_reader_password(wrong)
+        await anyio.sleep(wait + 0.5)
+        unchanged = await call("run_query", {"sql": TOP_EMAIL_SQL})
+        set_reader_password(READER_PASSWORD)
+        hold(store_file, {"shop/token-key": MADE_UP_KEY, "shop/database-password": READER_PASSWORD})
+        await anyio.sleep(wait + 0.5)
+        changed = await call("run_query", {"sql": TOP_EMAIL_SQL})
+        return refused, unchanged, changed
+
+    try:
+        _, (refused, unchanged, changed) = serve(
+            store_file,
+            ["--postgres", reader_address(), "--connection", "shop", "--detected-file", str(tmp_path / "d.yaml")],
+            steps, env=child_env(), retry_seconds=wait, log=tmp_path / "server.log",
+        )
+    finally:
+        set_reader_password(READER_PASSWORD)
+    assert "refused the password for role" in tool_error(refused)
+    assert tool_error(unchanged) == tool_error(refused)
+    assert changed[0] is False and only_cell(changed[1]) == expected_token("EMAIL", TOP_CUSTOMER["email"], MADE_UP_KEY)
+
+
+def test_a_refused_pgpassword_with_a_connection_named_waits_for_a_restart(tmp_path, postgres_demo):
+    """PGPASSWORD wins, so the store is never read for it: the person fixes it in the server's settings,
+    which the server reads only at its start."""
+    store_file = tmp_path / "store.json"
+    hold(store_file, {"shop/token-key": MADE_UP_KEY, "shop/database-password": READER_PASSWORD})
+    address = reader_address()
+
+    async def steps(call):
+        return await call("run_query", {"sql": TOP_EMAIL_SQL})
+
+    _, reply = serve(
+        store_file, ["--postgres", address, "--connection", "shop", "--detected-file", str(tmp_path / "d.yaml")],
+        steps, env=child_env(PGPASSWORD="made-up-wrong-password-55"), retry_seconds=0, log=tmp_path / "server.log",
+    )
+    from pseudogate.source import SECRET_SETTINGS, postgres_target
+
+    assert tool_error(reply) == (
+        "pseudogate could not start serving its database, so every tool gives this answer until the cause is fixed "
+        f"and this server restarts: Postgres at {postgres_target(address, {}).server} refused the password for role "
+        f"{READER_ROLE}; set the right password in PGPASSWORD {SECRET_SETTINGS}"
+    )
+
+
+def test_a_password_in_the_address_wins_over_the_saved_one(tmp_path, store, postgres_demo, monkeypatch):
+    from psycopg.conninfo import make_conninfo
+
+    saved(store, token_key=MADE_UP_KEY, database_password="made-up-wrong-password-55")
+    monkeypatch.delenv("PGPASSWORD", raising=False)
+    monkeypatch.delenv("PSEUDOGATE_TOKEN_KEY", raising=False)
+    address = make_conninfo(reader_address(), password=READER_PASSWORD)
+    args = parse_args(["--postgres", address, "--connection", "shop", "--detected-file", str(tmp_path / "d.yaml")])
+    apply_source(args, os.environ)
+    gateway = build_gateway(args)
+    try:
+        assert expected_token("EMAIL", TOP_CUSTOMER["email"], MADE_UP_KEY) in gateway.run_query(TOP_EMAIL_SQL)
+    finally:
+        gateway.backend.close()
+    home = tmp_path / "home"
+    home.mkdir()
+    report, lines = check_lines(["--postgres", address, "--connection", "shop"], {}, tmp_path, home)
+    assert (
+        "ok", "secrets",
+        "database-password for connection shop is saved in the test store, but the address in --postgres holds a "
+        "password, which wins, so it is not read",
+    ) in lines
+    assert report.ready, lines
+    for secret in (MADE_UP_KEY, READER_PASSWORD, "made-up-wrong-password-55"):
+        assert secret not in report.text() + report.json()
 
 
 def test_pgpassword_wins_over_the_saved_password(tmp_path, store, postgres_demo, monkeypatch):

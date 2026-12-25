@@ -301,10 +301,12 @@ def parse_reveal_args(argv: list[str]) -> argparse.Namespace:
         prog="pseudogate reveal",
         usage="pseudogate reveal TOKEN [TOKEN ...] [the server's options]",
         description="Print the value behind each token, for a person in their own terminal. Give it the server's "
-        f"database option, config and {KEY_ENV}. For each token it searches the columns of the token's kind, "
+        f"database option, config and {KEY_ENV}, or the server's --connection when it reads its key from the "
+        "system's secret store. For each token it searches the columns of the token's kind, "
         "with each value's token computed in the database, and prints TOKEN = value (schema.table.column), or that "
         "no column holds it. It refuses unless its input and output are a terminal, so an agent's shell tool cannot "
-        f"run it, and it refuses in PHI mode and when {KEY_ENV} is not set. It keeps max_bytes and query_timeout, "
+        f"run it, and it refuses in PHI mode and when there is no key: {KEY_ENV} is not set and none is saved for "
+        "--connection. It keeps max_bytes and query_timeout, "
         "and writes one audit line per lookup with the token, never the value. Options that change only what the "
         "server serves, such as --rescan, have no effect. Exit code 0 means every token was found, 1 that one was "
         "not, 2 a refusal or an error.",
@@ -330,9 +332,10 @@ def parse_token_args(argv: list[str]) -> argparse.Namespace:
         "stored value, so a query can filter on it: WHERE email = 'EMAIL_...'. A match must be spelled the same as "
         "the stored value, as the database writes it as text: Kenji.Bauer@example.com and kenji.bauer@example.com "
         "get different tokens, and a date is written 1983-08-11. Give the values after KIND, or give none and type "
-        f"them at the prompt, so they stay out of your shell history. Give it {KEY_ENV} and the server's config "
-        "or PHI option. It refuses unless its input and output are a terminal, so an agent's shell tool cannot run "
-        f"it, and it refuses in PHI mode and when {KEY_ENV} is not set. It never prints the key and opens no "
+        f"them at the prompt, so they stay out of your shell history. Give it {KEY_ENV}, or the server's "
+        "--connection when it reads its key from the system's secret store, and the server's config or PHI option. It refuses unless its input and output are a terminal, so an agent's shell tool cannot run "
+        f"it, and it refuses in PHI mode and when there is no key: {KEY_ENV} is not set and none is saved for "
+        "--connection. It never prints the key and opens no "
         "database, so other options have no effect. With an audit log set, it writes one line naming the kind and "
         "how many values, never a value. Exit code 0 means it printed every token, 2 a refusal or an error.",
     )
@@ -409,12 +412,17 @@ def startup_failure(error: BaseException, source: Source, args: argparse.Namespa
     return None if message is None else hide_secrets(message, source, environ, getattr(args, "database_password", None))
 
 
-def store_can_fix(error: BaseException, args: argparse.Namespace) -> bool:
-    """Whether a secret the person saves in the system's store can fix this failure to start: the
-    store could not be read, or the database refused a wrong or missing password, with a connection named."""
-    return getattr(args, "connection", None) is not None and (
-        isinstance(error, keystore.StoreError) or sign_in_refused(error)
-    )
+def store_can_fix(error: BaseException, source: Source, args: argparse.Namespace, environ=os.environ) -> bool:
+    """Whether the person can fix this failure to start in the system's store while the server runs:
+    the store refused a read, as a locked keychain does, or the database refused a missing or wrong
+    password that pseudogate looked for in the store. A missing store, or a refused password from
+    the address or a variable, needs a change to the server's settings and a restart."""
+    name = getattr(args, "connection", None)
+    if name is None:
+        return False
+    if isinstance(error, keystore.ReadRefused):
+        return True
+    return sign_in_refused(error) and connection.store_password_used(source.kind, source.target, environ, name)
 
 
 def _extras_in_use(args: argparse.Namespace) -> set[str]:
@@ -1624,6 +1632,7 @@ def serve_http(gateway: Gateway, checker, host: str, port: int, *, demo: str | N
 def _try_gateway(args: argparse.Namespace, source: Source) -> tuple[Gateway | None, str | None, bool]:
     """The gateway over ``source``, or None, the logged line that says what failed and how to fix it,
     and whether a secret saved in the system's store can fix it, so trying again can help."""
+    args.sign_in_refused = False
     try:
         return build_gateway(args), None, False
     except Exception as error:
@@ -1631,7 +1640,22 @@ def _try_gateway(args: argparse.Namespace, source: Source) -> tuple[Gateway | No
         if message is None:
             raise
         logger.error("%s", message)
-        return None, message, store_can_fix(error, args)
+        args.sign_in_refused = sign_in_refused(error)
+        return None, message, store_can_fix(error, source, args)
+
+
+def _refused_again(args: argparse.Namespace, source: Source) -> bool:
+    """Whether the database refused the sign-in at the last try and the store still holds the same
+    password, or still none: signing in again would only add a failed sign-in, and where the database
+    or its directory counts them, repeated ones can lock the role. A store that cannot be read now is
+    left for the next try to report."""
+    if not getattr(args, "sign_in_refused", False):
+        return False
+    try:
+        saved = connection.database_password(source.kind, source.target, os.environ, args.connection)
+    except keystore.StoreError:
+        return False
+    return saved == args.database_password
 
 
 def _open_gateway(args: argparse.Namespace, source: Source) -> Gateway:
@@ -1798,6 +1822,8 @@ def main(argv: list[str] | None = None) -> None:
             elif retryable:
                 # The person saves the secret in their own terminal while the agent's session goes on.
                 def retry():
+                    if _refused_again(args, source):
+                        return None, None, True
                     later, line, again = _try_gateway(args, source)
                     if later is not None:
                         opened.append(_serving(later))
