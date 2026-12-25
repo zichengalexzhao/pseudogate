@@ -1589,10 +1589,20 @@ view or other tools, with the leaks marked:
   whole `--manifest`.
 - `edges` from each node to the nodes that read it, and `not_followed`, each node that
   could not be followed with the `reason`.
+- `columns`: a separate object keyed by node id. Each entry is an array of named columns,
+  including public columns, with `column` and `from`. Each input in `from` is a `node`
+  id and `column` on the immediate upstream table, not the start of the whole path.
+  `[]` means no column input, as on a source or for `COUNT(*)`; `null` means the
+  column could not be followed. For a model, flow reads the output expressions, not
+  the columns used only to choose rows, such as those in a `WHERE` clause. It uses
+  names from the SQL and manifest, so an unexpanded `*` cannot list columns the
+  manifest does not name. Flow uses no database connection.
 
-It holds names, kinds and file paths only: no SQL, description or value. `version` is 1,
-and goes up when a field changes meaning. On `examples/shop_dbt`, `ai_customer_spend`
-carries the email hashed and `ai_customer_contacts` carries it unmasked:
+It holds names, kinds and file paths only: no SQL, description or value. `version` stays
+at 1: `columns` adds data without changing the existing fields. In `examples/shop_dbt`,
+`ai_customer_spend.total_spent` reads `stg_orders.total` and
+`ai_customer_contacts.customers` has no column input. In `personal_columns`,
+`ai_customer_spend` carries the email hashed and `ai_customer_contacts` carries it unmasked:
 
 ```json
 {"column": "customer_key", "from": {"node": "source.shop_demo.shop.customers", "column": "email", "kind": "EMAIL"},
