@@ -1839,6 +1839,48 @@ pattern filter, such as `LIKE`, or an equality on a piece of the value, such as
 whole value. Over `serve-http`, all three say instead that whoever runs the server can get the
 token.
 
+## Secret store
+
+`pseudogate secret` keeps a connection's token key and database password in the operating
+system's secret store: the macOS Keychain, Windows Credential Manager, or on Linux a desktop
+session's Secret Service (such as GNOME Keyring) or KWallet. Each one is saved under service
+`pseudogate` and account `CONNECTION/ITEM`, where the item is `token-key` or
+`database-password` and the connection is a name you choose.
+
+```sh
+pseudogate secret set --connection shop database-password
+pseudogate secret list --connection shop
+pseudogate secret remove --connection shop database-password
+```
+
+```
+database-password for connection shop (typing is hidden):
+saved database-password for connection shop in the macOS Keychain
+connection shop in the macOS Keychain
+token-key          not set
+database-password  set
+removed database-password for connection shop from the macOS Keychain
+```
+
+- `set` reads the value from the terminal with no echo, so it is never a command argument and
+  stays out of shell history. Like `reveal`, it runs only when its input and output are a
+  terminal, so an agent's shell tool cannot run it. A token key must be at least 16 bytes, as
+  the server requires. Setting an item again replaces it.
+- `list` names each item and whether it is set, never its value. `remove` exits with 1 when
+  the item was not set.
+- No command prints, logs or returns a secret, also not in an error.
+- Where there is no secret store, as on Linux without a desktop session or in a container,
+  each command stops with one error and saves nothing. pseudogate never saves a secret to a
+  file instead, and it refuses any other keyring backend, such as the plain-text file of the
+  `keyrings.alt` package. Keep the environment variables there.
+- The server, `check`, `reveal` and `install` do not read the store yet. They read
+  `PSEUDOGATE_TOKEN_KEY`, `PGPASSWORD` and `MYSQL_PWD` as before.
+
+The store keeps secrets out of files, command lines and chats. It does not keep them from a
+program run as the same user: on a Mac, a program run with the same Python reads the entry
+without a prompt, and on Windows and in a Linux desktop session any program of that user can.
+Running pseudogate as another user or in a container closes that.
+
 ## Serving over HTTP
 
 `pseudogate serve-http` serves the same four tools over MCP Streamable HTTP at `/mcp`,
