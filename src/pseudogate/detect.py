@@ -65,6 +65,11 @@ def is_nested_type(type_name: str) -> bool:
     return upper.endswith("]") or any(word in upper for word in _NESTED_TYPES)
 
 
+def is_json_type(type_name: str) -> bool:
+    """A JSON column itself, not an array or struct that holds JSON."""
+    return type_name.strip().upper() in ("JSON", "JSONB")
+
+
 def holds_text(type_name: str) -> bool:
     """Whether strict mode tokenizes a column of this type: text, JSON, arrays, structs and user-defined types."""
     upper = type_name.upper()

@@ -766,7 +766,7 @@ class TextRules:
 
 PHI_TEXT = TextRules(None, "PHI mode", "text or JSON", "in PHI mode", "made-up stand-ins or text")
 FREE_TEXT = TextRules(
-    "free-text", "pseudogate", "text", "on tables with text that pseudogate cleans", "text that pseudogate cleans"
+    "free-text", "pseudogate", "text or JSON", "on tables with text that pseudogate cleans", "text that pseudogate cleans"
 )
 
 

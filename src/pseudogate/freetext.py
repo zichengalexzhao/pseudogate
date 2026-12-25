@@ -489,6 +489,46 @@ def walk(value, clean, keyed=None, *, every_key: bool = False, keep_key=None):
     return _Walk(clean, keyed, every_key, keep_key).cell(value)
 
 
+_JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+
+
+def holds_json(text: str) -> bool:
+    """Whether cleaning reads a text cell as a JSON object or array, string by string."""
+    return _json_container(text) is not None
+
+
+def json_texts(text: str) -> tuple[list[str], bool]:
+    """What cleaning reads in a JSON cell: the texts it runs the finder on, each string and each
+    key that is not a field name on its own, and whether a secret field holds a value, which it
+    replaces whole.
+
+    A document the value scan cut short no longer parses; its complete strings before the cut
+    are read instead, keys among them. The finder misses a name inside a whole document's
+    quotes and braces that it finds in the string alone.
+    """
+    value = text
+    if _json_container(text) is None and text.lstrip().startswith(("{", "[")):
+        value = []
+        for literal in _JSON_STRING.findall(text):
+            try:
+                value.append(json.loads(literal))
+            except ValueError:
+                continue
+    texts: list[str] = []
+    secret = False
+
+    def collect(found: str, is_secret: bool) -> str:
+        nonlocal secret
+        if is_secret:
+            secret = True
+        else:
+            texts.append(found)
+        return found
+
+    walk(value, collect)
+    return texts, secret
+
+
 def _entries(pairs) -> dict:
     out: dict = {}
     for key, value in pairs:

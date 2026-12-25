@@ -591,9 +591,9 @@ pseudogate refuses, with a message saying what to do instead:
   ones such as `'kenji.bauer' || '@example.com'` or letters cut out of stored text, is not
   refused: a personal value found in a result column the query builds shows
   `[personal data]` too (see Free text)
-- anything but selecting, grouping, counting and testing for `NULL` on a text column
-  found to hold personal data inside text, such as a function, a filter or a sort on it
-  (see Detection by values)
+- anything but selecting, grouping, counting and testing for `NULL` on a text or JSON
+  column found to hold personal data inside it, such as a function, a JSON operator, a
+  filter or a sort on it (see Detection by values)
 - on a token column, any use that needs more than the token, since it would read the token
   rather than the value (reason `token-math`). A token column can be selected and renamed,
   grouped, made `DISTINCT`, counted with `COUNT` and `COUNT(DISTINCT ...)`, joined,
@@ -745,16 +745,24 @@ reads all of it. MySQL and MariaDB have no `TABLESAMPLE`, so there every table i
 with `ORDER BY RAND() LIMIT 20`, which also reads all of it. On BigQuery it reads the first
 10 rows and the last 10 through the table data API, which bills no bytes; rows added later
 usually sit at the end. A table whose rows cannot be read, such as a BigQuery view, is
-skipped and logged. It checks only unlabelled text columns that you have not listed under
-`public:`, and only the first 1,000 characters of each cell.
+skipped and logged. It checks only unlabelled text and JSON columns that you have not listed
+under `public:`, and only the first 1,000 characters of each cell. A JSON cell, and a text cell
+holding a JSON object or array, as MariaDB keeps a JSON column, is checked the way cleaning
+reads it: each string and each key that is not a field name on its own, plus the value of a
+secret field such as `api_key`, since the finder can miss a name between a document's quotes
+and braces that it finds in the string alone. PHI mode checks no JSON column by value: it
+cleans every one with the phi extra and withholds it without.
 
 - If at least half of a column's sampled values are wholly one Presidio kind (`PERSON`,
   `EMAIL_ADDRESS` or `PHONE_NUMBER`, score 0.35 or more), the column becomes a token of
   that kind; without the extra, the kinds are `EMAIL_ADDRESS` and `PHONE_NUMBER`. If the
   sampled values only hold personal data inside longer text, that column's output is
-  cleaned as with `--clean-free-text`. A secret or a street address found by the patterns
-  under Free text in a sampled value counts too, with or without the extra, so a log column
-  holding only API keys or addresses comes back as `SECRET` and `ADDRESS` tokens. Without the
+  cleaned as with `--clean-free-text`. A JSON column, and a text column whose sampled cells
+  all hold JSON objects or arrays, is always cleaned that way, never made one token, so it
+  comes back as JSON with each personal value inside replaced. A secret or a street address
+  found by the patterns under Free text in a sampled value counts too, with or without the
+  extra, so a log column holding only API keys or addresses comes back as `SECRET` and
+  `ADDRESS` tokens. Without the
   extra, an email address, phone number, secret or street address in the sample marks it, and
   cleaning replaces everything the patterns under Free text find, but no names. For a plain `SELECT`, pseudogate
   follows each output column back to the columns it reads, through aliases, and cleans
@@ -762,9 +770,10 @@ skipped and logged. It checks only unlabelled text columns that you have not lis
   `SELECT AS STRUCT`, subqueries, CTEs, `UNION`), it cleans every column of the result.
 - Such a column is read raw and cleaned only after the query runs, so SQL can only select
   it, `GROUP BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`, as for text in PHI mode.
-  A function, cast, slice, `||`, filter, sort or join on it is refused with what it can do
-  instead, since the database would run it on the raw text, where cleaning never sees it.
-  So is a query on its table that reaches columns by position or pattern (`COLUMNS()`,
+  A function, cast, slice, `||`, JSON operator such as `intake->>'emergency_contact'`, field
+  read such as `intake.emergency_contact`, filter, sort or join on it is refused with what it
+  can do instead, since the database would run it on the raw text, where cleaning never sees
+  it. So is a query on its table that reaches columns by position or pattern (`COLUMNS()`,
   `#2`, column alias lists, `* RENAME`, `PIVOT`) or reads whole rows (`to_json(t)`). A reply
   shows the first 200 characters of a cell (197 and `...` when it is longer), so read a long
   cell in pieces: `substr(note, 198, 200)`, as an item of the outermost select list, has
@@ -1905,8 +1914,8 @@ lists how tokens are matched and what the numbers do not say.
   covers a column name everywhere.
 - Columns you do not label come back as they are, apart from columns whose names match
   a personal rule (a guess that misses `contact` or `c1`), a column named like a secret
-  (left out, not tokenized), plain text columns whose sampled values look
-  like names, emails or phones, or emails and phones alone without Presidio (a guess from 20
+  (left out, not tokenized), plain text and JSON columns whose sampled values look like or
+  hold names, emails or phones, or emails and phones alone without Presidio (a guess from 20
   rows that can miss or hit wrongly, see Detection by values), every unlabelled column that can hold text when
   `strict: true`, and the personal data and secrets that free-text cleaning finds in
   text cells. A city, a postcode and a date
@@ -1941,8 +1950,8 @@ lists how tokens are matched and what the numbers do not say.
   names a second new table within a minute of the last read is refused as a table that is
   not available. `pseudogate.yaml` is read only at startup, and a column already served
   keeps what it comes back as until a restart, even when the dbt manifest relabels it; a
-  column whose type changes is checked again as a new one. A text column that held no text
-  when checked is the exception, and so is a number column that held no value in PHI mode:
+  column whose type changes is checked again as a new one. A text or JSON column that held no
+  text when checked is the exception, and so is a number column that held no value in PHI mode:
   once filled, it comes back as stored until the next catalog read checks it again, up to
   `refresh_minutes` later or at the next start with `refresh_minutes: 0`. In PHI mode a
   served number column is another once a check after startup finds a record number of its

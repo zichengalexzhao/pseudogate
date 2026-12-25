@@ -21,6 +21,7 @@ from sqlglot.tokens import TokenType
 from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table
 from .config import DEFAULT_QUERY_TIMEOUT
 from .credentials import MYSQL_PWD_ENV, parse_mysql_url
+from .detect import is_json_type
 from .extras import MissingExtra
 from .labels import GENERIC_KIND
 from .refusal import Refused
@@ -237,7 +238,13 @@ def _sample_sql(
     On Postgres, ``percent`` picks the rows from that share of the table's pages
     (TABLESAMPLE SYSTEM) rather than from all of them.
     """
-    cells = [exp.column(c, quoted=True) for c in columns]
+    # A JSON column is read as its text: Postgres has no substring of json, and its driver would
+    # hand back a parsed object, not the text the value scan classifies.
+    json_columns = {c.name for c in table.columns if is_json_type(c.type)}
+    cells = [
+        exp.cast(exp.column(c, quoted=True), exp.DataType.build("text")) if c in json_columns else exp.column(c, quoted=True)
+        for c in columns
+    ]
     if cell_chars:
         cells = [exp.Substring(this=c, start=exp.Literal.number(1), length=exp.Literal.number(cell_chars)) for c in cells]
     query = exp.select(*cells)

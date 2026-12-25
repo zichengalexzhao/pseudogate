@@ -43,8 +43,8 @@ import yaml
 from .backends import DatabaseError, QueryTimeout
 from .catalog import Catalog, Table, ascii_lower
 from . import phi, singling
-from .detect import NO_PERSONAL_WARNING, is_nested_type, is_text_type
-from .freetext import Detector, finds_names
+from .detect import NO_PERSONAL_WARNING, is_json_type, is_nested_type, is_text_type
+from .freetext import Detector, finds_names, holds_json, json_texts
 from .labels import Label
 from .suggest import classify_values
 from .tokens import check_kind
@@ -118,17 +118,38 @@ def write_saved(path: Path, saved: Saved) -> None:
     os.replace(temporary, path)
 
 
-def candidate_columns(table: Table, public: list[Label]) -> list[str]:
-    """Unlabelled plain text columns the table's owner has not marked public.
+def candidate_columns(table: Table, public: list[Label], *, json: bool = True) -> list[str]:
+    """Unlabelled plain text columns, and with ``json`` JSON columns, the table's owner has not marked public.
 
-    Arrays, structs and maps of text are left out: they hold no string cell to classify, and
-    cutting them to 1,000 characters in SQL fails to bind on DuckDB.
+    A JSON column is sampled as its text. Arrays, structs and maps of text are left out: they
+    hold no string cell to classify, and cutting them to 1,000 characters in SQL fails to bind
+    on DuckDB.
     """
     return [
         c.name
         for c in table.columns
-        if not c.kind and not c.hidden and is_text_type(c.type) and not is_nested_type(c.type) and not any(label.matches(table, c.name) for label in public)
+        if not c.kind
+        and not c.hidden
+        and ((is_text_type(c.type) and not is_nested_type(c.type)) or (json and is_json_type(c.type)))
+        and not any(label.matches(table, c.name) for label in public)
     ]
+
+
+def _is_document(cell: str) -> bool:
+    """Whether a sampled text cell holds a JSON object or array, as MariaDB stores a JSON column;
+    a cell cut at CELL_CHARS no longer parses, so one that starts like a document counts."""
+    return holds_json(cell) or (len(cell) >= CELL_CHARS and cell.lstrip().startswith(("{", "[")))
+
+
+def _json_holds_personal(detector: Detector, cells: list[str]) -> bool:
+    """Whether cleaning would replace anything in sampled cells that hold JSON."""
+    texts: list[str] = []
+    for cell in cells:
+        found, secret = json_texts(cell)
+        if secret:
+            return True
+        texts += [text for text in found if text.strip()]
+    return bool(texts) and classify_values(detector, texts) is not None
 
 
 class ValueScan:
@@ -250,8 +271,11 @@ class ValueScan:
         return todo
 
     def _text_columns(self, table: Table) -> list[str]:
-        # PHI mode checks text columns by value only with a detector.
-        return candidate_columns(table, self._public) if self._detector is not None or not self._numbers else []
+        # PHI mode checks text columns by value only with a detector, and never JSON columns,
+        # which it cleans whatever a sample holds.
+        if self._numbers and self._detector is None:
+            return []
+        return candidate_columns(table, self._public, json=not self._numbers)
 
     def _unchecked(self, table: Table) -> tuple[list[str], list[str]]:
         """The candidate text columns no sample has shown text in yet, and in PHI mode the number
@@ -639,6 +663,7 @@ class ValueScan:
         else:
             rows = self._sample(table, columns, self._rows, cell_chars=CELL_CHARS)
         shown = []  # columns whose sampled rows held text
+        json_columns = {c.name for c in table.columns if is_json_type(c.type)}
         for index, column in enumerate(columns):
             if self._stopped.is_set():
                 return  # its text columns are not added to scanned, so the next start checks them again
@@ -646,9 +671,19 @@ class ValueScan:
             if not values:
                 continue
             shown.append(column)
-            found = classify_values(self._detector, values)
-            if found:
-                kind = found[0] or FREE_TEXT
+            documents = [v for v in values if _is_document(v)]
+            if column in json_columns or len(documents) == len(values):
+                # Cleaned string by string, which keeps the document's keys and shape; one kind's
+                # token would stand for the whole document.
+                kind = FREE_TEXT if _json_holds_personal(self._detector, values) else None
+            else:
+                found = classify_values(self._detector, values)
+                kind = (found[0] or FREE_TEXT) if found else None
+                # The finder misses a name between a document's quotes and braces that cleaning
+                # finds in the string alone.
+                if not kind and documents and _json_holds_personal(self._detector, documents):
+                    kind = FREE_TEXT
+            if kind:
                 with self._lock:
                     self._detected[(name, column)] = kind
                 self._apply(table, column, kind)

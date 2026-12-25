@@ -395,7 +395,7 @@ def test_a_query_that_computes_on_a_detected_text_column_is_refused_before_the_d
 def test_the_refusal_and_list_tables_say_what_runs_on_a_detected_text_column(detected_gateway):
     with pytest.raises(GatewayError) as refusal:
         detected_gateway.run_query("SELECT reverse(note) FROM support_notes WHERE id = 1")
-    assert str(refusal.value).startswith("note is text that pseudogate cleans after the query runs.")
+    assert str(refusal.value).startswith("note is text or JSON that pseudogate cleans after the query runs.")
     assert "It can be selected, grouped by, counted and checked for NULL, and substr(column, start, length)" in str(
         refusal.value
     )
