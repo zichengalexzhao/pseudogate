@@ -1596,7 +1596,10 @@ class _TokenTrace(_OutputTrace):
 
     def row(self, node: exp.Column) -> _Row | None:
         """The whole row a reference reads, as c does in to_json(c), and Postgres's c.* does
-        anywhere but at the top of a select list, when the row holds a token column."""
+        anywhere but at the top of a select list, when the row holds a token column. MySQL and
+        MariaDB have no whole-row reference: there c is a column the database answers is missing."""
+        if self._dialect == "mysql":
+            return None
         if isinstance(node.this, exp.Star):
             if not node.table or node.args.get("db") is not None or isinstance(node.parent, exp.Select):
                 return None

@@ -520,3 +520,10 @@ def test_a_whole_row_refusal_names_the_token_columns_it_holds(sql, message):
     with pytest.raises(Refused) as refused:
         rewrite(sql, ONE_TOKEN_SHOP, max_rows=10)
     assert (refused.value.reason, refused.value.message) == ("token-math", message)
+
+
+def test_mysql_reads_a_table_name_as_a_column_not_a_whole_row():
+    """MySQL and MariaDB have no whole-row reference, so c in lower(c) is left to the database,
+    which answers that customers has no column c."""
+    catalog = Catalog("mysql", [Table("shop", "customers", [Column("id", "int"), Column("email", "text", kind="EMAIL")])], ["shop"])
+    assert rewrite("SELECT lower(c) FROM customers c", catalog, max_rows=10).sql
