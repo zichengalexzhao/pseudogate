@@ -1315,8 +1315,9 @@ def run_token(args: argparse.Namespace, environ, stdin, stdout) -> int:
     return 0
 
 
-# set keeps a secret from passing through an agent; remove keeps an agent from deleting the only
-# copy of a token key, after which earlier tokens can never be matched or revealed again.
+# set keeps a secret from passing through an agent; remove keeps an agent's shell tool from
+# deleting a token key through pseudogate, since tokens made with a deleted key match no new key.
+# A program run as the same user can still delete the entry through the store itself.
 SECRET_NO_TERMINAL = {
     "set": "pseudogate secret set reads a secret",
     "remove": "pseudogate secret remove deletes a secret for good",

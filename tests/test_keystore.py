@@ -6,16 +6,17 @@ agent's ordinary file read reaches both. `pseudogate secret set|remove|list --co
 [ITEM]` keeps them in the macOS Keychain, Windows Credential Manager, or the Secret Service or
 KWallet on Linux, under service pseudogate and account CONNECTION/ITEM. set reads the value with no echo and
 refuses unless its input and output are a terminal, so an agent's shell tool cannot run it and
-no value is a command argument. remove needs a terminal too, so an agent cannot delete a token
-key, after which earlier tokens can never be matched again (the captain's answer to the
-review). list names each item and whether it is set. Where there is no
+no value is a command argument. remove needs a terminal too, as the review chose, so an agent's
+shell tool cannot run it to delete a token key, which cannot be recovered: tokens made with it
+then match no new key. list names each item and whether it is set. Where there is no
 system store, each command stops with one error, and a secret never goes to a file instead.
 Nothing prints, logs or returns a secret, also not in an error.
 
 Every test uses an in-memory keyring backend (tests/memory_keyring.py) and never a real store.
-The tests of set start the real command in a child process whose controlling terminal is a
-pseudo-terminal, with stdin and stdout on it as in a person's terminal, and type the value once
-the prompt shows.
+The tests of set, and of remove refusing without a terminal, start the real command in a child
+process whose controlling terminal is a pseudo-terminal, with stdin and stdout on it as in a
+person's terminal or piped as an agent's shell tool gives them, and type the value once the
+prompt shows.
 """
 
 from __future__ import annotations
@@ -89,11 +90,22 @@ def controlling_terminal():
 
 
 def secret_in_terminal(
-    args, tmp_path, *, typed=None, backend="MemoryKeyring", entries=None, stdin_terminal=True, stdout_terminal=True, timeout=60
+    args,
+    tmp_path,
+    *,
+    typed=None,
+    backend="MemoryKeyring",
+    entries=None,
+    stdin_terminal=True,
+    stdout_terminal=True,
+    controlling=True,
+    locale=None,
+    timeout=60,
 ):
     """Run `pseudogate secret ARGS` in a child process whose store holds ``entries`` (account to
     value), and type ``typed`` once the prompt shows: text is followed by Enter, bytes are sent as
-    they are.
+    they are. With ``controlling`` false the child has no controlling terminal, so getpass reads
+    stdin itself; ``locale`` sets LC_ALL.
 
     Returns the exit code, every byte it wrote (the pseudo-terminal, which shows anything echoed,
     and piped stdout), and the digests of what the store holds afterwards. With stdin piped,
@@ -102,6 +114,8 @@ def secret_in_terminal(
     digests = tmp_path / "digests.json"
     env = {name: value for name, value in os.environ.items() if not name.startswith(("PSEUDOGATE_", "PYTHON_KEYRING"))}
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(TESTS), env.get("PYTHONPATH")]))
+    if locale is not None:
+        env["LC_ALL"] = locale
     master, slave = pty.openpty()
     process = subprocess.Popen(
         [sys.executable, "-c", CHILD, backend, str(digests), json.dumps(entries or {}), "secret", *args],
@@ -109,13 +123,14 @@ def secret_in_terminal(
         stdout=slave if stdout_terminal else subprocess.PIPE,
         stderr=slave,
         env=env,
-        preexec_fn=controlling_terminal,
+        preexec_fn=controlling_terminal if controlling else os.setsid,
     )
     os.close(slave)
     keys = typed if isinstance(typed, bytes) or typed is None else f"{typed}\n".encode()
     if process.stdin is not None:
         try:
-            process.stdin.write(keys)
+            if keys:
+                process.stdin.write(keys)
             process.stdin.close()
         except BrokenPipeError:  # it refused and exited before reading
             pass
@@ -190,11 +205,14 @@ def test_set_again_replaces_the_value_and_warns_that_a_new_token_key_changes_the
     assert saved == {"pseudogate/shop/token-key": digest(new_key)}
 
 
-@pytest.mark.parametrize(
+WITHOUT_A_TERMINAL = pytest.mark.parametrize(
     "stdin_terminal, stdout_terminal",
     [(False, False), (True, False), (False, True)],
     ids=["agent-shell-tool", "output-piped", "input-piped"],
 )
+
+
+@WITHOUT_A_TERMINAL
 def test_set_without_a_terminal_on_input_and_output_refuses_and_reads_nothing(tmp_path, stdin_terminal, stdout_terminal):
     code, output, saved = secret_in_terminal(
         ["set", "--connection", "shop", "database-password"],
@@ -244,6 +262,25 @@ def test_a_typed_value_that_is_not_text_is_refused_without_quoting_any_of_it(tmp
     assert (code, output, saved) == (
         2,
         f"{PROMPT}\npseudogate: what was typed could not be read as text, so nothing was saved\n",
+        {},
+    )
+
+
+def test_a_token_key_read_through_stdin_that_is_not_text_is_refused_without_quoting_any_of_it(tmp_path):
+    # With no controlling terminal getpass reads stdin, which a C locale decodes with
+    # surrogateescape: 0xe9 arrives as a character, and encoding the key for the server's length
+    # rule would name that character and its position.
+    code, output, saved = secret_in_terminal(
+        ["set", "--connection", "shop", "token-key"],
+        tmp_path,
+        typed=b"made-up-token-key-\xe9-0123456789\n",
+        controlling=False,
+        locale="C",
+    )
+    assert (code, output, saved) == (
+        2,
+        "token-key for connection shop (typing is hidden): \n"
+        "pseudogate: what was typed could not be read as text, so nothing was saved\n",
         {},
     )
 
@@ -328,14 +365,21 @@ def test_remove_deletes_the_item_and_a_second_remove_says_it_was_not_set(store):
     assert store.entries == {("pseudogate", "shop/database-password"): MADE_UP_PASSWORD}
 
 
-def test_remove_without_a_terminal_refuses_and_deletes_nothing(store, caplog):
-    keystore.save("shop", "token-key", MADE_UP_KEY)
-    assert secret("remove", "--connection", "shop", "token-key") == (2, "")
-    assert caplog.messages == [
-        "pseudogate secret remove deletes a secret for good, so it runs only when its input and output are a "
-        "terminal: run it yourself in a terminal, not through an agent's shell tool or a pipe"
-    ]
-    assert store.entries == {("pseudogate", "shop/token-key"): MADE_UP_KEY}
+@WITHOUT_A_TERMINAL
+def test_remove_without_a_terminal_refuses_and_deletes_nothing(tmp_path, stdin_terminal, stdout_terminal):
+    code, output, saved = secret_in_terminal(
+        ["remove", "--connection", "shop", "token-key"],
+        tmp_path,
+        entries={"shop/token-key": MADE_UP_KEY},
+        stdin_terminal=stdin_terminal,
+        stdout_terminal=stdout_terminal,
+    )
+    assert (code, output, saved) == (
+        2,
+        "pseudogate: pseudogate secret remove deletes a secret for good, so it runs only when its input and output "
+        "are a terminal: run it yourself in a terminal, not through an agent's shell tool or a pipe\n",
+        {"pseudogate/shop/token-key": digest(MADE_UP_KEY)},
+    )
 
 
 def test_each_secret_is_kept_under_service_pseudogate_and_account_connection_slash_item(store):
