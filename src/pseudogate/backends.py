@@ -242,11 +242,16 @@ def _sample_sql(
     """
     # A JSON column is read as its text: Postgres has no substring of json, and its driver would
     # hand back a parsed object, not the text the value scan classifies.
-    json_columns = {c.name for c in table.columns if is_json_type(c.type)}
-    cells = [
-        exp.cast(exp.column(c, quoted=True), exp.DataType.build("text")) if c in json_columns else exp.column(c, quoted=True)
-        for c in columns
-    ]
+    json_columns = {c.name for c in table.columns if is_json_type(c.type) or c.sample_as_json}
+    structured = {c.name for c in table.columns if c.sample_as_json}
+    cells = []
+    for name in columns:
+        cell = exp.column(name, quoted=True)
+        if name in structured:
+            cell = exp.Anonymous(this="to_json", expressions=[cell])
+        if name in json_columns:
+            cell = exp.cast(cell, exp.DataType.build("text"))
+        cells.append(cell)
     if cell_chars:
         cells = [exp.Substring(this=c, start=exp.Literal.number(1), length=exp.Literal.number(cell_chars)) for c in cells]
     query = exp.select(*cells)
@@ -397,10 +402,15 @@ class DuckDBBackend:
             except self._duckdb.Error as error:
                 if deadline.fired:
                     raise QueryTimeout(self.timeout) from None
-                raise DatabaseError(
-                    str(error), type_error=self._type_error(error), missing_column=self._missing_column(error)
-                ) from None
+                raise self._database_error(error, query=True) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
+
+    def _database_error(self, error, *, query: bool = False) -> DatabaseError:
+        return DatabaseError(
+            str(error),
+            type_error=query and self._type_error(error),
+            missing_column=self._missing_column(error) if query else None,
+        )
 
     def _missing_column(self, error) -> MissingColumn | None:
         if not isinstance(error, self._duckdb.BinderException):
@@ -446,7 +456,7 @@ class DuckDBBackend:
             except self._duckdb.Error as error:
                 if deadline.fired:
                     raise QueryTimeout(self.timeout) from None
-                raise DatabaseError(str(error)) from None
+                raise self._database_error(error) from None
 
     def hint_rows(self, sql: str, rows: int) -> list[tuple]:
         """Up to ``rows`` rows of a schema hint query, stopped after HINT_SECONDS or query_timeout.
@@ -460,7 +470,7 @@ class DuckDBBackend:
                 with _Deadline(cursor, min(HINT_SECONDS, self.timeout)):
                     return cursor.execute(sql).fetchmany(rows)
             except self._duckdb.Error as error:
-                raise DatabaseError(str(error)) from None
+                raise self._database_error(error) from None
             finally:
                 # Closed only once the deadline is left, so its interrupt never reaches a closed cursor.
                 cursor.close()

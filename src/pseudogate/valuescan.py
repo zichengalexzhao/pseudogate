@@ -121,16 +121,15 @@ def write_saved(path: Path, saved: Saved) -> None:
 def candidate_columns(table: Table, public: list[Label], *, json: bool = True) -> list[str]:
     """Unlabelled plain text columns, and with ``json`` JSON columns, the table's owner has not marked public.
 
-    A JSON column is sampled as its text. Arrays, structs and maps of text are left out: they
-    hold no string cell to classify, and cutting them to 1,000 characters in SQL fails to bind
-    on DuckDB.
+    JSON columns and file columns marked for JSON sampling are read as text. Other arrays,
+    structs and maps are left out because they do not hold a string cell to classify.
     """
     return [
         c.name
         for c in table.columns
         if not c.kind
         and not c.hidden
-        and ((is_text_type(c.type) and not is_nested_type(c.type)) or (json and is_json_type(c.type)))
+        and ((is_text_type(c.type) and not is_nested_type(c.type)) or (json and (is_json_type(c.type) or c.sample_as_json)))
         and not any(label.matches(table, c.name) for label in public)
     ]
 
@@ -663,7 +662,7 @@ class ValueScan:
         else:
             rows = self._sample(table, columns, self._rows, cell_chars=CELL_CHARS)
         shown = []  # columns whose sampled rows held text
-        json_columns = {c.name for c in table.columns if is_json_type(c.type)}
+        json_columns = {c.name for c in table.columns if is_json_type(c.type) or c.sample_as_json}
         for index, column in enumerate(columns):
             if self._stopped.is_set():
                 return  # its text columns are not added to scanned, so the next start checks them again

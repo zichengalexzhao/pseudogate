@@ -9,8 +9,9 @@ from conftest import TEST_KEY, expected_token
 from pseudogate.backends import DuckDBBackend
 from pseudogate.detect import detect_columns
 from pseudogate.files import FilesBackend
-from pseudogate.freetext import PatternDetector
+from pseudogate.freetext import Cleaner, PatternDetector
 from pseudogate.gateway import Gateway, GatewayError
+from pseudogate.labels import Label
 from pseudogate.tokens import TokenKey
 from pseudogate.valuescan import ValueScan
 
@@ -142,3 +143,38 @@ def test_files_backend_matches_duckdb_detection_and_tokens(tmp_path, export_shop
     assert labels[0] == labels[1]
     assert labels[1]["support_notes", "note"] == "clean_text"
     assert tokens[0] == tokens[1] == [(expected_token("EMAIL", "ana.farah@example.com"),)]
+
+
+@pytest.mark.parametrize(("extension", "options"), [("json", "(FORMAT JSON)"), ("parquet", "")])
+def test_files_backend_detects_structured_values_without_changing_public_columns(tmp_path, export_shop, extension, options):
+    """Intent (files-backend privacy rule): check structured fields for personal values, not public ones."""
+    export_shop(
+        "(SELECT {'delivery': email} AS payload, [email] AS tags, [id] AS route FROM customers WHERE id = 4)",
+        tmp_path / f"dispatch.{extension}", options,
+    )
+    public = [Label("", "dispatch", "route", "PII", "public")]
+    key = TokenKey(TEST_KEY.encode())
+    detector = PatternDetector()
+    with closing(FilesBackend(str(tmp_path))) as backend:
+        catalog = backend.load_catalog([])
+        detect_columns(catalog.tables, public, "names", False)
+        scan = ValueScan(backend, catalog, detector, public, tmp_path / "detected.yaml", save=False)
+        scan.start()
+        scan.join()
+        assert {c.name for c in catalog.tables[0].columns if c.clean_text} == {"payload", "tags"}
+        gateway = Gateway(backend, catalog, key, column_cleaner=Cleaner(key, detector), scan=scan)
+        result = gateway.query("SELECT payload, tags, route FROM dispatch", "run_query")
+        token = expected_token("EMAIL", "lena.santos@example.com")
+        assert result.rows == [({"delivery": token}, [token], [4])]
+        print(extension, "dispatch:", result.rows)
+
+
+def test_files_backend_withholds_database_diagnostic(tmp_path, export_shop):
+    """Intent (files-backend privacy rule): a database error cannot send contents of an export."""
+    export_shop("customers", tmp_path / "customers.csv")
+    with closing(FilesBackend(str(tmp_path))) as backend:
+        gateway = Gateway(backend, backend.load_catalog([]), TokenKey(TEST_KEY.encode()))
+        with pytest.raises(GatewayError, match="File query details were withheld. Check the query and the served files.") as error:
+            gateway.run_query("SELECT CAST(city AS INTEGER) FROM customers WHERE id = 1")
+        assert "Lakeview" not in str(error.value)
+        print(error.value)

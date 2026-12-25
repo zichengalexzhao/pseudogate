@@ -31,6 +31,7 @@ class Column:
     # MySQL and MariaDB: the text column's collation, such as utf8mb4_0900_ai_ci, which sets how
     # its LIKE compares letters (search.like_folds). Empty elsewhere.
     collation: str = ""
+    sample_as_json: bool = False  # Files can infer structured types that still need JSON value detection.
 
     @property
     def part_name(self) -> str:
