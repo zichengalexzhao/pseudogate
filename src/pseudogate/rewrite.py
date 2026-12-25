@@ -1081,6 +1081,9 @@ def _token_subquery(
             projection.append(
                 exp.alias_(token_sql(ref, column.kind, dialect, column.type), column.name, quoted=True)
             )
+        elif column.sample_as_json and column.clean_text:
+            # Use the sample's JSON representation so native scalars reach the same text cleaner.
+            projection.append(exp.alias_(exp.Anonymous(this="to_json", expressions=[ref]), column.name, quoted=True))
         else:
             projection.append(ref)
     if not projection:

@@ -1,5 +1,6 @@
 """The locked files backend in the approved files-backend roadmap part."""
 
+import json
 from contextlib import closing
 
 import duckdb
@@ -50,14 +51,14 @@ def test_files_backend_serves_supported_direct_exports(tmp_path, export_shop):
 
 def test_files_backend_skips_unreadable_exports(tmp_path, export_shop, caplog):
     """Intent (files-backend): skip an unreadable export with one problem line and serve the rest."""
-    good = export_shop("customers", tmp_path / "customers.csv")
+    export_shop("customers", tmp_path / "customers.csv")
     export_shop("orders", tmp_path / "orders.parquet", "(FORMAT CSV)")
     with closing(FilesBackend(str(tmp_path))) as backend:
         catalog = backend.load_catalog([])
         assert [table.name for table in catalog.tables] == ["customers"]
         rows = backend.hint_rows("SELECT count(*) FROM customers", 1)
         assert rows == [(40,)]
-        assert backend.hint_rows("SELECT current_setting('allowed_paths')", 1) == [([str(good.resolve())],)]
+        assert backend.hint_rows("SELECT current_setting('allowed_paths')", 1) == [(["pseudogate-export://0.csv"],)]
     warnings = [r.getMessage() for r in caplog.records if r.name == "pseudogate"]
     assert len(warnings) == 1 and warnings[0].startswith("Skipping 'orders.parquet': DuckDB could not read it")
     print(warnings[0], "; customers count:", rows[0][0])
@@ -76,7 +77,7 @@ def test_files_backend_rejects_colliding_table_names(tmp_path, export_shop):
 def test_files_backend_locks_external_access_to_served_paths(tmp_path, export_shop):
     """Intent (files-backend): the DuckDB engine itself locks I/O to the served files."""
     folder = tmp_path / "served"
-    good = export_shop("customers", folder / "customers.csv")
+    served = export_shop("customers", folder / "customers.csv")
     unserved = export_shop("customers", folder / "customers.bak", "(FORMAT CSV)")
     outside = export_shop("customers", tmp_path / "outside.csv")
     (folder / "linked.csv").symlink_to(outside)
@@ -89,9 +90,10 @@ def test_files_backend_locks_external_access_to_served_paths(tmp_path, export_sh
             "SELECT current_setting('allowed_paths'), current_setting('enable_external_access'), "
             "current_setting('lock_configuration')"
         ).fetchone()
-        assert settings == ([str(good.resolve())], False, True)
-        print("DuckDB", duckdb.__version__, "allows exactly customers.csv; external access off; settings locked")
+        assert settings == (["pseudogate-export://0.csv"], False, True)
+        print("DuckDB", duckdb.__version__, "allows only the reader address for customers.csv; external access off; settings locked")
         for label, sql in (
+            ("native read of a served path", f"SELECT * FROM read_csv('{served.resolve()}')"),
             ("unserved file", f"SELECT * FROM read_csv('{unserved.resolve()}')"),
             ("outside file", f"SELECT * FROM read_csv('{outside.resolve()}')"),
             ("COPY TO a new file", f"COPY customers TO '{output}'"),
@@ -108,9 +110,53 @@ def test_files_backend_locks_external_access_to_served_paths(tmp_path, export_sh
             with pytest.raises(duckdb.InvalidInputException, match="configuration has been locked"):
                 conn.execute(sql)
             print(f"DuckDB refused changing {option}")
+        # DuckDB can refuse its own temporary output path before it calls the read-only reader.
+        with pytest.raises(duckdb.Error, match="disabled by configuration|Exports are read-only"):
+            conn.execute("COPY customers TO 'pseudogate-export://0.csv'")
+        print("DuckDB refused writing to a served reader address")
         assert not output.exists() and not attachment.exists()
         assert backend.hint_rows("SELECT count(*) FROM customers", 1) == [(40,)]
         print("No output or attached database created; customers count: 40")
+
+
+def test_files_backend_binds_bracketed_export_as_a_literal(tmp_path, export_shop):
+    """Intent (files-backend): each table reads exactly its own export, even with brackets in the name."""
+    export_shop("(SELECT city FROM customers WHERE id = 1)", tmp_path / "Customers [West].csv")
+    export_shop("(SELECT city FROM customers WHERE id = 4)", tmp_path / "Customers W.csv")
+    with closing(FilesBackend(str(tmp_path))) as backend:
+        gateway = Gateway(backend, backend.load_catalog([]), TokenKey(TEST_KEY.encode()))
+        for table, expected in (("customers__west_", "Lakeview"), ("customers_w", "Milltown")):
+            rows = gateway.query(f"SELECT city FROM {table}", "run_query").rows
+            assert rows == [(expected,)]
+            print(table, "returned only", rows[0][0])
+
+
+def test_files_backend_refuses_replaced_and_edited_exports_until_restart(tmp_path, export_shop):
+    """Intent (files-backend review): do not read changed files under the startup checks."""
+    folder = tmp_path / "served"
+    original = "(SELECT city FROM customers WHERE id = 1)"
+    changed = "(SELECT city FROM customers WHERE id = 4)"
+    csv = export_shop(original, folder / "customers.csv")
+    document = export_shop(original, folder / "events.json")
+    export_shop(original, folder / "other.parquet")
+    replacement = export_shop(changed, tmp_path / "customers.csv")
+    in_place = export_shop(changed, tmp_path / "events.json")
+    with closing(FilesBackend(str(folder))) as backend:
+        gateway = Gateway(backend, backend.load_catalog([]), TokenKey(TEST_KEY.encode()))
+        for table in ("customers", "events", "other"):
+            assert gateway.query(f"SELECT city FROM {table}", "run_query").rows == [("Lakeview",)]
+        replacement.replace(csv)
+        document.write_bytes(in_place.read_bytes())
+        for table in ("customers", "events"):
+            with pytest.raises(GatewayError, match="Restart pseudogate to check it again") as error:
+                gateway.query(f"SELECT city FROM {table}", "run_query")
+            print(table, ":", error.value)
+        assert gateway.query("SELECT city FROM other", "run_query").rows == [("Lakeview",)]
+    with closing(FilesBackend(str(folder))) as backend:
+        gateway = Gateway(backend, backend.load_catalog([]), TokenKey(TEST_KEY.encode()))
+        for table in ("customers", "events"):
+            assert gateway.query(f"SELECT city FROM {table}", "run_query").rows == [("Milltown",)]
+        print("The unchanged file still answered. An explicit restart read both updated files.")
 
 
 def test_files_backend_matches_duckdb_detection_and_tokens(tmp_path, export_shop, demo_duckdb):
@@ -149,7 +195,8 @@ def test_files_backend_matches_duckdb_detection_and_tokens(tmp_path, export_shop
 def test_files_backend_detects_structured_values_without_changing_public_columns(tmp_path, export_shop, extension, options):
     """Intent (files-backend privacy rule): check structured fields for personal values, not public ones."""
     export_shop(
-        "(SELECT {'delivery': email} AS payload, [email] AS tags, [id] AS route FROM customers WHERE id = 4)",
+        "(SELECT {'delivery': email, 'api_key': CAST('00000000-0000-4000-8000-' || lpad(id::VARCHAR, 12, '0') AS UUID)} "
+        "AS payload, [email] AS tags, [id] AS route FROM customers WHERE id = 4)",
         tmp_path / f"dispatch.{extension}", options,
     )
     public = [Label("", "dispatch", "route", "PII", "public")]
@@ -165,7 +212,12 @@ def test_files_backend_detects_structured_values_without_changing_public_columns
         gateway = Gateway(backend, catalog, key, column_cleaner=Cleaner(key, detector), scan=scan)
         result = gateway.query("SELECT payload, tags, route FROM dispatch", "run_query")
         token = expected_token("EMAIL", "lena.santos@example.com")
-        assert result.rows == [({"delivery": token}, [token], [4])]
+        key_token = expected_token("SECRET", "00000000-0000-4000-8000-000000000004")
+        assert len(result.rows) == 1
+        payload, tags, route = result.rows[0]
+        assert (json.loads(payload) if isinstance(payload, str) else payload) == {"delivery": token, "api_key": key_token}
+        assert (json.loads(tags) if isinstance(tags, str) else tags) == [token]
+        assert route == [4]
         print(extension, "dispatch:", result.rows)
 
 
@@ -177,4 +229,19 @@ def test_files_backend_withholds_database_diagnostic(tmp_path, export_shop):
         with pytest.raises(GatewayError, match="File query details were withheld. Check the query and the served files.") as error:
             gateway.run_query("SELECT CAST(city AS INTEGER) FROM customers WHERE id = 1")
         assert "Lakeview" not in str(error.value)
+        print(error.value)
+
+
+def test_files_backend_keeps_safe_token_type_guidance(tmp_path, export_shop):
+    """Intent (files-backend): keep DuckDB's safe query guidance without exposing its diagnostics."""
+    export_shop("customers", tmp_path / "customers.csv")
+    export_shop("orders", tmp_path / "orders.parquet")
+    with closing(FilesBackend(str(tmp_path))) as backend:
+        catalog = backend.load_catalog([])
+        detect_columns(catalog.tables, [], "names", False)
+        gateway = Gateway(backend, catalog, TokenKey(TEST_KEY.encode()))
+        with pytest.raises(GatewayError, match=r"birth_date comes back as a token \(DATE_\.\.\.\)") as error:
+            gateway.run_query("SELECT count(*) FROM customers WHERE birth_date IN (SELECT ordered_on FROM orders)")
+        assert "COUNT(DISTINCT birth_date)" in str(error.value)
+        assert "Cannot compare values of type" not in str(error.value)
         print(error.value)
