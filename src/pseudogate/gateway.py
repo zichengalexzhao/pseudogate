@@ -16,12 +16,13 @@ from .backends import DatabaseError, MissingColumn, QueryTimeout, Result, human_
 from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table, ascii_lower
 from .config import DEFAULT_MAX_ROWS
 from .fakes import has_token
-from .freetext import NAMES_NEED_PRESIDIO, finds_names
+from .freetext import CLEANING_KINDS, NAMES_NEED_PRESIDIO, finds_names
 from .freetext import WITHHELD as TEXT_WITHHELD
 from .hints import shape as hint_shape
 from .knowntoken import filter_note
 from .refusal import Refused
 from .rewrite import DIALECT_NAMES, Rewritten, pseudo_column_alias, rewrite
+from .search import SearchWords
 from .tokens import RANDOM_KEY_NOTE, TokenKey
 
 logger = logging.getLogger("pseudogate")
@@ -111,6 +112,7 @@ class Gateway:
         random_key: bool = False,
         phi_cleaner=None,
         hints=None,
+        search_words: frozenset[str] = frozenset(),
     ):
         self.backend = backend
         self.catalog = catalog
@@ -125,6 +127,8 @@ class Gateway:
         self.random_key = random_key  # PSEUDOGATE_TOKEN_KEY is unset: tokens last only until a restart
         self.phi_cleaner = phi_cleaner  # cleans text, JSON and msgpack in this process before the reply
         self.hints = hints  # value lists and date ranges for schema, read in the background (hints.ValueHints)
+        self.search_words = search_words  # the owner's words a keyword search may use beyond the bundled list
+        self._search: SearchWords | None = None
         self._clean_hints: dict = {}  # each hint's _unchanged_by_cleaning verdict, kept for the run
         # Reloads the catalog while the server runs (refresh.Refresh), or None when it never does.
         # A reload replaces self.catalog whole, so each tool reads it once, before which tables wait.
@@ -135,6 +139,21 @@ class Gateway:
         """Whether cleaning finds names inside text: not when fixed patterns clean it, without the presidio extra."""
         cleaner = self.cleaner or self.column_cleaner
         return cleaner is None or finds_names(cleaner)
+
+    @property
+    def search(self) -> SearchWords:
+        """The term check a keyword search on this server's cleaned text is held to."""
+        if self._search is None:
+            if self.phi:
+                # PHI mode's text holds stand-ins where it found identifiers, never tokens.
+                self._search = SearchWords(
+                    finds_names=finds_names(self.phi_cleaner), kinds=(), owner_words=self.search_words
+                )
+            else:
+                self._search = SearchWords(
+                    finds_names=self.names_in_text, kinds=CLEANING_KINDS, owner_words=self.search_words
+                )
+        return self._search
 
     def _cleans_text(self, catalog: Catalog) -> bool:
         return any(column.clean_text for table in catalog.tables for column in table.columns)
@@ -367,7 +386,12 @@ class Gateway:
                 waiting = self.scan.waiting() if self.scan else frozenset()
                 try:
                     query = rewrite(
-                        sql, catalog, max_rows=self.max_rows, allow_functions=self.allow_functions, phi=self.phi
+                        sql,
+                        catalog,
+                        max_rows=self.max_rows,
+                        allow_functions=self.allow_functions,
+                        phi=self.phi,
+                        search_words=self.search,
                     )
                 except Refused as refusal:
                     if refusal.reason == "unknown-table" and on_demand.reloaded(catalog):
@@ -381,6 +405,10 @@ class Gateway:
                 # Then rewritten again, with the columns the checks found.
                 self.scan.wait_for(unchecked)
                 waited = True
+            if query.searches:
+                # The database would match a search on the raw text, where cleaning never ran.
+                rules = phi_rules.PHI_TEXT if self.phi else phi_rules.FREE_TEXT
+                raise phi_rules.text_refusal(query.searches[0].name, rules)
             only = None  # clean every output column
             marked: frozenset[int] | None = frozenset()  # output positions that came through a cleaner; None is all
             if cleaner is None and self.column_cleaner and query.text_columns != frozenset():

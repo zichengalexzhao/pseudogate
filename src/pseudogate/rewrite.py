@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 from collections import deque
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 
 import sqlglot
 from sqlglot import exp
@@ -24,6 +25,7 @@ from sqlglot.tokens import TokenType
 from . import phi as phi_rules
 from .catalog import Catalog, Column, Table, ascii_lower, normalize
 from .refusal import Refused
+from .search import SearchWords
 from .tokens import TOKEN_HEX_DIGITS, TOKEN_PATTERN, token_sql
 
 DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery", "mysql": "MySQL"}
@@ -173,6 +175,14 @@ class Rewritten:
     references: dict[str, Table] = field(default_factory=dict)
     # The column names the client's SQL itself writes, folded.
     named_columns: frozenset[str] = frozenset()
+    # Each keyword search on cleaned text the query holds, as in note ILIKE '%refund%'.
+    searches: tuple[phi_rules.Search, ...] = ()
+
+
+@lru_cache(maxsize=1)
+def _strictest_search_words() -> SearchWords:
+    # For a caller that names no term check: no name word and no token is a term.
+    return SearchWords(finds_names=False, kinds=())
 
 
 def rewrite(
@@ -182,8 +192,11 @@ def rewrite(
     max_rows: int,
     allow_functions: frozenset[str] = frozenset(),
     phi: phi_rules.Mode | None = None,
+    search_words: SearchWords | None = None,
 ) -> Rewritten:
+    """``search_words`` is the term check a keyword search on cleaned text is held to."""
     dialect = catalog.dialect
+    words = _strictest_search_words() if search_words is None else search_words
     tree = _parse_one(sql, catalog)
     _check_nodes(tree, catalog, DEFAULT_ALLOWED_FUNCTIONS[dialect] | allow_functions)
 
@@ -210,11 +223,12 @@ def rewrite(
     typed_tokens: list[Column] = []
     settled_outputs = None
     text_pieces = None
+    searches: list[phi_rules.Search] = []
     # Before PHI's own hidden-column check: a secret name is hidden in both modes, and the
     # database's missing-column error would not say the owner hid it.
     _refuse_owner_hidden(tree, sources)
     if phi:
-        swaps, pieces = phi_rules.check_query(tree, sources, phi.fakes)
+        swaps, pieces, searches = phi_rules.check_query(tree, sources, phi.fakes, words)
         text_pieces = phi_rules.cut_pieces(tree, pieces)
         text_columns: frozenset[int] | None = frozenset()
         settled_outputs = _settled_outputs(tree, sources)
@@ -223,7 +237,8 @@ def rewrite(
         _refuse_typed_filters(tree, token_column, dialect)
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
-        text_pieces = phi_rules.cut_pieces(tree, phi_rules.check_text(tree, sources))
+        pieces, searches = phi_rules.check_text(tree, sources, words)
+        text_pieces = phi_rules.cut_pieces(tree, pieces)
         _refuse_token_math(tree, token_column, sources, dialect, pseudo, sql)
         text_columns = _text_output_columns(tree, sources)
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
@@ -269,6 +284,7 @@ def rewrite(
         built_outputs=built_outputs,
         references=references,
         named_columns=named_columns,
+        searches=tuple(searches),
     )
 
 

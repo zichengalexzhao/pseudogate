@@ -207,6 +207,11 @@ class Fakes:
         with self._lock:
             return self._token_by_fake.get((kind, fake))
 
+    def gave_out(self, fake: str) -> bool:
+        """Whether this run gave ``fake`` out as the stand-in of a value of any kind."""
+        with self._lock:
+            return any(given == fake for _, given in self._token_by_fake)
+
     def swap_text(self, text: str) -> str:
         """Text with every keyed token in it replaced by its fake."""
         with self._lock:

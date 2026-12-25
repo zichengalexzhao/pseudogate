@@ -974,6 +974,7 @@ def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gate
         audit=audit,
         random_key=generated,
         hints=hints,
+        search_words=settings.search_words,
     )
     gateway.refresh = _refresh(gateway, args, settings)
     return gateway
@@ -1075,6 +1076,7 @@ def _build_phi_gateway(
         phi_cleaner=cleaner,
         scan=scan,
         hints=hints,
+        search_words=settings.search_words,
     )
     gateway.refresh = _refresh(gateway, args, settings, phi_clean_text=clean_text, phi_fix=fix)
     return gateway
