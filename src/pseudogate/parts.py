@@ -229,12 +229,3 @@ def type_name(part: str, dialect: str) -> str:
     if part == YEAR:
         return {"duckdb": "INTEGER", "postgres": "integer", "mysql": "bigint", "bigquery": "INT64"}[dialect]
     return {"duckdb": "VARCHAR", "postgres": "text", "mysql": "varchar", "bigquery": "STRING"}[dialect]
-
-
-def served_by_name(tables: list[Table]) -> dict[str, list[tuple[Table, Column]]]:
-    """Each served part's folded name, with the tables and columns that serve it."""
-    found: dict[str, list[tuple[Table, Column]]] = {}
-    for table in tables:
-        for column in table.parts:
-            found.setdefault(ascii_lower(column.part_name), []).append((table, column))
-    return found

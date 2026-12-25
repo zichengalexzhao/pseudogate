@@ -425,7 +425,7 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 | --- | --- |
 | `schema` | Every table in one reply: names, column names and types, token kinds, each part the owner serves beside a token, primary keys, foreign keys, any table note and each column's note cut at 120 characters. A column that comes back as stored also shows its few short values or a date's first and last (see below). No sample rows. The server instructions tell the agent to start here |
 | `list_tables` | Tables the agent can read, their descriptions, which columns come back as tokens, which the owner hid, and any part served beside a token (in PHI mode, what each column becomes) |
-| `describe_table` | Columns, types, descriptions and three sample rows, already tokenized |
+| `describe_table` | Columns, types, descriptions and three sample rows, already tokenized, with any part served beside a token |
 | `run_query` | One read-only `SELECT`, returned as a short table, cut at the row cap with a note |
 
 Each has a title and is marked read-only (`readOnlyHint`) and closed-world
@@ -685,9 +685,12 @@ No part exists until the owner lists its column. The column itself still comes b
 token, and its stored value never leaves the database. A part is read only by name: `SELECT *`
 leaves it out, so `SELECT * FROM customers` returns the same columns with or without one, and
 a CTE or subquery that selects `*` from the table does not have it. On Postgres, MySQL and
-MariaDB, a `*` over a `USING` or `NATURAL` join or a lateral join, in a query that names a
-part, returns that part too. `schema` marks each part `part-of:` its column, and `list_tables`,
-`describe_table` and the Postgres endpoint's catalog copy list it after the columns.
+MariaDB, a bare `*` in a query that names a part returns that part too when its `FROM` holds a
+`USING` or `NATURAL` join, a lateral join, or an item other than a table, a CTE or a named
+subquery, such as a `VALUES` list or `UNNEST`; `t.*` never does. `schema` marks each part
+`part-of:` its column and `describe_table` lists it right after that column; `list_tables`
+names it on its table's line, and the Postgres endpoint's catalog copy lists it after the
+table's columns.
 
 When the agent treats such a column as a date or ZIP code, as in `year(birth_date)`,
 `birth_date > DATE '1990-01-01'` or a query the database rejects for comparing the token with a
