@@ -13,9 +13,11 @@ from threading import Event, Thread, current_thread
 
 import duckdb
 import pytest
+from keyring.errors import KeyringLocked
+from memory_keyring import MemoryKeyring
 from mcp import Client, StdioServerParameters, stdio_client
 
-from pseudogate import cli, editor, editor_person, phi, phitext
+from pseudogate import cli, editor, editor_person, keystore, phi, phitext
 from pseudogate.backends import DuckDBBackend
 from pseudogate.demo import DEMO_CONFIG, build_demo_duckdb
 from pseudogate.hints import ValueHints
@@ -35,6 +37,10 @@ def shop(tmp_path, monkeypatch):
         DEMO_CONFIG.read_text().split("dbt_manifest:")[0]
         + "detect: off\nvalue_hints: false\nrefresh_minutes: 0\nmax_rows: 2\naudit_log: audit.jsonl\n"
     )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("PSEUDOGATE_CONNECTION", raising=False)
     monkeypatch.setenv("PSEUDOGATE_SOURCE", f"duckdb:{db}")
     monkeypatch.setenv("PSEUDOGATE_CONFIG", str(config))
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
@@ -389,6 +395,62 @@ def test_person_cleaning_matches_the_known_value_fixture_and_checks_mode_and_key
         assert error.value.code == "configured-key"
     assert not shop.with_name("audit.jsonl").exists()
     print(json.dumps({"cleaned_prompt": cleaned, "phi_refusals": len(calls), "missing_key_refusals": len(calls)}))
+
+
+def test_editor_uses_the_same_saved_key_and_environment_override_for_both_paths(shop, monkeypatch, caplog):
+    # VEIL-491: exercise shared resolution and token parity without opening the system store.
+    store = MemoryKeyring()
+    monkeypatch.setattr(keystore, "_backend", lambda: store)
+    monkeypatch.setenv("PSEUDOGATE_CONNECTION", "editor-demo-shop")
+    monkeypatch.delenv("PSEUDOGATE_TOKEN_KEY")
+    keystore.save("editor-demo-shop", keystore.TOKEN_KEY, TEST_KEY)
+    value = FIXTURE["person"]["known_value"]
+    prompt = FIXTURE["person"]["prompt"]
+    sql = FIXTURE["gateway"]["success"]["sql"]
+
+    def matching_token():
+        with editor.open_gateway() as gateway:
+            reply = gateway.run_query(sql)
+        token = editor_person.token_for_value(value["kind"], value["value"])
+        assert reply["ok"] and f"| {token} |" in reply["text"]
+        assert editor_person.clean_prompt(prompt["input"]) == prompt["input"].replace(value["value"], token)
+        return token
+
+    saved = matching_token()
+    assert saved == value["token"]
+    override_key = "editor-demo-override-fixture-key"
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", override_key)
+    override = matching_token()
+    assert override != saved
+    assert all(key not in caplog.text and key not in saved and key not in override for key in (TEST_KEY, override_key))
+    print(json.dumps({"saved_key_matching_token": saved, "environment_override_matching_token": override}))
+
+
+@pytest.mark.parametrize("store_state", ["missing", "locked"])
+def test_person_denies_all_utilities_without_a_readable_saved_key(shop, monkeypatch, store_state):
+    store = MemoryKeyring()
+    monkeypatch.setattr(keystore, "_backend", lambda: store)
+    monkeypatch.setenv("PSEUDOGATE_CONNECTION", "editor-demo-shop")
+    monkeypatch.delenv("PSEUDOGATE_TOKEN_KEY")
+    if store_state == "locked":
+        keystore.save("editor-demo-shop", keystore.TOKEN_KEY, TEST_KEY)
+
+        def locked(*args):
+            raise KeyringLocked("The test store is locked.")
+
+        monkeypatch.setattr(store, "get_password", locked)
+    value = FIXTURE["person"]["known_value"]
+    prompt = FIXTURE["person"]["prompt"]
+    calls = (
+        (editor_person.token_for_value, (value["kind"], value["value"])),
+        (editor_person.clean_prompt, (prompt["input"],)),
+        (editor_person.read_duckdb, ("SELECT email FROM customers",)),
+    )
+    for call, args in calls:
+        with pytest.raises(editor_person.PersonError) as error:
+            call(*args)
+        assert error.value.code == "configured-key" and TEST_KEY not in str(error.value)
+    print(f"{store_state} saved key: all three person utilities returned configured-key refusals.")
 
 
 @pytest.mark.parametrize("command,args", [("token", ["EMAIL"]), ("reveal", [FIXTURE["person"]["known_value"]["token"]])])

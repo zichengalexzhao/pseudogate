@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 from . import cli as _cli
+from .connection import ConnectionNameError as _ConnectionNameError
 from .gateway import Gateway as _Gateway
 from .gateway import GatewayError as _GatewayError
 from .server import _editor_tool_specs
@@ -100,6 +101,8 @@ def open_gateway(*, config: str | Path | None = None) -> Iterator[EditorGateway]
         args.config = str(config)
     try:
         source = _cli.apply_source(args, os.environ)
+    except _ConnectionNameError:
+        raise EditorStartupError("Set PSEUDOGATE_CONNECTION to a valid connection name or leave it unset.") from None
     except ValueError:
         raise EditorStartupError("Set PSEUDOGATE_SOURCE to a source pseudogate reads.") from None
     if source is None:

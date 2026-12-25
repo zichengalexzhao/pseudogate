@@ -1088,11 +1088,7 @@ def _build_normal_gateway(
     # schema reports these keys. column.key is read only when PHI mode classifies columns,
     # which this path does not, so loading them does not change what a query returns.
     backend.load_keys(catalog)
-    try:
-        key, generated = connection.token_key(os.environ, args.connection)
-    except Exception:
-        backend.close()
-        raise
+    key, generated = connection.token_key(os.environ, args.connection)
     if generated:
         logger.warning("%s", _random_key_warning(args.connection))
     cleaner = column_cleaner = scan = None

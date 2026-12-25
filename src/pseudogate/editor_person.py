@@ -12,6 +12,8 @@ import yaml
 from sqlglot.tokens import TokenType
 
 from . import cli as _cli
+from . import connection as _connection
+from . import keystore as _keystore
 from . import knowntoken as _knowntoken
 from .backends import _Deadline, _open_duckdb
 from .config import Settings as _Settings
@@ -61,8 +63,9 @@ def _settings(config: str | Path | None) -> tuple[_Source | None, _Settings]:
 
 def _configured_key() -> _TokenKey:
     try:
-        key, generated = _TokenKey.from_env()
-    except ValueError:
+        name = _connection.name(None, os.environ)
+        key, generated = _connection.token_key(os.environ, name)
+    except (ValueError, _keystore.StoreError):
         raise PersonError("configured-key", "The configured token key could not be used.") from None
     if generated:
         raise PersonError("configured-key", "Person utilities need a configured token key.")

@@ -109,8 +109,9 @@ def main():
         tests.mkdir()
         (tests / "fixtures").mkdir()
         shutil.copy(scratch / head / "tests/test_editor_contract.py", tests)
+        shutil.copy(scratch / head / "tests/memory_keyring.py", tests)
         shutil.copy(scratch / head / "tests/fixtures/editor-v1.json", tests / "fixtures")
-        run(candidate_python, "-I", "-m", "pytest", "-qs", "--import-mode=importlib", tests, cwd=scratch)
+        run(candidate_python, "-I", "-m", "pytest", "-qs", tests, cwd=scratch)
 
 
 if __name__ == "__main__":
