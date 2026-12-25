@@ -33,7 +33,7 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, build_scope
 
 from .catalog import Table, ascii_lower
-from .flow_columns import direct_columns
+from .flow_columns import RelationPath, _relation_key, _relation_matches, direct_columns
 from .labels import Label, table_name
 from .rewrite import COMPARISONS, _is_cte_reference
 
@@ -216,29 +216,19 @@ def _ai_facing(manifest: dict, nodes: dict[str, Node], ai_tags: set[str]) -> dic
     return ai
 
 
-def _relation_key(table: exp.Table, dialect: str | None) -> tuple[str, str, str]:
-    normalized = normalize_identifiers(table.copy(), dialect=dialect)
-    return normalized.name, normalized.db, normalized.catalog
-
-
-def _node_relation(node: Node, dialect: str | None) -> tuple[str, str, str]:
-    return _relation_key(exp.Table(this=exp.to_identifier(node.name, quoted=True),
-                                   db=exp.to_identifier(node.schema, quoted=True),
-                                   catalog=exp.to_identifier(node.database, quoted=True)), dialect)
-
-
-def _matches_relation(table: tuple[str, str, str], node: tuple[str, str, str]) -> bool:
-    return table[0] == node[0] and all(not part or part == value for part, value in zip(table[1:], node[1:]))
+def _physical_tables(tree: exp.Expr, dialect: str | None):
+    return (table for table in tree.find_all(exp.Table)
+            if isinstance(table.this, exp.Identifier) and not _is_cte_reference(table, dialect or ""))
 
 
 class _Analysis:
     def __init__(self, nodes: dict[str, Node], labels: list[Label], masking: frozenset[str], dialect: str | None,
-                 edited_model: str | None = None):
+                 relation_paths: dict[str, RelationPath] | None = None):
         self.nodes = nodes
         self.labels = labels
         self.masking = masking
         self.dialect = dialect
-        self.edited_model = edited_model
+        self.relation_paths = relation_paths
         # Per table: column name (lower case) -> (name, taint), in column order.
         self.outputs: dict[str, dict[str, tuple[str, Taint]]] = {}
         self.not_followed: list[tuple[Node, str]] = []
@@ -326,13 +316,16 @@ class _ModelAnalysis:
 
     def outputs(self) -> dict[str, tuple[str, Taint]]:
         tree = sqlglot.parse_one(self.node.sql, read=self.dialect)
+        if self.analysis.relation_paths is not None:
+            tree = normalize_identifiers(tree.unnest(), dialect=self.dialect)
         self._replace_tables(tree)
         schema = {
             placeholder: {name: "UNKNOWN" for name, _ in self.analysis.outputs[n.unique_id].values()}
             for placeholder, n in self.sources.items()
             if self.analysis.outputs.get(n.unique_id)
         }
-        tree = qualify(tree, schema=schema, dialect=self.dialect, validate_qualify_columns=False)
+        tree = qualify(tree, schema=schema, dialect=self.dialect, validate_qualify_columns=False,
+                       allow_partial_qualification=self.analysis.relation_paths is not None)
         scope = build_scope(tree)
         if scope is None:
             raise _NotSelect
@@ -346,24 +339,23 @@ class _ModelAnalysis:
         every column reference below valid.
         """
         upstream = [self.analysis.nodes[u] for u in self.node.depends_on if u in self.analysis.nodes]
-        edited = self.node.unique_id == self.analysis.edited_model
-        paths = [(node, _node_relation(node, self.dialect)) for node in upstream] if edited else []
-        for table in list(tree.find_all(exp.Table)):
-            if not isinstance(table.this, exp.Identifier) or _is_cte_reference(table, self.dialect or ""):
-                continue
-            if edited:
+        exact = self.analysis.relation_paths
+        paths = [(node, exact[node.unique_id]) for node in upstream if node.unique_id in exact] if exact is not None else []
+        for table in list(_physical_tables(tree, self.dialect)):
+            if exact is not None:
                 key = _relation_key(table, self.dialect)
-                matches = [n for n, path in paths if _matches_relation(key, path)]
+                matches = [n for n, path in paths if _relation_matches(key, path)]
             else:
                 name = ascii_lower(table.name)
                 schema = table.args.get("db")
                 matches = [n for n in upstream if ascii_lower(n.name) == name]
                 if schema is not None and len(matches) > 1:
                     matches = [n for n in matches if ascii_lower(n.schema) == ascii_lower(schema.name)] or matches
-            if not matches:
-                self.analysis.not_followed.append(
-                    (self.node, f"reads {exp.table_name(table, dialect=self.dialect)}, which dbt does not list as a dependency")
-                )
+            if not matches or (exact is not None and len(matches) != 1):
+                relation = exp.table_name(table, dialect=self.dialect)
+                reason = (f"cannot uniquely bind {relation} to a dbt dependency" if matches
+                          else f"reads {relation}, which dbt does not list as a dependency")
+                self.analysis.not_followed.append((self.node, reason))
                 continue
             placeholder = f"__t{len(self.sources)}"
             self.sources[placeholder] = matches[0]
@@ -475,9 +467,9 @@ def follow(
 
 
 def _follow(manifest: dict, nodes: dict[str, Node], labels: list[Label], ai_tags: tuple[str, ...],
-            masking_functions: frozenset[str], *, edited_model: str | None = None) -> Lineage:
+            masking_functions: frozenset[str], *, relation_paths: dict[str, RelationPath] | None = None) -> Lineage:
     analysis = _Analysis(nodes, labels, DEFAULT_MASKING_FUNCTIONS | {f.lower() for f in masking_functions},
-                         _dialect(manifest), edited_model)
+                         _dialect(manifest), relation_paths)
     order = _order(nodes)
     analysis.run(order)
     carried = {
@@ -510,6 +502,19 @@ def check(
     return Result(findings, lineage)
 
 
+def _personal_columns(lineage: Lineage, unique_id: str) -> list[dict]:
+    return [
+        {
+            "column": name,
+            "from": {"node": origin.ids[0], "column": origin.column, "kind": origin.kind},
+            "path": list(origin.ids),
+            "masked": origin.masked,
+            "leak": lineage.is_leak(unique_id, origin),
+        }
+        for name, origin in lineage.carried[unique_id]
+    ]
+
+
 def graph(lineage: Lineage) -> dict:
     """The JSON graph: nodes, edges, personal and direct column lineage, and nodes not followed.
 
@@ -527,16 +532,7 @@ def graph(lineage: Lineage) -> dict:
                 "file": node.file,
                 "ai_facing": node.unique_id in lineage.ai,
                 "why_ai_facing": lineage.ai.get(node.unique_id),
-                "personal_columns": [
-                    {
-                        "column": name,
-                        "from": {"node": origin.ids[0], "column": origin.column, "kind": origin.kind},
-                        "path": list(origin.ids),
-                        "masked": origin.masked,
-                        "leak": lineage.is_leak(node.unique_id, origin),
-                    }
-                    for name, origin in lineage.carried[node.unique_id]
-                ],
+                "personal_columns": _personal_columns(lineage, node.unique_id),
             }
             for node in lineage.nodes
         ],

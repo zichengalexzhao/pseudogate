@@ -1592,13 +1592,18 @@ This prints JSON to stdout. It does not run dbt, connect to a database or write 
 file. `columns.added` and `columns.removed` list a node id, column name, direct
 inputs and personal origins, including whether each origin is masked. For a
 column that keeps its name, `columns.changed` gives its `before` and `after` lineage
-and marks edits to explicit output expressions with `expression_changed`. `leaks`
-gives the project-wide `before` and `after` counts plus `opened` and `closed`
-origins, including effects downstream of the edited model. The example removes
-`sample_email`, adds `emails` and closes one leak, taking the count from two to one.
-`not_followed` lists flow warnings before and after the edit. This compares static
-lineage, not row contents or SQL equivalence. A masked result here is not permission
-to run a query through the gateway.
+and marks edits to explicit output expressions, including through query scopes, with
+`expression_changed`. `leaks` gives the project-wide `before` and `after` counts plus
+`opened` and `closed` origins, including effects downstream of the edited model. The
+example removes `sample_email`, adds `emails` and closes one leak, taking the count
+from two to one.
+
+`not_followed` lists unresolved headings or inputs before and after the edit. An
+unexpanded `*` does not confirm that a heading disappeared. If a leak changes but its
+lineage cannot be followed, it appears in `leaks.uncertain` with the observed origin
+on either side, not in `opened` or `closed`. A count is `null` when a model read by AI
+has unknown lineage. This compares static lineage, not row contents or SQL equivalence.
+A masked result here is not permission to run a query through the gateway.
 
 Use literal `ref('model')`, `ref('package', 'model')` or `source('source', 'table')`
 calls for nodes in the manifest. `ref()` also accepts a literal `version=` (or `v=`).
@@ -1610,8 +1615,9 @@ options cannot be combined with `--what-if`.
 From Python, `pseudogate.flow_preview.what_if(manifest, model_id, sql)` returns the
 same version 1 object and raises `pseudogate.flow.FlowError` on a refused proposal.
 Pass `labels=` for extra config labels. `pseudogate.flow_sql.resolve_model_sql(manifest,
-sql)` returns the expanded `sql` and the referenced dbt ids in `dependencies`,
-without compiling or validating that the SQL can run.
+sql, model_id=...)` returns the expanded `sql` and the referenced dbt ids in `dependencies`,
+without compiling or validating that the SQL can run. The resolver looks in the root
+project first, then in the calling model's package if you pass `model_id`.
 
 **Reports.** `--sarif FILE` writes SARIF 2.1.0 for code scanning and `--comment FILE`
 a markdown pull request comment. `--path-prefix DIR` puts the dbt project's folder

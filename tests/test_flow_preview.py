@@ -47,7 +47,7 @@ def test_count_replaces_the_leaking_column_without_mutating_the_manifest():
         "model": CONTACTS,
         "not_followed": {"before": [], "after": []},
         "columns": {"added": [_column("emails")], "removed": [_column("sample_email", personal=[removed])], "changed": []},
-        "leaks": {"before": 2, "after": 1, "opened": [], "closed": [{"node": CONTACTS, **removed}]},
+        "leaks": {"before": 2, "after": 1, "opened": [], "closed": [{"node": CONTACTS, **removed}], "uncertain": []},
     }
     assert json.dumps(manifest) == original
 
@@ -60,7 +60,7 @@ def test_cli_previews_a_masked_projection_as_json(monkeypatch, capsys):
     assert stop.value.code == 0
     result = json.loads(capsys.readouterr().out)
     assert result["columns"]["added"] == [_column("sample_key", personal=[_origin("sample_key", masked=True)])]
-    assert result["leaks"] == {"before": 2, "after": 1, "opened": [], "closed": [{"node": CONTACTS, **_origin("sample_email")}]}
+    assert result["leaks"] == {"before": 2, "after": 1, "opened": [], "closed": [{"node": CONTACTS, **_origin("sample_email")}], "uncertain": []}
 
 
 def test_switching_to_a_new_source_opens_only_the_new_leak():
@@ -73,7 +73,7 @@ def test_switching_to_a_new_source_opens_only_the_new_leak():
                                              "after": _column("sample_email", source=NEWSLETTER, personal=[opened]),
                                              "expression_changed": True}]
     assert result["leaks"] == {"before": 2, "after": 2, "opened": [{"node": CONTACTS, **opened}],
-                               "closed": [{"node": CONTACTS, **closed}]}
+                               "closed": [{"node": CONTACTS, **closed}], "uncertain": []}
 
 
 def test_edit_changes_a_named_expression_even_with_the_same_lineage():
@@ -81,7 +81,7 @@ def test_edit_changes_a_named_expression_even_with_the_same_lineage():
     column = _column("sample_email", personal=[_origin("sample_email")])
     assert result["columns"] == {"added": [], "removed": [],
                                  "changed": [{"before": column, "after": column, "expression_changed": True}]}
-    assert result["leaks"] == {"before": 2, "after": 2, "opened": [], "closed": []}
+    assert result["leaks"] == {"before": 2, "after": 2, "opened": [], "closed": [], "uncertain": []}
 
 
 def test_a_staging_edit_changes_the_downstream_contact_leak():
@@ -93,7 +93,7 @@ def test_a_staging_edit_changes_the_downstream_contact_leak():
                       "after": _column("sample_email", personal=[_origin("sample_email", masked=True)]),
                       "expression_changed": False}
     assert result["leaks"] == {"before": 2, "after": 1, "opened": [],
-                               "closed": [{"node": CONTACTS, **_origin("sample_email")}]}
+                               "closed": [{"node": CONTACTS, **_origin("sample_email")}], "uncertain": []}
 
 
 def test_resolver_uses_the_manifest_relation_and_dbt_ids():
@@ -114,6 +114,102 @@ def test_resolver_can_name_a_model_version():
                                  "join {{ ref('stg_customers') }} using (id)")
     assert resolved.sql == 'select * from "shop"."main"."stg_customers_v1" join "shop"."main"."stg_customers_v2" using (id)'
     assert resolved.dependencies == (f"{STAGING}.v1", f"{STAGING}.v2")
+
+
+def test_removing_a_staging_input_does_not_close_an_unknown_downstream_leak():
+    manifest = read_manifest(MANIFEST)
+    result = what_if(manifest, STAGING, "select * exclude(email) from {{ source('shop', 'customers') }}")
+    assert [(col["node"], col["column"]) for col in result["columns"]["removed"]] == [(STAGING, "email")]
+    assert result["leaks"] == {"before": 2, "after": None, "opened": [], "closed": [],
+                               "uncertain": [{"before": {"node": CONTACTS, **_origin("sample_email")}, "after": None}]}
+    assert {"node": CONTACTS, "column": "sample_email", "reason": "column inputs could not be fully followed"} in result["not_followed"]["after"]
+
+
+def test_an_unfollowed_relation_function_is_not_a_leak_fix():
+    manifest = read_manifest(MANIFEST)
+    result = what_if(manifest, CONTACTS, "select min(t.email) as sample_email from query_table('stg_customers') t")
+    assert result["leaks"] == {"before": 2, "after": None, "opened": [], "closed": [],
+                               "uncertain": [{"before": {"node": CONTACTS, **_origin("sample_email")}, "after": None}]}
+    assert result["not_followed"]["after"] == [
+        {"node": CONTACTS, "column": "sample_email", "reason": "column inputs could not be fully followed"}
+    ]
+
+
+def test_an_unexpanded_star_is_not_a_confirmed_removal_of_declared_headings():
+    manifest = read_manifest(MANIFEST)
+    model = manifest["nodes"][STAGING]
+    model["compiled_code"] = 'select * from "shop"."main"."customers"'
+    model["columns"] = {"city": {"name": "city"}, "email": {"name": "email"}}
+    manifest["sources"][CUSTOMERS]["columns"] = {}
+    result = what_if(manifest, STAGING, "select * from {{ source('shop', 'customers') }}")
+    assert result["columns"] == {"added": [], "removed": [], "changed": []}
+    assert {"node": STAGING, "reason": "output column names could not all be followed"} in result["not_followed"]["after"]
+
+
+@pytest.mark.parametrize("join", ["semi", "anti"])
+def test_dependencies_include_filtering_joins_and_exclude_case_insensitive_ctes(join):
+    sql = f"""with base as (
+        select c.email from {{{{ ref('stg_customers') }}}} c
+        {join} join {{{{ source('shop', 'orders') }}}} o on c.id = o.customer_id
+    ) select min(email) as sample_email from BASE"""
+    result = what_if(read_manifest(MANIFEST), CONTACTS, sql)
+    assert result["not_followed"] == {"before": [], "after": []}
+    assert result["leaks"] == {"before": 2, "after": 2, "opened": [], "closed": [], "uncertain": []}
+
+
+def test_unchanged_sql_binds_the_same_catalog_relations_in_both_snapshots():
+    manifest = read_manifest(MANIFEST)
+    staging = manifest["nodes"][STAGING]
+    archive = "source.shop_demo.archive.customers"
+    manifest["sources"][archive] = {**manifest["sources"][CUSTOMERS], "source_name": "archive", "database": "archive",
+                                      "relation_name": '"archive"."main"."customers"'}
+    staging["depends_on"]["nodes"] = [archive, CUSTOMERS]
+    staging["compiled_code"] = ('select c.* from "shop"."main"."customers" c '
+                                'join "archive"."main"."customers" a on c.id = a.id')
+    result = what_if(manifest, STAGING, "select c.* from {{ source('shop', 'customers') }} c "
+                     "join {{ source('archive', 'customers') }} a on c.id = a.id")
+    assert result["columns"] == {"added": [], "removed": [], "changed": []}
+    assert result["leaks"] == {"before": 2, "after": 2, "opened": [], "closed": [], "uncertain": []}
+
+
+def test_source_binding_uses_the_rendered_manifest_relation():
+    manifest = read_manifest(MANIFEST)
+    manifest["sources"][NEWSLETTER]["relation_name"] = '"shop"."main"."Newsletter Signups"'
+    result = what_if(manifest, CONTACTS, "select min(n.email) as sample_email from {{ source('shop', 'newsletter_signups') }} n")
+    assert result["leaks"]["opened"] == [{"node": CONTACTS, **_origin("sample_email", source=NEWSLETTER)}]
+
+
+def test_resolver_prefers_root_then_calling_package_for_unqualified_calls():
+    manifest = read_manifest(MANIFEST)
+    staging = manifest["nodes"][STAGING]
+    orders = "source.shop_demo.shop.orders"
+    for package in ("reporting", "archive"):
+        manifest["nodes"][f"model.{package}.stg_customers"] = {**staging, "package_name": package,
+                                                            "relation_name": f'"{package}"."main"."stg_customers"'}
+        manifest["sources"][f"source.{package}.shop.orders"] = {**manifest["sources"][orders], "package_name": package,
+                                                               "relation_name": f'"{package}"."main"."orders"'}
+    sql = "select * from {{ ref('stg_customers') }} join {{ source('shop', 'orders') }} using (id)"
+    assert resolve_model_sql(manifest, sql, model_id="model.reporting.stg_customers").dependencies == (STAGING, orders)
+    del manifest["nodes"][STAGING], manifest["sources"][orders]
+    assert resolve_model_sql(manifest, sql, model_id="model.reporting.stg_customers").dependencies == (
+        "model.reporting.stg_customers", "source.reporting.shop.orders"
+    )
+
+
+@pytest.mark.parametrize("projection", [
+    "with d as (select {aggregate}(email) as sample_email from {relation}) select sample_email from d",
+    "select sample_email from (select {aggregate}(email) as sample_email from {relation}) d",
+    "select min(email) as sample_email from {relation} union all select {aggregate}(email) from {relation}",
+    "(select {aggregate}(email) as sample_email from {relation})",
+])
+def test_retained_projection_edits_are_followed_through_query_scopes(projection):
+    manifest = read_manifest(MANIFEST)
+    manifest["nodes"][CONTACTS]["compiled_code"] = projection.format(aggregate="min", relation='"shop"."main"."stg_customers"')
+    result = what_if(manifest, CONTACTS, projection.format(aggregate="max", relation="{{ ref('stg_customers') }}"))
+    column = _column("sample_email", personal=[_origin("sample_email")])
+    assert result["columns"] == {"added": [], "removed": [],
+                                 "changed": [{"before": column, "after": column, "expression_changed": True}]}
+    assert result["leaks"] == {"before": 2, "after": 2, "opened": [], "closed": [], "uncertain": []}
 
 
 def test_preview_keeps_unrelated_flow_warnings_visible():

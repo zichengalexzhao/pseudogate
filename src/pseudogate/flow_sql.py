@@ -24,11 +24,14 @@ class ResolvedSQL:
     dependencies: tuple[str, ...]
 
 
-def resolve_model_sql(manifest: dict, sql: str) -> ResolvedSQL:
-    """Replace static ref()/source() calls with manifest relations, returning the referenced ids."""
+def resolve_model_sql(manifest: dict, sql: str, *, model_id: str | None = None) -> ResolvedSQL:
+    """Replace static calls with manifest relations, preferring dbt's root then calling package."""
     parts: list[str] = []
     dependencies: dict[str, None] = {}
     dialect = _dialect(manifest)
+    root = (manifest.get("metadata") or {}).get("project_name")
+    caller = ((manifest.get("nodes") or {}).get(model_id) or {}).get("package_name")
+    packages = tuple(dict.fromkeys(package for package in (root, caller) if package))
     cursor = 0
     while opening := _OPEN.search(sql, cursor):
         marker = opening[0]
@@ -51,12 +54,8 @@ def resolve_model_sql(manifest: dict, sql: str) -> ResolvedSQL:
             what = name[0] if name else "expression"
             raise FlowError(f"Unsupported Jinja {what}; only static ref() and source() calls are allowed.")
         name, args = call.groups()
-        unique_id, item = _lookup(manifest, name, args)
-        relation = item.get("relation_name")
-        if not relation:
-            # Older manifests may omit relation_name; the components still belong to the same dbt node.
-            relation = ".".join(exp.to_identifier(part, quoted=True).sql(dialect=dialect)
-                                for part in (item.get("database"), item.get("schema"), table_name(item)) if part)
+        unique_id, item = _lookup(manifest, name, args, packages)
+        relation = relation_sql(item, dialect)
         text = sql[cursor:opening.start()]
         parts.extend((text.rstrip() if marker == "{{-" else text, relation))
         dependencies[unique_id] = None
@@ -64,7 +63,15 @@ def resolve_model_sql(manifest: dict, sql: str) -> ResolvedSQL:
     return ResolvedSQL("".join((*parts, sql[cursor:])), tuple(dependencies))
 
 
-def _lookup(manifest: dict, call: str, args: str) -> tuple[str, dict]:
+def relation_sql(item: dict, dialect: str | None) -> str:
+    # Older manifests may omit relation_name; the components still belong to the same dbt node.
+    return item.get("relation_name") or ".".join(
+        exp.to_identifier(part, quoted=True).sql(dialect=dialect)
+        for part in (item.get("database"), item.get("schema"), table_name(item)) if part
+    )
+
+
+def _lookup(manifest: dict, call: str, args: str, packages: tuple[str, ...]) -> tuple[str, dict]:
     match = (_REF if call == "ref" else _SOURCE).fullmatch(args)
     if not match:
         raise FlowError(f"Unsupported arguments to Jinja {call}(); use literal dbt names.")
@@ -82,6 +89,12 @@ def _lookup(manifest: dict, call: str, args: str) -> tuple[str, dict]:
                            else item.get("version") == item.get("latest_version"))]
     if not candidates:
         raise FlowError(f"Jinja {call}() did not match a relation in the manifest.")
+    if "package" not in values:
+        for package in packages:
+            preferred = [(key, item) for key, item in candidates if item.get("package_name") == package]
+            if preferred:
+                candidates = preferred
+                break
     if len(candidates) > 1:
         raise FlowError(f"Jinja {call}() is ambiguous in the manifest; use an unambiguous dbt name.")
     return candidates[0]
