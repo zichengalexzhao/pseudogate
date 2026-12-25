@@ -1,0 +1,875 @@
+# The answer bench's fixed list: questions an analyst's agent would send about the made-up demo
+# shop (src/pseudogate/demo/shop.sql) and clinic (src/pseudogate/demo/clinic.sql).
+#
+# Each entry: id (the baseline's key; never reuse one), demo, area, ask (the question in words),
+# sql (DuckDB and Postgres unless overridden), and optionally:
+#   postgres, mysql: that database's own SQL for the same question;
+#   skip: {database: why} where that database cannot ask it;
+#   ordered: true when the ORDER BY is part of the answer; rows are otherwise compared as a multiset;
+#   anchor: true for a whole-table read, ordered by the table's key, whose tokens every later
+#     query of the demo must keep (see bench/answers/README.md);
+#   follow_up: {sql, postgres, mysql}: what the refusal says to send instead, run when it does;
+#   before: what the query returned before the token-function refusal.
+# Every query returns at most 100 rows, the demos' max_rows.
+
+# Whole-table reads. These run first.
+
+- id: shop-customers
+  demo: shop
+  area: whole-table
+  ask: List every customer.
+  anchor: true
+  ordered: true
+  sql: SELECT * FROM customers ORDER BY id
+
+- id: shop-newsletter-signups
+  demo: shop
+  area: whole-table
+  ask: List every newsletter signup.
+  anchor: true
+  ordered: true
+  sql: SELECT * FROM newsletter_signups ORDER BY signed_up_on
+
+- id: shop-support-notes
+  demo: shop
+  area: free-text
+  ask: Show every support note.
+  anchor: true
+  ordered: true
+  sql: SELECT * FROM support_notes ORDER BY id
+
+- id: clinic-patients
+  demo: clinic
+  area: whole-table
+  ask: List every patient.
+  anchor: true
+  ordered: true
+  sql: SELECT * FROM patients ORDER BY id
+
+- id: clinic-providers
+  demo: clinic
+  area: whole-table
+  ask: List every provider.
+  anchor: true
+  ordered: true
+  sql: SELECT * FROM providers ORDER BY id
+
+- id: clinic-portal-logins
+  demo: clinic
+  area: whole-table
+  ask: List every portal login.
+  anchor: true
+  ordered: true
+  sql: SELECT * FROM portal_logins ORDER BY id
+
+- id: clinic-visits
+  demo: clinic
+  area: whole-table
+  ask: List every visit.
+  ordered: true
+  sql: SELECT * FROM visits ORDER BY id
+
+# Joins.
+
+- id: orders-and-revenue-per-city
+  demo: shop
+  area: join
+  ask: How many orders and how much revenue came from each city?
+  ordered: true
+  sql: >
+    SELECT c.city, count(*) AS orders, sum(o.total) AS revenue
+    FROM orders o JOIN customers c ON c.id = o.customer_id
+    GROUP BY c.city ORDER BY c.city
+
+- id: spend-per-customer
+  demo: shop
+  area: join
+  ask: For each customer, their name, email, number of orders and total spent.
+  sql: >
+    SELECT c.full_name, c.email, count(o.id) AS orders, sum(o.total) AS spent
+    FROM customers c LEFT JOIN orders o ON o.customer_id = c.id
+    GROUP BY c.id, c.full_name, c.email
+
+- id: customers-without-orders
+  demo: shop
+  area: join
+  ask: Which customers never ordered?
+  ordered: true
+  sql: >
+    SELECT c.id, c.full_name FROM customers c LEFT JOIN orders o ON o.customer_id = c.id
+    WHERE o.id IS NULL ORDER BY c.id
+
+- id: signups-who-are-customers
+  demo: shop
+  area: join
+  ask: How many newsletter signups belong to a customer?
+  sql: SELECT count(*) AS signups FROM newsletter_signups n JOIN customers c ON c.email = n.email
+
+- id: signup-source-of-customers
+  demo: shop
+  area: join
+  ask: For customers who signed up to the newsletter, who are they and where did they sign up?
+  sql: >
+    SELECT c.full_name, n.source, n.signed_up_on
+    FROM customers c JOIN newsletter_signups n ON n.email = c.email
+
+- id: phones-of-returned-orders
+  demo: shop
+  area: join
+  ask: Which phone number should we call about each returned order?
+  ordered: true
+  sql: >
+    SELECT o.id, c.phone FROM orders o JOIN customers c ON c.id = o.customer_id
+    WHERE o.status = 'returned' ORDER BY o.id
+
+- id: notes-with-customer-name
+  demo: shop
+  area: free-text
+  ask: Show each support note with the customer it is about.
+  ordered: true
+  sql: >
+    SELECT n.id, c.full_name, n.note FROM support_notes n JOIN customers c ON c.id = n.customer_id
+    ORDER BY n.id
+
+- id: visits-with-patient-and-provider
+  demo: clinic
+  area: join
+  ask: For each visit, the patient, the provider's specialty and the charge.
+  ordered: true
+  sql: >
+    SELECT v.id, p.full_name, pr.specialty, v.charge
+    FROM visits v JOIN patients p ON p.id = v.patient_id JOIN providers pr ON pr.id = v.provider_id
+    ORDER BY v.id
+
+- id: patients-per-provider
+  demo: clinic
+  area: join
+  ask: How many patients does each provider have as their primary provider?
+  sql: >
+    SELECT pr.full_name, count(p.id) AS patients
+    FROM providers pr LEFT JOIN patients p ON p.primary_provider_id = pr.id
+    GROUP BY pr.id, pr.full_name
+
+- id: coverage-plan-per-patient
+  demo: clinic
+  area: join
+  ask: Which plan covers each patient, by name and phone?
+  sql: >
+    SELECT p.full_name, p.phone, c.plan_name FROM coverage c JOIN patients p ON p.id = c.patient_id
+
+# Windows.
+
+- id: running-total-per-customer
+  demo: shop
+  area: window
+  ask: The running total of spend for customers 1, 2 and 7, order by order.
+  ordered: true
+  sql: >
+    SELECT customer_id, ordered_on, total,
+      sum(total) OVER (PARTITION BY customer_id ORDER BY ordered_on, id) AS running
+    FROM orders WHERE customer_id IN (1, 2, 7) ORDER BY customer_id, ordered_on, id
+
+- id: top-ten-customers-by-spend
+  demo: shop
+  area: window
+  ask: Rank the ten customers who spent most.
+  ordered: true
+  sql: >
+    SELECT c.full_name, sum(o.total) AS spent, rank() OVER (ORDER BY sum(o.total) DESC) AS place
+    FROM customers c JOIN orders o ON o.customer_id = c.id
+    GROUP BY c.id, c.full_name ORDER BY place, c.id LIMIT 10
+
+- id: order-number-per-customer
+  demo: shop
+  area: window
+  ask: Number each order of customers 1 to 5 within that customer's orders.
+  sql: >
+    SELECT c.email, o.id, row_number() OVER (PARTITION BY c.email ORDER BY o.ordered_on, o.id) AS nth
+    FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.id <= 5
+
+- id: days-between-orders
+  demo: shop
+  area: window
+  ask: How many days passed between each of customer 7's orders?
+  ordered: true
+  sql: >
+    SELECT id, ordered_on, ordered_on - lag(ordered_on) OVER (ORDER BY ordered_on, id) AS days
+    FROM orders WHERE customer_id = 7 ORDER BY ordered_on, id
+  mysql: >
+    SELECT id, ordered_on, DATEDIFF(ordered_on, lag(ordered_on) OVER (ORDER BY ordered_on, id)) AS days
+    FROM orders WHERE customer_id = 7 ORDER BY ordered_on, id
+
+- id: moving-average-of-shipped
+  demo: shop
+  area: window
+  ask: The three-order moving average of shipped order totals.
+  ordered: true
+  sql: >
+    SELECT id, ordered_on, total,
+      avg(total) OVER (ORDER BY ordered_on, id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS moving
+    FROM orders WHERE status = 'shipped' ORDER BY ordered_on, id
+
+- id: share-of-city-revenue
+  demo: shop
+  area: window
+  ask: What share of its city's revenue does each customer in Milltown bring?
+  sql: >
+    SELECT c.full_name, sum(o.total) AS spent,
+      sum(o.total) / sum(sum(o.total)) OVER () AS share
+    FROM customers c JOIN orders o ON o.customer_id = c.id
+    WHERE c.city = 'Milltown' GROUP BY c.id, c.full_name
+
+- id: charge-rank-per-provider
+  demo: clinic
+  area: window
+  ask: Rank each provider's visits by charge.
+  ordered: true
+  sql: >
+    SELECT provider_id, id, charge, rank() OVER (PARTITION BY provider_id ORDER BY charge DESC) AS place
+    FROM visits ORDER BY provider_id, place, id
+
+- id: previous-customer-name
+  demo: shop
+  area: window
+  ask: Next to each of the first ten customers, who signed up just before them?
+  ordered: true
+  sql: >
+    SELECT id, full_name, lag(full_name) OVER (ORDER BY signed_up_on, id) AS signed_up_before
+    FROM customers ORDER BY id LIMIT 10
+
+# Date math.
+
+- id: orders-per-month
+  demo: shop
+  area: date-math
+  ask: How many orders came in each month?
+  ordered: true
+  sql: >
+    SELECT date_trunc('month', ordered_on) AS month, count(*) AS orders
+    FROM orders GROUP BY 1 ORDER BY 1
+  mysql: >
+    SELECT DATE_FORMAT(ordered_on, '%Y-%m-01') AS month, count(*) AS orders
+    FROM orders GROUP BY 1 ORDER BY 1
+
+- id: days-from-signup-to-first-order
+  demo: shop
+  area: date-math
+  ask: How many days after signing up did each customer first order?
+  ordered: true
+  sql: >
+    SELECT c.id, min(o.ordered_on) - c.signed_up_on AS days
+    FROM customers c JOIN orders o ON o.customer_id = c.id GROUP BY c.id, c.signed_up_on ORDER BY c.id
+  mysql: >
+    SELECT c.id, DATEDIFF(min(o.ordered_on), c.signed_up_on) AS days
+    FROM customers c JOIN orders o ON o.customer_id = c.id GROUP BY c.id, c.signed_up_on ORDER BY c.id
+
+- id: orders-in-last-90-days-of-data
+  demo: shop
+  area: date-math
+  ask: How many orders came in the 90 days before the latest one?
+  sql: >
+    SELECT count(*) AS orders FROM orders
+    WHERE ordered_on > (SELECT max(ordered_on) FROM orders) - INTERVAL 90 DAY
+  postgres: >
+    SELECT count(*) AS orders FROM orders
+    WHERE ordered_on > (SELECT max(ordered_on) FROM orders) - INTERVAL '90 days'
+
+- id: signups-per-year
+  demo: shop
+  area: date-math
+  ask: How many customers signed up each year?
+  ordered: true
+  sql: >
+    SELECT extract(year FROM signed_up_on) AS year, count(*) AS customers
+    FROM customers GROUP BY 1 ORDER BY 1
+
+- id: customer-ages
+  demo: shop
+  area: date-math
+  ask: How old is each customer on the first day of 2026?
+  sql: SELECT id, date_diff('year', birth_date, DATE '2026-01-01') AS age FROM customers
+  postgres: SELECT id, extract(year FROM age(DATE '2026-01-01', birth_date)) AS age FROM customers
+  mysql: SELECT id, TIMESTAMPDIFF(YEAR, birth_date, DATE '2026-01-01') AS age FROM customers
+  follow_up:
+    sql: SELECT id, birth_date FROM customers ORDER BY id
+
+- id: birthdays-in-december
+  demo: shop
+  area: date-math
+  ask: Which customers have a birthday in December?
+  sql: SELECT id FROM customers WHERE extract(month FROM birth_date) = 12
+
+- id: length-of-stay
+  demo: clinic
+  area: date-math
+  ask: How many days did each visit last, against the stored length of stay?
+  ordered: true
+  sql: >
+    SELECT id, discharge_date - CAST(admit_date AS DATE) AS days, length_of_stay_days
+    FROM visits ORDER BY id
+  mysql: >
+    SELECT id, DATEDIFF(discharge_date, admit_date) AS days, length_of_stay_days
+    FROM visits ORDER BY id
+
+- id: visits-and-charges-per-year
+  demo: clinic
+  area: date-math
+  ask: How many visits and how much in charges each year?
+  ordered: true
+  sql: >
+    SELECT extract(year FROM admit_date) AS year, count(*) AS visits, sum(charge) AS charges
+    FROM visits GROUP BY 1 ORDER BY 1
+
+- id: admissions-by-hour
+  demo: clinic
+  area: date-math
+  ask: At what hour of the day are patients admitted?
+  ordered: true
+  sql: SELECT extract(hour FROM admit_date) AS hour, count(*) AS visits FROM visits GROUP BY 1 ORDER BY 1
+
+# Percentiles. MySQL and MariaDB have no percentile_cont.
+
+- id: median-order-total
+  demo: shop
+  area: percentile
+  ask: What is the median order total?
+  sql: SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY total) AS median FROM orders
+  skip: {mysql: MySQL has no percentile_cont}
+
+- id: p90-order-total-per-status
+  demo: shop
+  area: percentile
+  ask: What is the 90th percentile order total for each status?
+  ordered: true
+  sql: >
+    SELECT status, percentile_cont(0.9) WITHIN GROUP (ORDER BY total) AS p90
+    FROM orders GROUP BY status ORDER BY status
+  skip: {mysql: MySQL has no percentile_cont}
+
+- id: median-orders-per-customer
+  demo: shop
+  area: percentile
+  ask: What is the median number of orders a customer places?
+  sql: >
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY n) AS median
+    FROM (SELECT customer_id, count(*) AS n FROM orders GROUP BY customer_id) t
+  skip: {mysql: MySQL has no percentile_disc}
+
+- id: spend-quartile-per-customer
+  demo: shop
+  area: percentile
+  ask: Put each customer in a quartile by total spend.
+  ordered: true
+  sql: >
+    SELECT customer_id, sum(total) AS spent, ntile(4) OVER (ORDER BY sum(total), customer_id) AS quartile
+    FROM orders GROUP BY customer_id ORDER BY customer_id
+
+- id: median-visit-charge
+  demo: clinic
+  area: percentile
+  ask: What is the median visit charge?
+  sql: SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY charge) AS median FROM visits
+  skip: {mysql: MySQL has no percentile_cont}
+
+# Top N per group.
+
+- id: two-largest-orders-per-customer
+  demo: shop
+  area: top-n
+  ask: Each customer's two largest orders.
+  ordered: true
+  sql: >
+    WITH ranked AS (
+      SELECT customer_id, id, total, row_number() OVER (PARTITION BY customer_id ORDER BY total DESC, id) AS rn
+      FROM orders
+    )
+    SELECT customer_id, id, total FROM ranked WHERE rn <= 2 ORDER BY customer_id, rn
+
+- id: top-spender-per-city
+  demo: shop
+  area: top-n
+  ask: Who spent most in each city?
+  ordered: true
+  sql: >
+    WITH spend AS (
+      SELECT c.city, c.full_name, c.id, sum(o.total) AS spent
+      FROM customers c JOIN orders o ON o.customer_id = c.id GROUP BY c.city, c.full_name, c.id
+    ),
+    ranked AS (SELECT *, row_number() OVER (PARTITION BY city ORDER BY spent DESC, id) AS rn FROM spend)
+    SELECT city, full_name, spent FROM ranked WHERE rn = 1 ORDER BY city
+
+- id: latest-order-per-customer
+  demo: shop
+  area: top-n
+  ask: Each customer's latest order.
+  ordered: true
+  sql: >
+    SELECT customer_id, id, ordered_on FROM orders
+    QUALIFY row_number() OVER (PARTITION BY customer_id ORDER BY ordered_on DESC, id DESC) = 1
+    ORDER BY customer_id
+  postgres: >
+    SELECT customer_id, id, ordered_on FROM (
+      SELECT customer_id, id, ordered_on,
+        row_number() OVER (PARTITION BY customer_id ORDER BY ordered_on DESC, id DESC) AS rn
+      FROM orders
+    ) t WHERE rn = 1 ORDER BY customer_id
+  mysql: >
+    SELECT customer_id, id, ordered_on FROM (
+      SELECT customer_id, id, ordered_on,
+        row_number() OVER (PARTITION BY customer_id ORDER BY ordered_on DESC, id DESC) AS rn
+      FROM orders
+    ) t WHERE rn = 1 ORDER BY customer_id
+
+- id: top-customers-by-order-count
+  demo: shop
+  area: top-n
+  ask: Which three customers ordered most, by name?
+  ordered: true
+  sql: >
+    SELECT c.full_name, count(*) AS orders FROM customers c JOIN orders o ON o.customer_id = c.id
+    GROUP BY c.full_name ORDER BY count(*) DESC, c.full_name LIMIT 3
+  follow_up:
+    sql: >
+      SELECT c.full_name, count(*) AS orders FROM customers c JOIN orders o ON o.customer_id = c.id
+      GROUP BY c.id, c.full_name ORDER BY count(*) DESC, c.id LIMIT 3
+
+- id: costliest-visit-per-provider
+  demo: clinic
+  area: top-n
+  ask: Each provider's costliest visit, with the provider's name.
+  ordered: true
+  sql: >
+    SELECT pr.id, pr.full_name, v.id AS visit, v.charge FROM providers pr JOIN (
+      SELECT provider_id, id, charge,
+        row_number() OVER (PARTITION BY provider_id ORDER BY charge DESC, id) AS rn
+      FROM visits
+    ) v ON v.provider_id = pr.id WHERE v.rn = 1 ORDER BY pr.id
+
+- id: latest-visit-per-patient
+  demo: clinic
+  area: top-n
+  ask: Each patient's latest visit.
+  ordered: true
+  sql: >
+    SELECT patient_id, id, admit_date FROM (
+      SELECT patient_id, id, admit_date,
+        row_number() OVER (PARTITION BY patient_id ORDER BY admit_date DESC, id) AS rn
+      FROM visits
+    ) t WHERE rn = 1 ORDER BY patient_id
+
+# Cohort counts.
+
+- id: signup-quarter-cohorts
+  demo: shop
+  area: cohort
+  ask: For each signup quarter, how many customers signed up and how many of them ordered since?
+  ordered: true
+  sql: >
+    SELECT date_trunc('quarter', c.signed_up_on) AS cohort, count(DISTINCT c.id) AS customers,
+      count(DISTINCT o.customer_id) AS ordered
+    FROM customers c LEFT JOIN orders o ON o.customer_id = c.id AND o.ordered_on >= c.signed_up_on
+    GROUP BY 1 ORDER BY 1
+  mysql: >
+    SELECT CONCAT(YEAR(c.signed_up_on), '-Q', QUARTER(c.signed_up_on)) AS cohort,
+      count(DISTINCT c.id) AS customers, count(DISTINCT o.customer_id) AS ordered
+    FROM customers c LEFT JOIN orders o ON o.customer_id = c.id AND o.ordered_on >= c.signed_up_on
+    GROUP BY 1 ORDER BY 1
+
+- id: first-order-year-cohorts
+  demo: shop
+  area: cohort
+  ask: How many customers placed their first order in each year?
+  ordered: true
+  sql: >
+    WITH first AS (SELECT customer_id, min(ordered_on) AS first_on FROM orders GROUP BY customer_id)
+    SELECT extract(year FROM first_on) AS cohort, count(*) AS customers FROM first GROUP BY 1 ORDER BY 1
+
+- id: cohort-still-ordering-in-2025
+  demo: shop
+  area: cohort
+  ask: Of each signup year's customers, how many ordered in 2025?
+  ordered: true
+  sql: >
+    SELECT extract(year FROM c.signed_up_on) AS cohort, count(DISTINCT c.email) AS customers,
+      count(DISTINCT CASE WHEN extract(year FROM o.ordered_on) = 2025 THEN c.email END) AS ordered_2025
+    FROM customers c LEFT JOIN orders o ON o.customer_id = c.id GROUP BY 1 ORDER BY 1
+
+- id: distinct-emails-per-signup-source
+  demo: shop
+  area: cohort
+  ask: How many distinct emails signed up from each source?
+  ordered: true
+  sql: SELECT source, count(DISTINCT email) AS emails FROM newsletter_signups GROUP BY source ORDER BY source
+
+- id: patients-and-visits-per-state
+  demo: clinic
+  area: cohort
+  ask: How many patients and visits does each state have?
+  ordered: true
+  sql: >
+    SELECT p.state, count(DISTINCT p.id) AS patients, count(v.id) AS visits
+    FROM patients p LEFT JOIN visits v ON v.patient_id = p.id GROUP BY p.state ORDER BY p.state
+
+- id: patients-per-birth-decade
+  demo: clinic
+  area: cohort
+  ask: How many patients were born in each decade?
+  ordered: true
+  sql: SELECT 10 * (extract(year FROM birth_date) // 10) AS decade, count(*) AS patients FROM patients GROUP BY 1 ORDER BY 1
+  postgres: >
+    SELECT 10 * div(extract(year FROM birth_date)::int, 10) AS decade, count(*) AS patients
+    FROM patients GROUP BY 1 ORDER BY 1
+  mysql: SELECT 10 * (YEAR(birth_date) DIV 10) AS decade, count(*) AS patients FROM patients GROUP BY 1 ORDER BY 1
+  follow_up:
+    sql: SELECT 10 * (age // 10) AS decade, count(*) AS patients FROM patients GROUP BY 1 ORDER BY 1
+    postgres: SELECT 10 * div(age, 10) AS decade, count(*) AS patients FROM patients GROUP BY 1 ORDER BY 1
+    mysql: SELECT 10 * (age DIV 10) AS decade, count(*) AS patients FROM patients GROUP BY 1 ORDER BY 1
+
+# Set operations.
+
+- id: emails-on-both-lists
+  demo: shop
+  area: set-operation
+  ask: Which emails are both a customer's and on the newsletter?
+  sql: SELECT email FROM customers INTERSECT SELECT email FROM newsletter_signups
+
+- id: newsletter-only-emails
+  demo: shop
+  area: set-operation
+  ask: Which newsletter emails belong to no customer?
+  sql: SELECT email FROM newsletter_signups EXCEPT SELECT email FROM customers
+
+- id: signup-dates-from-both-lists
+  demo: shop
+  area: set-operation
+  ask: How many signups of each kind, customer accounts and newsletter, are there?
+  ordered: true
+  sql: >
+    SELECT kind, count(*) AS signups FROM (
+      SELECT 'account' AS kind, signed_up_on FROM customers
+      UNION ALL SELECT 'newsletter', signed_up_on FROM newsletter_signups
+    ) t GROUP BY kind ORDER BY kind
+
+- id: cities-starting-or-ending
+  demo: shop
+  area: set-operation
+  ask: Which cities start with L or end in view?
+  sql: SELECT city FROM customers WHERE city LIKE 'L%' UNION SELECT city FROM customers WHERE city LIKE '%view'
+
+- id: patients-with-visits-or-devices
+  demo: clinic
+  area: set-operation
+  ask: Which patients had a visit or have a device?
+  ordered: true
+  sql: SELECT patient_id FROM visits UNION SELECT patient_id FROM devices ORDER BY patient_id
+
+- id: patients-without-visits
+  demo: clinic
+  area: set-operation
+  ask: Which patients never had a visit?
+  sql: SELECT id FROM patients EXCEPT SELECT patient_id FROM visits
+
+- id: names-of-patients-and-providers
+  demo: clinic
+  area: set-operation
+  ask: List every name in the clinic, patients and providers together.
+  sql: SELECT full_name FROM patients UNION SELECT full_name FROM providers
+
+# CTEs.
+
+- id: customers-by-order-count
+  demo: shop
+  area: cte
+  ask: How many customers placed one order, two orders, and so on?
+  ordered: true
+  sql: >
+    WITH counts AS (SELECT customer_id, count(*) AS n FROM orders GROUP BY customer_id)
+    SELECT n, count(*) AS customers FROM counts GROUP BY n ORDER BY n
+
+- id: big-spenders-contact
+  demo: shop
+  area: cte
+  ask: Name and email of every customer who spent over 1,000 dollars.
+  sql: >
+    WITH big AS (SELECT customer_id FROM orders GROUP BY customer_id HAVING sum(total) > 1000)
+    SELECT c.full_name, c.email FROM customers c JOIN big ON big.customer_id = c.id
+
+- id: orders-per-month-of-2024
+  demo: shop
+  area: cte
+  ask: How many orders came in each month of 2024, months with none included?
+  ordered: true
+  sql: >
+    WITH RECURSIVE months(m) AS (SELECT 1 UNION ALL SELECT m + 1 FROM months WHERE m < 12)
+    SELECT months.m AS month, count(o.id) AS orders FROM months
+    LEFT JOIN orders o ON extract(month FROM o.ordered_on) = months.m AND extract(year FROM o.ordered_on) = 2024
+    GROUP BY months.m ORDER BY months.m
+
+- id: days-in-hospital-per-patient
+  demo: clinic
+  area: cte
+  ask: How many days has each patient spent in hospital?
+  sql: >
+    WITH stays AS (SELECT patient_id, sum(length_of_stay_days) AS days FROM visits GROUP BY patient_id)
+    SELECT p.full_name, s.days FROM stays s JOIN patients p ON p.id = s.patient_id
+
+# String functions on personal columns. The first six returned wrong answers with no error
+# before the token-function refusal.
+
+- id: email-domain-split-part
+  demo: shop
+  area: string-personal
+  ask: How many customers use each email domain?
+  sql: SELECT split_part(email, '@', 2) AS domain, count(*) AS customers FROM customers GROUP BY 1
+  mysql: SELECT substring_index(email, '@', -1) AS domain, count(*) AS customers FROM customers GROUP BY 1
+  before: An empty domain for all 40 customers.
+  follow_up:
+    sql: SELECT count(DISTINCT email) AS customers FROM customers
+
+- id: email-domain-regexp-extract
+  demo: shop
+  area: string-personal
+  ask: Each customer's email domain, by regular expression.
+  sql: SELECT id, regexp_extract(email, '@(.*)$', 1) AS domain FROM customers
+  postgres: SELECT id, substring(email from '@(.*)$') AS domain FROM customers
+  mysql: SELECT id, regexp_substr(email, '[^@]+$') AS domain FROM customers
+  before: Empty text for all 40 customers.
+  follow_up:
+    sql: SELECT id, email FROM customers ORDER BY id
+
+- id: first-name-string-split
+  demo: shop
+  area: string-personal
+  ask: Each customer's first name.
+  sql: SELECT id, string_split(full_name, ' ')[1] AS first_name FROM customers
+  postgres: SELECT id, (string_to_array(full_name, ' '))[1] AS first_name FROM customers
+  mysql: SELECT id, substring_index(full_name, ' ', 1) AS first_name FROM customers
+  before: The whole token as a first name.
+  follow_up:
+    sql: SELECT id, full_name FROM customers ORDER BY id
+
+- id: email-lower
+  demo: shop
+  area: string-personal
+  ask: Each customer's email in lower case, to match it with the newsletter.
+  sql: SELECT id, lower(email) AS email FROM customers
+  before: A token that matches no other.
+  follow_up:
+    sql: >
+      SELECT c.id, n.signed_up_on FROM customers c JOIN newsletter_signups n ON n.email = c.email ORDER BY c.id
+
+- id: email-md5
+  demo: shop
+  area: string-personal
+  ask: An md5 hash of each customer's email, to send to an ad platform.
+  sql: SELECT id, md5(email) AS hashed FROM customers
+  before: A hash of the token.
+  follow_up:
+    sql: SELECT id, email FROM customers ORDER BY id
+
+- id: initial-by-index
+  demo: shop
+  area: string-personal
+  ask: The initial of each customer's name.
+  sql: SELECT id, full_name[1] AS initial FROM customers
+  postgres: SELECT id, left(full_name, 1) AS initial FROM customers
+  mysql: SELECT id, left(full_name, 1) AS initial FROM customers
+  before: P, the token's first letter, for every customer.
+  follow_up:
+    sql: SELECT id, full_name FROM customers ORDER BY id
+
+- id: emails-at-example-com
+  demo: shop
+  area: string-personal
+  ask: How many customers have an example.com email?
+  sql: SELECT count(*) AS customers FROM customers WHERE email LIKE '%@example.com'
+
+- id: name-length
+  demo: shop
+  area: string-personal
+  ask: The length of each customer's name.
+  sql: SELECT id, length(full_name) AS letters FROM customers
+  mysql: SELECT id, char_length(full_name) AS letters FROM customers
+
+- id: phone-or-placeholder
+  demo: shop
+  area: string-personal
+  ask: Each customer's phone, or "no phone" where there is none.
+  ordered: true
+  sql: SELECT id, coalesce(phone, 'no phone') AS phone FROM customers ORDER BY id
+
+- id: patient-name-from-parts
+  demo: clinic
+  area: string-personal
+  ask: Each patient's first and last name joined with a space.
+  ordered: true
+  sql: SELECT id, first_name || ' ' || last_name AS name FROM patients ORDER BY id
+  mysql: SELECT id, CONCAT(first_name, ' ', last_name) AS name FROM patients ORDER BY id
+
+- id: ssn-last-four
+  demo: clinic
+  area: string-personal
+  ask: The last four digits of each patient's SSN.
+  sql: SELECT id, right(ssn, 4) AS last_four FROM patients
+
+# String functions on other columns.
+
+- id: city-upper
+  demo: shop
+  area: string-other
+  ask: Every city, in capitals.
+  ordered: true
+  sql: SELECT DISTINCT upper(city) AS city FROM customers ORDER BY city
+
+- id: city-name-length
+  demo: shop
+  area: string-other
+  ask: How long is each city's name?
+  ordered: true
+  sql: SELECT city, length(city) AS letters FROM customers GROUP BY city ORDER BY city
+  mysql: SELECT city, char_length(city) AS letters FROM customers GROUP BY city ORDER BY city
+
+- id: status-initial
+  demo: shop
+  area: string-other
+  ask: How many orders per first letter of the status?
+  ordered: true
+  sql: SELECT left(status, 1) AS initial, count(*) AS orders FROM orders GROUP BY 1 ORDER BY 1
+
+- id: diagnosis-chapter
+  demo: clinic
+  area: string-other
+  ask: How many visits per diagnosis chapter, the first letter of the reason code?
+  ordered: true
+  sql: SELECT substr(reason_code, 1, 1) AS chapter, count(*) AS visits FROM visits GROUP BY 1 ORDER BY 1
+
+- id: plan-name-lower
+  demo: clinic
+  area: string-other
+  ask: Each coverage plan's name in lower case.
+  ordered: true
+  sql: SELECT id, lower(plan_name) AS plan FROM coverage ORDER BY id
+
+- id: license-kind
+  demo: clinic
+  area: string-other
+  ask: How many providers hold each kind of license, the letters before the first dash?
+  sql: SELECT split_part(license_number, '-', 1) AS kind, count(*) AS providers FROM providers GROUP BY 1
+  mysql: SELECT substring_index(license_number, '-', 1) AS kind, count(*) AS providers FROM providers GROUP BY 1
+  follow_up:
+    sql: SELECT id, license_number FROM providers ORDER BY id
+
+# Filters on known values.
+
+- id: returned-orders
+  demo: shop
+  area: known-value
+  ask: How many orders were returned, and for how much?
+  sql: SELECT count(*) AS orders, sum(total) AS refunded FROM orders WHERE status = 'returned'
+
+- id: customers-in-milltown
+  demo: shop
+  area: known-value
+  ask: Which customers live in Milltown?
+  ordered: true
+  sql: SELECT id, full_name FROM customers WHERE city = 'Milltown' ORDER BY id
+
+- id: orders-in-2024
+  demo: shop
+  area: known-value
+  ask: How many orders came in 2024?
+  sql: SELECT count(*) AS orders FROM orders WHERE ordered_on BETWEEN DATE '2024-01-01' AND DATE '2024-12-31'
+
+- id: orders-of-three-customers
+  demo: shop
+  area: known-value
+  ask: How many orders did customers 1, 7 and 12 place?
+  ordered: true
+  sql: SELECT customer_id, count(*) AS orders FROM orders WHERE customer_id IN (1, 7, 12) GROUP BY customer_id ORDER BY customer_id
+
+- id: customer-by-email
+  demo: shop
+  area: known-value
+  ask: When did kenji.bauer@example.com sign up to the newsletter?
+  sql: SELECT signed_up_on FROM newsletter_signups WHERE email = 'kenji.bauer@example.com'
+  follow_up:
+    sql: SELECT n.signed_up_on FROM newsletter_signups n JOIN customers c ON c.email = n.email WHERE c.id = 7
+
+- id: customer-by-name
+  demo: shop
+  area: known-value
+  ask: What is Kenji Bauer's customer id?
+  sql: SELECT id FROM customers WHERE full_name = 'Kenji Bauer'
+
+- id: customers-born-before-1960
+  demo: shop
+  area: known-value
+  ask: How many customers were born before 1960?
+  sql: SELECT count(*) AS customers FROM customers WHERE birth_date < DATE '1960-01-01'
+
+- id: visits-for-heart-failure
+  demo: clinic
+  area: known-value
+  ask: How many visits were for heart failure, code I50.9, and what did they cost?
+  sql: SELECT count(*) AS visits, sum(charge) AS charges FROM visits WHERE reason_code = 'I50.9'
+
+- id: patients-in-oregon
+  demo: clinic
+  area: known-value
+  ask: Which patients live in Oregon, and how old are they?
+  ordered: true
+  sql: SELECT id, full_name, age FROM patients WHERE state = 'OR' ORDER BY id
+
+- id: five-oldest-customers
+  demo: shop
+  area: known-value
+  ask: Who are the five oldest customers?
+  ordered: true
+  sql: SELECT id, full_name FROM customers ORDER BY birth_date, id LIMIT 5
+  follow_up:
+    sql: SELECT id, full_name, birth_date FROM customers ORDER BY id
+
+- id: patients-in-quillmarsh
+  demo: clinic
+  area: known-value
+  ask: Which patients live in Quillmarsh?
+  sql: SELECT id FROM patients WHERE city = 'Quillmarsh'
+  follow_up:
+    sql: SELECT id, city FROM patients ORDER BY id
+
+# Free-text reads.
+
+- id: notes-about-parcels
+  demo: shop
+  area: free-text
+  ask: Which support notes mention a parcel?
+  sql: SELECT id, note FROM support_notes WHERE lower(note) LIKE '%parcel%'
+  follow_up:
+    sql: SELECT id, note FROM support_notes ORDER BY id
+
+- id: notes-per-customer
+  demo: shop
+  area: free-text
+  ask: How many support notes does each customer have?
+  ordered: true
+  sql: SELECT customer_id, count(note) AS notes FROM support_notes GROUP BY customer_id ORDER BY customer_id
+
+- id: patient-notes
+  demo: clinic
+  area: free-text
+  ask: Show each patient's notes.
+  ordered: true
+  sql: SELECT id, notes FROM patients ORDER BY id
+
+- id: visit-diagnosis-notes
+  demo: clinic
+  area: free-text
+  ask: Show the clinician's notes for each visit.
+  ordered: true
+  sql: SELECT id, reason_code, diagnosis_notes FROM visits ORDER BY id
+
+- id: patients-per-city
+  demo: clinic
+  area: free-text
+  ask: How many patients live in each city?
+  sql: SELECT city, count(*) AS patients FROM patients GROUP BY city

@@ -31,6 +31,7 @@
 - [Read-only and limits](https://github.com/zichengalexzhao/pseudogate#read-only-and-limits): how each database is opened read-only, which queries are refused, and the row, time and byte limits
 - [Audit log](https://github.com/zichengalexzhao/pseudogate#audit-log): one JSON line per query
 - [Credential check](https://github.com/zichengalexzhao/pseudogate#credential-check): finding database credentials an agent could use to go around the gateway
+- [Right answers](https://github.com/zichengalexzhao/pseudogate#right-answers): the answer bench's count per class for 95 questions about the made-up demo shop and clinic, run straight on the database and through pseudogate: same, same through tokens, refused with a way forward, refused bare or changed
 - [Known limits](https://github.com/zichengalexzhao/pseudogate#known-limits): what pseudogate does not catch
 - [Privacy law](https://github.com/zichengalexzhao/pseudogate#privacy-law): what token-mode and PHI-mode output is under HIPAA, GDPR, UK GDPR and the CCPA, and the duties that stay with the user
 - [Privacy law page](https://raw.githubusercontent.com/zichengalexzhao/pseudogate/main/docs/privacy-law.md): the same, with the primary source for each claim; not legal advice

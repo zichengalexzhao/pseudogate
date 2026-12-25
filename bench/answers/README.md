@@ -1,0 +1,136 @@
+# Answer bench
+
+The bench checks that pseudogate gives an agent the answer the database gives, or refuses and
+says what to send instead. It runs each query of a fixed list straight on the database and
+through pseudogate, and puts each pair in one class:
+
+| Class | The pair |
+| --- | --- |
+| Same | The rows are equal. |
+| Same through tokens | The rows are equal once each token is read as the one raw value it stands for. |
+| Refused with a way forward | pseudogate refused the query, and its message names what to send instead. Where the list gives that follow-up query, the bench runs it too, and the pair takes the worse of the two classes. |
+| Refused bare | pseudogate refused the query and names nothing to send instead. |
+| Changed | The rows differ in any other way. |
+
+```sh
+uv sync
+uv run python -m bench.answers
+```
+
+The run prints a markdown report and writes it, with the same classes and each query's
+detail as JSON, to `bench-results/answer-bench.md` and `bench-results/answer-bench.json`. git
+ignores `bench-results/`. It runs on DuckDB, and on Postgres and MySQL when their test
+variables are set (see below). On DuckDB it takes a few seconds.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--databases` | `duckdb`, and `postgres` and `mysql` when their variables are set | the databases to run on |
+| `--out` | `bench-results` | the folder for the reports |
+| `--baseline FILE` | | exit 1 when a query is changed or its class is worse than in `FILE` |
+| `--write-baseline FILE` | | write this run's classes into `FILE`, keeping the classes of databases not run |
+
+The run exits 2 without a report when the list asks for something it cannot measure: a query
+the database itself rejects, or one that returns more rows than the demos' `max_rows` of 100,
+which pseudogate would cut.
+
+## The queries
+
+[`queries.yaml`](queries.yaml) holds 95 questions an analyst's agent would send: 64 about the
+demo shop and 31 about the demo clinic, both made up (`src/pseudogate/demo/shop.sql` and
+`src/pseudogate/demo/clinic.sql`). They cover whole-table reads, joins, windows, date math,
+percentiles, top-N per group, cohort counts, set operations, CTEs, string functions on personal
+and other columns, filters on known values, and free-text reads. Each entry gives the
+question in words, its SQL, and where needed the Postgres or MySQL form of the same question.
+MySQL has no `percentile_cont`, so the four percentile queries that use it are skipped there.
+
+Six rows returned a wrong answer with no error before pseudogate refused functions that read
+a token's letters: `split_part`, `regexp_extract`, `string_split`, `lower` and `md5` on a token
+column, and an index into one, such as `full_name[1]`. Their entries keep what they returned
+then under `before:`. Each is now refused with a way forward, and its follow-up gives the same
+answer through tokens.
+
+An entry's id is its key in the baseline, so an id is never reused for another question.
+
+## How tokens are matched
+
+The bench computes no token. It works out what each token stands for from the two answers
+alone:
+
+- A cell that is a token stands for the value in the same place of the direct answer. A cell
+  of text that holds tokens, such as a cleaned note, is read as a pattern in which each token
+  stands for some text, and must match the direct text. JSON text is compared by what it
+  holds, since cleaning can change its spacing.
+- One token stands for one value, and one value of a kind has one token, across the whole
+  answer. Where rows are compared as a multiset, the bench searches for a pairing of rows that
+  keeps this.
+- The whole-table reads marked `anchor: true` run first, ordered by each table's key. What a
+  token stands for there holds for every later query of that demo. Without that, two people's
+  tokens swapped inside one answer would still read one to one.
+
+Rows are compared in order when `ordered: true` says the `ORDER BY` is part of the answer, and
+as a multiset otherwise. Floats are compared to 12 significant digits, since pseudogate wraps
+each query in its own subqueries and a sum of doubles can come back with its last digits
+changed. Column names are not compared: pseudogate rewrites an unaliased expression, so its
+name can differ, such as `arg_max(...)` for `max_by(...)`.
+
+A refusal names a way forward when one of its sentences, or a clause after a semicolon, starts
+with one of these verbs, or holds `instead` or `can be`: add, ask, call, compare, count,
+filter, give, group, join, leave, name, query, read, select, send, sort, tell, use, write.
+"Send email as it is, GROUP BY email, ... instead." and "It can be selected, grouped by,
+counted and checked for NULL, ..." name one. "The query is not valid DuckDB SQL: ..." does
+not.
+
+## Postgres and MySQL
+
+Set the variables the test suite uses, each to a throwaway database as a superuser or `root`
+of its server:
+
+```sh
+PSEUDOGATE_TEST_POSTGRES_DSN=postgresql://postgres:password@127.0.0.1:5432/pseudogate_test \
+PSEUDOGATE_TEST_MYSQL_URL=mysql://root:password@127.0.0.1:3306/pseudogate_test \
+uv run python -m bench.answers
+```
+
+On Postgres the bench loads the demos into the schemas `answer_bench_shop` and
+`answer_bench_clinic`, creates the role `pseudogate_answer_bench` with a password made for the
+run, and serves each schema as that role. On MySQL it creates the databases
+`answer_bench_shop` and `answer_bench_clinic` from the MySQL copies of the demos and a user
+`pseudogate_answer_bench`. It drops all of them, and ends that user's sessions, when it ends.
+MariaDB and BigQuery are not run.
+
+## The baseline
+
+[`baseline.json`](baseline.json) holds each query's class on DuckDB, Postgres and MySQL.
+`--baseline bench/answers/baseline.json` makes the run exit 1 when a query is changed, whatever
+its baseline, or when its class is worse than the baseline's. A class better than the
+baseline's is reported, and passes.
+
+The `answer-bench` workflow runs the bench on DuckDB against the baseline on every pull request
+and push to `main`. It keeps the reports as an artifact and adds the markdown to the job
+summary. The Postgres and MySQL classes come from runs against throwaway servers.
+
+When a change moves a query to a better class, or a new query joins the list, write the
+classes with `--write-baseline bench/answers/baseline.json` in the same change, so later
+changes keep the gain. A test checks that every listed query has a DuckDB class there.
+
+## What the numbers do not say
+
+- The clinic is served without PHI mode, with value detection. PHI mode changes values on
+  purpose, such as a birth date kept as its year and a ZIP code cut to three digits, and the
+  classes would call every such answer changed.
+- Two documented behaviors would count as changed, so the list leaves them out:
+  `substr(column, start, length)` on a cleaned free-text column is cut from the cleaned text,
+  not the stored text, and a column that joins a cleaned column with other text, such as
+  `coalesce(note, 'none')`, shows `[personal data]` in place of each value found.
+- Same through tokens says the answer holds once each token is read back as its value. The
+  agent sees only the tokens: it can count, group and join on them, but not sort people by a
+  tokenized birth date.
+- Refused with a way forward says the refusal names something to send. The follow-up can
+  answer less than was asked: the five oldest customers are refused because sorting reads
+  the birth date, and the follow-up returns each customer's birth date as a token.
+- The bench checks answers, not what leaves the database. A column pseudogate serves as stored
+  counts as same. The leak fuzzer in `tests/test_leak_fuzz.py` and the PHI bench check leaks.
+- No query in the list is refused bare. The list holds what an analyst would ask; a write or
+  SQL that does not parse would be refused bare.
+- The demos are small: 40 customers, 146 orders, 8 patients and 7 visits. The people who build
+  pseudogate wrote the list, knowing what it refuses.

@@ -20,7 +20,7 @@ as the work does. It holds no dates and makes no promise about when something sh
 | Goal | Check |
 | --- | --- |
 | Safe by design | `tests/test_bypass.py` runs the bypass set (see [docs/read-only-bypass-tests.md](docs/read-only-bypass-tests.md)), and the leak tests in `tests/test_gateway.py` and `tests/test_mcp_server.py` run in CI on every pull request and on `main`. The PHI bench counts identifiers left raw on public synthetic health records and made-up traces; PHI mode may not leave more raw than `bench/phi/phi-ceiling.json` allows. |
-| Right answers | The answer bench, once it exists, runs a fixed set of queries on the made-up demo shop and clinic and compares each reply with the database's own answer, token for value. Each query must match or be refused with the reason and the fix. |
+| Right answers | The answer bench (`bench/answers`) runs a fixed list of queries on the made-up demo shop and clinic, straight on the database and through pseudogate, and puts each pair in a class: same, same through tokens, refused with a way forward, refused bare or changed. It runs on DuckDB on every pull request and on `main`, and fails when a query is changed or gets a worse class than `bench/answers/baseline.json`. |
 | Works first try | Someone new to the project times the README from its first line to the first tokens on the demo shop. A daily run, the first-run check, installs pseudogate into an agent's MCP client and lists the tables. |
 | Easy to find | Once a day, agents are given the five fixed prompts without being told the project's name. The check counts how many of the five lead them to pseudogate. |
 

@@ -46,6 +46,11 @@ projects.
   request. A change to PHI mode's text finding also runs `--systems phi` against
   `bench/phi/phi-ceiling.json`, which needs `uv sync --extra phi`; write its new counts with
   `--systems phi --write-baseline bench/phi/phi-ceiling.json`. See [bench/README.md](bench/README.md).
+- Every pull request runs the answer bench on DuckDB, which fails when a query's answer through
+  pseudogate changed or its class is worse than `bench/answers/baseline.json`. When a change
+  moves a query to a better class, or adds a query to `bench/answers/queries.yaml`, write the
+  classes with `uv run python -m bench.answers --write-baseline bench/answers/baseline.json` in
+  the same pull request. See [bench/answers/README.md](bench/answers/README.md).
 
 ## Design rules
 
