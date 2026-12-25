@@ -179,6 +179,57 @@ def test_source_binding_uses_the_rendered_manifest_relation():
     assert result["leaks"]["opened"] == [{"node": CONTACTS, **_origin("sample_email", source=NEWSLETTER)}]
 
 
+def test_quoted_postgres_headings_and_origins_remain_distinct():
+    manifest = read_manifest(MANIFEST)
+    manifest["metadata"]["adapter_type"] = "postgres"
+    columns = manifest["sources"][CUSTOMERS]["columns"]
+    columns["Email"] = {**columns["email"], "name": "Email"}
+    result = what_if(manifest, CONTACTS, '''select min(c."Email") as "Contact", count(c.email) as contact
+        from {{ source('shop', 'customers') }} c''')
+    origin = {"node": CUSTOMERS, "column": "Email", "kind": "EMAIL"}
+    leak = {"column": "Contact", "from": origin, "path": [CUSTOMERS, CONTACTS], "masked": False, "leak": True}
+    assert result["columns"]["added"] == [
+        {"node": CONTACTS, "column": "Contact", "from": [{"node": CUSTOMERS, "column": "Email"}], "personal": [leak]},
+        {"node": CONTACTS, "column": "contact", "from": [{"node": CUSTOMERS, "column": "email"}], "personal": []},
+    ]
+    assert result["leaks"]["opened"] == [{"node": CONTACTS, **leak}]
+    assert result["leaks"]["after"] == 2
+
+
+def test_union_by_name_follows_the_personal_column_not_its_position():
+    manifest = read_manifest(MANIFEST)
+    result = what_if(manifest, CONTACTS, """
+        select count(c.email) as emails, cast(null as varchar) as sample_email from {{ ref('stg_customers') }} c
+        union all by name
+        select min(c.email) as sample_email, count(c.email) as emails from {{ ref('stg_customers') }} c
+    """)
+    assert result["columns"]["added"] == [_column("emails")]
+    assert result["columns"]["changed"] == [{"before": _column("sample_email", personal=[_origin("sample_email")]),
+                                             "after": _column("sample_email", personal=[_origin("sample_email")]),
+                                             "expression_changed": True}]
+    assert result["leaks"] == {"before": 2, "after": 2, "opened": [], "closed": [], "uncertain": []}
+
+
+def test_explicit_source_calls_keep_distinct_dbt_ids_for_the_same_relation():
+    manifest = read_manifest(MANIFEST)
+    mirror = "source.shop_demo.mirror.customers"
+    manifest["sources"][mirror] = {**manifest["sources"][CUSTOMERS], "source_name": "mirror", "unique_id": mirror}
+    result = what_if(manifest, CONTACTS, """
+        select min(c.email) as first_email, min(m.email) as second_email
+        from {{ source('shop', 'customers') }} c join {{ source('mirror', 'customers') }} m using (id)
+    """)
+    assert [(entry["column"], entry["from"]) for entry in result["columns"]["added"]] == [
+        ("first_email", [{"node": CUSTOMERS, "column": "email"}]),
+        ("second_email", [{"node": mirror, "column": "email"}]),
+    ]
+    assert result["leaks"] == {"before": 2, "after": 3, "closed": [{"node": CONTACTS, **_origin("sample_email")}],
+                               "opened": [{"node": CONTACTS, "column": name,
+                                           "from": {"node": source, "column": "email", "kind": "EMAIL"},
+                                           "path": [source, CONTACTS], "masked": False, "leak": True}
+                                          for name, source in (("first_email", CUSTOMERS), ("second_email", mirror))],
+                               "uncertain": []}
+
+
 def test_resolver_prefers_root_then_calling_package_for_unqualified_calls():
     manifest = read_manifest(MANIFEST)
     staging = manifest["nodes"][STAGING]

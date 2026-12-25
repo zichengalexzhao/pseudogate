@@ -7,11 +7,11 @@ from dataclasses import dataclass, replace
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
-from sqlglot.errors import ErrorLevel, SqlglotError
+from sqlglot.errors import SqlglotError
 
 from . import flow
 from .flow_columns import RelationPath, _PreviewColumns, _column_key, _relation_key, _relation_matches, direct_columns
-from .flow_sql import relation_sql, resolve_model_sql
+from .flow_sql import _resolve_model_sql, relation_sql
 from .labels import Label, dbt_docs
 
 PREVIEW_VERSION = 1
@@ -54,7 +54,7 @@ def what_if(
         raise flow.FlowError("The model has no compiled SQL to compare. Run `dbt compile` and use its manifest.")
     dialect_name = flow._dialect(manifest)
     dialect = Dialect.get_or_raise(dialect_name)
-    resolved = resolve_model_sql(manifest, sql, model_id=model_id)
+    resolved, occurrences = _resolve_model_sql(manifest, sql, model_id)
     paths = _manifest_paths(manifest, nodes, dialect_name)
     try:
         # SQLGlot also logs fallback commands, before we can refuse them.
@@ -65,15 +65,15 @@ def what_if(
         selects = list(tree.find_all(exp.Select))
         if not selects or not all(select.expressions for select in selects) or tree.find(exp.DML, exp.DDL, exp.Into):
             raise flow.FlowError("The proposed model must be a single SELECT query.")
-        dependencies = _dependencies(tree, paths, resolved.dependencies, dialect_name)
-        proposed_sql = tree.sql(dialect=dialect, unsupported_level=ErrorLevel.RAISE)
+        dependencies = _dependencies(tree, paths, occurrences, dialect_name)
     except SqlglotError as error:
         reason = flow._unreadable(error).replace("its compiled SQL", "the resolved proposal")
         raise flow.FlowError(f"Proposed model: {reason}.") from None
     except RecursionError:
         raise flow.FlowError("Proposed model SQL is too deeply nested to follow.") from None
     _check_cycle(model_id, dependencies, nodes)
-    proposed = {**nodes, model_id: replace(model, sql=proposed_sql, raw_sql=sql, depends_on=dependencies)}
+    proposed = {**nodes, model_id: replace(model, sql=resolved.sql, raw_sql=sql,
+                                          depends_on=dependencies, preview_query=tree)}
     all_labels = (labels or []) + dbt_docs(manifest).labels
     signatures: dict[tuple, int] = {}
     refresh = {model_id}
@@ -113,15 +113,17 @@ def _manifest_paths(manifest: dict, nodes: dict[str, flow.Node], dialect: str | 
         raise flow.FlowError("A relation name in the dbt manifest could not be read. Use a current compiled manifest.") from None
 
 
-def _dependencies(tree: exp.Query, paths: dict[str, RelationPath], refs: tuple[str, ...], dialect: str | None) -> list[str]:
+def _dependencies(tree: exp.Query, paths: dict[str, RelationPath], occurrences: dict[int, str],
+                  dialect: str | None) -> list[str]:
     used: dict[str, None] = {}
     for table in flow._physical_tables(tree, dialect):
         path = _relation_key(table, dialect)
+        called = occurrences.get(table.this.meta.get("end"))
+        if called in paths and paths[called] == path:
+            table.meta["flow_dbt_id"] = called
+            used[called] = None
+            continue
         matches = [key for key, candidate in paths.items() if _relation_matches(path, candidate)]
-        if len(matches) > 1:
-            # An expanded call may share its physical name with another manifest node.
-            called = [key for key in refs if key in matches and paths[key] == path]
-            matches = called or matches
         if not matches:
             raise flow.FlowError("A proposed relation is not in the manifest; use ref() or source() for a known node.")
         if len(matches) > 1:

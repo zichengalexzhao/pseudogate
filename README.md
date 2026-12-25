@@ -1607,8 +1607,10 @@ A masked result here is not permission to run a query through the gateway.
 
 Use literal `ref('model')`, `ref('package', 'model')` or `source('source', 'table')`
 calls for nodes in the manifest. `ref()` also accepts a literal `version=` (or `v=`).
-Flow refuses other Jinja, unresolved relations and SQL it cannot parse. A successful
-preview exits 0 even if some leaks remain. An error exits 2 without partial JSON.
+Flow refuses other Jinja, named tables it cannot bind to a manifest node and SQL it
+cannot parse. It reports unknown column inputs, for example those from a table function,
+in `not_followed`. A successful preview exits 0 even if leaks or warnings remain. An
+error exits 2 without partial JSON.
 `--config`, `--ai-tag` and `--mask-function` still apply; report, diff and strict
 options cannot be combined with `--what-if`.
 

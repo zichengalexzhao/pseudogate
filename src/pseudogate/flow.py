@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 
 import sqlglot
@@ -31,9 +32,10 @@ from sqlglot.errors import ParseError, SqlglotError
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, build_scope
+from sqlglot.schema import MappingSchema
 
 from .catalog import Table, ascii_lower
-from .flow_columns import RelationPath, _relation_key, _relation_matches, direct_columns
+from .flow_columns import RelationPath, _bound_relation, _column_key, _set_names, direct_columns
 from .labels import Label, table_name
 from .rewrite import COMPARISONS, _is_cte_reference
 
@@ -99,6 +101,7 @@ class Node:
     language: str
     depends_on: list[str]
     database: str = ""
+    preview_query: exp.Query | None = None
 
 
 @dataclass
@@ -229,13 +232,20 @@ class _Analysis:
         self.masking = masking
         self.dialect = dialect
         self.relation_paths = relation_paths
-        # Per table: column name (lower case) -> (name, taint), in column order.
+        self.column_key = (partial(_column_key, Dialect.get_or_raise(dialect))
+                           if relation_paths is not None else ascii_lower)
+        # Per table: normalized column name -> (name, taint), in column order.
         self.outputs: dict[str, dict[str, tuple[str, Taint]]] = {}
         self.not_followed: list[tuple[Node, str]] = []
 
     def own_label(self, node: Node, column: str) -> Origin | None:
         table = Table(node.schema, node.name, [])
-        matching = [label for label in self.labels if label.matches(table, column)]
+        if self.relation_paths is None:
+            matching = [label for label in self.labels if label.matches(table, column)]
+        else:
+            key = self.column_key(column)
+            matching = [label for label in self.labels
+                        if self.column_key(label.column) == key and label.matches(table, label.column)]
         if not matching:
             return None
         label = max(matching, key=lambda m: m.specificity)
@@ -247,13 +257,13 @@ class _Analysis:
             if node.resource_type == "model":
                 computed = self._model_outputs(node)
             for column in node.columns:
-                computed.setdefault(ascii_lower(column), (column, {}))
+                computed.setdefault(self.column_key(column), (column, {}))
             outputs: dict[str, tuple[str, Taint]] = {}
             for key, (name, taint) in computed.items():
                 taint = {k: _through(o, node) for k, o in taint.items()}
                 label = self.own_label(node, name)
                 if label:
-                    taint.setdefault((node.unique_id, ascii_lower(label.column)), label)
+                    taint.setdefault((node.unique_id, self.column_key(label.column)), label)
                 outputs[key] = (name, taint)
             self.outputs[node.unique_id] = outputs
 
@@ -315,7 +325,8 @@ class _ModelAnalysis:
         self.dialect = analysis.dialect
 
     def outputs(self) -> dict[str, tuple[str, Taint]]:
-        tree = sqlglot.parse_one(self.node.sql, read=self.dialect)
+        parsed = self.node.preview_query
+        tree = parsed.copy() if parsed is not None else sqlglot.parse_one(self.node.sql, read=self.dialect)
         if self.analysis.relation_paths is not None:
             tree = normalize_identifiers(tree.unnest(), dialect=self.dialect)
         self._replace_tables(tree)
@@ -329,7 +340,7 @@ class _ModelAnalysis:
         scope = build_scope(tree)
         if scope is None:
             raise _NotSelect
-        return {ascii_lower(name): (name, taint) for name, taint in self._scope_outputs(scope)}
+        return {self.analysis.column_key(name): (name, taint) for name, taint in self._scope_outputs(scope)}
 
     def _replace_tables(self, tree: exp.Expression) -> None:
         """Swap each table a model reads for a placeholder that names its dbt node.
@@ -343,8 +354,7 @@ class _ModelAnalysis:
         paths = [(node, exact[node.unique_id]) for node in upstream if node.unique_id in exact] if exact is not None else []
         for table in list(_physical_tables(tree, self.dialect)):
             if exact is not None:
-                key = _relation_key(table, self.dialect)
-                matches = [n for n, path in paths if _relation_matches(key, path)]
+                matches = [n for n, path in paths if _bound_relation(table, n.unique_id, path)]
             else:
                 name = ascii_lower(table.name)
                 schema = table.args.get("db")
@@ -373,11 +383,18 @@ class _ModelAnalysis:
         self.memo[id(scope)] = []  # a recursive CTE reads its own, still empty, output
         if isinstance(scope.expression, exp.SetOperation):
             arms = [self._scope_outputs(arm) for arm in scope.set_operation_scopes]
-            first = arms[0]
-            result = [
-                (name, _merge(taint, *(arm[i][1] for arm in arms[1:] if i < len(arm))))
-                for i, (name, taint) in enumerate(first)
-            ]
+            if self.analysis.relation_paths is not None and scope.expression.args.get("by_name"):
+                values = arms if isinstance(scope.expression, exp.Union) else arms[:1]
+                named = [{self.analysis.column_key(name): taint for name, taint in arm} for arm in values]
+                headings = _set_names(scope, MappingSchema(dialect=self.dialect))
+                result = [(name, _merge(*(arm.get(self.analysis.column_key(name), {}) for arm in named)))
+                          for name in dict.fromkeys(headings) if name and name != "*"]
+            else:
+                first = arms[0]
+                result = [
+                    (name, _merge(taint, *(arm[i][1] for arm in arms[1:] if i < len(arm))))
+                    for i, (name, taint) in enumerate(first)
+                ]
         else:
             result = []
             for projection in scope.expression.expressions:
@@ -408,7 +425,8 @@ class _ModelAnalysis:
         return result
 
     def _column_taint(self, column: exp.Column, scope: Scope) -> Taint:
-        name = ascii_lower(column.name)
+        key = self.analysis.column_key
+        name = key(column.name)
         current: Scope | None = scope
         while current is not None:
             if column.table:
@@ -416,7 +434,7 @@ class _ModelAnalysis:
             else:
                 sources = list(current.sources.values())
             found = [
-                taint for source in sources for key, taint in self._source_columns(source) if ascii_lower(key) == name
+                taint for source in sources for candidate, taint in self._source_columns(source) if key(candidate) == name
             ]
             if found:
                 return _merge(*found)

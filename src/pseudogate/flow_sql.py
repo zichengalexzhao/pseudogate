@@ -26,8 +26,14 @@ class ResolvedSQL:
 
 def resolve_model_sql(manifest: dict, sql: str, *, model_id: str | None = None) -> ResolvedSQL:
     """Replace static calls with manifest relations, preferring dbt's root then calling package."""
+    return _resolve_model_sql(manifest, sql, model_id)[0]
+
+
+def _resolve_model_sql(manifest: dict, sql: str, model_id: str | None) -> tuple[ResolvedSQL, dict[int, str]]:
     parts: list[str] = []
     dependencies: dict[str, None] = {}
+    occurrences: dict[int, str] = {}
+    length = 0
     dialect = _dialect(manifest)
     root = (manifest.get("metadata") or {}).get("project_name")
     caller = ((manifest.get("nodes") or {}).get(model_id) or {}).get("package_name")
@@ -55,12 +61,17 @@ def resolve_model_sql(manifest: dict, sql: str, *, model_id: str | None = None) 
             raise FlowError(f"Unsupported Jinja {what}; only static ref() and source() calls are allowed.")
         name, args = call.groups()
         unique_id, item = _lookup(manifest, name, args, packages)
-        relation = relation_sql(item, dialect)
+        relation = relation_sql(item, dialect).strip()
         text = sql[cursor:opening.start()]
-        parts.extend((text.rstrip() if marker == "{{-" else text, relation))
+        if marker == "{{-":
+            text = text.rstrip()
+        parts.extend((text, relation))
+        length += len(text) + len(relation)
+        # SQLGlot's final table identifier ends at this offset in the rendered SQL.
+        occurrences[length - 1] = unique_id
         dependencies[unique_id] = None
         cursor = close
-    return ResolvedSQL("".join((*parts, sql[cursor:])), tuple(dependencies))
+    return ResolvedSQL("".join((*parts, sql[cursor:])), tuple(dependencies)), occurrences
 
 
 def relation_sql(item: dict, dialect: str | None) -> str:
