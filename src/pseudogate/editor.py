@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Literal, TypedDict
 
 from . import cli as _cli
 from .gateway import Gateway as _Gateway
 from .gateway import GatewayError as _GatewayError
-from .server import build_server as _build_server
+from .server import _editor_tool_specs
 
 __all__ = ["API_VERSION", "CAPABILITIES", "EditorGateway", "EditorStartupError", "ToolReply", "open_gateway"]
 
@@ -55,8 +56,7 @@ class EditorGateway:
         """The JSON tool definitions from the same server that supplies MCP tools/list."""
         if self.__gateway is None:
             raise RuntimeError("The editor gateway is closed.")
-        tools = await _build_server(self.__gateway).list_tools()
-        return [tool.model_dump(mode="json", by_alias=True, exclude_none=True) for tool in tools]
+        return _editor_tool_specs(self.__gateway)
 
     def list_tables(self) -> ToolReply:
         return self._call("list_tables")
@@ -104,14 +104,16 @@ def open_gateway(*, config: str | Path | None = None) -> Iterator[EditorGateway]
         raise EditorStartupError("Set PSEUDOGATE_SOURCE to a source pseudogate reads.") from None
     if source is None:
         raise EditorStartupError("No database is configured. Set PSEUDOGATE_SOURCE before starting the editor.")
-    try:
-        gateway = _cli.build_gateway(args)
-    except Exception as error:
-        _logger.error("editor gateway startup failed: %s", type(error).__name__)
-        raise EditorStartupError("The configured gateway could not start. Run pseudogate check in your terminal.") from None
-    editor = EditorGateway(gateway)
-    try:
+    with ExitStack() as stack:
+        try:
+            demo_folder = None
+            if args.demo:
+                demo_folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pseudogate-editor-demo-")))
+            gateway = _cli.build_gateway(args, demo_folder=demo_folder)
+        except Exception as error:
+            _logger.error("editor gateway startup failed: %s", type(error).__name__)
+            raise EditorStartupError("The configured gateway could not start. Run pseudogate check in your terminal.") from None
+        editor = EditorGateway(gateway)
+        stack.callback(editor._close)
         _cli._serving(gateway)
         yield editor
-    finally:
-        editor._close()

@@ -2,11 +2,14 @@
 
 import asyncio
 import json
+import logging
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
+import duckdb
 import pytest
 from mcp import Client, StdioServerParameters, stdio_client
 
@@ -34,7 +37,7 @@ def shop(tmp_path, monkeypatch):
 
 async def _mcp(shop, calls):
     variables = {name: os.environ[name] for name in ("PSEUDOGATE_SOURCE", "PSEUDOGATE_CONFIG", "PSEUDOGATE_TOKEN_KEY")}
-    params = StdioServerParameters(command=sys.executable, args=["-m", "pseudogate"], env=variables)
+    params = StdioServerParameters(command=sys.executable, args=["-I", "-m", "pseudogate"], env=variables)
     with shop.with_name("stdio.log").open("w") as log:
         async with Client(stdio_client(params, errlog=log)) as client:
             tools = (await client.list_tools()).tools
@@ -42,7 +45,7 @@ async def _mcp(shop, calls):
     return [tool.model_dump(mode="json", by_alias=True, exclude_none=True) for tool in tools], results
 
 
-def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop):
+def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop, monkeypatch):
     expected = FIXTURE["gateway"]
     assert editor.API_VERSION == expected["version"]
     assert set(expected["capabilities"]) <= set(editor.CAPABILITIES)
@@ -55,9 +58,26 @@ def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop):
         ("run_query", {"sql": TOTAL_SQL}),
     ]
     mcp_tools, mcp_replies = asyncio.run(_mcp(shop, requests))
+    engine_calls = []
     with editor.open_gateway() as gateway:
         tools = asyncio.run(gateway.tool_specs())
-        replies = [getattr(gateway, name)(**args) for name, args in requests]
+        replies = [getattr(gateway, name)(**args) for name, args in requests[:4]]
+
+        def observe(call):
+            def observed(*args, **kwargs):
+                engine_calls.append(call.__name__)
+                return call(*args, **kwargs)
+
+            return observed
+
+        with monkeypatch.context() as probe:
+            probe.setattr(duckdb, "connect", observe(duckdb.connect))
+            for name in ("execute", "sql", "query"):
+                connection = duckdb.DuckDBPyConnection
+                probe.setattr(connection, name, observe(getattr(connection, name)))
+            replies.append(gateway.run_query(expected["refusal"]["sql"]))
+        replies.append(gateway.run_query(TOTAL_SQL))
+    assert engine_calls == []
     assert tools == mcp_tools
     assert [{"name": tool["name"], "inputSchema": tool["inputSchema"]} for tool in tools] == expected["tools"]
     assert "customers" in replies[0]["text"]
@@ -81,7 +101,30 @@ def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop):
     assert all(entry["outcome"] == "refused" and entry["rewritten_sql"] is None for entry in refusals)
     assert gateway.run_query(TOTAL_SQL)["ok"] is False
     print(json.dumps({"tools": [tool["name"] for tool in tools], "success": replies[3],
-                      "refusal": replies[4], "orders": replies[5], "refused_before_execution": len(refusals)}))
+                      "refusal": replies[4], "orders": replies[5], "refused_before_execution": len(refusals),
+                      "duckdb_calls_during_editor_refusal": engine_calls}))
+
+
+def test_editor_demo_releases_its_files_and_leaves_the_host_logger_alone(shop, tmp_path, monkeypatch):
+    scratch = tmp_path / "demo-copies"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    monkeypatch.setenv("PSEUDOGATE_SOURCE", "demo")
+    with editor.open_gateway() as gateway:
+        assert len(list(scratch.glob("*/*.duckdb"))) == 1
+        with monkeypatch.context() as logging_probe:
+            root = logging.getLogger()
+            logging_probe.setattr(root, "handlers", [])
+            before = root.level
+            tools = asyncio.run(gateway.tool_specs())
+            assert root.handlers == [] and root.level == before
+        assert [tool["name"] for tool in tools] == [tool["name"] for tool in FIXTURE["gateway"]["tools"]]
+    assert list(scratch.iterdir()) == []
+    with pytest.raises(editor.EditorStartupError):
+        with editor.open_gateway(config=shop.with_name("missing.yaml")):
+            pytest.fail("Gateway started with a missing config")
+    assert list(scratch.iterdir()) == []
+    print("Demo file existed in the context only; startup failure also cleaned it, and discovery left root logging unchanged.")
 
 
 def test_person_v1_reads_current_rows_with_the_real_connection_limits(shop):
@@ -150,7 +193,9 @@ def test_person_cleaning_matches_the_known_value_fixture_and_checks_mode_and_key
 
 @pytest.mark.parametrize("command,args", [("token", ["EMAIL"]), ("reveal", [FIXTURE["person"]["known_value"]["token"]])])
 def test_cli_still_requires_a_terminal(shop, command, args):
-    result = subprocess.run([sys.executable, "-m", "pseudogate", command, *args], input="", capture_output=True, text=True)
+    result = subprocess.run(
+        [sys.executable, "-I", "-m", "pseudogate", command, *args], input="", capture_output=True, text=True
+    )
     assert result.returncode == 2
     assert result.stdout == ""
     assert "runs only when its input and output are a terminal" in result.stderr

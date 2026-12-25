@@ -949,7 +949,8 @@ class _UnchangedStorePassword(Exception):
 
 
 def _prepare(
-    args: argparse.Namespace, *, demo_labels: bool = True, detect: bool = True, serve: bool = True, environ=os.environ
+    args: argparse.Namespace, *, demo_labels: bool = True, detect: bool = True, serve: bool = True,
+    environ=os.environ, demo_folder: Path | None = None,
 ) -> tuple[Settings, object, Catalog]:
     """Settings, an open backend and its catalog with every label applied.
 
@@ -960,9 +961,10 @@ def _prepare(
     if args.demo and args.duckdb is None:
         from .demo import DEMO_CONFIGS, build_demo_duckdb
 
-        workdir = Path(tempfile.mkdtemp(prefix="pseudogate-demo-"))
-        atexit.register(shutil.rmtree, workdir, ignore_errors=True)
-        args.duckdb = str(build_demo_duckdb(workdir / f"{args.demo}.duckdb", args.demo))
+        if demo_folder is None:
+            demo_folder = Path(tempfile.mkdtemp(prefix="pseudogate-demo-"))
+            atexit.register(shutil.rmtree, demo_folder, ignore_errors=True)
+        args.duckdb = str(build_demo_duckdb(demo_folder / f"{args.demo}.duckdb", args.demo))
         if demo_labels:
             args.config = args.config or str(DEMO_CONFIGS[args.demo])
 
@@ -1054,10 +1056,13 @@ def _value_detector(settings: Settings, wanted: bool):
         return PatternDetector()
 
 
-def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gateway:
+def build_gateway(
+    args: argparse.Namespace, *, value_hints: bool = True, demo_folder: Path | None = None
+) -> Gateway:
     """The gateway the arguments describe. ``value_hints`` False skips schema's value hints, for
-    serve-pg, which has no schema tool; ``value_hints: false`` in the config skips them too."""
-    settings, backend, catalog = _prepare(args)
+    serve-pg, which has no schema tool; ``value_hints: false`` in the config skips them too.
+    A caller that supplies a demo folder owns its cleanup after the database closes."""
+    settings, backend, catalog = _prepare(args, demo_folder=demo_folder)
     value_hints = value_hints and settings.value_hints
     named = names_among(settings.search_words)
     if named:

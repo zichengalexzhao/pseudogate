@@ -74,18 +74,23 @@ def main():
         pins = output / "wheels.json"
         pins.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         print(pins.read_text(), flush=True)
-        pin = json.loads(pins.read_text())["candidate"]["sha256"]
-        try:
-            verify(candidate, ("0" if pin[0] != "0" else "1") + pin[1:])
-        except ValueError:
-            print("Incorrect digest rejected before installation.", flush=True)
-        else:
-            raise SystemExit("Incorrect digest accepted.")
+        pins = json.loads(pins.read_text())
+        candidate_pin, base_pin = pins["candidate"]["sha256"], pins["base"]["sha256"]
         requirements = scratch / "runtime.txt"
         with requirements.open("w") as file:
             run("uv", "export", "--locked", "--no-dev", "--no-emit-project", cwd=scratch / head, stdout=file)
-        candidate_python = install(candidate, pin, scratch / "candidate-venv", requirements)
-        base_python = install(previous, manifest["base"]["sha256"], scratch / "base-venv", requirements)
+        rejected_env = scratch / "rejected-venv"
+        try:
+            wrong_pin = ("0" if candidate_pin[0] != "0" else "1") + candidate_pin[1:]
+            install(candidate, wrong_pin, rejected_env, requirements)
+        except ValueError:
+            if rejected_env.exists():
+                raise SystemExit("An environment was created before the digest was checked.")
+            print("Installer rejected an incorrect digest before creating an environment.", flush=True)
+        else:
+            raise SystemExit("Incorrect digest accepted.")
+        candidate_python = install(candidate, candidate_pin, scratch / "candidate-venv", requirements)
+        base_python = install(previous, base_pin, scratch / "base-venv", requirements)
         identify = "from importlib.metadata import version; print('Installed pseudogate ' + version('pseudogate'))"
         run(base_python, "-I", "-c", identify, cwd=scratch)
         run(
@@ -96,7 +101,10 @@ def main():
             cwd=scratch,
         )
         run(candidate_python, "-I", "-c", identify, cwd=scratch)
-        run("uv", "pip", "install", "--python", candidate_python, "pytest", cwd=scratch)
+        constraints = scratch / "dev-constraints.txt"
+        with constraints.open("w") as file:
+            run("uv", "export", "--locked", "--only-group", "dev", "--no-hashes", cwd=scratch / head, stdout=file)
+        run("uv", "pip", "install", "--python", candidate_python, "--constraint", constraints, "pytest", cwd=scratch)
         tests = scratch / "contract"
         tests.mkdir()
         (tests / "fixtures").mkdir()

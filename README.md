@@ -114,7 +114,7 @@ pseudogate protects only what passes through it. The agent talks to pseudogate o
 MCP, or over the Postgres protocol through `pseudogate serve-pg`, and pseudogate talks to
 the database. A script, notebook or BI tool the agent would point at the database can be
 given pseudogate's address and password instead: it then gets tokens, read-only, and
-every query lands in the audit log, like the agent's own (see
+its queries go to the configured audit log, like the agent's own (see
 [Postgres endpoint](#postgres-endpoint)).
 
 If an agent, a tool or a client still opens its own database connection (a Postgres
@@ -125,6 +125,9 @@ the file, and let only pseudogate's own database role (one that can only `SELECT
 tables you serve) connect.
 `pseudogate check-env` looks for those credentials where an agent would find them, and
 pseudogate warns at startup when its working folder holds them (see Credential check).
+The [Python editor API](#python-editor-api) offers a separate direct DuckDB reader for
+trusted person code. It is read-only, but the gateway does not filter or audit its rows.
+Keep the reader and its results away from the agent.
 
 The queries pseudogate accepts are SQL, because that is what the databases it
 serves speak. The agent does not need to write Python or any other code, and
@@ -2243,7 +2246,7 @@ proxy works the same way when it passes the `Host` header on.
   files on the server or change its settings. On these servers the check also refuses
   `LOAD_FILE`, `SLEEP`, `BENCHMARK`, user and system variables, `INTO OUTFILE`,
   `HANDLER` and optimizer hints, and no comment of the query is sent on.
-- Every query is checked before it is sent: one statement, `SELECT` only, no write,
+- Every gateway query is checked before it is sent: one statement, `SELECT` only, no write,
   `SET` or `COPY` inside it, only known pure functions, and only the tables pseudogate
   serves. [docs/read-only-bypass-tests.md](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/read-only-bypass-tests.md) lists the
   attempts to get around this that the tests send, such as `COMMIT; DROP TABLE`, a
@@ -2269,6 +2272,10 @@ proxy works the same way when it passes the `Host` header on.
   with SCRAM-SHA-256; catalog queries read a copy of the catalog that holds only the
   served tables, and stop after 10 seconds or 10,000 rows.
 
+The separate Python person reader accepts one `SELECT` on a locked read-only DuckDB
+connection and uses the row and time caps. It does not use the gateway's table,
+function or token filters.
+
 ## Audit log
 
 Set `audit_log` in the config file, or pass `--audit-log FILE`, and pseudogate appends
@@ -2285,7 +2292,9 @@ own, when a run of the statement comes back with column types other than the one
 client was told, such as an `int8` parameter bound to a small number, to learn whether
 the statement's columns changed. The queries pseudogate sends on its own after
 startup, to detect personal data by values and to read `schema`'s value lists and date
-ranges, get no line. It is off unless set. A line holds:
+ranges, get no line. The Python editor façade uses the same gateway audit; direct
+person reads and person-side cleaning or token computations do not write audit lines.
+The audit log is off unless set. A line holds:
 
 | Field | What it holds |
 | --- | --- |
