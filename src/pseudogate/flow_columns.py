@@ -62,9 +62,17 @@ def _relation_matches(table: RelationPath, path: RelationPath) -> bool:
     return name == path[0] and (not schema or schema == path[1]) and (not catalog or catalog == path[2])
 
 
-def _bound_relation(table: exp.Table, node_id: str, path: RelationPath) -> bool:
-    resolved = table.meta.get("flow_dbt_id")
-    return resolved == node_id if resolved is not None else _relation_matches((table.name, table.db, table.catalog), path)
+@dataclass(frozen=True)
+class _CallBinding:
+    node_id: str
+
+
+def _bound_relation(table: exp.Table, node_id: str, path: RelationPath, *, preview: bool) -> bool:
+    # SQLGlot accepts comment metadata, but only the resolver can attach a typed binding.
+    resolved = table.meta.get("flow_dbt_id") if preview else None
+    if isinstance(resolved, _CallBinding):
+        return resolved.node_id == node_id
+    return _relation_matches((table.name, table.db, table.catalog), path)
 
 
 def _set_names(scope: Scope, schema: MappingSchema) -> list[str]:
@@ -269,7 +277,8 @@ class _QueryInputs:
                  for parent in self.parents]
         index = 0
         for table in tables.values():
-            matches = [parent for parent, path in paths if _bound_relation(table, parent.unique_id, path)]
+            matches = [parent for parent, path in paths
+                       if _bound_relation(table, parent.unique_id, path, preview=self.paths is not None)]
             # A placeholder separates same-named relations and leaves unmatched relations without a schema.
             while (key := f"__flow_table_{index}") in used_names:
                 index += 1

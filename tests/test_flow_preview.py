@@ -9,9 +9,10 @@ from pathlib import Path
 import pytest
 
 from pseudogate.cli import main
-from pseudogate.flow import read_manifest
+from pseudogate.flow import follow, graph, read_manifest
 from pseudogate.flow_preview import what_if
 from pseudogate.flow_sql import resolve_model_sql
+from pseudogate.labels import dbt_docs, labels_from_config
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "tests/fixtures/flow/manifest.json"
@@ -194,6 +195,34 @@ def test_quoted_postgres_headings_and_origins_remain_distinct():
     ]
     assert result["leaks"]["opened"] == [{"node": CONTACTS, **leak}]
     assert result["leaks"]["after"] == 2
+
+
+def test_preview_applies_config_labels_to_quoted_columns_like_the_gateway():
+    manifest = read_manifest(MANIFEST)
+    manifest["metadata"]["adapter_type"] = "postgres"
+    manifest["sources"][CUSTOMERS]["columns"]["Email"] = {"name": "Email"}
+    labels = labels_from_config({"customers.email": "EMAIL"})
+    result = what_if(manifest, CONTACTS, '''select min(c."Email") as "Contact"
+        from {{ source('shop', 'customers') }} c''', labels=labels)
+    assert result["leaks"]["opened"] == [{"node": CONTACTS, "column": "Contact",
+                                          "from": {"node": CUSTOMERS, "column": "Email", "kind": "EMAIL"},
+                                          "path": [CUSTOMERS, CONTACTS], "masked": False, "leak": True}]
+
+
+@pytest.mark.parametrize("surface", ["graph", "preview"])
+def test_comment_metadata_is_not_a_dbt_relation_binding(surface):
+    manifest = read_manifest(MANIFEST)
+    sql = '''select min(c.email) as contact_email
+        from "shop"."main"."stg_customers" /* sqlglot.meta flow_dbt_id=annotation */ c'''
+    source = [{"node": STAGING, "column": "email"}]
+    if surface == "graph":
+        manifest["nodes"][CONTACTS]["compiled_code"] = sql
+        before = graph(follow(manifest, dbt_docs(manifest).labels))
+        assert before["columns"][CONTACTS] == [{"column": "contact_email", "from": source}]
+    else:
+        result = what_if(manifest, CONTACTS, sql)
+        assert result["columns"]["added"] == [_column("contact_email", personal=[_origin("contact_email")])]
+        assert result["leaks"]["opened"] == [{"node": CONTACTS, **_origin("contact_email")}]
 
 
 def test_union_by_name_follows_the_personal_column_not_its_position():

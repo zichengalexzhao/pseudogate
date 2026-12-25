@@ -10,7 +10,9 @@ from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError
 
 from . import flow
-from .flow_columns import RelationPath, _PreviewColumns, _column_key, _relation_key, _relation_matches, direct_columns
+from .flow_columns import (
+    RelationPath, _CallBinding, _PreviewColumns, _column_key, _relation_key, _relation_matches, direct_columns,
+)
 from .flow_sql import _resolve_model_sql, relation_sql
 from .labels import Label, dbt_docs
 
@@ -118,9 +120,10 @@ def _dependencies(tree: exp.Query, paths: dict[str, RelationPath], occurrences: 
     used: dict[str, None] = {}
     for table in flow._physical_tables(tree, dialect):
         path = _relation_key(table, dialect)
-        called = occurrences.get(table.this.meta.get("end"))
-        if called in paths and paths[called] == path:
-            table.meta["flow_dbt_id"] = called
+        end = table.this.meta.get("end")
+        called = occurrences.get(end) if type(end) is int else None
+        if called is not None and called in paths and paths[called] == path:
+            table.meta["flow_dbt_id"] = _CallBinding(called)
             used[called] = None
             continue
         matches = [key for key, candidate in paths.items() if _relation_matches(path, candidate)]

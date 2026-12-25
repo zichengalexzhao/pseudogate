@@ -244,8 +244,8 @@ class _Analysis:
             matching = [label for label in self.labels if label.matches(table, column)]
         else:
             key = self.column_key(column)
-            matching = [label for label in self.labels
-                        if self.column_key(label.column) == key and label.matches(table, label.column)]
+            matching = [label for label in self.labels if label.matches(table, column)
+                        and (label.source == "config" or self.column_key(label.column) == key)]
         if not matching:
             return None
         label = max(matching, key=lambda m: m.specificity)
@@ -354,7 +354,7 @@ class _ModelAnalysis:
         paths = [(node, exact[node.unique_id]) for node in upstream if node.unique_id in exact] if exact is not None else []
         for table in list(_physical_tables(tree, self.dialect)):
             if exact is not None:
-                matches = [n for n, path in paths if _bound_relation(table, n.unique_id, path)]
+                matches = [n for n, path in paths if _bound_relation(table, n.unique_id, path, preview=True)]
             else:
                 name = ascii_lower(table.name)
                 schema = table.args.get("db")
