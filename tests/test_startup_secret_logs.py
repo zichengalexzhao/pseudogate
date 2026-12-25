@@ -225,3 +225,47 @@ def test_startup_password_advice_explains_a_hidden_connection_name(database, sen
     else:
         assert "pseudogate secret set --connection shop database-password" in text
         assert "YOUR_CONNECTION_NAME" not in text
+
+
+@pytest.mark.parametrize("state", ["empty", "short-key"])
+@pytest.mark.parametrize("sensitive_name", [True, False])
+def test_key_recovery_command_survives_a_credential_in_its_fixed_syntax(state, sensitive_name, monkeypatch, tmp_path):
+    from memory_keyring import MemoryKeyring
+
+    backend = MemoryKeyring()
+    monkeypatch.setitem(keystore.SYSTEM_STORES, "memory_keyring.MemoryKeyring", "the test store")
+    monkeypatch.setattr(keystore, "_backend", lambda: backend)
+    name = "key" if sensitive_name else "shop"
+    if state == "short-key":
+        backend.set_password("pseudogate", f"{name}/token-key", "short")
+    args = cli.parse_args(["--demo", "--connection", name], check=True)
+    report = cli.run_check(args, {"PGPASSWORD": "key"}, tmp_path, tmp_path)
+    shown = "YOUR_CONNECTION_NAME" if sensitive_name else "shop"
+    assert f"pseudogate secret set --connection {shown} token-key" in report.text()
+    if sensitive_name:
+        assert "replace YOUR_CONNECTION_NAME with the connection name from your settings" in report.text()
+        assert "--connection key " not in report.text() and "--connection key " not in report.json()
+
+
+@pytest.mark.parametrize("database", ["postgres", "mysql"])
+@pytest.mark.parametrize("sensitive_name", [True, False])
+def test_password_recovery_command_survives_a_credential_in_its_fixed_syntax(database, sensitive_name):
+    from argparse import Namespace
+
+    if database == "postgres":
+        psycopg = pytest.importorskip("psycopg")
+        error = psycopg.OperationalError("no password supplied")
+        source = Source("postgres", "host=localhost dbname=shop")
+        environ = {"MYSQL_PWD": "password"}
+    else:
+        pymysql = pytest.importorskip("pymysql")
+        error = pymysql.err.OperationalError(1045, "Access denied (using password: NO)")
+        source = Source("mysql", "mysql://reader@localhost/shop")
+        environ = {"PGPASSWORD": "password"}
+    name = "password" if sensitive_name else "shop"
+    text = cli.startup_failure(error, source, Namespace(connection=name), environ)
+    shown = "YOUR_CONNECTION_NAME" if sensitive_name else "shop"
+    assert f"pseudogate secret set --connection {shown} database-password" in text
+    if sensitive_name:
+        assert "replace YOUR_CONNECTION_NAME with the connection name from your settings" in text
+        assert "--connection password " not in text
