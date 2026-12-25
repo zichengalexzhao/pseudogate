@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify
+from sqlglot.optimizer.qualify_tables import qualify_tables
 from sqlglot.optimizer.scope import Scope, build_scope
 from sqlglot.schema import MappingSchema
 
@@ -20,6 +22,17 @@ if TYPE_CHECKING:
 Inputs = frozenset[tuple[str, str]] | None
 
 
+@dataclass
+class _Projections:
+    expressions: list[exp.Expr]
+    positions: dict[str, int | None]
+    first_star: int
+
+
+def _column_key(dialect: Dialect, name: str) -> str:
+    return dialect.normalize_identifier(exp.to_identifier(name, quoted=True)).name
+
+
 def direct_columns(nodes: list[Node], dialect_name: str | None) -> dict[str, list[dict]]:
     """Walk dbt nodes upstream first so models can use their parents' output names."""
     dialect = Dialect.get_or_raise(dialect_name)
@@ -27,18 +40,22 @@ def direct_columns(nodes: list[Node], dialect_name: str | None) -> dict[str, lis
     graph = {}
     by_id = {node.unique_id: node for node in nodes}
     for node in nodes:
-        columns: dict[str, Inputs] = dict.fromkeys(
-            node.columns, frozenset() if node.resource_type in ("source", "seed") else None
-        )
+        root_inputs = frozenset() if node.resource_type in ("source", "seed") else None
+        columns: dict[str, tuple[str, Inputs]] = {
+            _column_key(dialect, name): (name, root_inputs) for name in node.columns
+        }
         if node.resource_type == "model" and node.language == "sql" and node.sql:
-            parents = [by_id[key] for key in node.depends_on if key in by_id]
-            columns.update(_QueryInputs(dialect, parents, names).outputs(node.sql))
-        names[node.unique_id] = list(columns)
+            parents = [by_id[key] for key in dict.fromkeys(node.depends_on) if key in by_id]
+            for name, inputs in _QueryInputs(dialect, parents, names).outputs(node.sql).items():
+                key = _column_key(dialect, name)
+                spelling = columns[key][0] if key in columns else name
+                columns[key] = (spelling, inputs)
+        names[node.unique_id] = [name for name, _ in columns.values()]
         graph[node.unique_id] = [
             {"column": name, "from": None if inputs is None else [
                 {"node": parent, "column": column} for parent, column in sorted(inputs)
             ]}
-            for name, inputs in columns.items()
+            for name, inputs in columns.values()
         ]
     return graph
 
@@ -59,6 +76,8 @@ class _QueryInputs:
         self.names = names
         self.relations: dict[str, tuple[str, dict[str, str]]] = {}
         self.memo: dict[tuple[Scope, int, bool], Inputs] = {}
+        self.projections: dict[Scope, _Projections] = {}
+        self.join_sides: dict[Scope, dict[str, str]] = {}
         self.unnamed: set[str] = set()
 
     def outputs(self, sql: str) -> dict[str, Inputs]:
@@ -69,9 +88,14 @@ class _QueryInputs:
         if not isinstance(tree, exp.Query):
             return {}
         known: dict[str, Inputs] = dict.fromkeys(
-            p.output_name for p in tree.selects if isinstance(p, (exp.Alias, exp.Column)) and not p.is_star
+            p.unnest().output_name for p in tree.selects
+            if isinstance(p.unnest(), (exp.Alias, exp.Column)) and not p.unnest().is_star
         )
         try:
+            tree = normalize_identifiers(tree, dialect=self.dialect)
+            self._hide_pivots(tree)
+            # Resolve qualified column paths against their original table paths, before introducing placeholders.
+            tree = qualify_tables(tree, dialect=self.dialect)
             scope = build_scope(tree)
             if scope is None:
                 return known
@@ -79,17 +103,20 @@ class _QueryInputs:
             for column in tree.find_all(exp.Column):
                 if not column.table:
                     column.meta["flow_unqualified"] = True
+            for join in tree.find_all(exp.Join):
+                if join.args.get("using") or join.method == "NATURAL":
+                    join.meta["flow_merged_key"] = True
+            for expression in tree.find_all(exp.Coalesce):
+                expression.meta["flow_explicit"] = True
             schema = self._bind_tables(scope)
             tree = qualify(tree, dialect=self.dialect, schema=schema, allow_partial_qualification=True,
                            validate_qualify_columns=False)
             scope = build_scope(tree)
             if scope is None:
                 return known
-            projections = [self._name(p) for p in scope.expression.selects]
-            counts = Counter(projections)
             return {
-                name: self._projection(scope, i) if counts[name] == 1 else None
-                for i, name in enumerate(projections) if name
+                name: self._projection(scope, index) if index is not None else None
+                for name, index in self._selects(scope).positions.items()
             }
         except (SqlglotError, RecursionError):
             return known
@@ -98,16 +125,36 @@ class _QueryInputs:
         name = projection.output_name
         return name if not projection.is_star and name not in self.unnamed else ""
 
+    def _hide_pivots(self, tree: exp.Expr) -> None:
+        # Static pivot values become output identifiers in SQLGlot. Treat the pivoted relation as opaque.
+        used_names = {i.name for i in tree.find_all(exp.Identifier)}
+        relations = {id(pivot.parent): pivot.parent for pivot in tree.find_all(exp.Pivot) if pivot.arg_key == "pivots"}
+        index = 0
+        for relation in relations.values():
+            pivots = relation.args["pivots"]
+            alias = pivots[-1].args.get("alias") or relation.args.get("alias")
+            if not alias and isinstance(relation, exp.Table) and isinstance(relation.this, exp.Identifier):
+                alias = exp.TableAlias(this=relation.this.copy())
+            while (key := f"__flow_pivot_{index}") in used_names:
+                index += 1
+            index += 1
+            opaque = exp.Table(this=exp.to_identifier(key, quoted=True), alias=alias.copy() if alias else None)
+            opaque.meta["flow_opaque"] = True
+            relation.replace(opaque)
+
     def _hide_unnamed(self, tree: exp.Expr, scope: Scope) -> None:
         # The qualifier can use literal text as a default name, then expose it in a downstream star.
-        used = {self._identifier(i.name) for i in tree.find_all(exp.Identifier)}
-        used.update(self._identifier(name) for parent in self.parents for name in self.names.get(parent.unique_id, []))
+        used = {_column_key(self.dialect, i.name) for i in tree.find_all(exp.Identifier)}
+        used.update(_column_key(self.dialect, name)
+                    for parent in self.parents for name in self.names.get(parent.unique_id, []))
         index = 0
         for inner in scope.traverse():
             if not isinstance(inner.expression, exp.Select):
                 continue
             for projection in inner.expression.selects:
-                if isinstance(projection, (exp.Alias, exp.Column)) or projection.is_star:
+                if isinstance(projection.unnest(), (exp.Alias, exp.Column)) or projection.unnest().is_star:
+                    if projection.unnest() is not projection:
+                        projection.replace(projection.unnest())
                     continue
                 while (key := f"__flow_unnamed_{index}") in used:
                     index += 1
@@ -117,8 +164,12 @@ class _QueryInputs:
                 projection.replace(replacement)
                 replacement.set("this", projection)
 
-    def _identifier(self, value: str) -> str:
-        return self.dialect.normalize_identifier(exp.to_identifier(value, quoted=True)).name
+    def _parent_path(self, parent: Node) -> tuple[str, str, str]:
+        table = exp.Table(this=exp.to_identifier(parent.name, quoted=True),
+                          db=exp.to_identifier(parent.schema, quoted=True),
+                          catalog=exp.to_identifier(parent.database, quoted=True))
+        normalize_identifiers(table, dialect=self.dialect)
+        return table.name, table.db, table.catalog
 
     def _bind_tables(self, scope: Scope) -> MappingSchema:
         schema = MappingSchema(dialect=self.dialect, normalize=False)
@@ -127,16 +178,13 @@ class _QueryInputs:
             for _, source in inner.selected_sources.values()
             if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)
         }
-        used_names = {self._identifier(table.name) for table in scope.expression.find_all(exp.Table)}
+        used_names = {i.name for i in scope.expression.find_all(exp.Identifier)}
+        paths = [(parent, self._parent_path(parent)) for parent in self.parents]
         index = 0
         for table in tables.values():
-            name, schema_name, catalog = (
-                self.dialect.normalize_identifier(part.copy()).name if isinstance(part, exp.Identifier) else ""
-                for part in (table.this, table.args.get("db"), table.args.get("catalog"))
-            )
-            matches = [parent for parent in self.parents if self._identifier(parent.name) == name
-                       and (not schema_name or self._identifier(parent.schema) == schema_name)
-                       and (not catalog or self._identifier(parent.database) == catalog)]
+            matches = [parent for parent, (name, schema_name, catalog) in paths
+                       if table.name == name and (not table.db or table.db == schema_name)
+                       and (not table.catalog or table.catalog == catalog)]
             # A placeholder separates same-named relations and leaves unmatched relations without a schema.
             while (key := f"__flow_table_{index}") in used_names:
                 index += 1
@@ -147,13 +195,49 @@ class _QueryInputs:
             table.set("db", None)
             table.set("catalog", None)
             alias = table.args["alias"]
-            if len(matches) == 1 and not table.args.get("pivots") and not alias.columns:
+            if len(matches) == 1 and not table.meta.get("flow_opaque") and not alias.columns:
                 parent = matches[0].unique_id
-                columns = {self._identifier(col): col for col in self.names.get(parent, [])}
+                columns = {_column_key(self.dialect, col): col for col in self.names.get(parent, [])}
                 self.relations[key] = (parent, columns)
                 if columns:
                     schema.add_table(table, dict.fromkeys(columns, "UNKNOWN"))
         return schema
+
+    def _selects(self, scope: Scope) -> _Projections:
+        cached = self.projections.get(scope)
+        if cached is not None:
+            return cached
+        query = scope.expression
+        if isinstance(query, exp.SetOperation):
+            return self._selects(scope.set_operation_scopes[0])
+        expressions = []
+        for projection in query.selects:
+            # One unknown star can stop the qualifier expanding unrelated, fully known stars.
+            if isinstance(projection, exp.Column) and projection.is_star and not any(projection.this.args.values()):
+                selected = scope.selected_sources.get(projection.table)
+                if selected is not None and (names := self._source_names(selected[1])):
+                    expressions.extend(exp.column(name, table=projection.table) for name in names)
+                    continue
+            expressions.append(projection)
+        positions: dict[str, int | None] = {}
+        first_star = len(expressions)
+        for index, expression in enumerate(expressions):
+            if expression.is_star:
+                first_star = min(first_star, index)
+            if name := self._name(expression):
+                positions[name] = index if name not in positions else None
+        projections = _Projections(expressions, positions, first_star)
+        self.projections[scope] = projections
+        return projections
+
+    def _source_names(self, source: Scope | exp.Expr) -> Iterable[str]:
+        if isinstance(source, Scope):
+            projections = self._selects(source)
+            if len(projections.positions) == len(projections.expressions):
+                return projections.positions.keys()
+        elif isinstance(source, exp.Table) and source.name in self.relations:
+            return self.relations[source.name][1].keys()
+        return ()
 
     def _projection(self, scope: Scope, index: int, *, by_position: bool = False) -> Inputs:
         key = (scope, index, by_position)
@@ -162,44 +246,77 @@ class _QueryInputs:
             query = scope.expression
             if isinstance(query, exp.SetOperation):
                 if not query.args.get("by_name"):
+                    arms = scope.set_operation_scopes
+                    # The right arm of EXCEPT or INTERSECT selects rows; the left arm supplies the values.
                     self.memo[key] = _merge(
-                        self._projection(arm, index, by_position=True) for arm in scope.set_operation_scopes
+                        self._projection(arm, index, by_position=True)
+                        for arm in (arms if isinstance(query, exp.Union) else arms[:1])
                     )
-            elif isinstance(query, exp.Select) and index < len(query.selects):
-                projection = query.selects[index]
-                if not projection.is_star and not (by_position and any(p.is_star for p in query.selects[:index])):
-                    self.memo[key] = self._expression(projection, scope)
+            elif isinstance(query, exp.Select):
+                projections = self._selects(scope)
+                if index < len(projections.expressions) and (not by_position or index < projections.first_star):
+                    self.memo[key] = self._expression(projections.expressions[index], scope)
         return self.memo[key]
 
     def _expression(self, expression: exp.Expr, scope: Scope) -> Inputs:
         if isinstance(expression, exp.Column):
             return self._column(expression, scope)
-        if isinstance(expression, (exp.TableColumn, exp.Pseudocolumn)):
+        if isinstance(expression, (exp.TableColumn, exp.Pseudocolumn, exp.Star)):
             return None
+        if isinstance(expression, exp.Count) and isinstance(expression.this, exp.Star):
+            return _merge(self._expression(child, scope) for child in expression.iter_expressions()
+                          if child is not expression.this)
+        if isinstance(expression, exp.Exists):
+            return frozenset()
         if isinstance(expression, exp.Query):
             query = expression.unnest()
             child = next((s for s in scope.subquery_scopes if s.expression is query), None)
-            if child is None or len(child.expression.selects) != 1:
+            if child is None or len(self._selects(child).expressions) != 1:
                 return None
-            return self._projection(child, 0)
+            return self._projection(child, 0, by_position=True)
+        if isinstance(expression, exp.Coalesce) and not expression.meta.get("flow_explicit"):
+            return self._merged_key(expression, scope)
         return _merge(self._expression(child, scope) for child in expression.iter_expressions())
+
+    def _merged_key(self, expression: exp.Coalesce, scope: Scope) -> Inputs:
+        columns = list(expression.iter_expressions())
+        if not columns or not isinstance(columns[0], exp.Column):
+            return None
+        if scope not in self.join_sides:
+            self.join_sides[scope] = {
+                join.alias_or_name: join.side for join in scope.expression.args.get("joins", [])
+                if join.meta.get("flow_merged_key")
+            }
+        sides = self.join_sides[scope]
+        selected = [columns[0]]
+        for column in columns[1:]:
+            if not isinstance(column, exp.Column) or column.name != selected[0].name:
+                return None
+            side = sides.get(column.table)
+            if side is None:
+                return None
+            if side == "RIGHT":
+                selected = [column]
+            elif side != "LEFT":
+                selected.append(column)
+        return _merge(self._column(column, scope) for column in selected)
 
     def _column(self, column: exp.Column, scope: Scope) -> Inputs:
         if column.is_star or not column.table or column.db or column.catalog:
             return None
         current: Scope | None = scope
         while current is not None:
-            sources = {alias: source for alias, (_, source) in current.selected_sources.items()}
-            if column.meta.get("flow_unqualified") and any(not self._has_columns(src) for src in sources.values()):
+            sources = current.selected_sources
+            if column.meta.get("flow_unqualified") and any(not self._source_names(src) for _, src in sources.values()):
                 return None
             if column.table in sources:
-                source = sources[column.table]
+                _, source = sources[column.table]
                 if isinstance(source, Scope):
-                    projections = source.expression.selects
-                    positions = [i for i, p in enumerate(projections) if self._name(p) == column.name]
-                    if len(positions) != 1 or any(p.is_star for p in projections):
+                    projections = self._selects(source)
+                    index = projections.positions.get(column.name)
+                    if index is None or projections.first_star < len(projections.expressions):
                         return None
-                    return self._projection(source, positions[0])
+                    return self._projection(source, index)
                 if isinstance(source, exp.Table) and source.name in self.relations:
                     parent, names = self.relations[source.name]
                     name = names.get(column.name)
@@ -207,8 +324,3 @@ class _QueryInputs:
                 return None
             current = current.parent if current.can_be_correlated else None
         return None
-
-    def _has_columns(self, source: Scope | exp.Expr) -> bool:
-        if isinstance(source, Scope):
-            return bool(source.expression.selects) and all(self._name(p) for p in source.expression.selects)
-        return isinstance(source, exp.Table) and source.name in self.relations and bool(self.relations[source.name][1])

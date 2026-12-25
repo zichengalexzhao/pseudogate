@@ -99,3 +99,87 @@ def test_inputs_pass_through_cte_aliases_and_union_positions():
         "city": [(STG_CUSTOMERS, "city")],
         "description": [(STG_CUSTOMERS, "city"), (STG_CUSTOMERS, "email"), (STG_CUSTOMERS, "full_name")],
     }
+
+
+def test_nested_pivot_does_not_turn_a_value_into_an_output_name():
+    assert column_inputs(flow.read_manifest(SHOP), """
+        with counts as (
+            select * from (select city, email from "shop"."main"."stg_customers")
+            pivot (count(*) for email in ('ada@example.com')) as p
+        )
+        select counts.*, 1 as source_count from counts
+    """)[CONTACTS] == {"source_count": []}
+
+
+def test_a_qualified_table_reference_keeps_its_physical_binding():
+    assert column_inputs(flow.read_manifest(SHOP), """
+        with __flow_table_0 as (select 'not a city' as city)
+        select "shop"."main"."stg_customers".city from "shop"."main"."stg_customers"
+    """)[CONTACTS] == {"city": [(STG_CUSTOMERS, "city")]}
+
+
+def test_bigquery_table_paths_keep_case_while_columns_are_case_insensitive():
+    manifest = flow.read_manifest(SHOP)
+    manifest['metadata']['adapter_type'] = 'bigquery'
+    manifest['nodes'][STG_CUSTOMERS].update(
+        alias='Stg_Customers', compiled_code='select city from `shop.main.customers`'
+    )
+    assert column_inputs(manifest, 'select c.CITY from `shop.main.Stg_Customers` as c')[CONTACTS] == {
+        'city': [(STG_CUSTOMERS, 'city')]
+    }
+    assert column_inputs(manifest, 'select c.CITY from `shop.main.stg_customers` as c')[CONTACTS] == {
+        'city': None
+    }
+
+
+def test_set_filters_and_exists_do_not_add_projected_inputs_from_their_subqueries():
+    assert column_inputs(flow.read_manifest(SHOP), """
+        select city, exists(select email from "shop"."main"."stg_customers") as has_contact
+        from "shop"."main"."stg_customers"
+        except select full_name, false from "shop"."main"."stg_customers"
+        intersect select phone, false from "shop"."main"."stg_customers"
+    """)[CONTACTS] == {"city": [(STG_CUSTOMERS, "city")], "has_contact": []}
+
+
+def test_using_and_natural_join_keys_follow_the_side_that_supplies_the_output():
+    manifest = flow.read_manifest(SHOP)
+    assert column_inputs(manifest, """
+        with a as (select city as contact from "shop"."main"."stg_customers"),
+             b as (select email as contact from "shop"."main"."stg_customers")
+        select * from a left join b using (contact)
+    """)[CONTACTS] == {"contact": [(STG_CUSTOMERS, "city")]}
+    assert column_inputs(manifest, """
+        with a as (select city as contact from "shop"."main"."stg_customers"),
+             b as (select email as contact from "shop"."main"."stg_customers")
+        select contact from a natural right join b
+    """)[CONTACTS] == {"contact": [(STG_CUSTOMERS, "email")]}
+    assert column_inputs(manifest, """
+        with a as (select city as contact from "shop"."main"."stg_customers"),
+             b as (select email as contact from "shop"."main"."stg_customers")
+        select contact from a full join b using (contact)
+    """)[CONTACTS] == {"contact": [(STG_CUSTOMERS, "city"), (STG_CUSTOMERS, "email")]}
+
+
+def test_an_unknown_star_keeps_other_known_output_names():
+    assert column_inputs(flow.read_manifest(SHOP), """
+        with customers as (select city from "shop"."main"."stg_customers"),
+             unknown_orders as (select * from raw.orders)
+        select unknown_orders.*, customers.*, (customers.city) from customers cross join unknown_orders
+    """)[CONTACTS] == {"city": None}
+    assert column_inputs(flow.read_manifest(SHOP), """
+        with customers as (select city from "shop"."main"."stg_customers"),
+             unknown_orders as (select * from raw.orders)
+        select unknown_orders.*, customers.* from customers cross join unknown_orders
+    """)[CONTACTS] == {"city": [(STG_CUSTOMERS, "city")]}
+    assert column_inputs(flow.read_manifest(SHOP), """
+        select (city) from "shop"."main"."stg_customers"
+    """)[CONTACTS] == {"city": [(STG_CUSTOMERS, "city")]}
+
+
+def test_a_documented_column_and_equivalent_sql_spelling_emit_one_row():
+    manifest = flow.read_manifest(SHOP)
+    manifest["nodes"][CONTACTS]["columns"] = {"City": {"name": "City"}}
+    manifest["nodes"][CONTACTS]["compiled_code"] = 'select city from "shop"."main"."stg_customers"'
+    assert flow.graph(flow.follow(manifest, []))["columns"][CONTACTS] == [
+        {"column": "City", "from": [{"node": STG_CUSTOMERS, "column": "city"}]},
+    ]

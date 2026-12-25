@@ -1595,8 +1595,9 @@ view or other tools, with the leaks marked:
   `[]` means no column input, as on a source or for `COUNT(*)`; `null` means the
   column could not be followed. For a model, flow reads the output expressions, not
   the columns used only to choose rows, such as those in a `WHERE` clause. It uses
-  names from the SQL and manifest, so an unexpanded `*` cannot list columns the
-  manifest does not name. Flow uses no database connection.
+  names from the SQL and manifest. An unexpanded `*` cannot list columns the manifest
+  does not name, and the graph does not derive headings from `PIVOT` values. Flow uses
+  no database connection.
 
 It holds names, kinds and file paths only: no SQL, description or value. `version` stays
 at 1: `columns` adds data without changing the existing fields. In `examples/shop_dbt`,
