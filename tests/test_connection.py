@@ -15,8 +15,8 @@ file and the variable, when a client's user-level file holds one of those secret
 a pseudogate server. No log line, tool reply or check output holds a secret.
 
 Every test uses a stand-in store (tests/memory_keyring.py), counted as a system store, and never a
-real one: in this process an in-memory one, and in a started server one kept in a scratch file the
-test can change while the server runs.
+real one: in this process an in-memory one, and in a started server one held in the parent process
+that the test can change while the server runs.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ from conftest import (
     TOP_CUSTOMER,
     expected_token,
 )
-from memory_keyring import MemoryKeyring, hold
+from memory_keyring import MemoryKeyring, close_all, endpoint, hold
 from mcp import Client, StdioServerParameters, stdio_client
 from terminal import environment, run
 
@@ -63,19 +63,25 @@ MADE_UP_KEY = "made-up-connection-key-4f9c2a7e1b"
 MADE_UP_PASSWORD = "made-up-db-password-Qz81"
 TOP_EMAIL_SQL = f"SELECT email FROM customers WHERE id = {TOP_CUSTOMER['id']}"
 CALLS = [("schema", {}), ("list_tables", {}), ("describe_table", {"table": "customers"}), ("run_query", {"sql": TOP_EMAIL_SQL})]
-# A started server: the stand-in store kept in the file argv[1] names, counted as a system store,
+# A started server: the stand-in store at the loopback port argv[1] names, counted as a system store,
 # or no system store when argv[1] is empty; the retry wait argv[2] sets; then the real command line.
 CHILD = """
 import sys, keyring, memory_keyring
 from keyring.backends import fail
 from pseudogate import keystore, server
-keystore.SYSTEM_STORES["memory_keyring.FileKeyring"] = "the test store"
-keyring.set_keyring(memory_keyring.FileKeyring(sys.argv[1]) if sys.argv[1] else fail.Keyring())
+keystore.SYSTEM_STORES["memory_keyring.RemoteKeyring"] = "the test store"
+keyring.set_keyring(memory_keyring.RemoteKeyring(sys.argv[1]) if sys.argv[1] else fail.Keyring())
 server.RETRY_SECONDS = float(sys.argv[2])
 from pseudogate.cli import main
 main(sys.argv[3:])
 """
 SAVE_PASSWORD = "pseudogate secret set --connection shop database-password"
+
+
+@pytest.fixture(autouse=True)
+def close_subprocess_stores():
+    yield
+    close_all()
 
 
 @pytest.fixture
@@ -102,11 +108,11 @@ def child_env(**changes) -> dict:
     return env
 
 
-def serve(store_file: Path | None, args: list[str], steps, *, env: dict, retry_seconds: float = 5, log: Path):
-    """Start the server with the stand-in store in ``store_file``, or no system store for None, as an
+def serve(store_id: Path | None, args: list[str], steps, *, env: dict, retry_seconds: float = 5, log: Path):
+    """Start the server with the stand-in store identified by ``store_id``, or no system store for None, as an
     MCP client does; return the instructions and what ``steps(call)`` returns, where
     ``call(name, arguments)`` gives (is_error, text)."""
-    store = "" if store_file is None else str(store_file)
+    store = "" if store_id is None else endpoint(store_id)
     params = StdioServerParameters(command=sys.executable, args=["-c", CHILD, store, str(retry_seconds), *args], env=env)
 
     async def session():
@@ -122,11 +128,11 @@ def serve(store_file: Path | None, args: list[str], steps, *, env: dict, retry_s
     return anyio.run(session)
 
 
-def answers_to_every_call(store_file: Path, args: list[str], *, env: dict, log: Path):
+def answers_to_every_call(store_id: Path, args: list[str], *, env: dict, log: Path):
     async def steps(call):
         return [await call(name, arguments) for name, arguments in CALLS]
 
-    return serve(store_file, args, steps, env=env, log=log)
+    return serve(store_id, args, steps, env=env, log=log)
 
 
 def only_cell(reply: str) -> str:
@@ -157,11 +163,11 @@ def test_a_key_saved_for_the_connection_gives_the_tokens_the_same_key_in_the_env
     else:
         source = ["--duckdb", str(build_demo_duckdb(tmp_path / "shop.duckdb")), "--config", str(DEMO_CONFIG)]
     detected = ["--detected-file", str(tmp_path / "detected.yaml")]
-    store_file = tmp_path / "store.json"
-    hold(store_file, {"shop/token-key": MADE_UP_KEY})
+    store_id = tmp_path / "store.json"
+    hold(store_id, {"shop/token-key": MADE_UP_KEY})
     log = tmp_path / "server.log"
     from_store, answers = answers_to_every_call(
-        store_file, [*source, *detected, "--connection", "shop"], env=child_env(), log=log
+        store_id, [*source, *detected, "--connection", "shop"], env=child_env(), log=log
     )
     from_env, env_answers = answers_to_every_call(
         tmp_path / "empty-store.json", [*source, *detected], env=child_env(PSEUDOGATE_TOKEN_KEY=MADE_UP_KEY), log=log
@@ -207,10 +213,10 @@ def test_the_environment_key_wins_over_the_saved_one(tmp_path, store, monkeypatc
 
 
 def test_with_no_key_saved_the_agent_is_told_how_the_user_saves_one(tmp_path):
-    store_file = tmp_path / "store.json"
-    hold(store_file, {})
+    store_id = tmp_path / "store.json"
+    hold(store_id, {})
     instructions, answers = answers_to_every_call(
-        store_file, ["--demo", "--connection", "shop"], env=child_env(), log=tmp_path / "server.log"
+        store_id, ["--demo", "--connection", "shop"], env=child_env(), log=tmp_path / "server.log"
     )
     note = (
         "PSEUDOGATE_TOKEN_KEY is not set and connection shop has no saved token key, so tokens stay the same only "
@@ -223,14 +229,14 @@ def test_with_no_key_saved_the_agent_is_told_how_the_user_saves_one(tmp_path):
 
 
 def test_a_store_that_cannot_be_read_keeps_the_server_running_and_a_call_after_the_wait_serves(tmp_path):
-    store_file = tmp_path / "store.json"
-    hold(store_file, {"shop/token-key": MADE_UP_KEY}, locked=True)
+    store_id = tmp_path / "store.json"
+    hold(store_id, {"shop/token-key": MADE_UP_KEY}, locked=True)
     log = tmp_path / "server.log"
     wait = 3
 
     async def steps(call):
         first = await call("run_query", {"sql": TOP_EMAIL_SQL})
-        hold(store_file, {"shop/token-key": MADE_UP_KEY})
+        hold(store_id, {"shop/token-key": MADE_UP_KEY})
         # Within the wait of the last try, the store is not read again.
         inside_the_wait = await call("run_query", {"sql": TOP_EMAIL_SQL})
         await anyio.sleep(wait + 0.5)
@@ -238,7 +244,7 @@ def test_a_store_that_cannot_be_read_keeps_the_server_running_and_a_call_after_t
         return first, inside_the_wait, after_the_wait
 
     instructions, (first, inside_the_wait, after_the_wait) = serve(
-        store_file, ["--demo", "--connection", "shop"], steps, env=child_env(), retry_seconds=wait, log=log
+        store_id, ["--demo", "--connection", "shop"], steps, env=child_env(), retry_seconds=wait, log=log
     )
     expected = (
         "pseudogate could not start serving its database, so every tool gives this answer until the cause is fixed. "
@@ -253,8 +259,8 @@ def test_a_store_that_cannot_be_read_keeps_the_server_running_and_a_call_after_t
 
 def test_locked_store_retries_reuse_the_demo_database(tmp_path):
     """Approved live recovery must not leave another demo database behind on each locked read."""
-    store_file = tmp_path / "store.json"
-    hold(store_file, {}, locked=True)
+    store_id = tmp_path / "store.json"
+    hold(store_id, {}, locked=True)
     scratch = tmp_path / "server-tmp"
     scratch.mkdir()
 
@@ -262,13 +268,13 @@ def test_locked_store_retries_reuse_the_demo_database(tmp_path):
         replies = [await call(name, arguments) for name, arguments in CALLS]
         assert all("the store is locked" in tool_error(reply) for reply in replies)
         assert len(list(scratch.glob("pseudogate-demo-*/*.duckdb"))) <= 1
-        hold(store_file, {"shop/token-key": MADE_UP_KEY})
+        hold(store_id, {"shop/token-key": MADE_UP_KEY})
         answer = await call("run_query", {"sql": TOP_EMAIL_SQL})
         assert top_email([answer]) == expected_token("EMAIL", TOP_CUSTOMER["email"], MADE_UP_KEY)
         assert len(list(scratch.glob("pseudogate-demo-*/*.duckdb"))) == 1
 
     serve(
-        store_file, ["--demo", "--connection", "shop"], steps,
+        store_id, ["--demo", "--connection", "shop"], steps,
         env=child_env(TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch)), retry_seconds=0,
         log=tmp_path / "server.log",
     )
@@ -291,24 +297,24 @@ def test_with_no_system_store_every_tool_says_so_and_waits_for_a_restart(tmp_pat
 
 
 def test_reveal_reads_the_key_saved_for_the_connection(tmp_path):
-    store_file = tmp_path / "store.json"
-    hold(store_file, {"shop/token-key": MADE_UP_KEY})
+    store_id = tmp_path / "store.json"
+    hold(store_id, {"shop/token-key": MADE_UP_KEY})
     token = expected_token("EMAIL", TOP_CUSTOMER["email"], MADE_UP_KEY)
     code, output, _ = run(
         ["reveal", token, "--demo", "--connection", "shop"],
         tmp_path,
         env=child_env(),
-        launcher=["-c", CHILD, str(store_file), "5"],
+        launcher=["-c", CHILD, endpoint(store_id), "5"],
     )
     assert (code, output) == (0, f"{token} = {TOP_CUSTOMER['email']} (main.customers.email)\n")
 
 
 def test_reveal_with_no_key_saved_says_the_connection_has_none(tmp_path):
-    store_file = tmp_path / "store.json"
-    hold(store_file, {})
+    store_id = tmp_path / "store.json"
+    hold(store_id, {})
     token = expected_token("EMAIL", TOP_CUSTOMER["email"], MADE_UP_KEY)
     code, output, _ = run(
-        ["reveal", token, "--demo", "--connection", "shop"], tmp_path, env=child_env(), launcher=["-c", CHILD, str(store_file), "5"]
+        ["reveal", token, "--demo", "--connection", "shop"], tmp_path, env=child_env(), launcher=["-c", CHILD, endpoint(store_id), "5"]
     )
     assert (code, output) == (
         2,
@@ -318,13 +324,13 @@ def test_reveal_with_no_key_saved_says_the_connection_has_none(tmp_path):
 
 
 def test_token_reads_the_key_saved_for_the_connection(tmp_path):
-    store_file = tmp_path / "store.json"
-    hold(store_file, {"shop/token-key": MADE_UP_KEY})
+    store_id = tmp_path / "store.json"
+    hold(store_id, {"shop/token-key": MADE_UP_KEY})
     code, output, _ = run(
         ["token", "EMAIL", TOP_CUSTOMER["email"], "--demo", "--connection", "shop"],
         tmp_path,
         env=child_env(),
-        launcher=["-c", CHILD, str(store_file), "5"],
+        launcher=["-c", CHILD, endpoint(store_id), "5"],
     )
     assert code == 0, output
     assert expected_token("EMAIL", TOP_CUSTOMER["email"], MADE_UP_KEY) in output
@@ -540,24 +546,24 @@ def reader_address() -> str:
 
 
 def test_a_missing_password_names_the_save_step_and_a_call_after_it_is_saved_serves(tmp_path, postgres_demo):
-    store_file = tmp_path / "store.json"
-    hold(store_file, {"shop/token-key": MADE_UP_KEY})
+    store_id = tmp_path / "store.json"
+    hold(store_id, {"shop/token-key": MADE_UP_KEY})
     address = reader_address()
     wait = 2
 
     async def steps(call):
         missing = [await call(name, arguments) for name, arguments in CALLS]
-        hold(store_file, {"shop/token-key": MADE_UP_KEY, "shop/database-password": "made-up-wrong-password-55"})
+        hold(store_id, {"shop/token-key": MADE_UP_KEY, "shop/database-password": "made-up-wrong-password-55"})
         await anyio.sleep(wait + 0.5)
         wrong = await call("run_query", {"sql": TOP_EMAIL_SQL})
-        hold(store_file, {"shop/token-key": MADE_UP_KEY, "shop/database-password": READER_PASSWORD})
+        hold(store_id, {"shop/token-key": MADE_UP_KEY, "shop/database-password": READER_PASSWORD})
         await anyio.sleep(wait + 0.5)
         right = await call("run_query", {"sql": TOP_EMAIL_SQL})
         return missing, wrong, right
 
     log = tmp_path / "server.log"
     instructions, (missing, wrong, right) = serve(
-        store_file, ["--postgres", address, "--connection", "shop", "--detected-file", str(tmp_path / "d.yaml")],
+        store_id, ["--postgres", address, "--connection", "shop", "--detected-file", str(tmp_path / "d.yaml")],
         steps, env=child_env(), retry_seconds=wait, log=log,
     )
     from pseudogate.source import postgres_target
@@ -592,9 +598,9 @@ def test_a_refused_saved_password_is_not_sent_again_until_the_saved_one_changes(
     from psycopg import sql
 
     wrong = "made-up-wrong-password-55"
-    store_file = tmp_path / "store.json"
+    store_id = tmp_path / "store.json"
     refused_values = {"shop/token-key": MADE_UP_KEY, "shop/database-password": wrong}
-    hold(store_file, refused_values)
+    hold(store_id, refused_values)
 
     def set_reader_password(password: str) -> None:
         with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
@@ -602,19 +608,19 @@ def test_a_refused_saved_password_is_not_sent_again_until_the_saved_one_changes(
 
     async def steps(call):
         refused = await call("run_query", {"sql": TOP_EMAIL_SQL})
-        hold(store_file, refused_values, locked=True)
+        hold(store_id, refused_values, locked=True)
         locked = await call("run_query", {"sql": TOP_EMAIL_SQL})
         set_reader_password(wrong)
-        hold(store_file, refused_values)
+        hold(store_id, refused_values)
         unchanged = await call("run_query", {"sql": TOP_EMAIL_SQL})
         set_reader_password(READER_PASSWORD)
-        hold(store_file, {"shop/token-key": MADE_UP_KEY, "shop/database-password": READER_PASSWORD})
+        hold(store_id, {"shop/token-key": MADE_UP_KEY, "shop/database-password": READER_PASSWORD})
         changed = await call("run_query", {"sql": TOP_EMAIL_SQL})
         return refused, locked, unchanged, changed
 
     try:
         _, (refused, locked, unchanged, changed) = serve(
-            store_file,
+            store_id,
             ["--postgres", reader_address(), "--connection", "shop", "--detected-file", str(tmp_path / "d.yaml")],
             steps, env=child_env(), retry_seconds=0, log=tmp_path / "server.log",
         )
@@ -629,15 +635,15 @@ def test_a_refused_saved_password_is_not_sent_again_until_the_saved_one_changes(
 def test_a_refused_pgpassword_with_a_connection_named_waits_for_a_restart(tmp_path, postgres_demo):
     """PGPASSWORD wins, so the store is never read for it: the person fixes it in the server's settings,
     which the server reads only at its start."""
-    store_file = tmp_path / "store.json"
-    hold(store_file, {"shop/token-key": MADE_UP_KEY, "shop/database-password": READER_PASSWORD})
+    store_id = tmp_path / "store.json"
+    hold(store_id, {"shop/token-key": MADE_UP_KEY, "shop/database-password": READER_PASSWORD})
     address = reader_address()
 
     async def steps(call):
         return await call("run_query", {"sql": TOP_EMAIL_SQL})
 
     _, reply = serve(
-        store_file, ["--postgres", address, "--connection", "shop", "--detected-file", str(tmp_path / "d.yaml")],
+        store_id, ["--postgres", address, "--connection", "shop", "--detected-file", str(tmp_path / "d.yaml")],
         steps, env=child_env(PGPASSWORD="made-up-wrong-password-55"), retry_seconds=0, log=tmp_path / "server.log",
     )
     from pseudogate.source import SECRET_SETTINGS, postgres_target
@@ -780,3 +786,17 @@ def test_mysql_pwd_wins_over_the_saved_password(tmp_path, store, mysql_server, m
         assert expected_token("EMAIL", TOP_CUSTOMER["email"]) in gateway.run_query(TOP_EMAIL_SQL)
     finally:
         gateway.backend.close()
+
+
+def test_subprocess_store_holds_values_without_a_credential_file(tmp_path):
+    """The secret-read setup must not persist the subprocess fixture's credentials."""
+    from memory_keyring import RemoteKeyring
+
+    path = tmp_path / "store.json"
+    try:
+        hold(path, {"shop/database-password": "made-up-db-password-x53"})
+        store = RemoteKeyring(endpoint(path))
+        assert store.get_password("pseudogate", "shop/database-password") == "made-up-db-password-x53"
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        close_all()

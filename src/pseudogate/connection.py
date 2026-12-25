@@ -21,6 +21,10 @@ CONNECTION_ENV = "PSEUDOGATE_CONNECTION"
 PASSWORD_ENV = {"postgres": "PGPASSWORD", "mysql": MYSQL_PWD_ENV}
 
 
+class InvalidStoredKey(ValueError):
+    """A saved token key does not meet the minimum length."""
+
+
 class ConnectionNameError(ValueError):
     """--connection or PSEUDOGATE_CONNECTION is not a connection name."""
 
@@ -65,7 +69,7 @@ def token_key(environ: Mapping[str, str], connection: str | None) -> tuple[Token
                 return TokenKey(saved.encode("utf-8")), False
             except ValueError:
                 # pseudogate secret set refuses a key this short; another program saved it.
-                raise ValueError(
+                raise InvalidStoredKey(
                     f"the token-key saved for connection {connection} is shorter than 16 bytes; save another with "
                     f"{save_step(connection, keystore.TOKEN_KEY)}"
                 ) from None

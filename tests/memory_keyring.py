@@ -1,9 +1,11 @@
-"""keyring backends that keep entries in memory or a scratch file, so no test reads or writes a real secret store."""
+"""Keyring backends that keep disposable entries in memory, without accessing a real secret store."""
 
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import socket
+import socketserver
+import threading
 
 from keyring.backend import KeyringBackend
 from keyring.errors import KeyringLocked, PasswordDeleteError, PasswordSetError
@@ -35,26 +37,61 @@ class RefusingKeyring(MemoryKeyring):
         raise PasswordSetError(f"cannot store {password!r} for {username}")
 
 
-class FileKeyring(MemoryKeyring):
-    """A store kept in a JSON file, so a test can change what a running server's store holds, as a
-    person does with pseudogate secret set in another terminal. While the file holds "locked": true,
-    every read fails, as a locked or refused system store does."""
+class RemoteKeyring(MemoryKeyring):
+    """Read the parent test's in-memory entries from its scoped loopback endpoint."""
 
-    def __init__(self, path):
+    def __init__(self, port):
         super().__init__()
-        self.path = Path(path)
-
-    def _held(self) -> dict:
-        return json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.port = int(port)
 
     def get_password(self, service, username):
-        held = self._held()
-        if held.get("locked"):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as connection:
+            with connection.makefile("rwb") as stream:
+                stream.write((json.dumps([service, username]) + "\n").encode())
+                stream.flush()
+                held = json.loads(stream.readline())
+        if held["locked"]:
             raise KeyringLocked("the store is locked")
-        return held.get("entries", {}).get(f"{service}/{username}")
+        return held["value"]
+
+
+class _Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        service, username = json.loads(self.rfile.readline())
+        held = self.server.held
+        value = held["entries"].get(f"{service}/{username}")
+        self.wfile.write((json.dumps({"locked": held["locked"], "value": value}) + "\n").encode())
+
+
+class _Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+_stores = {}
+_servers = {}
 
 
 def hold(path, entries: dict[str, str], *, locked: bool = False) -> None:
-    """Write what a FileKeyring at ``path`` holds: account (CONNECTION/ITEM) to value, under service pseudogate."""
+    """Change the parent-owned in-memory values available to the subprocess."""
     held = {"locked": locked, "entries": {f"pseudogate/{account}": value for account, value in entries.items()}}
-    Path(path).write_text(json.dumps(held))
+    _stores[path] = held
+    if path in _servers:
+        _servers[path].held = held
+
+
+def endpoint(path) -> str:
+    if path not in _servers:
+        server = _Server(("127.0.0.1", 0), _Handler)
+        server.held = _stores.get(path, {"locked": False, "entries": {}})
+        _servers[path] = server
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    return str(_servers[path].server_address[1])
+
+
+def close_all() -> None:
+    for server in _servers.values():
+        server.shutdown()
+        server.server_close()
+    _servers.clear()
+    _stores.clear()

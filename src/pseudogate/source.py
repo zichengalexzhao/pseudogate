@@ -222,23 +222,23 @@ def _is_duckdb_error(error: BaseException) -> bool:
     return isinstance(error, duckdb.Error)
 
 
-def hide_secrets(
+def redact_diagnostic(
     text: str, source: Source | None, environ: Mapping[str, str], stored: str | None = None,
     connection_name: str | None = None,
 ) -> str:
     """``text`` with the token key, source connection string and passwords replaced by [hidden].
 
-    A driver's error can quote the string it was given, so a line built from an error passes
-    through here before it is logged. ``stored`` is a password read from the system's secret store.
+    Controlled diagnostics can include fields that match a credential. ``stored`` is a password
+    read from the system's secret store.
     """
     if connection_name:
         for item in (keystore.TOKEN_KEY, keystore.DATABASE_PASSWORD):
             command = save_step(connection_name, item)
             if command in text:
                 before, _, after = text.partition(command)
-                hidden = hide_secrets(connection_name, source, environ, stored) != connection_name
+                hidden = redact_diagnostic(connection_name, source, environ, stored) != connection_name
                 safe_command = save_step("YOUR_CONNECTION_NAME" if hidden else connection_name, item)
-                result = hide_secrets(before, source, environ, stored) + safe_command + hide_secrets(after, source, environ, stored)
+                result = redact_diagnostic(before, source, environ, stored) + safe_command + redact_diagnostic(after, source, environ, stored)
                 if hidden:
                     result += "; replace YOUR_CONNECTION_NAME with the connection name from your settings (hidden here)"
                 return result
@@ -253,10 +253,6 @@ def hide_secrets(
     for secret in sorted(filter(None, secrets), key=len, reverse=True):
         text = text.replace(secret, "[hidden]")
     return text
-
-
-def _first_line(text: str) -> str:
-    return next((line.strip() for line in str(text).splitlines() if line.strip()), "")
 
 
 def sign_in_refused(error: BaseException) -> bool:
@@ -312,8 +308,7 @@ def _postgres(error: BaseException, source: Source, environ: Mapping[str, str], 
                 f"cannot reach Postgres at {server} ({cause.lower()}); start the database server, "
                 f"or fix the host and port in {source.origin}"
             )
-    detail = hide_secrets(_first_line(text.rpartition(" failed: ")[2] if " failed: " in text else text), source, environ)
-    return f"Postgres at {server} as role {user} failed: {detail}"
+    return f"Postgres at {server} could not open the database for role {user}; check the connection settings and database permissions"
 
 
 # MySQL and MariaDB error numbers: a refused sign-in, a user that may not use the database it
@@ -357,8 +352,7 @@ def _mysql(error: BaseException, source: Source, environ: Mapping[str, str], con
                     f"cannot reach {product} at {server} ({cause.lower()}); start the database server, "
                     f"or fix the host and port in {source.origin}"
                 )
-    detail = hide_secrets(_first_line(text), source, environ)
-    return f"{product} at {server} as user {user} failed: {detail}"
+    return f"{product} at {server} could not open the database for user {user}; check the connection settings and database permissions"
 
 
 def _duckdb(error: BaseException, source: Source) -> str:
@@ -373,7 +367,7 @@ def _duckdb(error: BaseException, source: Source) -> str:
         return f"{path} is not a DuckDB database file; give the path of a .duckdb file in {source.origin}"
     if "Could not set lock" in text:
         return f"the DuckDB file {path} is open for writing in another program; close that program, or serve a copy of the file"
-    return f"could not read the DuckDB file {path}: {_first_line(text).removeprefix('IO Error: ')}"
+    return f"could not read the DuckDB file {path}; check that it is a readable DuckDB database"
 
 
 def _google_auth(error: BaseException, environ: Mapping[str, str]) -> str:
@@ -394,21 +388,20 @@ def _google_auth(error: BaseException, environ: Mapping[str, str]) -> str:
             "Google refused the BigQuery credentials, which may have expired or been revoked; run gcloud auth "
             "application-default login again, or set GOOGLE_APPLICATION_CREDENTIALS to a working service account key"
         )
-    return f"Google sign-in for BigQuery failed: {_first_line(error)}"
+    return "Google sign-in for BigQuery failed; check the Google credentials and try again"
 
 
 def _bigquery_api(error: BaseException, source: Source) -> str:
     project = source.target
-    message = _first_line(getattr(error, "message", None) or error)
     name = type(error).__name__
     if name == "Forbidden":
         return (
-            f"BigQuery refused access in project {project}: {message}; give pseudogate's account the "
+            f"BigQuery refused access in project {project}; give pseudogate's account the "
             "BigQuery Data Viewer and BigQuery Job User roles there"
         )
     if name == "NotFound":
         return (
-            f"BigQuery could not find what pseudogate asked for in project {project}: {message}; check the project "
+            f"BigQuery could not find what pseudogate asked for in project {project}; check the project "
             f"in {source.origin} and the datasets in --schema or the config"
         )
-    return f"BigQuery answered with an error in project {project}: {message}"
+    return f"BigQuery answered with an error in project {project}; check the project and account permissions"

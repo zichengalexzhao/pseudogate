@@ -17,9 +17,12 @@ from pathlib import Path
 
 from . import __version__, connection, credentials, keystore, parts, phi
 from .audit import AuditLog
-from .backends import DatabaseError
+from .backends import UnsafeRoleError
 from .check import HOW, Report, tables_text
-from .config import DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, Settings, load_settings, positive_int, query_seconds
+from .config import (
+    DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, DETECT_MODES, MAX_QUERY_TIMEOUT, MAX_REFRESH_MINUTES,
+    Settings, load_settings, positive_int, query_seconds,
+)
 from .detect import NO_PERSONAL_WARNING, detect_columns, log_detected
 from .extras import NLP_MODEL, MissingExtra, install_fix
 from .fakes import Fakes
@@ -40,7 +43,7 @@ from .source import (
     describe,
     explain,
     from_args,
-    hide_secrets,
+    redact_diagnostic,
     mysql_target,
     postgres_target,
     sign_in_refused,
@@ -399,6 +402,26 @@ def apply_source(args: argparse.Namespace, environ) -> Source | None:
     return source
 
 
+def _known_validation(error: BaseException) -> str | None:
+    """Only fixed validation advice may cross the startup diagnostic boundary."""
+    if not isinstance(error, ValueError):
+        return None
+    choices = [
+        *(f"{name} must be a positive whole number" for name in
+          ("--rows", "--max-rows", "--max-bytes", "max_rows", "max_bytes", "search_rows")),
+        *(f"{name} must be a number of seconds above 0 and at most {MAX_QUERY_TIMEOUT}" for name in
+          ("--query-timeout", "query_timeout")),
+        *(f"{name} must be true or false" for name in ("clean_free_text", "strict", "value_hints")),
+        f"refresh_minutes must be a whole number of minutes from 0 to {MAX_REFRESH_MINUTES}; 0 turns it off",
+        f"detect must be one of {', '.join(DETECT_MODES)}",
+        "phi must be safe_harbor or off",
+        "audit_log must be a file path",
+        "search must be true, false or a list of columns, such as [support_notes.note]",
+    ]
+    text = str(error)
+    return next((choice for choice in choices if text == choice or text.endswith(": " + choice)), None)
+
+
 def startup_failure(error: BaseException, source: Source, args: argparse.Namespace, environ=os.environ) -> str | None:
     """The one line to print for an error found while opening the source, or None for an unexpected one."""
     if isinstance(error, MissingExtra):
@@ -406,11 +429,18 @@ def startup_failure(error: BaseException, source: Source, args: argparse.Namespa
     name = getattr(args, "connection", None)
     if isinstance(error, keystore.StoreError):
         message = connection.unreadable(name, error)
+    elif isinstance(error, UnsafeRoleError):
+        message = error.diagnostic()
+    elif isinstance(error, connection.InvalidStoredKey):
+        message = (
+            f"the token-key saved for connection {name} is shorter than 16 bytes; save another with "
+            f"{connection.save_step(name, keystore.TOKEN_KEY)}"
+        )
     else:
         message = explain(error, source, environ, name)
-    if message is None and isinstance(error, (ValueError, RuntimeError, OSError, DatabaseError)):
-        message = str(error)
-    return None if message is None else hide_secrets(message, source, environ, getattr(args, "database_password", None), name)
+    if message is None and isinstance(error, Exception):
+        message = _known_validation(error) or "pseudogate could not start; check the database connection and configuration settings"
+    return None if message is None else redact_diagnostic(message, source, environ, getattr(args, "database_password", None), name)
 
 
 def store_can_fix(error: BaseException, source: Source, args: argparse.Namespace, environ=os.environ) -> bool:
@@ -741,14 +771,14 @@ def _patterns_only(args: argparse.Namespace) -> str:
 def _check_key(report: Report, args, source: Source | None, environ) -> None:
     name = args.connection
     stored = getattr(args, "database_password", None)
-    safe_name = hide_secrets(name, source, environ, stored) if name is not None else None
+    safe_name = redact_diagnostic(name, source, environ, stored) if name is not None else None
     try:
         _, generated = connection.token_key(environ, name)
     except ValueError as error:
-        report.add("problem", "key", hide_secrets(str(error), source, environ, stored, name), set=True)
+        report.add("problem", "key", redact_diagnostic(str(error), source, environ, stored, name), set=True)
         return
     except keystore.StoreError as error:
-        text = hide_secrets(connection.unreadable(name, error), source, environ, getattr(args, "database_password", None))
+        text = redact_diagnostic(connection.unreadable(name, error), source, environ, getattr(args, "database_password", None))
         if not any(line.item == "secrets" and line.text == text for line in report.lines):
             report.add("problem", "secrets", text, connection=safe_name)
         return
@@ -757,7 +787,7 @@ def _check_key(report: Report, args, source: Source | None, environ) -> None:
             f"{KEY_ENV} is not set and connection {name} has no token-key saved, so tokens change each time the server "
             f"restarts; save a key with {connection.save_step(name, keystore.TOKEN_KEY)} in your own terminal"
         )
-        report.add("warn", "key", hide_secrets(text, source, environ, stored, name), set=False)
+        report.add("warn", "key", redact_diagnostic(text, source, environ, stored, name), set=False)
     elif generated:
         report.add(
             "warn", "key",
@@ -778,12 +808,12 @@ def _check_secrets(
     holds in plain text for a pseudogate server. No line holds a secret."""
     name = args.connection
     if name is not None:
-        safe_name = hide_secrets(name, source, environ, getattr(args, "database_password", None))
+        safe_name = redact_diagnostic(name, source, environ, getattr(args, "database_password", None))
         try:
             store = keystore.store_name()
             saved = keystore.status(name)
         except keystore.StoreError as error:
-            text = hide_secrets(connection.unreadable(name, error), source, environ, getattr(args, "database_password", None))
+            text = redact_diagnostic(connection.unreadable(name, error), source, environ, getattr(args, "database_password", None))
             # The startup checks already report failures to read items the server actually needs.
             if not any(line.item == "secrets" and line.text == text for line in report.lines):
                 report.add("warn", "secrets", text, connection=safe_name)

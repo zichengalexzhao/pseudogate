@@ -38,7 +38,7 @@ def test_startup_failure_log_hides_credentials(command, error_type, monkeypatch,
             with pytest.raises(SystemExit) as exit_code:
                 cli.main(["suggest", "--postgres", source.target, "--connection", "shop"])
             assert exit_code.value.code == 2
-    assert "connection failed:" in caplog.text
+    assert ("could not start" if error_type is ValueError else "connection failed:") in caplog.text
     for secret in (key, env_password, saved_password, mysql_password):
         assert secret not in caplog.text
 
@@ -269,3 +269,77 @@ def test_password_recovery_command_survives_a_credential_in_its_fixed_syntax(dat
     if sensitive_name:
         assert "replace YOUR_CONNECTION_NAME with the connection name from your settings" in text
         assert "--connection password " not in text
+
+
+@pytest.mark.parametrize("command", ["server", "suggest", "check"])
+@pytest.mark.parametrize("error_type", [ValueError, Exception])
+def test_unrecognized_startup_failure_never_forwards_transformed_credentials(command, error_type, monkeypatch, caplog, tmp_path):
+    """The setup-page plan forbids credentials in startup logs, tool replies and check output."""
+    from pseudogate.source import not_serving
+
+    password = "madeup-db-password-zx85"
+    transformed = password.upper()
+    monkeypatch.setenv("PGPASSWORD", password)
+
+    def fail(*args, **kwargs):
+        raise error_type(f"external diagnostic: {transformed}")
+
+    args = cli.parse_args(["--demo", "--connection", "shop"], check=command == "check")
+    source = Source("demo", "shop", "--demo")
+    with caplog.at_level(logging.ERROR, logger="pseudogate"):
+        if command == "server":
+            monkeypatch.setattr(cli, "build_gateway", fail)
+            _, message, _ = cli._try_gateway(args, source)
+            output = caplog.text + not_serving(message)
+        elif command == "suggest":
+            monkeypatch.setattr(cli, "run_suggest", fail)
+            with pytest.raises(SystemExit) as result:
+                cli.main(["suggest", "--demo", "--connection", "shop"])
+            assert result.value.code == 2
+            output = caplog.text
+        else:
+            monkeypatch.setattr(cli, "_prepare", fail)
+            report = cli.run_check(args, {"PGPASSWORD": password, "PSEUDOGATE_TOKEN_KEY": "made-up-demo-key-0123456789"}, tmp_path, tmp_path)
+            output = report.text() + report.json()
+            assert not report.ready
+    assert transformed not in output and password not in output
+    assert "could not start" in output
+
+
+@pytest.mark.parametrize("family", ["postgres", "mysql", "duckdb", "google_auth", "bigquery_forbidden", "bigquery_missing", "bigquery_other"])
+def test_unclassified_provider_details_do_not_reach_startup_diagnostics(family):
+    """The setup-page plan excludes credentials from shared startup diagnostics."""
+    from argparse import Namespace
+
+    sentinel = "MADEUP-DB-PASSWORD-ZX85"
+    if family == "postgres":
+        error = pytest.importorskip("psycopg").OperationalError(sentinel)
+        source = Source("postgres", "host=localhost dbname=shop", "--postgres")
+    elif family == "mysql":
+        error = pytest.importorskip("pymysql").err.OperationalError(9999, sentinel)
+        source = Source("mysql", "mysql://reader@localhost/shop", "--mysql")
+    elif family == "duckdb":
+        error = pytest.importorskip("duckdb").IOException(sentinel)
+        source = Source("duckdb", "shop.duckdb", "--duckdb")
+    else:
+        name = {"google_auth": "UnexpectedError", "bigquery_forbidden": "Forbidden", "bigquery_missing": "NotFound", "bigquery_other": "UnexpectedError"}[family]
+        module = "google.auth.fake" if family == "google_auth" else "google.api_core.fake"
+        error = type(name, (Exception,), {"__module__": module})(sentinel)
+        source = Source("bigquery", "example-project", "--bigquery")
+    message = cli.startup_failure(error, source, Namespace(connection="shop"), {"PGPASSWORD": sentinel.lower()})
+    assert sentinel not in message
+    assert ";" in message
+
+
+def test_role_refusal_uses_structured_fields_not_arbitrary_exception_text():
+    """The setup-page plan keeps startup diagnostics private without losing role advice."""
+    from argparse import Namespace
+    from pseudogate.backends import UnsafeRoleError
+
+    error = UnsafeRoleError("Postgres", "reader", "member", role="pg_execute_server_program")
+    error.args = ("provider detail: MADEUP-DB-PASSWORD-ZX85",)
+    source = Source("postgres", "host=localhost dbname=shop user=reader", "--postgres")
+    message = cli.startup_failure(error, source, Namespace(connection="shop"), {"PGPASSWORD": "madeup-db-password-zx85"})
+    assert "MADEUP-DB-PASSWORD-ZX85" not in message
+    assert "member of pg_execute_server_program" in message
+    assert "only SELECT" in message

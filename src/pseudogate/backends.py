@@ -45,6 +45,32 @@ class MissingColumn:
     matches: tuple[str, ...] = ()  # the database's own close matches, as it wrote them
 
 
+class UnsafeRoleError(RuntimeError):
+    """A first-party refusal with structured role and privilege information."""
+
+    def __init__(self, product: str, login: str, reason: str, *, role: str | None = None, privilege: str | None = None):
+        self.product, self.login, self.reason = product, login, reason
+        self.role, self.privilege = role, privilege
+        super().__init__(self.diagnostic())
+
+    def diagnostic(self) -> str:
+        if self.product == "Postgres":
+            why = {"superuser": "it is a superuser", "superuser-member": f"it is a member of the superuser role {self.role}",
+                   "member": f"it is a member of {self.role}"}[self.reason]
+            return (
+                f"refusing to connect to Postgres as {self.login}: {why}, so it can read files or run programs "
+                "on the database server. Connect as a role that can only SELECT the tables you serve."
+            )
+        held = "every privilege" if self.privilege == "ALL" else f"the {self.privilege} privilege"
+        why = "it is root" if self.reason == "root" else f"it holds {held}"
+        if self.role:
+            why += f" through the role {self.role}"
+        return (
+            f"refusing to connect to {self.product} as {self.login}: {why}, so it can read or write files on the "
+            "database server or change its settings. Connect as a user that can only SELECT the tables you serve."
+        )
+
+
 class DatabaseError(Exception):
     """The database rejected a query; the message is the database's own, except a QueryTimeout's.
 
@@ -561,16 +587,8 @@ class PostgresBackend:
                 self._end_transaction()
         if found:
             login, role, superuser = found[0]
-            if superuser and role == login:
-                why = "it is a superuser"
-            elif superuser:
-                why = f"it is a member of the superuser role {role}"
-            else:
-                why = f"it is a member of {role}"
-            raise RuntimeError(
-                f"refusing to connect to Postgres as {login}: {why}, so it can read files or run programs "
-                "on the database server. Connect as a role that can only SELECT the tables you serve."
-            )
+            reason = "superuser" if superuser and role == login else "superuser-member" if superuser else "member"
+            raise UnsafeRoleError("Postgres", login, reason, role=role)
 
     def load_catalog(self, schemas: list[str]) -> Catalog:
         with self._lock:
@@ -975,17 +993,10 @@ class MySQLBackend:
             finally:
                 self._end_transaction()
         if login == "root":
-            why = "it is root"
-        elif found is None:
-            return
-        else:
+            raise UnsafeRoleError(self.product, login, "root")
+        if found is not None:
             privilege, role = found
-            held = "every privilege" if privilege == "ALL" else f"the {privilege} privilege"
-            why = f"it holds {held} through the role {role}" if role else f"it holds {held}"
-        raise RuntimeError(
-            f"refusing to connect to {self.product} as {login}: {why}, so it can read or write files on the "
-            "database server or change its settings. Connect as a user that can only SELECT the tables you serve."
-        )
+            raise UnsafeRoleError(self.product, login, "privilege", role=role, privilege=privilege)
 
     def _powerful_grant(self, cursor, login: str, host: str) -> tuple[str, str | None] | None:
         """(privilege, the role it comes through or None) for the first powerful grant, or None.
