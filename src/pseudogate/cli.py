@@ -405,8 +405,9 @@ def startup_failure(error: BaseException, source: Source, args: argparse.Namespa
         return str(error.needing(_extras_in_use(args)))
     name = getattr(args, "connection", None)
     if isinstance(error, keystore.StoreError):
-        return connection.unreadable(name, error)
-    message = explain(error, source, environ, name)
+        message = connection.unreadable(name, error)
+    else:
+        message = explain(error, source, environ, name)
     if message is None and isinstance(error, (ValueError, RuntimeError, OSError, DatabaseError)):
         message = str(error)
     return None if message is None else hide_secrets(message, source, environ, getattr(args, "database_password", None))

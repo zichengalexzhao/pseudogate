@@ -147,12 +147,17 @@ def _get(backend, where: str) -> str | None:
 
 
 def _refused(backend, verb: str, where: str, error: Exception, value: str | None = None) -> str:
-    from keyring.errors import NoKeyringError
+    from keyring.errors import KeyringLocked, NoKeyringError
 
     if isinstance(error, NoKeyringError):
         return NO_STORE
     connection, item = where.split("/", 1)
-    return f"{SYSTEM_STORES[_qualified(backend)]} could not {verb} {item} for connection {connection}: {_detail(error, value)}"
+    # A failed read cannot tell us the stored value, so the backend's error may quote it.
+    if verb == "read":
+        detail = "the store is locked" if isinstance(error, KeyringLocked) else type(error).__name__
+    else:
+        detail = _detail(error, value)
+    return f"{SYSTEM_STORES[_qualified(backend)]} could not {verb} {item} for connection {connection}: {detail}"
 
 
 def _detail(error: Exception, value: str | None = None) -> str:

@@ -18,6 +18,7 @@ from pathlib import Path
 from . import keystore
 from .connection import PASSWORD_ENV, postgres_parameters, save_step, store_password_used
 from .credentials import MYSQL_PWD_ENV, parse_conninfo, parse_mysql_url
+from .tokens import KEY_ENV
 
 SOURCE_ENV = "PSEUDOGATE_SOURCE"
 SOURCE_FORMS = (
@@ -222,12 +223,12 @@ def _is_duckdb_error(error: BaseException) -> bool:
 
 
 def hide_secrets(text: str, source: Source, environ: Mapping[str, str], stored: str | None = None) -> str:
-    """``text`` with the source's connection string and every password it can carry replaced by [hidden].
+    """``text`` with the token key, source connection string and passwords replaced by [hidden].
 
     A driver's error can quote the string it was given, so a line built from an error passes
     through here before it is logged. ``stored`` is a password read from the system's secret store.
     """
-    secrets = [environ.get("PGPASSWORD"), environ.get(MYSQL_PWD_ENV), stored]
+    secrets = [environ.get(KEY_ENV), environ.get("PGPASSWORD"), environ.get(MYSQL_PWD_ENV), stored]
     if source.kind == "postgres":
         params = postgres_parameters(source.target) or parse_conninfo(source.target) or {}
         secrets += [source.target, params.get("password")]
