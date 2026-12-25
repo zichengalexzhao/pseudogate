@@ -15,7 +15,7 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 
-from . import __version__, credentials, phi
+from . import __version__, credentials, parts, phi
 from .audit import AuditLog
 from .backends import DatabaseError
 from .check import HOW, Report, tables_text
@@ -66,6 +66,10 @@ MYSQL_PAD_LIMIT = (
 )
 PHI_CLEANS_NO_TEXT = "PHI mode withholds text and JSON columns, so clean_free_text has nothing to clean"
 PHI_CLEANS_TEXT_ITSELF = "PHI mode cleans text itself, so clean_free_text has nothing to clean"
+PHI_SERVES_NO_PARTS = (
+    "PHI mode serves no part, so parts: is not used: its years and 3-digit ZIPs already come back in place of "
+    "their columns"
+)
 
 
 def _config_from_env() -> str | None:
@@ -545,6 +549,14 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
                            column=name, how=how)
             else:
                 report.add("ok", "raw", f"{name} comes back as stored", column=name)
+    for table in catalog.tables:
+        for column in table.parts:
+            name = f"{table.display_name}.{column.part_name}"
+            report.add("ok", "part", f"{name} serves the {parts.HOLDS[column.part]} of {column.name}, worked out in the "
+                       "database, to a query that names it; SELECT * leaves it out",
+                       column=name, part=column.part, part_of=column.name)
+    for problem in parts.problems(catalog.tables, parts.rules_from_config(settings.parts)):
+        report.add("warn", "part", problem)
     if wanted and detector is not None:
         report.add("ok", "text", "personal data inside every text cell becomes tokens (free-text cleaning is on)")
     if not any(c.kind or c.clean_text for t in catalog.tables for c in t.columns):
@@ -608,6 +620,8 @@ def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catal
     clean_text = _check_phi_extra(report, args)
     if wanted:
         report.add("warn", "text", PHI_CLEANS_TEXT_ITSELF if clean_text else PHI_CLEANS_NO_TEXT)
+    if settings.parts:
+        report.add("warn", "part", PHI_SERVES_NO_PARTS)
     report.add("ok", "phi", phi.NOTICE_CLEAN if clean_text else phi.notice(_phi_fix(args)))
     backend.load_keys(catalog)
     phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text, fix=_phi_fix(args))
@@ -861,6 +875,9 @@ def _prepare(
             docs = read_dbt_manifest(manifest)
             labels += docs.labels
         apply_labels(catalog.tables, labels, docs)
+        # PHI mode serves no part: each of its columns already comes back as its own change.
+        if settings.parts and not _phi_mode(args, settings):
+            parts.apply_parts(catalog.tables, parts.rules_from_config(settings.parts))
     except BaseException:
         backend.close()
         raise
@@ -952,6 +969,7 @@ def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gate
     personal = sum(len(t.personal) for t in catalog.tables)
     scan_pending = bool(scan and scan.waiting())
     log_detected(catalog.tables)
+    parts.log_parts(catalog.tables, parts.rules_from_config(settings.parts))
     if not personal and not scan_pending:
         logger.warning(NO_PERSONAL_WARNING)
     logger.info(
@@ -1005,6 +1023,7 @@ def _refresh(
         manifest=Path(manifest) if manifest else None,
         phi_clean_text=phi_clean_text,
         phi_fix=phi_fix,
+        parts=parts.rules_from_config(settings.parts),
     )
     return Refresh(gateway, rules, settings.refresh_minutes)
 
@@ -1037,6 +1056,8 @@ def _build_phi_gateway(
     logger.warning(phi.NOTICE_CLEAN if clean_text else phi.notice(fix))
     if args.clean_free_text or settings.clean_free_text:
         logger.warning(PHI_CLEANS_TEXT_ITSELF if clean_text else PHI_CLEANS_NO_TEXT)
+    if settings.parts:
+        logger.warning(PHI_SERVES_NO_PARTS)
     backend.load_keys(catalog)
     phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text, fix=fix)
     phi.log_changes(catalog.tables)

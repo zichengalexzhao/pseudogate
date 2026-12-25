@@ -32,6 +32,7 @@ from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
 from sqlglot.tokens import TokenType
 
+from . import parts as part_rules
 from . import phi as phi_rules
 from .backends import Result
 from .catalog import Catalog, Column, Table, ascii_lower
@@ -322,7 +323,7 @@ class CatalogCopy:
         # mode's descriptions name moves on the first of January.
         cutoff = self.phi.cutoff() if self.phi else None
         return cutoff, tuple(
-            (t.schema, t.name, tuple((c.name, c.type, c.kind, c.clean_text, c.change, c.why, c.description) for c in t.columns))
+            (t.schema, t.name, tuple((c.name, c.type, c.kind, c.clean_text, c.change, c.why, c.description, c.part) for c in t.columns))
             for t in catalog.tables
         )
 
@@ -751,6 +752,11 @@ def served_column_oid(dialect: str, column: Column) -> int:
     return _pg_type_oid(dialect, column.type)
 
 
+def served_part_oid(dialect: str, column: Column) -> int:
+    """The PostgreSQL type a column's part is listed with: the type the database computes it as."""
+    return _pg_type_oid(dialect, part_rules.type_name(column.part, dialect))
+
+
 def _served_columns(table: Table) -> list[Column]:
     """The columns a query can read: hidden, removed and withheld columns are left out."""
     return [c for c in table.columns if not c.hidden and c.change not in phi_rules.HIDDEN]
@@ -855,7 +861,14 @@ class _CatalogRows:
         for table in self.catalog.tables:
             oid = self.table_oids[id(table)]
             namespace = self.namespaces[table.schema]
-            columns = _served_columns(table)
+            columns = [
+                (c.name, served_column_oid(self.dialect, c), _column_description(c, self.cutoff, self.names_in_text))
+                for c in _served_columns(table)
+            ]
+            # After the columns, so each keeps the number it has with no part. A client that reads
+            # columns from here names the part, which is how a query reads one.
+            if self.cutoff is None:
+                columns += [(c.part_name, served_part_oid(self.dialect, c), _part_description(c)) for c in table.parts]
             first = next((s for s in visible_schemas if any(t.schema == s and t.name == table.name for t in self.catalog.tables)), None)
             visible = first == table.schema and table.name not in seen
             if visible:
@@ -879,13 +892,12 @@ class _CatalogRows:
                                              "privilege_type": "SELECT", "is_grantable": "NO", "with_hierarchy": "YES"})
             if table.description:
                 pg("pg_description").append({"objoid": oid, "classoid": _PG_CLASS_OID, "objsubid": 0, "description": table.description})
-            for number, column in enumerate(columns, start=1):
-                type_oid = served_column_oid(self.dialect, column)
+            for number, (name, type_oid, description) in enumerate(columns, start=1):
                 element = ARRAYS.get(type_oid)
                 scalar = SCALARS.get(element if element else type_oid)
                 length = -1 if element else scalar.length if scalar else -1
                 pg("pg_attribute").append({
-                    "attrelid": oid, "attname": column.name, "atttypid": type_oid, "attlen": length, "attnum": number,
+                    "attrelid": oid, "attname": name, "atttypid": type_oid, "attlen": length, "attnum": number,
                     "attcacheoff": -1, "atttypmod": -1, "attndims": 1 if element else 0,
                     "attbyval": length in (1, 2, 4, 8), "attalign": "i", "attstorage": "x" if length == -1 else "p",
                     "attcompression": "", "attnotnull": False, "atthasdef": False, "atthasmissing": False,
@@ -893,13 +905,12 @@ class _CatalogRows:
                     "attinhcount": 0, "attstattarget": -1,
                     "attcollation": _DEFAULT_COLLATION if type_oid in _TEXT_LIKE else 0,
                 })
-                description = _column_description(column, self.cutoff, self.names_in_text)
                 if description:
                     pg("pg_description").append({"objoid": oid, "classoid": _PG_CLASS_OID, "objsubid": number,
                                                  "description": description})
                 info("columns").append({
                     "table_catalog": database, "table_schema": table.schema, "table_name": table.name,
-                    "column_name": column.name, "ordinal_position": number, "is_nullable": "YES",
+                    "column_name": name, "ordinal_position": number, "is_nullable": "YES",
                     "data_type": "ARRAY" if element else scalar.sql if scalar else "text",
                     "udt_catalog": database, "udt_schema": "pg_catalog",
                     "udt_name": ("_" + scalar.name) if element else scalar.name if scalar else "text",
@@ -930,6 +941,12 @@ def _numeric_facts(oid: int) -> dict:
     if oid in (1082, 1083, 1114, 1184, 1266):
         return {"datetime_precision": 0 if oid == 1082 else 6}
     return {}
+
+
+def _part_description(column: Column) -> str:
+    """What \\d+ and col_description() show for a part."""
+    text = part_rules.describe(column)
+    return f"{text[:1].upper()}{text[1:]}."
 
 
 def _column_description(column: Column, cutoff: int | None, names_in_text: bool = True) -> str:

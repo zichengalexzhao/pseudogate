@@ -8,8 +8,9 @@ server.json, the site's page (its text, alt text and descriptions) and llms.txt,
 server's instructions for each database, in normal mode and in PHI mode and without a
 token key, its tool descriptions and their parameters' descriptions with no database, with
 a database and in PHI mode, its answers when no database is set or the one set could not be
-served, and its answers when a query needs a token column's stored type or runs a function
-on a token column. CONTRIBUTING.md states the rules and so names the banned words; it and
+served, its answers when a query needs a token column's stored type or runs a function
+on a token column, and (the plan's safe-parts part) what list_tables, describe_table, the tool
+descriptions and the answers say about a year or 3-digit ZIP part. CONTRIBUTING.md states the rules and so names the banned words; it and
 this file are left out.
 """
 
@@ -25,6 +26,7 @@ from pathlib import Path
 import anyio
 import pytest
 
+from pseudogate import parts
 from pseudogate.catalog import Catalog, Column, Table
 from pseudogate.fakes import Fakes
 from pseudogate.gateway import Gateway, token_type_error
@@ -152,12 +154,27 @@ def server_texts() -> dict[str, str]:
             rewrite(sql, Catalog("duckdb", [customers], ["main"]), max_rows=10)
         except Refused as refused:
             texts[name] = refused.message
+    birth = Column("birth_date", "DATE", kind="DATE", part=parts.YEAR)
+    zip_code = Column("zip", "VARCHAR", kind="ADDRESS", part=parts.ZIP3)
+    with_parts = Table("main", "patients", [Column("id", "INTEGER"), birth, zip_code])
+    without = Table("main", "customers", [Column("id", "INTEGER"), Column("birth_date", "DATE", kind="DATE")])
+    texts["list_tables note on parts"] = parts.LIST_NOTE
+    texts["describe_table row for a year part"] = parts.describe(birth)
+    texts["describe_table row for a ZIP part"] = parts.describe(zip_code)
+    texts["refusal hint naming a year part"] = parts.refusal_hint(with_parts, birth)
+    texts["refusal hint naming a ZIP part"] = parts.refusal_hint(with_parts, zip_code)
+    texts["refusal hint saying how a part is turned on"] = parts.refusal_hint(without, without.columns[1])
+    texts["answer for a part a CTE read with *"] = parts.missing_answer("birth_date_year", [with_parts])
+    texts["answer for a small ZIP area"] = parts.small_area_refusal(zip_code, "821")
     # build_server reads only the gateway's settings until a tool is called, so a gateway with no
     # database behind it serves the same text.
     key = TokenKey(secrets.token_bytes(32))
     normal_gateway = Gateway(None, Catalog("duckdb", [], ["main"]), key)
+    parts_gateway = Gateway(None, Catalog("duckdb", [with_parts], ["main"]), key)
     phi_gateway = Gateway(None, Catalog("duckdb", [], ["main"]), key, phi=Mode(Fakes(key)))
-    for mode, gateway in (("", None), (" with a database", normal_gateway), (" in PHI mode", phi_gateway)):
+    for mode, gateway in (
+        ("", None), (" with a database", normal_gateway), (" with a part", parts_gateway), (" in PHI mode", phi_gateway)
+    ):
         tools = anyio.run(build_server(gateway).list_tools)
         for tool in tools:
             texts[f"description of tool {tool.name}{mode}"] = tool.description or ""
@@ -202,6 +219,8 @@ def test_scan_reaches_every_text_it_names():
     for tool in ("schema", "list_tables", "describe_table", "run_query"):
         assert texts[f"description of tool {tool} with a database"].strip(), tool
         assert "PHI mode" in texts[f"description of tool {tool} in PHI mode"], tool
+    assert "birth_date_year" in texts["description of tool run_query with a part"]
+    assert "under parts: in pseudogate.yaml" in texts["refusal hint saying how a part is turned on"]
     for mode in ("", " with a database", " in PHI mode"):
         for parameter in ("describe_table.table", "run_query.sql"):
             assert texts[f"description of parameter {parameter}{mode}"].strip(), parameter + mode

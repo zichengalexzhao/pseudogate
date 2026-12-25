@@ -79,6 +79,11 @@ class Entry:
             "truncated": result.truncated if result else None,
             "ms": round((time.monotonic() - self.started) * 1000),
         }
+        if query is not None and query.parts:
+            fields["parts"] = [
+                {"table": table.display_name, "column": column.part_name, "part_of": column.name, "part": column.part}
+                for table, column in query.parts
+            ]
         if self.phi:
             fields["phi"] = "safe_harbor"
         if self.token is not None:

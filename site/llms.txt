@@ -16,7 +16,7 @@
 - [MySQL and MariaDB](https://github.com/zichengalexzhao/pseudogate#mysql-and-mariadb): the demo shop on a MySQL or MariaDB server, served as a user that can only read it, with the password in `MYSQL_PWD`
 - [Tools](https://github.com/zichengalexzhao/pseudogate#tools): schema, list_tables, describe_table and run_query
 - [Postgres endpoint](https://github.com/zichengalexzhao/pseudogate#postgres-endpoint): `pseudogate serve-pg`, the same read-only, tokenized queries for psql, psycopg, JDBC and BI tools
-- [What the agent can and cannot do](https://github.com/zichengalexzhao/pseudogate#what-the-agent-can-and-cannot-do): how each query is rewritten so it sees only tokens
+- [What the agent can and cannot do](https://github.com/zichengalexzhao/pseudogate#what-the-agent-can-and-cannot-do): how each query is rewritten so it sees only tokens, and the year or 3-digit ZIP an owner can serve beside a token with `parts:`
 - [Tokens](https://github.com/zichengalexzhao/pseudogate#tokens): how a token is computed and keyed
 - [Unlabelled columns](https://github.com/zichengalexzhao/pseudogate#unlabelled-columns): the column names tokenized with no config
 - [Detection by values](https://github.com/zichengalexzhao/pseudogate#detection-by-values): finding personal columns from their values at startup

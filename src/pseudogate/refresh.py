@@ -11,7 +11,7 @@ a number column whose earlier samples held no value, which gives its stand-ins t
 columns of its name: each reload checks a column whose samples held nothing again, on its
 table's newest rows. Each new column goes through what startup applied: the labels in
 pseudogate.yaml, dbt meta (the manifest is read again when it changed), BigQuery policy tags,
-the name rules, strict mode, keys and, in PHI mode, its classes. Then the value check runs on
+the name rules, strict mode, keys, parts: outside PHI mode and, in PHI mode, its classes. Then the value check runs on
 it in the background, with PHI mode's number check, and its table waits for that check before
 it is served, as at startup. The new catalog replaces the old one only after all of that is
 set, so no query reads a new column unchecked.
@@ -33,6 +33,7 @@ from . import phi as phi_rules
 from .catalog import Catalog, Table
 from .detect import detect_columns, log_detected
 from .labels import DbtDocs, Label, apply_labels, read_dbt_manifest
+from .parts import apply_parts
 
 logger = logging.getLogger("pseudogate")
 
@@ -53,6 +54,7 @@ class Rules:
     manifest: Path | None = None
     phi_clean_text: bool = False  # PHI mode cleans text in this process
     phi_fix: str = phi_rules.PHI_EXTRA  # how a withheld text column names the phi extra
+    parts: list[Label] = field(default_factory=list)  # parts: in pseudogate.yaml, unused in PHI mode
 
 
 @dataclass
@@ -221,6 +223,7 @@ class Refresh:
             phi_rules.classify(parts, rules.public, clean_text=rules.phi_clean_text, fix=rules.phi_fix, served=kept)
             phi_rules.log_changes(parts)
         else:
+            apply_parts(parts, rules.parts)
             log_detected(parts)
 
     def _docs(self) -> DbtDocs | None:

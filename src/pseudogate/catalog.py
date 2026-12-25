@@ -27,6 +27,12 @@ class Column:
     key: bool = False  # part of a primary or foreign key; PHI mode treats it as an identifier
     primary: bool = False  # part of a primary key; separate from key so a column that is both still shows its foreign key
     references: tuple[str, str, str] | None = None  # schema, table and column a foreign key points to
+    part: str = ""  # outside PHI mode, the part parts: in pseudogate.yaml serves beside it: "year" or "zip3"
+
+    @property
+    def part_name(self) -> str:
+        """The name a query reads this column's part by, such as birth_date_year; empty with no part."""
+        return f"{self.name}_{self.part}" if self.part else ""
 
 
 @dataclass
@@ -48,6 +54,13 @@ class Table:
     @property
     def personal(self) -> dict[str, str]:
         return {c.name: c.kind for c in self.columns if c.kind}
+
+    @property
+    def parts(self) -> list[Column]:
+        """The columns whose part is served: a hidden column serves none, and neither does one whose
+        part's name a column or pseudo-column of the table already has, which a query would read instead."""
+        taken = {ascii_lower(c.name) for c in self.columns} | {ascii_lower(p) for p in self.pseudo_columns}
+        return [c for c in self.columns if c.part and not c.hidden and ascii_lower(c.part_name) not in taken]
 
 
 def ascii_lower(text: str) -> str:

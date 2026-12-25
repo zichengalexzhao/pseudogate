@@ -12,6 +12,7 @@ from dataclasses import replace
 
 from sqlglot import exp
 
+from . import parts as part_rules
 from . import phi as phi_rules
 from .audit import AuditLog, Entry, token_kinds
 from .backends import QUERY_CANCELED, DatabaseError, MissingColumn, QueryTimeout, Result, human_bytes
@@ -207,12 +208,15 @@ class Gateway:
             + (f" {FREE_TEXT_USES}" if self._cleans_text(catalog) else "")
             + (f" {SEARCH_USES}" if self._searches(catalog) else "")
             + (f" {NAMES_NEED_PRESIDIO}" if self._cleans_text(catalog) and not self.names_in_text else "")
+            + (f" {part_rules.LIST_NOTE}" if any(t.parts for t in catalog.tables) else "")
         ]
         waiting = self.scan.waiting() if self.scan else frozenset()
         for table in catalog.tables:
             line = f"- {table.display_name} ({len(table.columns)} columns)"
             if table.personal:
                 line += "; tokens: " + ", ".join(_listed(column) for column in table.columns if column.kind)
+            if table.parts:
+                line += "; parts: " + ", ".join(part_rules.listed(column) for column in table.parts)
             hidden = [c.name for c in table.columns if c.hidden]
             if hidden:
                 line += "; hidden by the owner: " + ", ".join(hidden)
@@ -279,6 +283,9 @@ class Gateway:
                 if self.searchable(found, column):
                     shown += ", searchable"
             lines.append(f"| {column.name} | {column.type} | {shown} | {_cell(self._note(column.description))} |")
+            if not self.phi and column in found.parts:
+                part_type = part_rules.type_name(column.part, catalog.dialect)
+                lines.append(f"| {column.part_name} | {part_type} | {part_rules.describe(column)} | |")
         if self.phi:
             heading = "Sample rows (PHI mode changes applied; made-up stand-ins are not real values):"
         else:
@@ -507,7 +514,8 @@ class Gateway:
                 # The database's own error would quote the rewritten SQL and suggest a cast,
                 # which fails on a token too.
                 raise GatewayError(
-                    self._checked(token_type_error(entry.query.typed_tokens)), sqlstate=error.sqlstate
+                    self._checked(token_type_error(entry.query.typed_tokens, entry.query.tables)),
+                    sqlstate=error.sqlstate,
                 ) from None
             if error.missing_column and entry.query is not None:
                 answer = missing_column_answer(
@@ -786,10 +794,14 @@ _PHI_MARK = {
 
 def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda text: text, hints=None) -> str:
     hints = hints or {}
-    columns = ", ".join(
-        _schema_column(column, gateway, note, hints.get(column.name, ""), gateway.searchable(table, column))
-        for column in table.columns
-    )
+    served = [] if gateway.phi else table.parts
+    shown = []
+    for column in table.columns:
+        shown.append(_schema_column(column, gateway, note, hints.get(column.name, ""), gateway.searchable(table, column)))
+        if column in served:
+            part_type = part_rules.type_name(column.part, gateway.catalog.dialect).lower()
+            shown.append(f"{column.part_name} {part_type} part-of:{column.name}")
+    columns = ", ".join(shown)
     line = f"{table.display_name}({columns})"
     if table.pseudo_columns and not gateway.phi:
         line += f" ({_load_time_note(table)})"
@@ -849,8 +861,9 @@ def _schema_column(
     return " ".join(parts)
 
 
-def token_type_error(columns: list[Column]) -> str:
-    """The answer when the database rejects a query that needs a token column's stored type."""
+def token_type_error(columns: list[Column], tables: list[Table] = ()) -> str:
+    """The answer when the database rejects a query that needs a token column's stored type.
+    ``tables`` are the query's, which say which part, if any, each column serves."""
     names = " and ".join(c.name for c in columns)
     kinds = ", ".join(f"{c.kind}_..." for c in columns)
     types = " and ".join(dict.fromkeys(c.type for c in columns))
@@ -871,7 +884,11 @@ def token_type_error(columns: list[Column]) -> str:
             f"an earlier result. If the question needs the real values, tell the user that pseudogate "
             f"returns {names} only as tokens."
         )
-    return f"The database rejected the query. {facts}"
+    hints = "".join(
+        part_rules.refusal_hint(next((t for t in tables if any(c is column for c in t.columns)), None), column)
+        for column in columns
+    )
+    return f"The database rejected the query. {facts}{hints}"
 
 
 def _holds_stored_text(result: Result, marked: frozenset[int] | None) -> bool:
@@ -916,6 +933,10 @@ def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool
         tables = [table] if table is not None else []
     else:
         tables = query.tables
+    # A qualifier that names no catalog table names a CTE or subquery, which may have read the
+    # part's table with *.
+    if not phi and (part := part_rules.missing_answer(name, tables or query.tables)):
+        return part
     if not tables:
         return None
     listed = {id(table): _selectable(table, phi) for table in tables}
@@ -937,7 +958,7 @@ def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool
         # DuckDB names no candidate for a column after the name of a subquery, as in o.totl, and
         # every table is read through one.
         answer += " The closest matches: " + ", ".join(near) + "."
-    return answer
+    return answer + ("" if phi else part_rules.unserved_hint(name, tables))
 
 
 def _changed_table_answer(name: str, query: Rewritten, *, phi: bool, refresh: bool) -> str | None:

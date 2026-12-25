@@ -639,7 +639,7 @@ def _text(value: exp.Expression) -> exp.Expression:
     return _cast(value, "TEXT")
 
 
-def _year(value: exp.Expression) -> exp.Expression:
+def year_of(value: exp.Expression) -> exp.Expression:
     return exp.Extract(this=exp.var("YEAR"), expression=value)
 
 
@@ -651,7 +651,7 @@ def _grouped(year: exp.Expression, cutoff: int) -> exp.Expression:
     )
 
 
-def _zip3(value: exp.Expression, numeric: bool) -> exp.Expression:
+def zip3_of(value: exp.Expression, numeric: bool) -> exp.Expression:
     if numeric:
         # A ZIP kept as a number has lost its leading zeros, and a ZIP+4 kept as one number has
         # 9 digits. The clamp keeps the cast from failing, so no error message can quote a value.
@@ -681,9 +681,9 @@ def column_sql(column: Column, value: exp.Expression, cutoff: int) -> exp.Expres
     if type_class(column.type) == "year" and change in (YEAR, BIRTH_YEAR):
         return _grouped(value, cutoff)
     if change == YEAR:
-        return _grouped(_year(value), cutoff)
+        return _grouped(year_of(value), cutoff)
     if change == BIRTH_YEAR:
-        year = _fn("LEAST", value, exp.Literal.number(9999)) if numeric else _year(value)
+        year = _fn("LEAST", value, exp.Literal.number(9999)) if numeric else year_of(value)
         return _grouped(year, cutoff)
     if change == AGE:
         return (
@@ -692,7 +692,7 @@ def column_sql(column: Column, value: exp.Expression, cutoff: int) -> exp.Expres
             .else_(_text(value))
         )
     if change == ZIP3:
-        return _zip3(value, numeric)
+        return zip3_of(value, numeric)
     raise ValueError(f"no SQL for change {change!r}")
 
 
