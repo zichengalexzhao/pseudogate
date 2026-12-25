@@ -182,8 +182,8 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
         "run_query": f"{query} Personal columns come back as tokens; a filter comparing one with a typed value is "
         "refused, so filter on a token from an earlier result. On a token column only select, GROUP BY, DISTINCT, COUNT, "
         "joins, =, <>, IN and IS NULL against a token, COALESCE, CASE, ANY_VALUE, list and string aggregates, a cast to "
-        "text and concatenation run; anything else, such as ORDER BY, lower or split_part, would read the token, not the "
-        "value, and is refused. "
+        "text that keeps the whole token and concatenation run; anything else, such as ORDER BY, lower or split_part, "
+        "would read the token, not the value, and is refused. "
         "Text detected by values can only be selected, grouped, counted and tested for NULL; read past its first 197 "
         "characters with substr(column, 198, 200) in the outermost select list. "
         f"{STORED_TEXT} {REFUSALS} Table names, column names and token kinds come from schema.",

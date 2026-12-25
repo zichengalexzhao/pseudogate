@@ -139,11 +139,16 @@ def server_texts() -> dict[str, str]:
     visited_at = Column("visited_at", "TIMESTAMP", kind="DATE")
     texts["tool answer for a date function on a token column"] = token_type_error([birth_date])
     texts["tool answer for date functions on two token columns"] = token_type_error([birth_date, visited_at])
-    customers = Table("main", "customers", [Column("email", "VARCHAR", kind="EMAIL")])
-    try:
-        rewrite("SELECT lower(email) FROM customers", Catalog("duckdb", [customers], ["main"]), max_rows=10)
-    except Refused as refused:
-        texts["tool answer for a function on a token column"] = refused.message
+    customers = Table("main", "customers", [Column("id", "INTEGER"), Column("email", "VARCHAR", kind="EMAIL")])
+    for name, sql in (
+        ("tool answer for a function on a token column", "SELECT lower(email) FROM customers"),
+        ("tool answer for a function on a column pseudogate cannot follow",
+         "SELECT lower(COLUMNS(*)) FROM (SELECT * EXCLUDE (id) FROM customers) s"),
+    ):
+        try:
+            rewrite(sql, Catalog("duckdb", [customers], ["main"]), max_rows=10)
+        except Refused as refused:
+            texts[name] = refused.message
     # build_server reads only the gateway's settings until a tool is called, so a gateway with no
     # database behind it serves the same text.
     key = TokenKey(secrets.token_bytes(32))
@@ -187,6 +192,7 @@ def test_scan_reaches_every_text_it_names():
     assert "PSEUDOGATE_TOKEN_KEY is not set" in texts["server instructions without PSEUDOGATE_TOKEN_KEY"]
     assert "comes back as a token" in texts["tool answer for a date function on a token column"]
     assert "would read the token" in texts["tool answer for a function on a token column"]
+    assert "cannot tell which column" in texts["tool answer for a function on a column pseudogate cannot follow"]
     assert {"description of tool run_query", "description of tool list_tables"} <= texts.keys()
     assert "PHI mode" in texts["server instructions for Postgres in PHI mode"]
     assert "PHI mode" in texts["server instructions for the demo clinic in PHI mode"]

@@ -8,11 +8,16 @@ token as a first name, lower(email) returned a token that matches no other, and 
 returned a hash of the token. On a token column only select, rename, GROUP BY, DISTINCT, COUNT
 and COUNT(DISTINCT), joins, comparison with =, <>, IN and IS NULL against a token, COALESCE, CASE
 results, ANY_VALUE and other functions that pick one stored token, list and string aggregates, a
-cast to text and concatenation run; anything else is refused with reason token-math, before the
+cast to text that keeps the whole token and concatenation run; anything else is refused with
+reason token-math, before the
 database is called, on DuckDB, Postgres, MySQL, MariaDB and BigQuery and through serve-pg. Each
 refusal names the column, says the function would read the token and not the stored value, and
 names what to send instead. The allowed uses return the rows they did, and functions on columns
-that come back as stored are not touched.
+that come back as stored are not touched. The review of this change asked that a token stay
+followed where the query moves it under another name (DuckDB's COLUMNS(...), #3, a star's
+RENAME or REPLACE, UNPIVOT) or compares it through ALL or SOME, that a cast that cuts the token
+be refused, and that a star's EXCLUDE list, GROUPING(), ANY (SELECT ...), BigQuery's LIMIT and
+HAVING MAX inside an aggregate keep running.
 """
 
 from __future__ import annotations
@@ -49,6 +54,11 @@ READS_THE_TOKEN = {
         ("SELECT string_split(full_name, ' ')[1] FROM customers", "full_name", "string_split"),
         ("SELECT lower(email) FROM customers", "email", "lower"),
         ("SELECT md5(email) FROM customers", "email", "md5"),
+        ("SELECT min(COLUMNS('email')) FROM customers", "email", "min"),
+        ("SELECT lower(#3) FROM customers", "email", "lower"),
+        ("SELECT lower(e) FROM (SELECT * RENAME (email AS e) FROM customers) s", "email", "lower"),
+        ("SELECT lower(city) FROM (SELECT * REPLACE (email AS city) FROM customers) s", "email", "lower"),
+        ("SELECT lower(v) FROM customers UNPIVOT (v FOR k IN (email, phone))", "email", "lower"),
     ],
     "postgres": [
         ("SELECT split_part(email, '@', 2) FROM customers", "email", "split_part"),
@@ -56,21 +66,27 @@ READS_THE_TOKEN = {
         ("SELECT (string_to_array(full_name, ' '))[1] FROM customers", "full_name", "string_to_array"),
         ("SELECT lower(email) FROM customers", "email", "lower"),
         ("SELECT md5(email) FROM customers", "email", "md5"),
+        # A cast to text cuts the value to its length with no error; CHAR with no length is CHAR(1).
+        ("SELECT CAST(email AS VARCHAR(5)) FROM customers", "email", "a cast to VARCHAR(5)"),
+        ("SELECT email::char FROM customers", "email", "a cast to CHAR"),
     ],
     "mysql": [
         ("SELECT substring_index(email, '@', -1) FROM customers", "email", "substring_index"),
         ("SELECT regexp_substr(email, '@.*$') FROM customers", "email", "regexp_substr"),
         ("SELECT lower(email) FROM customers", "email", "lower"),
         ("SELECT md5(email) FROM customers", "email", "md5"),
+        ("SELECT CAST(email AS CHAR(5)) FROM customers", "email", "a cast to CHAR(5)"),
     ],
 }
 # The same reads reached another way, which every database parses alike: through a wrapper and
-# a name a subquery gives it, through a scalar subquery, and by an order comparison.
+# a name a subquery gives it, through a scalar subquery, and by an order comparison, also
+# against every token a subquery returns.
 READS_THE_TOKEN_ANYWHERE = [
     ("SELECT lower(e) FROM (SELECT coalesce(email, '') AS e FROM customers) s", "email", "lower"),
     ("SELECT md5((SELECT email FROM customers WHERE id = 7))", "email", "md5"),
     ("SELECT count(*) FROM customers c JOIN newsletter_signups n ON n.email < c.email", "email", "<"),
     ("SELECT id FROM customers WHERE email > 'EMAIL_0123456789abcdef'", "email", ">"),
+    ("SELECT id FROM customers WHERE 'EMAIL_0123456789abcdef' > ALL (SELECT email FROM newsletter_signups)", "email", ">"),
 ]
 DIALECT = {"duckdb": "duckdb", "postgres": "postgres", "mysql": "mysql", "mariadb": "mysql"}
 SOURCES = ["duckdb", "postgres", "mysql", "mariadb"]
@@ -109,6 +125,24 @@ def test_a_function_that_reads_a_token_is_refused_before_the_database(shop_sourc
     assert_token_refusal(refused.value.reason, str(refused.value), column, operation)
 
 
+def test_a_function_on_a_column_pseudogate_cannot_follow_is_refused(demo_duckdb, monkeypatch):
+    """COLUMNS(*) over a star with EXCLUDE may stand for a token column, and pseudogate cannot tell
+    which columns it reads, so lower over it is refused rather than run on tokens."""
+    gateway = open_gateway("duckdb", str(demo_duckdb), monkeypatch=monkeypatch)
+    try:
+        seen = watch_database(gateway, monkeypatch)
+        with pytest.raises(GatewayError) as refused:
+            gateway.run_query("SELECT lower(COLUMNS(*)) FROM (SELECT * EXCLUDE (id) FROM customers) s")
+    finally:
+        gateway.backend.close()
+    assert seen == []
+    assert refused.value.reason == "token-math"
+    assert str(refused.value) == (
+        "lower on COLUMNS(*) is not run here: pseudogate cannot tell which column COLUMNS(*) stands for, and on a "
+        "token column lower would read the token, not the stored value. Name the column instead."
+    )
+
+
 @pytest.fixture(scope="module")
 def raw_counts(demo_duckdb) -> dict[str, str]:
     """Counts over the stored values, read straight from the demo database: a token stands for
@@ -121,6 +155,7 @@ def raw_counts(demo_duckdb) -> dict[str, str]:
             "signups": one("SELECT count(DISTINCT email) FROM newsletter_signups"),
             "unequal": one("SELECT count(*) FROM customers c JOIN newsletter_signups n ON n.email <> c.email"),
             "no_phone": one("SELECT count(*) FROM customers WHERE phone IS NULL"),
+            "signed_up": one("SELECT count(*) FROM customers WHERE email = ANY (SELECT email FROM newsletter_signups)"),
             "last_email": one("SELECT email FROM customers WHERE phone IS NULL"),
         }
 
@@ -143,16 +178,25 @@ def allowed(source: str, raw: dict[str, str]) -> dict[str, list[list[str]]]:
         "SELECT CASE WHEN id = 7 THEN email ELSE phone END FROM customers WHERE id IN (7, 8) ORDER BY id": [[E7], [P8]],
         "SELECT concat(email, ' / ', phone) FROM customers WHERE id = 7": [[f"{E7} / {P7}"]],
         "SELECT prev FROM (SELECT id, lag(email) OVER (ORDER BY id) AS prev FROM customers) t WHERE id = 8": [[E7]],
+        "SELECT count(*) FROM customers WHERE email = ANY (SELECT email FROM newsletter_signups)": [[raw["signed_up"]]],
     }
     if source == "mysql" or source == "mariadb":
-        rows["SELECT CAST(email AS CHAR) FROM customers WHERE id = 7"] = [[E7]]
+        rows["SELECT CAST(email AS CHAR), CAST(email AS CHAR(255)) FROM customers WHERE id = 7"] = [[E7, E7]]
         rows["SELECT group_concat(email ORDER BY id SEPARATOR ',') FROM customers WHERE id IN (7, 8)"] = [[f"{E7},{E8}"]]
     else:
-        rows["SELECT CAST(email AS VARCHAR) FROM customers WHERE id = 7"] = [[E7]]
+        rows["SELECT CAST(email AS VARCHAR), CAST(email AS VARCHAR(255)) FROM customers WHERE id = 7"] = [[E7, E7]]
         rows["SELECT email || ' / ' || phone FROM customers WHERE id = 7"] = [[f"{E7} / {P7}"]]
         rows["SELECT string_agg(email, ',' ORDER BY id) FROM customers WHERE id IN (7, 8)"] = [[f"{E7},{E8}"]]
     if source != "mariadb":  # MariaDB 10.6 has no ANY_VALUE
         rows["SELECT any_value(email) FROM customers WHERE id = 7"] = [[E7]]
+    if source == "duckdb" or source == "postgres":
+        grouping = "SELECT GROUPING(email) AS g, count(*) FROM customers WHERE id = 7 GROUP BY ROLLUP (email) ORDER BY g"
+        rows[grouping] = [["0", "1"], ["1", "1"]]
+    if source == "duckdb":
+        rows["SELECT id FROM (SELECT * EXCLUDE (email) FROM customers) s WHERE id = 7"] = [["7"]]
+        rows["SELECT v FROM customers UNPIVOT (v FOR k IN (email, phone)) WHERE id = 7 ORDER BY k"] = [[E7], [P7]]
+        # DuckDB ignores a text type's length, so the cast keeps the whole token.
+        rows["SELECT CAST(email AS VARCHAR(5)) FROM customers WHERE id = 7"] = [[E7]]
     return rows
 
 
@@ -236,6 +280,8 @@ BIGQUERY_SHOP = Catalog(
         ("SELECT LOWER(email) FROM customers", "email", "LOWER"),
         # sqlglot reads TO_HEX(MD5(x)) as one node, which the refusal names as written from its start.
         ("SELECT TO_HEX(MD5(email)) FROM customers", "email", "TO_HEX"),
+        ("SELECT ANY_VALUE(id HAVING MAX email) FROM customers", "email", "HAVING MAX"),
+        ("SELECT CAST(email AS STRING(5)) FROM customers", "email", "a cast to STRING(5)"),
     ],
 )
 def test_bigquery_functions_that_read_a_token_are_refused(sql, column, operation):
@@ -248,8 +294,10 @@ def test_bigquery_functions_that_read_a_token_are_refused(sql, column, operation
 @pytest.mark.parametrize(
     "sql",
     [
-        "SELECT CAST(email AS STRING), SAFE_CAST(phone AS STRING) FROM customers",
+        "SELECT CAST(email AS STRING), SAFE_CAST(phone AS STRING), CAST(email AS STRING(100)) FROM customers",
         "SELECT STRING_AGG(email, ','), ARRAY_AGG(email), ANY_VALUE(email) FROM customers",
+        "SELECT ARRAY_AGG(email ORDER BY id LIMIT 5), ANY_VALUE(email HAVING MAX id) FROM customers",
+        "SELECT * EXCEPT (email) FROM customers",
         "SELECT IFNULL(phone, email), CONCAT(email, ' / ', phone) FROM customers",
         "SELECT COUNT(DISTINCT email), APPROX_COUNT_DISTINCT(email) FROM customers",
         "SELECT id FROM customers WHERE email IN UNNEST(['EMAIL_0123456789abcdef'])",
