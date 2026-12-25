@@ -981,7 +981,8 @@ def test_live_the_year_part_gives_the_average_age_and_stays_out_of_select_star(b
     assert table_rows(named) == [[expected_token("DATE", TOP_CUSTOMER["birth_date"]), TOP_CUSTOMER["birth_date"][:4]]]
     customers = "id | full_name | email | phone | birth_date | city | signed_up_on"
     assert star.splitlines()[0] == f"| {customers} |"
-    assert joined.splitlines()[0] == f"| {customers} | id | customer_id | ordered_on | total | status |"
+    # BigQuery gives a result one name per column, so it names the second id column id_1.
+    assert joined.splitlines()[0] == f"| {customers} | id_1 | customer_id | ordered_on | total | status |"
 
 
 def test_live_a_zip_part_gives_the_first_3_digits_and_000_for_a_small_area(bigquery_client, tmp_path):
