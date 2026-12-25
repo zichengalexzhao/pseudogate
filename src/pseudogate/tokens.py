@@ -26,6 +26,21 @@ RANDOM_KEY_NOTE = (
     "an earlier session will not match the same value. If the user needs tokens that stay the same "
     f"across restarts, they can set {KEY_ENV} in this server's settings, never in this chat."
 )
+
+
+def random_key_note(connection: str | None = None) -> str:
+    """RANDOM_KEY_NOTE, or for a server started with --connection, the same note naming the command
+    that saves the connection's key in the system's secret store instead of a client setting."""
+    if connection is None:
+        return RANDOM_KEY_NOTE
+    return (
+        f"{KEY_ENV} is not set and connection {connection} has no saved token key, so tokens stay the same only "
+        "until this server restarts: a token from an earlier session will not match the same value. If the user "
+        "needs tokens that stay the same across restarts, they can save a key by running pseudogate secret set "
+        f"--connection {connection} token-key in their own terminal, never in this chat."
+    )
+
+
 TOKEN_HEX_DIGITS = 16
 KIND_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
 TOKEN_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,31}_[0-9a-f]{%d}$" % TOKEN_HEX_DIGITS)

@@ -11,13 +11,17 @@ role or user, never the secret.
 from __future__ import annotations
 
 import getpass
+import json
 import os
 import re
+import tomllib
 import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote
+
+from .keystore import DATABASE_PASSWORD, TOKEN_KEY, check_connection
 
 # Named, like KEY_ENV and SOURCE_ENV, for the variable it names: CodeQL reads any name holding
 # "password" as a secret and fails a pull request that prints it, as the install step does.
@@ -98,6 +102,18 @@ _MYSQL_SERVER_GROUP = re.compile(r"^(mysqld|mariadbd)([-_].*)?$|^(server|mariadb
 class Finding:
     where: str  # such as "environment variable DATABASE_URL" or ".env line 2 (DATABASE_URL)"
     what: str
+    path: Path | None = None  # the file, resolved, when it is one
+
+
+@dataclass(frozen=True)
+class PlainSecret:
+    """A secret an MCP client's user-level file holds in plain text for a pseudogate server."""
+
+    where: str  # the file, with ~ for the home folder
+    server: str  # the server's name in the file
+    variable: str  # PSEUDOGATE_TOKEN_KEY, PGPASSWORD or MYSQL_PWD
+    connection: str  # the server's --connection, else a name to give it
+    path: Path
 
 
 @dataclass(frozen=True)
@@ -585,24 +601,106 @@ def key_exposure(folder: Path, home: Path) -> list[Finding]:
     found: list[Finding] = []
     seen: set[str] = set()
 
-    def add(where: str, what: str) -> None:
+    def add(where: str, what: str, path: Path) -> None:
         if where not in seen:
             seen.add(where)
-            found.append(Finding(where, what))
+            found.append(Finding(where, what, path.resolve()))
 
     for relative in CLIENT_SETTINGS:
         path = folder / relative
         text = _read(path)
         if text and _sets_key(text):
-            add(f"the client settings file {shown(path)}", advice)
+            add(f"the client settings file {shown(path)}", advice, path)
     # The credential walk leaves PSEUDOGATE_TOKEN_KEY out: an MCP client may set it for
     # pseudogate alone. A .env file in the agent's folder is not that. The agent reads it.
     depth = 0 if folder in (Path(folder.anchor), home.resolve()) else MAX_DEPTH
     for path in _env_files(folder, depth):
         for _number, key, value in _dotenv_entries(path):
             if key == "PSEUDOGATE_TOKEN_KEY" and value and not _VARIABLE_REFERENCE.match(value):
-                add(f"the file {shown(path)}", advice)
+                add(f"the file {shown(path)}", advice, path)
     return found
+
+
+# MCP clients' user-level files, which a client reads at its start and which hold each server's env
+# in plain text: Claude Code's (whose project servers sit under projects in the same file), Codex's,
+# Gemini CLI's, Cursor's, and Claude Desktop's on macOS and Windows.
+USER_CLIENT_FILES = (
+    Path(".claude.json"),
+    Path(".codex/config.toml"),
+    Path(".gemini/settings.json"),
+    Path(".cursor/mcp.json"),
+    Path("Library/Application Support/Claude/claude_desktop_config.json"),
+    Path("AppData/Roaming/Claude/claude_desktop_config.json"),
+)
+# The secrets pseudogate reads from a server's env, by the item the system's secret store keeps each as.
+SECRET_VARIABLES = {"PSEUDOGATE_TOKEN_KEY": TOKEN_KEY, "PGPASSWORD": DATABASE_PASSWORD, MYSQL_PWD_ENV: DATABASE_PASSWORD}
+# pseudogate as a word of a server's command line: uvx pseudogate, pseudogate[postgres], .venv/bin/pseudogate
+# or python -m pseudogate, and not a name that only starts with it.
+_PSEUDOGATE_WORD = re.compile(r"(?<![A-Za-z0-9_-])pseudogate(?![A-Za-z0-9_-])", re.IGNORECASE)
+
+
+def plain_client_secrets(home: Path) -> list[PlainSecret]:
+    """Each secret a client's user-level file gives a pseudogate server in plain text. None is read
+    out of a file that cannot be parsed; a value that is a variable reference holds no secret."""
+    found: list[PlainSecret] = []
+    for relative in USER_CLIENT_FILES:
+        path = home / relative
+        servers = _client_servers(path)
+        for server, entry in servers:
+            args = entry.get("args") or []
+            words = [entry.get("command"), *(args if isinstance(args, list) else [])]
+            if not any(isinstance(word, str) and _PSEUDOGATE_WORD.search(word) for word in words):
+                continue
+            env = entry.get("env")
+            if not isinstance(env, dict):
+                continue
+            for variable in SECRET_VARIABLES:
+                value = env.get(variable)
+                if isinstance(value, str) and value and not _VARIABLE_REFERENCE.match(value):
+                    found.append(PlainSecret(f"~/{relative.as_posix()}", server, variable, _connection_for(server, words), path.resolve()))
+    return found
+
+
+def _client_servers(path: Path) -> list[tuple[str, dict]]:
+    """The (name, entry) of every MCP server the file holds: mcpServers, Claude Code's projects'
+    mcpServers, or Codex's mcp_servers."""
+    text = _read(path)
+    if not text:
+        return []
+    try:
+        data = tomllib.loads(text) if path.suffix == ".toml" else json.loads(text)
+    except (tomllib.TOMLDecodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    tables = [data.get("mcp_servers" if path.suffix == ".toml" else "mcpServers")]
+    projects = data.get("projects")
+    if isinstance(projects, dict):
+        tables += [project.get("mcpServers") for project in projects.values() if isinstance(project, dict)]
+    return [
+        (name, entry)
+        for table in tables
+        if isinstance(table, dict)
+        for name, entry in table.items()
+        if isinstance(entry, dict)
+    ]
+
+
+def _connection_for(server: str, words: list) -> str:
+    """The server's --connection when its args give one, else its name when that is a connection name, else NAME."""
+    given = None
+    for i, word in enumerate(words):
+        if word == "--connection" and i + 1 < len(words):
+            given = words[i + 1]
+        elif isinstance(word, str) and word.startswith("--connection="):
+            given = word.partition("=")[2]
+    for candidate in (given, server):
+        if isinstance(candidate, str):
+            try:
+                return check_connection(candidate)
+            except ValueError:
+                pass
+    return "NAME"
 
 
 def _sets_key(text: str) -> bool:

@@ -15,6 +15,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import keystore
+from .connection import PASSWORD_ENV, save_step, store_password_used
 from .credentials import MYSQL_PWD_ENV, parse_conninfo, parse_mysql_url
 
 SOURCE_ENV = "PSEUDOGATE_SOURCE"
@@ -40,15 +42,22 @@ NO_DATABASE_LOG = (
 )
 
 
-def not_serving(line: str) -> str:
+def not_serving(line: str, retry_seconds: float | None = None) -> str:
     """What every tool answers when the database is set but the server could not start serving it.
 
     ``line`` is the startup line the log shows, with the cause and the fix. It goes last and
-    whole, as some lines end with a full sentence of their own.
+    whole, as some lines end with a full sentence of their own. ``retry_seconds`` says the server
+    tries again at a tool call, as it does when a secret saved in the system's store can fix the cause.
     """
+    if retry_seconds is None:
+        return (
+            "pseudogate could not start serving its database, so every tool gives this answer until the cause "
+            f"is fixed and this server restarts: {line}"
+        )
     return (
-        "pseudogate could not start serving its database, so every tool gives this answer until the cause "
-        f"is fixed and this server restarts: {line}"
+        "pseudogate could not start serving its database, so every tool gives this answer until the cause is "
+        f"fixed. It tries again at a tool call, at most once every {retry_seconds:g} seconds, so no restart is "
+        f"needed: {line}"
     )
 
 
@@ -185,16 +194,18 @@ def describe(source: Source, environ: Mapping[str, str], product: str | None = N
     return f"{text} (from {source.origin})"
 
 
-def explain(error: BaseException, source: Source, environ: Mapping[str, str]) -> str | None:
+def explain(error: BaseException, source: Source, environ: Mapping[str, str], connection: str | None = None) -> str | None:
     """One line with the cause and the fix for a failure to open or read the source, or None.
 
     None means the error is not a database driver's, so the caller decides how to show it.
+    ``connection`` is the connection --connection names, whose saved password a refused or
+    missing password's fix names when the address and the password variable give none.
     """
     module = type(error).__module__
     if module.startswith("psycopg"):
-        return _postgres(error, source, environ)
+        return _postgres(error, source, environ, connection)
     if module.startswith("pymysql"):
-        return _mysql(error, source, environ)
+        return _mysql(error, source, environ, connection)
     if module.startswith("google.auth"):
         return _google_auth(error, environ)
     if module.startswith("google.api_core"):
@@ -210,13 +221,13 @@ def _is_duckdb_error(error: BaseException) -> bool:
     return isinstance(error, duckdb.Error)
 
 
-def hide_secrets(text: str, source: Source, environ: Mapping[str, str]) -> str:
+def hide_secrets(text: str, source: Source, environ: Mapping[str, str], stored: str | None = None) -> str:
     """``text`` with the source's connection string and every password it can carry replaced by [hidden].
 
     A driver's error can quote the string it was given, so a line built from an error passes
-    through here before it is logged.
+    through here before it is logged. ``stored`` is a password read from the system's secret store.
     """
-    secrets = [environ.get("PGPASSWORD"), environ.get(MYSQL_PWD_ENV)]
+    secrets = [environ.get("PGPASSWORD"), environ.get(MYSQL_PWD_ENV), stored]
     if source.kind == "postgres":
         secrets += [source.target, (parse_conninfo(source.target) or {}).get("password")]
     if source.kind == "mysql":
@@ -232,7 +243,30 @@ def _first_line(text: str) -> str:
     return next((line.strip() for line in str(text).splitlines() if line.strip()), "")
 
 
-def _postgres(error: BaseException, source: Source, environ: Mapping[str, str]) -> str:
+def sign_in_refused(error: BaseException) -> bool:
+    """Whether the database refused the sign-in for a wrong or missing password, the failures a
+    password saved in the system's secret store can fix."""
+    module = type(error).__module__
+    if module.startswith("psycopg"):
+        return any(cause in str(error) for cause in ("password authentication failed", "no password supplied"))
+    if module.startswith("pymysql"):
+        return bool(error.args) and error.args[0] == MYSQL_ACCESS_DENIED
+    return False
+
+
+def _password_fix(source: Source, environ: Mapping[str, str], connection: str | None, right: str) -> str:
+    """Where to put the password: the connection's saved database-password when the store is where
+    pseudogate looked for it, else the password variable in the MCP client's settings. ``right`` is
+    "it" for a missing password, "the right password" for a refused one."""
+    if store_password_used(source.kind, source.target, environ, connection):
+        return (
+            f"save {right} in the system's secret store by running {save_step(connection, keystore.DATABASE_PASSWORD)} "
+            "in your own terminal, never in chat"
+        )
+    return f"set {right} in {PASSWORD_ENV[source.kind]} {SECRET_SETTINGS}"
+
+
+def _postgres(error: BaseException, source: Source, environ: Mapping[str, str], connection: str | None = None) -> str:
     target = postgres_target(source.target, environ)
     server, user = target.server, target.user
     text = str(error)
@@ -244,9 +278,10 @@ def _postgres(error: BaseException, source: Source, environ: Mapping[str, str]) 
             "postgresql://USER@HOST:PORT/DATABASE, or key=value pairs such as host=HOST dbname=DATABASE user=USER"
         )
     if "password authentication failed" in text:
-        return f"Postgres at {server} refused the password for role {user}; set the right password in PGPASSWORD {SECRET_SETTINGS}"
+        fix = _password_fix(source, environ, connection, "the right password")
+        return f"Postgres at {server} refused the password for role {user}; {fix}"
     if "no password supplied" in text:
-        return f"Postgres at {server} asks role {user} for a password and none is set; set it in PGPASSWORD {SECRET_SETTINGS}"
+        return f"Postgres at {server} asks role {user} for a password and none is set; {_password_fix(source, environ, connection, 'it')}"
     if f'database "{target.dbname}" does not exist' in text:
         return f"Postgres at {server} has no database {target.dbname}; fix the database name in {source.origin}"
     if f'role "{user}" does not exist' in text:
@@ -278,15 +313,16 @@ HOST_NOT_FOUND = ("nodename nor servname", "Name or service not known", "Tempora
                   "No address associated", "getaddrinfo failed")  # fmt: skip
 
 
-def _mysql(error: BaseException, source: Source, environ: Mapping[str, str]) -> str:
+def _mysql(error: BaseException, source: Source, environ: Mapping[str, str], connection: str | None = None) -> str:
     target = mysql_target(source.target)
     product, server, user = target.product, target.server, target.user
     code = error.args[0] if error.args else None
     text = str(error.args[1]) if len(error.args) > 1 else str(error)
     if code == MYSQL_ACCESS_DENIED and "using password: NO" in text:
-        return f"{product} at {server} asks user {user} for a password and none is set; set it in {MYSQL_PWD_ENV} {SECRET_SETTINGS}"
+        return f"{product} at {server} asks user {user} for a password and none is set; {_password_fix(source, environ, connection, 'it')}"
     if code == MYSQL_ACCESS_DENIED:
-        return f"{product} at {server} refused the password for user {user}; set the right password in {MYSQL_PWD_ENV} {SECRET_SETTINGS}"
+        fix = _password_fix(source, environ, connection, "the right password")
+        return f"{product} at {server} refused the password for user {user}; {fix}"
     if code == MYSQL_DATABASE_DENIED:
         return (
             f"{product} at {server} does not let user {user} use database {target.database}; grant it SELECT on the "

@@ -27,7 +27,7 @@ HOW = {
 @dataclass
 class Line:
     status: str
-    item: str  # source, database, tables, detected, token, hidden, raw, text, phi, key, logging, extras, audit, credentials or config
+    item: str  # source, database, tables, detected, token, hidden, raw, text, phi, key, secrets, logging, extras, audit, credentials or config
     text: str
     data: dict = field(default_factory=dict)
 

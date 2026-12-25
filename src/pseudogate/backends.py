@@ -492,7 +492,9 @@ class DuckDBBackend:
 class PostgresBackend:
     dialect = "postgres"
 
-    def __init__(self, dsn: str, timeout: float = DEFAULT_QUERY_TIMEOUT):
+    def __init__(self, dsn: str, timeout: float = DEFAULT_QUERY_TIMEOUT, password: str | None = None):
+        """``password``, when given, is passed to libpq at each connect, in place of the address's
+        or PGPASSWORD's, and never set in os.environ, where programs this process starts would read it."""
         try:
             import psycopg
             from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -511,13 +513,15 @@ class PostgresBackend:
             " -c DateStyle=ISO -c jit=off"
         )
         self._conninfo = make_conninfo(dsn, options=options.strip())
+        self._password = password
         self._conn = self._connect()
         self._lock = threading.Lock()
         self._hint_conn = None  # opened for schema hints and closed once they are read
         self._hint_lock = threading.Lock()
 
     def _connect(self):
-        conn = self._psycopg.connect(self._conninfo, autocommit=False)
+        extra = {} if self._password is None else {"password": self._password}
+        conn = self._psycopg.connect(self._conninfo, autocommit=False, **extra)
         conn.read_only = True
         return conn
 
@@ -784,12 +788,12 @@ class PostgresBackend:
         self._conn.close()
 
 
-def mysql_connect_args(url: str, environ=os.environ) -> dict:
+def mysql_connect_args(url: str, environ=os.environ, password: str | None = None) -> dict:
     """PyMySQL's connection arguments from a mysql:// or mariadb:// URL.
 
-    The password is the URL's, else MYSQL_PWD's, as the mysql client takes it; PyMySQL reads
-    neither variable nor option file itself. Errors name the part that is wrong, never the URL,
-    which can hold a password.
+    The password is the URL's, else MYSQL_PWD's, as the mysql client takes it, else ``password``,
+    one read from the system's secret store; PyMySQL reads neither variable nor option file itself.
+    Errors name the part that is wrong, never the URL, which can hold a password.
     """
     scheme = url.strip().partition("://")[0].lower()
     parts = parse_mysql_url(url) if scheme in ("mysql", "mariadb") else None
@@ -801,7 +805,7 @@ def mysql_connect_args(url: str, environ=os.environ) -> dict:
         "host": parts["host"],
         "port": parts["port"],
         "user": parts["user"],
-        "password": parts["password"] or environ.get(MYSQL_PWD_ENV) or "",
+        "password": parts["password"] or environ.get(MYSQL_PWD_ENV) or password or "",
         "database": parts["database"],
     }
 
@@ -891,14 +895,14 @@ class MySQLBackend:
 
     dialect = "mysql"
 
-    def __init__(self, url: str, timeout: float = DEFAULT_QUERY_TIMEOUT):
+    def __init__(self, url: str, timeout: float = DEFAULT_QUERY_TIMEOUT, password: str | None = None):
         try:
             import pymysql
         except ImportError:
             raise _missing_driver("mysql", "MySQL") from None
         self._pymysql = pymysql
         self.timeout = timeout
-        self._args = mysql_connect_args(url)
+        self._args = mysql_connect_args(url, password=password)
         self.mariadb = False
         self._conn = self._connect()
         self._lock = threading.Lock()
