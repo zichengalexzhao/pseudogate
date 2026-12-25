@@ -979,8 +979,10 @@ _VALUE_PICKERS = (
 _TOKEN_AGGREGATES = (exp.ArrayAgg, exp.GroupConcat, exp.JSONArrayAgg)
 _CONCATENATIONS = (exp.DPipe, exp.Concat, exp.ConcatWs)
 # The same for functions that arrive as Anonymous: DuckDB's arbitrary is any_value, and the
-# others collect values into a JSON array.
-_TOKEN_CARRYING_FUNCTIONS = frozenset({"arbitrary", "json_group_array", "jsonb_agg", "json_arrayagg"})
+# others collect values into a JSON array or, as Postgres's build functions, an object.
+_TOKEN_CARRYING_FUNCTIONS = frozenset(
+    {"arbitrary", "json_group_array", "jsonb_agg", "json_arrayagg", "json_build_object", "jsonb_build_object"}
+)
 # Postgres's bpchar is text too: without a length it keeps every character.
 _TEXT_TYPES = (*exp.DataType.TEXT_TYPES, exp.DataType.Type.BPCHAR)
 # How a refusal names an operator, a clause or a part of SQL that is not a function.
