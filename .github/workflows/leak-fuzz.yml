@@ -1,0 +1,60 @@
+name: leak-fuzz
+# The leak fuzzer (tests/leakfuzz.py): generated SELECT statements over the demo shop and clinic,
+# run through the gateway in four setups on DuckDB, Postgres and MySQL. The pull request run in
+# ci.yml uses one fixed seed on DuckDB; this one draws a fresh seed each week, so it looks where
+# that run does not. A failure prints its seed and a minimized statement; rerun it with
+# `PSEUDOGATE_FUZZ_SEED=<seed> uv run pytest tests/test_leak_fuzz.py -k generated`.
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: A seed to rerun; empty draws a fresh one
+        required: false
+        default: ""
+      count:
+        description: Statements per setup and database
+        required: false
+        default: "5000"
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      mysql:
+        image: mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: pseudogate_test
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping --host 127.0.0.1 --password=root --silent"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - run: uv sync
+      - name: Start Postgres
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres'"
+          sudo -u postgres createdb pseudogate_test
+      - name: Choose the seed
+        id: seed
+        run: |
+          seed="${{ inputs.seed }}"
+          if [ -z "$seed" ]; then seed="$(date +%s)"; fi
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
+          echo "leak-fuzz seed: $seed"
+          echo "leak-fuzz seed: \`$seed\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Fuzz
+        run: uv run pytest tests/test_leak_fuzz.py -k generated -s -p no:logging
+        env:
+          PSEUDOGATE_FUZZ_SEED: ${{ steps.seed.outputs.seed }}
+          PSEUDOGATE_FUZZ_COUNT: ${{ inputs.count || '5000' }}
+          PSEUDOGATE_FUZZ_BACKENDS: duckdb,postgres,mysql
+          PSEUDOGATE_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/pseudogate_test
+          PSEUDOGATE_TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/pseudogate_test

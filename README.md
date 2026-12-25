@@ -1967,6 +1967,8 @@ those are installed, and skip those checks when not. Optional suites:
   the dataset in place for the next run. They use
   Application Default Credentials, or an access token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
 
+The leak fuzzer, `tests/test_leak_fuzz.py`, generates SELECT statements over the demo shop and clinic from a grammar and runs them through the gateway in four setups (name rules only, value detection, strict and PHI mode). It fails on a raw value of a column the setup tokenizes or withholds, on anything but a refusal raised by the gateway, and on a refusal with no reason code, and prints the seed and a minimized statement. The default run uses a fixed seed and 2,000 statements on DuckDB. Set `PSEUDOGATE_FUZZ_SEED`, `PSEUDOGATE_FUZZ_COUNT` and `PSEUDOGATE_FUZZ_BACKENDS` (`duckdb`, `postgres`, `mysql`, comma-separated) to run another seed or database; the weekly `leak-fuzz` workflow draws a fresh seed and prints it in its log.
+
 The PHI accuracy bench measures, for each of the 18 Safe Harbor identifier kinds, how many
 identifiers free-text cleaning leaves raw in text and JSON, on public synthetic health records
 and made-up agent traces: `uv run python -m bench.phi`. It downloads its public data set when
