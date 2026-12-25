@@ -5,9 +5,9 @@ year, since birth_date comes back only as a DATE token. With customers.birth_dat
 parts:, a query reads birth_date_year, worked out in the database: the average age on the demo
 shop is the number its rows give, the part can be filtered, grouped and computed on, SELECT *
 leaves it out and the token is unchanged, on DuckDB, Postgres, MySQL and MariaDB. With no part
-on, a refusal on birth_date says how the owner turns it on; with it on, the refusal names it. A
-zip3 part holds the first 3 ZIP digits, 000 for an area of 20,000 people or fewer as PHI mode
-gives, and a test against such an area is refused. PHI mode serves no part. schema, list_tables,
+on, schema marks birth_date part-off: and a refusal on it says how the owner turns it on; with
+it on, the refusal names it. A zip3 part holds the first 3 ZIP digits, 000 for an area of
+20,000 people or fewer as PHI mode gives, and a test against such an area is refused. PHI mode serves no part. schema, list_tables,
 describe_table, pseudogate check, the audit log and serve-pg's catalog name each part; a column
 added after startup gets its part.
 """
@@ -117,10 +117,42 @@ def test_schema_list_tables_and_describe_table_list_the_part_beside_its_column(d
         "parts: birth_date_year (year of birth_date)." in listed
     )
     assert 'birth_date date token:DATE "Date of birth.", birth_date_year integer part-of:birth_date, city varchar' in schema
+    assert "part-off" not in schema
     assert (
         "| birth_date | DATE | token DATE_... | Date of birth. |\n"
         "| birth_date_year | INTEGER | year of birth_date, a whole number; read it by name, as SELECT * leaves it out | |\n"
         "| city | VARCHAR |" in described
+    )
+
+
+# ---- with no part listed ---------------------------------------------------------------------
+
+
+def test_with_no_part_schema_marks_birth_date_and_says_how_the_owner_turns_it_on(gateway):
+    # Intent: in an agent run on the demo shop, agents asked for an average age read schema and
+    # stopped there, never sending the query whose refusal says a part can be turned on.
+    lines = gateway.schema().splitlines()
+    customers = next(line for line in lines if ".customers(" in line)
+    assert 'birth_date date token:DATE part-off:birth_date_year "Date of birth."' in customers
+    assert lines[-1] == (
+        "part-off: the owner can serve the year of a column marked part-off: beside its token, under the name the "
+        "mark gives and worked out in the database, by adding the column under parts: in pseudogate.yaml, as "
+        "customers.birth_date: year. It is not served now, so tell the user if the question needs it."
+    )
+    assert sum("part-off:" in line for line in lines[:-1]) == 1  # birth_date is the shop's one date token
+
+
+def test_with_no_part_schema_marks_each_zip_token_column(clinic_duckdb, monkeypatch):
+    gateway = open_clinic("duckdb", str(clinic_duckdb), monkeypatch=monkeypatch, config=None)
+    try:
+        schema = gateway.schema()
+    finally:
+        gateway.backend.close()
+    # clinic.sql: patients.zip is text and providers.office_zip a number, both ADDRESS tokens.
+    assert "zip varchar token:ADDRESS part-off:zip_zip3," in schema
+    assert "office_zip integer token:ADDRESS part-off:office_zip_zip3)" in schema
+    assert schema.splitlines()[-1].startswith(
+        "part-off: the owner can serve the year or first 3 ZIP digits of a column marked part-off: beside its token"
     )
 
 
@@ -261,6 +293,7 @@ def test_phi_mode_serves_no_part(clinic_duckdb, tmp_path, monkeypatch):
             gateway.backend.close()
     assert answers[0] == answers[1]
     assert "parts:" not in answers[1][-1]
+    assert "part-off" not in answers[1][1]
 
 
 def test_check_lists_each_part_and_each_entry_that_serves_none(capsys, monkeypatch, tmp_path):

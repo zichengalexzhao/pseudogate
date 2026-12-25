@@ -146,6 +146,28 @@ def could_take(column: Column) -> str:
     return ""
 
 
+def unlisted(column: Column) -> str:
+    """The name of the part a token column could serve that the owner has not listed under
+    ``parts:``, such as birth_date_year, for schema's part-off: mark; empty for any other column."""
+    if not column.kind or column.hidden or column.part:
+        return ""
+    part = could_take(column)
+    return f"{column.name}_{part}" if part else ""
+
+
+def off_note(columns: list[tuple[Table, Column]]) -> str:
+    """The line schema ends with when it marks columns part-off:, naming the first as the example."""
+    table, column = columns[0]
+    part = could_take(column)
+    holds = " or ".join(HOLDS[kind] for kind in KINDS if any(could_take(c) == kind for _, c in columns))
+    return (
+        f"part-off: the owner can serve the {holds} of a column marked part-off: beside its token, under the "
+        f"name the mark gives and worked out in the database, by adding the column under parts: in "
+        f"pseudogate.yaml, as {table.name}.{column.name}: {part}. It is not served now, so tell the user if the "
+        "question needs it."
+    )
+
+
 def refusal_hint(table: Table | None, column: Column) -> str:
     """The sentence a refusal on a token column ends with: the part to use instead, or how the
     owner can turn one on. Empty when the column can take no part, and when its part is listed but

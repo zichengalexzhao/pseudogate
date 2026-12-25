@@ -246,6 +246,11 @@ class Gateway:
         lines = [_schema_line(table, self, waiting, self._note, self._hints(table, waiting)) for table in catalog.tables]
         if self._cleans_text(catalog) and not self.names_in_text:
             lines.append(f"tokens-inside: {NAMES_NEED_PRESIDIO}")
+        # An agent asked for an age reads schema and stops there, so a part not turned on is said
+        # here, not only in the refusal a query on the token would get.
+        off = [] if self.phi else [(t, c) for t in catalog.tables for c in t.columns if part_rules.unlisted(c)]
+        if off:
+            lines.append(part_rules.off_note(off))
         logger.info("schema ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
@@ -838,6 +843,8 @@ def _schema_column(
     parts = [column.name, column.type.lower().replace(" ", "")]
     if column.kind:
         parts.append(f"token:{column.kind}")
+    if not gateway.phi and (off := part_rules.unlisted(column)):
+        parts.append(f"part-off:{off}")
     if column.primary:
         parts.append("pk")
     if column.references:

@@ -166,6 +166,7 @@ def server_texts() -> dict[str, str]:
     texts["refusal hint saying how a part is turned on"] = parts.refusal_hint(without, without.columns[1])
     texts["answer for a part a CTE read with *"] = parts.missing_answer("birth_date_year", [with_parts])
     texts["answer for a small ZIP area"] = parts.small_area_refusal(zip_code, "821")
+    texts["schema line for parts not turned on"] = parts.off_note([(without, without.columns[1])])
     # build_server reads only the gateway's settings until a tool is called, so a gateway with no
     # database behind it serves the same text.
     key = TokenKey(secrets.token_bytes(32))

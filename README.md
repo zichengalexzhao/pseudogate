@@ -696,7 +696,11 @@ When the agent treats such a column as a date or ZIP code, as in `year(birth_dat
 `birth_date > DATE '1990-01-01'` or a query the database rejects for comparing the token with a
 date, the answer names the part to use; with no part listed, it says the owner can serve one
 by adding the column under `parts:`, and so does the answer to a query that names a part not
-listed. `pseudogate check` lists each part served, and warns about an entry that matches no
+listed. An agent asked for an age may read `schema` and stop before sending a query, so while
+no part is listed, `schema` marks a token date or timestamp column, and a token column named
+like a ZIP code, with the part it could serve, as in
+`birth_date date token:DATE part-off:birth_date_year`, and ends with a line saying the owner
+can serve it under `parts:`. `pseudogate check` lists each part served, and warns about an entry that matches no
 column, a column of the wrong type, a column hidden by its name, or a part whose name a
 column of the table already has. PHI mode serves no part, since its years and 3-digit ZIPs
 already come back in place of their columns, and warns that `parts:` is not used. The audit
