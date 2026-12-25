@@ -235,6 +235,23 @@ def test_a_keyword_search_on_a_marked_table_leaves_out_small_groups(gateway, mar
     )
 
 
+def test_a_search_on_a_marked_table_reads_every_text_whatever_the_where_holds(gateway, monkeypatch):
+    # Typed from src/pseudogate/demo/shop.sql: support_notes holds 5 different notes, 2 of them
+    # customer 7's. Unmarked, the search's first query copies customer_id = 7 and reads those 2, so
+    # whether it is refused would tell something about one customer's notes.
+    mark(gateway, support_notes=Rule("customer_id", 2))
+    monkeypatch.setattr(gateway, "search_rows", 2)
+    with pytest.raises(GatewayError) as refused:
+        gateway.run_query("SELECT count(*) AS notes FROM support_notes WHERE customer_id = 7 AND note ILIKE '%parcel%'")
+    assert refused.value.reason == "search-rows"
+    assert str(refused.value) == (
+        f"A search on note cleans each different text it reads before it matches, at most 2, and note in "
+        f"{name(gateway, 'support_notes')} holds more. On a table that answers only in groups, a search reads every "
+        "text in its column, whatever its WHERE holds. Answer without the search, or ask the person running "
+        "pseudogate to raise search_rows."
+    )
+
+
 def test_a_search_stopped_on_a_marked_table_does_not_say_how_many_texts_the_table_holds(gateway, monkeypatch):
     # A keyword search reads every different text of its column, with no filter, before it matches.
     # Unmarked, the stopped search says it had cleaned 0 of the demo shop's 5 notes

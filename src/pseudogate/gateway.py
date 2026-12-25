@@ -876,6 +876,9 @@ class Gateway:
                     f"search at the top of its WHERE that read only columns of {table} other than cleaned text and "
                     "call no function such as now(). Narrow those conditions, answer"
                     if read.narrowed
+                    else f"{search.column.name} in {table} holds more. On a table that answers only in groups, a search "
+                    "reads every text in its column, whatever its WHERE holds. Answer"
+                    if table in self.groups_only
                     else f"{search.column.name} in {table} holds more. A condition AND-ed with the search at the top "
                     f"of its WHERE that reads only other columns of {table}, not cleaned text, such as a range of "
                     "IDs or dates, narrows what it reads, unless it calls a function such as now(). Otherwise answer"

@@ -369,7 +369,14 @@ def rewrite(
             column.set("this", exp.to_identifier(pseudo_column_alias(column.name)))
 
     # Before the tables become token subqueries, after which a column no longer finds its table.
-    narrowing = [_narrowing(search, sources) for search in searches]
+    # A search on a marked table copies no condition: one such as customer_id = 7 would narrow its
+    # first query to fewer people than the minimum, and the search-rows and search-too-long
+    # refusals would then state a fact about them.
+    marked_names = groups_only or {}
+    narrowing = [
+        None if search.table.display_name in marked_names else _narrowing(search, sources)
+        for search in searches
+    ]
 
     # Every table is replaced, not only those with personal columns: the subquery's column list
     # is what keeps a column the catalog does not hold away from the agent.
