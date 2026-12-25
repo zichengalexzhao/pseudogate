@@ -252,10 +252,13 @@ def _ungrouped(
     items = [item.this if isinstance(item, exp.Alias) else item for item in select.expressions]
     aliases = frozenset(ascii_lower(item.alias) for item in select.expressions if isinstance(item, exp.Alias))
     # GROUP BY and HAVING look a name up in the FROM before the select list, on MySQL and MariaDB
-    # as on Postgres, so an output name counts there only when no relation in the FROM can hold
-    # a column of that name. ORDER BY looks in the select list first.
+    # as on Postgres, and so does ORDER BY for a name inside a sort expression, so an output name
+    # counts there only when no relation in the FROM can hold a column of that name. A sort key
+    # that is a bare name is looked up in the select list first.
     held = _held_names(select, sources)
-    named = frozenset(alias for alias in aliases if held is not None and alias not in held)
+    # MySQL and MariaDB match names in any case beyond ASCII, as CATÉGORIE and catégorie, and
+    # match the Kelvin sign to k, which ascii_lower keeps apart: such a name is never an output name.
+    named = frozenset(alias for alias in aliases if held is not None and alias.isascii() and alias not in held)
     group = select.args.get("group")
     grouped: list[exp.Expression] = []
     if group is not None and group.args.get("all"):
@@ -275,13 +278,17 @@ def _ungrouped(
                 )  # fmt: skip
     having, order = select.args.get("having"), select.args.get("order")
     pending: list[tuple[exp.Expression, frozenset[str], bool]] = [(node, frozenset(), False) for node in items]
-    pending += [(node, outputs, False) for node, outputs in ((having, named), (order, aliases)) if node is not None]
+    pending += [(having, named, False)] if having is not None else []
+    for key in order.expressions if order is not None else []:
+        bare = isinstance(key, exp.Ordered) and isinstance(key.this, exp.Column) and not key.this.table
+        pending.append((key.this, aliases, False) if bare else (key, named, False))
     while pending:
         node, outputs, inside = pending.pop(0)
         if any(_same(node, other) for other in grouped):
             continue
-        # An aggregate of this SELECT reads every row of the group. One inside a subquery belongs to
-        # the subquery, where a column of this SELECT is one row's value.
+        # An aggregate of this SELECT reads every row of the group. One inside a subquery can belong
+        # to the subquery, where a column of this SELECT is one row's value, so the check takes each
+        # one there as the subquery's.
         if not inside and (
             isinstance(node, (exp.AggFunc, exp.Filter))
             or (isinstance(node, exp.Anonymous) and ascii_lower(str(node.name)) in SAME_AGGREGATES)
@@ -302,7 +309,8 @@ def _ungrouped(
 
 def _held_names(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> frozenset[str] | None:
     """The column names the relations in this SELECT's own FROM and JOIN can hold, lower case; None
-    when one could hold any name, as a subquery, a CTE, a table function or a renamed table can."""
+    when one could hold any name, as a subquery, a CTE, a table function or a renamed table can,
+    or when a name is not ASCII, which MySQL and MariaDB can match to a name ascii_lower does not."""
     tables = {id(node): table for node, table in sources}
     from_ = select.args.get("from_")
     names: set[str] = set()
@@ -314,7 +322,7 @@ def _held_names(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> f
         if table is None or (isinstance(alias, exp.TableAlias) and alias.args.get("columns")):
             return None
         names.update(ascii_lower(column.name) for column in table.columns)
-    return None if select.args.get("laterals") else frozenset(names)
+    return None if select.args.get("laterals") or not all(name.isascii() for name in names) else frozenset(names)
 
 
 def _is_star(node: exp.Expression) -> bool:

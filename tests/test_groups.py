@@ -298,11 +298,17 @@ def test_a_column_list_on_a_marked_tables_alias_is_refused(shop):
             "c.id is read inside a subquery of the select list, HAVING or ORDER BY",
             id="aggregate-in-a-subquery",
         ),
+        pytest.param(
+            "SELECT city AS id, count(*) FROM customers GROUP BY city ORDER BY id + 0",
+            "id is read outside an aggregate and is not in GROUP BY",
+            id="output-name-inside-a-sort-expression",
+        ),
     ],
 )
 def test_a_column_mariadb_reads_from_one_row_of_a_group_is_refused(shop, sql, problem):
     # MariaDB answered each of these with one customer's values in groups of enough people: the
-    # signup date the city's first row holds, a whole customer row, a customer id for each city.
+    # signup date the city's first row holds, a whole customer row, a customer id for each city,
+    # and the cities sorted by one customer's id each.
     mark(shop, customers=Rule("id", 2))
     with pytest.raises(GatewayError) as refused:
         shop.run_query(sql)
@@ -398,6 +404,29 @@ def test_a_person_column_pseudogate_does_not_serve_stops_every_query_on_the_tabl
     )
 
 
+@pytest.mark.parametrize(
+    ("column", "output"),
+    [
+        pytest.param("catégorie", "CATÉGORIE", id="accented-letter-in-both"),
+        pytest.param("\u212aind", "kind", id="kelvin-sign-in-the-column"),
+        pytest.param("kind", "\u212aind", id="kelvin-sign-in-the-output-name"),
+    ],
+)
+def test_an_output_name_mysql_matches_to_a_column_beyond_ascii_is_not_taken_for_one(shop_catalog, column, output):
+    # MariaDB 10.6 and MySQL 8.4 grouped each of these output names by the column of the other
+    # spelling, so full_name would be one customer's name in each group.
+    def renamed(table):
+        columns = [replace(c, name=column) if c.name == "city" else c for c in table.columns]
+        return replace(table, schema="shop", columns=columns)
+
+    catalog = Catalog("mysql", [renamed(table) for table in shop_catalog.tables], ["shop"])
+    with pytest.raises(Refused) as refused:
+        rewrite(f"SELECT full_name AS `{output}`, count(*) FROM customers GROUP BY `{output}`", catalog,
+                max_rows=100, groups_only={"shop.customers": Rule("id", 11)})  # fmt: skip
+    assert refused.value.reason == "groups-only"
+    assert refused.value.message.startswith("full_name is read outside an aggregate and is not in GROUP BY")
+
+
 def test_rollup_written_the_mysql_way_is_refused(shop_catalog):
     tables = [replace(table, schema="shop") for table in shop_catalog.tables]
     catalog = Catalog("mysql", tables, ["shop"])
@@ -418,6 +447,7 @@ def test_rollup_written_the_mysql_way_is_refused(shop_catalog):
         "SELECT upper(CITY), count(*) FROM customers GROUP BY customers.city",
         "SELECT city, count(*) FROM customers GROUP BY ALL",
         "SELECT city AS place, count(*) FROM customers GROUP BY place",
+        "SELECT city AS id, count(*) FROM customers GROUP BY city ORDER BY id",
     ],
 )
 def test_a_grouped_query_runs_with_a_people_count_after_its_own_columns(shop_catalog, sql):
