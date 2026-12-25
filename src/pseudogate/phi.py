@@ -1352,7 +1352,14 @@ def _search_place(node: exp.Expression) -> bool:
 
 def _read_column(column: exp.Column, sources: list) -> tuple[Table, Column] | None:
     """The catalog table and column that ``column`` reads straight from a table of its own SELECT,
-    or None.
+    or None, as read_source finds them."""
+    read = read_source(column, sources)
+    return None if read is None else read[1:]
+
+
+def read_source(column: exp.Column, sources: list) -> tuple[exp.Table, Table, Column] | None:
+    """The table of its own SELECT that ``column`` reads straight from, as the node in ``sources``
+    and its catalog table, with the catalog column; or None.
 
     A qualified name must name one catalog table of that SELECT. A bare name must be a column of
     exactly one, with nothing else read there, such as a subquery or CTE, that could give the name
@@ -1365,14 +1372,14 @@ def _read_column(column: exp.Column, sources: list) -> tuple[Table, Column] | No
     here = [(node, table) for node, table in sources if node.find_ancestor(exp.Select) is select]
     if column.table:
         qualifier = ascii_lower(column.table)
-        matches = [table for node, table in here if ascii_lower(node.alias_or_name) == qualifier]
+        matches = [(node, table) for node, table in here if ascii_lower(node.alias_or_name) == qualifier]
     else:
         catalog_nodes = {id(node) for node, _ in here}
         from_ = select.args.get("from_")
         relations = ([from_.this] if from_ else []) + [join.this for join in select.args.get("joins") or []]
         if select.args.get("laterals") or any(id(relation) not in catalog_nodes for relation in relations):
             return None
-        matches = [table for _, table in here if any(ascii_lower(c.name) == name for c in table.columns)]
+        matches = [(node, table) for node, table in here if any(ascii_lower(c.name) == name for c in table.columns)]
     if len(matches) != 1:
         return None
     for item in select.expressions:
@@ -1380,8 +1387,9 @@ def _read_column(column: exp.Column, sources: list) -> tuple[Table, Column] | No
             inner = _unwrap(item.this)
             if not (isinstance(inner, exp.Column) and ascii_lower(inner.name) == name):
                 return None
-    found = next((c for c in matches[0].columns if ascii_lower(c.name) == name), None)
-    return None if found is None else (matches[0], found)
+    [(node, table)] = matches
+    found = next((c for c in table.columns if ascii_lower(c.name) == name), None)
+    return None if found is None else (node, table, found)
 
 
 def _check_use(

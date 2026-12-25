@@ -153,6 +153,19 @@ SCHEMA_PRAGMAS = frozenset({
 SCHEMA_SHOW_WORDS = frozenset({"TABLES", "COLUMNS", "FIELDS", "DATABASES", "SCHEMAS"})
 
 
+@dataclass(frozen=True)
+class SearchRead:
+    """The first query of a keyword search, before its LIMIT: each different text of the searched
+    column, with its md5 digest, in the rows the search can choose, as in SELECT DISTINCT note,
+    md5(note) FROM support_notes WHERE NOT note IS NULL."""
+
+    select: exp.Select
+    # It reads the table through its token subquery, whose tokens use the key's pads.
+    uses_key: bool = False
+    # It holds conditions copied from the search's WHERE, so it reads only the rows they choose.
+    narrowed: bool = False
+
+
 @dataclass
 class Rewritten:
     sql: str
@@ -195,6 +208,8 @@ class Rewritten:
     # For each search, in order, the md5 digests of the cells it matches, bound after the key's
     # pads; the gateway fills them in once it has matched the cleaned text.
     digests: tuple[tuple[str, ...], ...] = ()
+    # For each search, in order, the first query that reads the texts it matches.
+    search_reads: tuple[SearchRead, ...] = ()
     # The parts the query reads (parts.py), each as its table and the column it is a part of.
     parts: list[tuple[Table, Column]] = field(default_factory=list)
 
@@ -290,6 +305,10 @@ def rewrite(
         if ascii_lower(column.name) in pseudo:
             column.set("this", exp.to_identifier(pseudo_column_alias(column.name)))
 
+    runs_searches = bool(searches) and not phi and dialect in SEARCH_DIALECTS
+    # Before the tables become token subqueries, after which a column no longer finds its table.
+    narrowing = [_narrowing(search, sources) for search in searches] if runs_searches else []
+
     # Every table is replaced, not only those with personal columns: the subquery's column list
     # is what keeps a column the catalog does not hold away from the agent.
     _refuse_shared_names(tree, sources, dialect)
@@ -307,7 +326,10 @@ def rewrite(
         else:
             uses_key = uses_key or bool(table.personal)
 
-    if searches and not phi and dialect in SEARCH_DIALECTS:
+    search_reads: tuple[SearchRead, ...] = ()
+    if runs_searches:
+        # After the tables were replaced, so each copied condition reads as the second query does.
+        search_reads = tuple(_search_read(search, found, catalog, pseudo) for search, found in zip(searches, narrowing))
         first = len(key_params(dialect)) + 1 if uses_key else 1
         for index, search in enumerate(searches):
             search.node.replace(_digest_test(search, first + index, dialect))
@@ -334,6 +356,7 @@ def rewrite(
         references=references,
         named_columns=named_columns,
         searches=tuple(searches),
+        search_reads=search_reads,
         parts=list({id(c): (t, c) for t, listed in served_parts.values() for c in listed}.values()),
     )
 
@@ -341,6 +364,111 @@ def rewrite(
 def digest_sql(column: exp.Expression) -> exp.Expression:
     """md5 of a text column, as both of a search's queries compute it, so their digests agree."""
     return exp.Anonymous(this="md5", expressions=[column])
+
+
+# What a condition copied into a search's first query may hold: columns, constants, operators and
+# functions that give a row the same answer in both queries. A function the database may answer
+# differently from one statement to the next, such as now() or random(), would choose other rows
+# in the first query than in the second, and so might a function the owner allowed, which
+# pseudogate knows nothing about; a condition holding either stays out.
+_NARROWING_NODES = (
+    exp.Column, exp.Identifier, exp.Literal, exp.Boolean, exp.Null, exp.Paren, exp.Neg, exp.Not, exp.And, exp.Or,
+    exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.NullSafeEQ, exp.NullSafeNEQ, exp.Is, exp.In, exp.Between,
+    exp.Like, exp.ILike, exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod, exp.Cast, exp.TryCast, exp.DataType,
+    exp.DataTypeParam, exp.Interval, exp.Case, exp.If, exp.Coalesce, exp.Lower, exp.Upper, exp.Length, exp.Abs,
+    exp.Extract, exp.DateTrunc, exp.TimestampTrunc,
+)  # fmt: skip
+# Where a bare word such as YEAR or DAY is a unit, not a value.
+_UNIT_HOLDERS = (exp.Interval, exp.Extract, exp.DateTrunc, exp.TimestampTrunc)
+# Postgres reads these strings as a date or time the statement starts at, as in created_at < 'today'.
+_NOW_WORDS = frozenset({"now", "today", "tomorrow", "yesterday"})
+
+
+def _narrowing(search: phi_rules.Search, sources: list) -> tuple[exp.Table, Table, list[exp.Expression]] | None:
+    """The table ``search`` reads, as its node in ``sources``, with the conditions of its WHERE
+    that its first query can hold too; None when there are none.
+
+    The search must be an AND-ed condition of the WHERE of its own SELECT, in its NOT form or not.
+    Another condition goes whole or not at all, and only one a row must meet to pass that WHERE,
+    another of its AND-ed conditions, so nothing reached through OR or NOT goes by itself. It must
+    hold nothing _NARROWING_NODES leaves out and read only columns of the same table that are not
+    cleaned text, a token column as its token. Such a condition changes no answer: a row the
+    second query keeps meets it, so the first query read that row's text, and a row that does not
+    meet it is dropped whatever its text holds.
+    """
+    column = search.node.this
+    while isinstance(column, exp.Paren):
+        column = column.this
+    read = phi_rules.read_source(column, sources)
+    if read is None:
+        return None
+    node, table, _ = read
+    where = column.find_ancestor(exp.Select).args.get("where")
+    held = search.node
+    parent = held.parent
+    while isinstance(parent, exp.Paren):
+        parent = parent.parent
+    if isinstance(parent, exp.Not):
+        held, parent = parent, parent.parent
+    while isinstance(parent, (exp.Paren, exp.And)):
+        parent = parent.parent
+    if where is None or parent is not where:
+        return None
+    found = [
+        condition for condition in _conjuncts(where.this)
+        if condition is not held and _narrows(condition, node, sources)
+    ]  # fmt: skip
+    return (node, table, found) if found else None
+
+
+def _conjuncts(condition: exp.Expression) -> list[exp.Expression]:
+    """The conditions a row must each meet to meet ``condition``: the operands of its ANDs, each
+    without the parentheses around it."""
+    while isinstance(condition, exp.Paren):
+        condition = condition.this
+    if isinstance(condition, exp.And):
+        return _conjuncts(condition.this) + _conjuncts(condition.expression)
+    return [condition]
+
+
+def _narrows(condition: exp.Expression, node: exp.Table, sources: list) -> bool:
+    """Whether ``condition`` can be copied into the first query of a search on the table ``node``."""
+    for part in condition.walk():
+        if isinstance(part, exp.Column):
+            read = phi_rules.read_source(part, sources)
+            if read is None or read[0] is not node or (read[2].clean_text and not read[2].kind):
+                return False
+        elif isinstance(part, exp.Var):
+            if not isinstance(part.parent, _UNIT_HOLDERS):
+                return False
+        elif not isinstance(part, _NARROWING_NODES) or (
+            isinstance(part, exp.Literal) and part.is_string and part.this.strip().lower() in _NOW_WORDS
+        ):
+            return False
+    return True
+
+
+def _search_read(
+    search: phi_rules.Search,
+    narrowing: tuple[exp.Table, Table, list[exp.Expression]] | None,
+    catalog: Catalog,
+    pseudo: frozenset[str],
+) -> SearchRead:
+    """The first query of ``search``: the different texts of its column, with the conditions
+    ``narrowing`` found, if any."""
+    column = exp.column(search.column.name, quoted=True)
+    select = exp.select(column, digest_sql(column.copy())).distinct()
+    unread = exp.Not(this=exp.Is(this=column.copy(), expression=exp.Null()))
+    if narrowing is None:
+        return SearchRead(select.from_(catalog.table_ref(search.table)).where(unread))
+    node, table, conditions = narrowing
+    # The table as the second query reads it, under the same name, so each condition finds its
+    # columns there and a token column gives its token; but without TABLESAMPLE or another clause
+    # that could leave out a row the second query reads.
+    kept = {key: node.args[key].copy() for key in ("this", "db", "catalog", "alias") if node.args.get(key)}
+    source = _token_subquery(exp.Table(**kept), table, catalog, None, pseudo)
+    select = select.from_(source).where(exp.and_(unread, *(condition.copy() for condition in conditions)))
+    return SearchRead(select, uses_key=bool(table.personal), narrowed=True)
 
 
 def _digest_test(search: phi_rules.Search, parameter: int, dialect: str) -> exp.Expression:
