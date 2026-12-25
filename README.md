@@ -1875,7 +1875,7 @@ removed database-password for connection shop from the macOS Keychain
   each command stops with one error and saves nothing. pseudogate never saves a secret to a
   file instead, and it refuses any other keyring backend, such as the plain-text file of the
   `keyrings.alt` package. Keep the environment variables there.
-- The server, `check`, `reveal` and `install` do not read the store yet. They read
+- The server, `check`, `reveal`, `token` and `install` do not read the store yet. They read
   `PSEUDOGATE_TOKEN_KEY`, `PGPASSWORD` and `MYSQL_PWD` as before.
 
 The store keeps secrets out of files, command lines and chats. It does not keep them from a
