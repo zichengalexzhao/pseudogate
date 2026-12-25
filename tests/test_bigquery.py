@@ -12,7 +12,8 @@ part) a year part gives the demo shop's average age, is filtered and grouped and
 SELECT *, and a 3-digit ZIP part gives 000 for a small area, on BigQuery too, and (the plan's
 search-dialects part) a keyword search on cleaned text runs on BigQuery: its LIKE keeps case and
 its ILIKE ignores it, no job holds the term, the matching digests reach the second query as an
-array parameter, and max_bytes counts both of the search's queries. The stand-in tests show
+array parameter, and max_bytes counts both of the search's queries. The safe-parts-domain plan also checks whole-table email domain groups and that SELECT *
+leaves out the part. The stand-in tests show
 the order of jobs the gateway sends; the live tests run against a real BigQuery project and are
 skipped unless PSEUDOGATE_TEST_BIGQUERY_PROJECT names one (a free sandbox project is enough).
 Set PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an access token instead of Application Default
@@ -1129,6 +1130,26 @@ def test_live_the_year_part_gives_the_average_age_and_stays_out_of_select_star(b
     assert star.splitlines()[0] == f"| {customers} |"
     # BigQuery gives a result one name per column, so it names the second id column id_1.
     assert joined.splitlines()[0] == f"| {customers} | id_1 | customer_id | ordered_on | total | status |"
+
+
+def test_live_the_email_domain_part_groups_addresses_and_stays_out_of_select_star(bigquery_demo, demo_duckdb):
+    gateway = live_gateway_with_parts(bigquery_demo, {
+        "customers.email": "domain", "newsletter_signups.email": "domain",
+    })
+    with duckdb.connect(str(demo_duckdb), read_only=True) as shop:
+        customer_counts = shop.execute(
+            "SELECT split_part(email, '@', 2) AS domain, count(*) FROM customers GROUP BY 1 ORDER BY 1"
+        ).fetchall()
+        signup_count = shop.execute("SELECT count(*) FROM newsletter_signups").fetchone()[0]
+        customer_columns = [column[0] for column in shop.execute("SELECT * FROM customers LIMIT 0").description]
+
+    customers = gateway.run_query("SELECT email_domain, count(*) FROM customers GROUP BY 1 ORDER BY 1")
+    signups = gateway.run_query("SELECT email_domain, count(*) FROM newsletter_signups GROUP BY 1")
+    star = gateway.query("SELECT * FROM customers WHERE email_domain = 'example.com'", "run_query")
+
+    assert table_rows(customers) == [[domain, str(count)] for domain, count in customer_counts]
+    assert table_rows(signups) == [["other", str(signup_count)]]
+    assert star.columns == customer_columns
 
 
 def test_live_a_zip_part_gives_the_first_3_digits_and_000_for_a_small_area(bigquery_client, tmp_path):
