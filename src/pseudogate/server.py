@@ -19,6 +19,7 @@ from pydantic import Field
 
 from . import __version__
 from .config import DEFAULT_MAX_ROWS
+from .freetext import NAMES_NEED_PRESIDIO
 from .gateway import SAMPLE_ROWS, Gateway, GatewayError
 from .hints import MAX_VALUES
 from .oauth import TokenChecker, caller
@@ -134,6 +135,7 @@ REFUSALS = "A refused query is not run: its error says why and, for most refusal
 def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
     """Each tool's description: PHI mode's wording when the gateway is in PHI mode, and the SQL dialect and
     row cap it serves. With no gateway, normal mode's wording, and the row cap a server takes by default."""
+    names = gateway is None or gateway.names_in_text
     if gateway is None:
         phi = False
         dialect = "the database's SQL dialect"
@@ -170,7 +172,9 @@ def tool_descriptions(gateway: Gateway | None) -> dict[str, str]:
         "schema": "Return every table you can read in one reply: its name, any table note, and each column's "
         "name, type, token kind, primary key and foreign key. A column that comes back as stored may add "
         f"values:a|b|c (up to {MAX_VALUES} short values) or range:first..last (dates and times). No sample rows. "
-        "A column marked tokens-inside has personal data in the text replaced by tokens. " + SCHEMA_ROUTES,
+        "A column marked tokens-inside has personal data in the text replaced by tokens. "
+        + ("" if names else f"{NAMES_NEED_PRESIDIO} ")
+        + SCHEMA_ROUTES,
         "list_tables": "List every table you can read, one line each: its name, column count, description, and "
         "which columns come back as tokens, and which the owner hid. " + LIST_TABLES_ROUTES,
         "describe_table": "Show one table's columns (type, what each comes back as, description) and up to "
@@ -199,12 +203,14 @@ def instructions(
     failed: bool = False,
     random_key: bool = False,
     http: bool = False,
+    names_in_text: bool = True,
 ) -> str:
     """The server instructions for a database of this dialect, a demo (shop or clinic), or no database (None).
 
     ``failed`` means a database is set but could not be served; it takes the place of the others.
     ``random_key`` says PSEUDOGATE_TOKEN_KEY is unset, so tokens last only until a restart, and
     pseudogate reveal cannot look them up. ``http`` says people sign in over HTTP (serve-http).
+    ``names_in_text`` False says fixed patterns clean text, without the presidio extra.
     """
     # "in PHI mode" is not repeated here: the stand-in rule and the line the user can be told already
     # say it, and the first 512 characters also have to name schema.
@@ -226,6 +232,8 @@ def instructions(
     # The first 512 characters are what some clients read when deciding how to use the server,
     # so the compact call is named here, before the longer rules.
     text = f"{opening} Start with schema. {rules}\n\n{usage}"
+    if not names_in_text and not phi:
+        text += f"{NAMES_NEED_PRESIDIO}\n"
     if random_key and not phi:
         # PHI mode's usage text already says its stand-ins are drawn for this server run.
         text += f"\n{RANDOM_KEY_NOTE}\n"
@@ -267,6 +275,7 @@ def build_server(
             failed=failure is not None,
             random_key=random_key,
             http=checker is not None,
+            names_in_text=gateway is None or gateway.names_in_text,
         ),
         version=__version__,
         website_url=WEBSITE,

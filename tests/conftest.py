@@ -432,9 +432,8 @@ def detector():
 
 @pytest.fixture(autouse=True)
 def plain_install(monkeypatch):
-    """Tests start as on a plain install; a test that wants Presidio patches its own detector in.
-
-    Loading the spaCy model takes seconds and would turn on value checks, which run in the background.
+    """Tests start as on a plain install, where value checks find text by fixed patterns; a test
+    that wants Presidio patches its own detector in, as loading the spaCy model takes seconds.
     """
 
     def missing():

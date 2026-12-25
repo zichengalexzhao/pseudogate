@@ -623,7 +623,7 @@ def test_a_table_empty_at_the_first_start_is_checked_again_at_the_next(tmp_path,
     assert first_row(gateway, "SELECT handle FROM people LIMIT 1")[0].startswith("EMAIL_")
 
 
-def test_values_are_the_default_with_presidio_and_names_alone_without_it(shop, monkeypatch):
+def test_values_are_the_default_with_presidio_and_fixed_patterns_without_it(shop, monkeypatch):
     gateway = start(shop, monkeypatch)
     assert gateway.scan is not None
     gateway.scan.join()  # a scan left running would read rows during the next test
@@ -632,9 +632,31 @@ def test_values_are_the_default_with_presidio_and_names_alone_without_it(shop, m
         raise RuntimeError("presidio is not installed")
 
     monkeypatch.setattr("pseudogate.cli.Detector", missing)
-    assert start(shop, monkeypatch).scan is None
+    DETECTED_FILE[0].unlink()  # so this start reads no saved file
+    plain = start(shop, monkeypatch)
+    plain.scan.join()
+    listing = plain.list_tables()
+    assert "box (EMAIL, detected by values)" in listing and "who (PERSON" not in listing
     with pytest.raises(RuntimeError, match="presidio is not installed"):
         start(shop, monkeypatch, config="detect: values\n")
+
+
+def test_a_file_saved_by_fixed_patterns_is_checked_again_once_presidio_is_installed(shop, detector, monkeypatch):
+    # Installing the extra later finds the names the fixed patterns could not, without --rescan.
+    def missing():
+        raise RuntimeError("presidio is not installed")
+
+    monkeypatch.setattr("pseudogate.cli.Detector", missing)
+    plain = start(shop, monkeypatch)
+    plain.scan.join()
+    assert read_saved(DETECTED_FILE[0]).finder == "patterns"
+    assert "who (PERSON" not in plain.list_tables()
+
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    extra = start(shop, monkeypatch)
+    extra.scan.join()
+    assert "who (PERSON, detected by values)" in extra.list_tables()
+    assert read_saved(DETECTED_FILE[0]).finder == ""
 
 
 def test_detect_names_does_not_read_rows(shop, monkeypatch):

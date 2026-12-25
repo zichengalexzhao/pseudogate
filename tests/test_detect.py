@@ -13,7 +13,7 @@ import sys
 
 import duckdb
 import pytest
-from conftest import TEST_KEY, expected_token, table_rows
+from conftest import DETECTED_FILE, TEST_KEY, expected_token, table_rows
 
 from pseudogate.cli import build_gateway, main, parse_args
 from pseudogate.config import load_settings
@@ -40,7 +40,7 @@ def people_db(tmp_path):
 
 def open_gateway(people_db, tmp_path, monkeypatch, config: str | None = None):
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
-    args = ["--duckdb", str(people_db)]
+    args = ["--duckdb", str(people_db), "--detected-file", str(DETECTED_FILE[0])]
     if config is not None:
         (tmp_path / "pseudogate.yaml").write_text(config, encoding="utf-8")
         args += ["--config", str(tmp_path / "pseudogate.yaml")]
@@ -60,7 +60,10 @@ def test_with_no_config_name_email_and_phone_columns_come_back_as_tokens(people_
         expected_token("DATE", "1990-04-02"),
     ]
     # Not matched by any rule: stays readable, with strict off.
-    assert row(gateway, "city, status, contact") == ["Brookfield", "open", "mira.okafor@example.com"]
+    assert row(gateway, "city, status") == ["Brookfield", "open"]
+    # Named like no rule, but its value is an email address, which the value scan finds by a
+    # fixed pattern even without the presidio extra.
+    assert row(gateway, "contact") == [expected_token("EMAIL", "mira.okafor@example.com")]
 
 
 def test_list_tables_marks_each_column_detected_by_name(people_db, tmp_path, monkeypatch):
@@ -112,7 +115,8 @@ def test_a_startup_warning_when_no_column_is_personal(tmp_path, monkeypatch, cap
         con.execute("CREATE TABLE plain AS SELECT 1 AS id, 'Brookfield' AS city")
     caplog.set_level(logging.INFO)
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
-    build_gateway(parse_args(["--duckdb", str(path)]))
+    gateway = build_gateway(parse_args(["--duckdb", str(path), "--detected-file", str(DETECTED_FILE[0])]))
+    gateway.scan.join()  # the warning waits for the value scan, which could still find a column
     assert "no column is marked personal" in caplog.text
 
 
@@ -145,7 +149,7 @@ def test_a_boolean_column_named_like_a_rule_stays_readable(tmp_path, monkeypatch
     with duckdb.connect(str(path)) as con:
         con.execute("CREATE TABLE flags AS SELECT true AS is_mobile, true AS has_email, 'a@b.example' AS email")
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
-    gateway = build_gateway(parse_args(["--duckdb", str(path)]))
+    gateway = build_gateway(parse_args(["--duckdb", str(path), "--detected-file", str(DETECTED_FILE[0])]))
     assert table_rows(gateway.run_query("SELECT is_mobile, has_email, email FROM flags WHERE is_mobile"))[0][:2] == [
         "True",
         "True",
@@ -157,7 +161,7 @@ def test_a_struct_with_a_boolean_member_still_matches_the_name_rules(tmp_path, m
     with duckdb.connect(str(path)) as con:
         con.execute("CREATE TABLE homes AS SELECT {'street': 'Elm Road', 'verified': true} AS address, [true] AS flags")
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
-    gateway = build_gateway(parse_args(["--duckdb", str(path)]))
+    gateway = build_gateway(parse_args(["--duckdb", str(path), "--detected-file", str(DETECTED_FILE[0])]))
     assert table_rows(gateway.run_query("SELECT address FROM homes"))[0][0].startswith("ADDRESS_")
 
 

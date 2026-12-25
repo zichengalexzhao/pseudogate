@@ -35,6 +35,7 @@ from sqlglot.tokens import TokenType
 from . import phi as phi_rules
 from .backends import Result
 from .catalog import Catalog, Column, Table, ascii_lower
+from .freetext import PATTERN_FINDS
 from .pgcatalog_columns import COLUMNS
 from .pgtypes import ARRAYS, BUILTIN, SCALARS, TEXT, database_oid
 from .rewrite import _is_cte_reference
@@ -250,6 +251,7 @@ class CatalogCopy:
         database: str,
         version: str,
         phi: phi_rules.Mode | None = None,
+        names_in_text: bool = True,
     ):
         self._catalog = catalog
         self._waiting = waiting
@@ -257,6 +259,7 @@ class CatalogCopy:
         self.database = database
         self.version = version
         self.phi = phi  # PHI mode: columns are listed as PHI mode serves them
+        self.names_in_text = names_in_text  # False when fixed patterns clean text, without the presidio extra
         self._lock = threading.Lock()
         self._con = duckdb.connect(
             ":memory:",
@@ -334,7 +337,7 @@ class CatalogCopy:
         for (schema, relation) in RELATIONS:
             con.execute(f'DELETE FROM {COPY_SCHEMAS[schema]}."{relation}"')
         con.execute("DELETE FROM pgcat.pseudogate_visible")
-        rows = _CatalogRows(listed, self.dialect, self.database, shape[0], self._oids)
+        rows = _CatalogRows(listed, self.dialect, self.database, shape[0], self._oids, self.names_in_text)
         for (schema, relation), filled in rows.tables().items():
             columns = [name for name, _ in RELATIONS[(schema, relation)]]
             for row in filled:
@@ -802,11 +805,14 @@ class _Oids:
 class _CatalogRows:
     """The rows of each catalog relation for the served tables."""
 
-    def __init__(self, catalog: Catalog, dialect: str, database: str, cutoff: int | None, oids: _Oids):
+    def __init__(
+        self, catalog: Catalog, dialect: str, database: str, cutoff: int | None, oids: _Oids, names_in_text: bool = True
+    ):
         self.catalog = catalog
         self.dialect = dialect
         self.database = database
         self.cutoff = cutoff  # PHI mode's birth-year cutoff; None when PHI mode is off
+        self.names_in_text = names_in_text
         self.visibility: list[tuple[int, str, bool]] = []
         self.namespaces = dict(_NAMESPACE_OIDS)
         for schema in [table.schema for table in catalog.tables] + list(catalog.search_schemas):
@@ -887,7 +893,7 @@ class _CatalogRows:
                     "attinhcount": 0, "attstattarget": -1,
                     "attcollation": _DEFAULT_COLLATION if type_oid in _TEXT_LIKE else 0,
                 })
-                description = _column_description(column, self.cutoff)
+                description = _column_description(column, self.cutoff, self.names_in_text)
                 if description:
                     pg("pg_description").append({"objoid": oid, "classoid": _PG_CLASS_OID, "objsubid": number,
                                                  "description": description})
@@ -926,12 +932,14 @@ def _numeric_facts(oid: int) -> dict:
     return {}
 
 
-def _column_description(column: Column, cutoff: int | None) -> str:
+def _column_description(column: Column, cutoff: int | None, names_in_text: bool = True) -> str:
     """What \\d+ and col_description() show: how the column comes back, then its own description."""
     if cutoff is not None:
         how = f"PHI mode: {phi_rules.describe(column, cutoff)}."
     elif column.kind:
         how = f"Comes back as a token ({column.kind}_...)."
+    elif column.clean_text and not names_in_text:
+        how = f"{PATTERN_FINDS[:1].upper()}{PATTERN_FINDS[1:]} inside this text come back as tokens; names come back as stored."
     elif column.clean_text:
         how = "Personal data inside this text comes back as tokens."
     else:

@@ -44,7 +44,7 @@ from .backends import DatabaseError, QueryTimeout
 from .catalog import Catalog, Table, ascii_lower
 from . import phi, singling
 from .detect import NO_PERSONAL_WARNING, is_nested_type, is_text_type
-from .freetext import Detector
+from .freetext import Detector, finds_names
 from .labels import Label
 from .suggest import classify_values
 from .tokens import check_kind
@@ -58,14 +58,19 @@ QUERY_WAIT = 15  # seconds a query waits for the check of an unchecked table it 
 # In the saved file, the "kind" of a column whose text holds personal data but is not one kind of it.
 FREE_TEXT = "free_text"
 HOW = "values"
+# In the saved file, the finder that checked its text columns when it was not a model: fixed
+# patterns, without the presidio extra. A file another finder wrote is not trusted, as a column
+# one finder passed can hold what only the other finds, such as a name.
+PATTERNS = "patterns"
 
 _HEADER = (
     "# Written by pseudogate: what it detected by sampling values. It holds table and column\n"
     "# names and kinds only, never a value. These are guesses. To fix a false hit, list the\n"
     "# column under `public:` in pseudogate.yaml; to fix a miss, label it. Tables under\n"
     "# `unreadable` could not be read and are skipped. In PHI mode, columns under `measures`\n"
-    "# are numbers served as stored whose values differ in nearly every row. Delete this file\n"
-    "# or start with --rescan to check again.\n"
+    "# are numbers served as stored whose values differ in nearly every row. `finder: patterns`\n"
+    "# means text was checked by fixed patterns, without the presidio extra; a start with the\n"
+    "# extra checks it again. Delete this file or start with --rescan to check again.\n"
 )
 
 
@@ -75,6 +80,7 @@ class Saved:
     detected: dict[tuple[str, str], str]  # (table, column) -> token kind or FREE_TEXT
     unreadable: frozenset[str] = frozenset()  # tables whose rows could not be read; skipped until --rescan
     measures: frozenset[tuple[str, str]] = frozenset()  # (table, column) of PHI mode's near-unique measures
+    finder: str = ""  # PATTERNS when fixed patterns checked the text; "" for a model
 
 
 def read_saved(path: Path) -> Saved:
@@ -89,13 +95,15 @@ def read_saved(path: Path) -> Saved:
             detected[(str(entry["table"]), str(entry["column"]))] = kind
         unreadable = frozenset(str(t) for t in data.get("unreadable") or [])
         measures = frozenset((str(entry["table"]), str(entry["column"])) for entry in data.get("measures") or [])
+        finder = str(data.get("finder") or "")
     except (OSError, yaml.YAMLError, AttributeError, KeyError, TypeError, ValueError):
         raise ValueError(f"{path} could not be read; delete it or start with --rescan to check the values again") from None
-    return Saved(scanned, detected, unreadable, measures)
+    return Saved(scanned, detected, unreadable, measures, finder)
 
 
 def write_saved(path: Path, saved: Saved) -> None:
-    data = {
+    data = {"finder": saved.finder} if saved.finder else {}
+    data |= {
         "scanned": {t: sorted(cols) for t, cols in sorted(saved.scanned.items())},
         "detected": [
             {"table": t, "column": c, "kind": kind, "how": HOW} for (t, c), kind in sorted(saved.detected.items())
@@ -160,7 +168,18 @@ class ValueScan:
         # The table object each pending name waits for. A reload can queue a newer version of a
         # table whose older version is being checked; that older check's end leaves it pending.
         self._queued: dict[str, Table] = {}
-        saved = Saved({}, {}) if rescan or not path.exists() else read_saved(path)
+        read = not rescan and path.exists()
+        saved = read_saved(path) if read else Saved({}, {})
+        # Without a detector (pseudogate reveal) the file is applied whoever wrote it, and its
+        # finder is written back as it was.
+        self._finder = saved.finder if detector is None else "" if finds_names(detector) else PATTERNS
+        if read and saved.finder != self._finder:
+            logger.info(
+                "%s was written after checking text %s, so the values are checked again",
+                path.name,
+                "by fixed patterns" if saved.finder else "with the presidio extra",
+            )
+            saved = Saved({}, {})
         # What is known so far, from the saved file and from each check this run; written back
         # to the file after each round of checks. Changed only under _lock.
         self._scanned = dict(saved.scanned)
@@ -564,7 +583,11 @@ class ValueScan:
         with self._write_lock:
             with self._lock:
                 known = Saved(
-                    dict(self._scanned), dict(self._detected), frozenset(self._unreadable), frozenset(self._measures)
+                    dict(self._scanned),
+                    dict(self._detected),
+                    frozenset(self._unreadable),
+                    frozenset(self._measures),
+                    self._finder,
                 )
             self.unreadable = known.unreadable
             if self._save:

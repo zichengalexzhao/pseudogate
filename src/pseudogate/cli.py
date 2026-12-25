@@ -21,9 +21,9 @@ from .backends import DatabaseError
 from .check import HOW, Report, tables_text
 from .config import DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, Settings, load_settings, positive_int, query_seconds
 from .detect import NO_PERSONAL_WARNING, detect_columns, log_detected
-from .extras import MissingExtra, install_fix
+from .extras import NLP_MODEL, MissingExtra, install_fix
 from .fakes import Fakes
-from .freetext import Cleaner, Detector
+from .freetext import PATTERN_FINDS, Cleaner, Detector, PatternDetector, finds_names
 from .gateway import Gateway
 from .hints import ValueHints
 from .catalog import Catalog
@@ -499,6 +499,10 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
             elif column.kind:
                 report.add("ok", "token", f"{name} becomes {column.kind} tokens, {HOW.get(how, how)}",
                            column=name, kind=column.kind, how=how)
+            elif column.clean_text and detector is not None and not finds_names(detector):
+                report.add("ok", "text", f"{name}: {PATTERN_FINDS} inside the text become tokens, {HOW['values']}; "
+                           "names inside it come back as stored, as they are found only with the presidio extra",
+                           column=name, how=how)
             elif column.clean_text:
                 report.add("ok", "text", f"{name}: personal data inside the text becomes tokens, {HOW['values']}",
                            column=name, how=how)
@@ -623,11 +627,20 @@ def _check_value_extras(report: Report, args: argparse.Namespace, settings: Sett
             error = error.needing(_extras_in_use(args))
         if wanted or detect == "values":
             report.add("problem", "extras", str(error), missing="presidio")
-        else:
-            report.add("warn", "extras", f"columns are checked by name only, not by their values; {error}", missing="presidio")
-        return None
+            return None
+        report.add("warn", "extras", _patterns_only(args), missing="presidio")
+        return PatternDetector()
     report.add("ok", "extras", "presidio and its spaCy model are installed, so column values are checked too")
     return detector
+
+
+def _patterns_only(args: argparse.Namespace) -> str:
+    """What a server without the presidio extra checks text for, and the one line that adds names."""
+    return (
+        "text columns are checked for email addresses and phone numbers by fixed patterns, and names inside "
+        f"text are found only with the presidio extra and the spaCy model {NLP_MODEL}; to find them, "
+        + install_fix({"presidio", *_extras_in_use(args)})
+    )
 
 
 def _check_key_place(report: Report, folder: Path, home: Path) -> None:
@@ -818,10 +831,11 @@ def _public_labels(settings: Settings) -> list:
 
 
 def _value_detector(settings: Settings, wanted: bool):
-    """A Presidio detector when it is needed or installed, else None.
+    """A Presidio detector when it is needed or installed, else the fixed patterns, or None.
 
-    ``detect: values`` needs it and fails without it; with no ``detect`` setting, values are
-    checked when Presidio and its model are installed and names alone otherwise.
+    ``detect: values`` needs Presidio and fails without it, and so does free-text cleaning;
+    with no ``detect`` setting, values are checked with Presidio and its model when they are
+    installed and with fixed patterns otherwise. ``detect: names`` and ``detect: off`` check none.
     """
     if settings.detect in ("off", "names") and not wanted:
         return None
@@ -830,7 +844,7 @@ def _value_detector(settings: Settings, wanted: bool):
     except RuntimeError:
         if wanted or settings.detect == "values":
             raise
-        return None
+        return PatternDetector()
 
 
 def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gateway:
@@ -867,6 +881,8 @@ def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gate
         column_cleaner = Cleaner(key, detector)
         if wanted:
             cleaner = column_cleaner
+        if not finds_names(detector):
+            logger.info("%s", _patterns_only(args))
     _warn_about_credentials(args)
     # Every step that can stop the start runs before the scan starts. Closing the backend under
     # a running scan fails each table's sample, and the scan saves those tables as unreadable,

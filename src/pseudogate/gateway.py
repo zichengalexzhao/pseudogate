@@ -16,6 +16,7 @@ from .backends import DatabaseError, MissingColumn, QueryTimeout, Result, human_
 from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table, ascii_lower
 from .config import DEFAULT_MAX_ROWS
 from .fakes import has_token
+from .freetext import NAMES_NEED_PRESIDIO, finds_names
 from .freetext import WITHHELD as TEXT_WITHHELD
 from .hints import shape as hint_shape
 from .refusal import Refused
@@ -128,6 +129,15 @@ class Gateway:
         # A reload replaces self.catalog whole, so each tool reads it once, before which tables wait.
         self.refresh = None
 
+    @property
+    def names_in_text(self) -> bool:
+        """Whether cleaning finds names inside text: not when fixed patterns clean it, without the presidio extra."""
+        cleaner = self.cleaner or self.column_cleaner
+        return cleaner is None or finds_names(cleaner)
+
+    def _cleans_text(self, catalog: Catalog) -> bool:
+        return any(column.clean_text for table in catalog.tables for column in table.columns)
+
     def list_tables(self) -> str:
         catalog = self.catalog
         if self.phi:
@@ -137,11 +147,8 @@ class Gateway:
             "Columns marked as tokens come back as stable tokens such as EMAIL_0123456789abcdef: "
             "the same value always gives the same token, so you can join, group and count on them."
             + (f" {RANDOM_KEY_NOTE}" if self.random_key else "")
-            + (
-                f" {FREE_TEXT_USES}"
-                if any(column.clean_text for table in catalog.tables for column in table.columns)
-                else ""
-            )
+            + (f" {FREE_TEXT_USES}" if self._cleans_text(catalog) else "")
+            + (f" {NAMES_NEED_PRESIDIO}" if self._cleans_text(catalog) and not self.names_in_text else "")
         ]
         waiting = self.scan.waiting() if self.scan else frozenset()
         for table in catalog.tables:
@@ -172,6 +179,8 @@ class Gateway:
             return "No tables you can read."
         waiting = self.scan.waiting() if self.scan else frozenset()
         lines = [_schema_line(table, self, waiting, self._note, self._hints(table, waiting)) for table in catalog.tables]
+        if self._cleans_text(catalog) and not self.names_in_text:
+            lines.append(f"tokens-inside: {NAMES_NEED_PRESIDIO}")
         logger.info("schema ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
@@ -202,7 +211,8 @@ class Gateway:
                 shown = (
                     "hidden by the owner" if column.hidden
                     else f"token {column.kind}_..." if column.kind
-                    else "text, personal data replaced" if column.clean_text
+                    else "text, personal data replaced" if column.clean_text and self.names_in_text
+                    else "text, personal data replaced except names" if column.clean_text
                     else "value"
                 )
             lines.append(f"| {column.name} | {column.type} | {shown} | {_cell(self._note(column.description))} |")

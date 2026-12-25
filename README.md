@@ -46,9 +46,10 @@ Before the first command, what this does and does not do:
   anything else before the database is called. A column labelled personal, or matched by
   name, comes back as a token the database computes with a keyed hash, so its raw values
   never leave the database.
-- **A guess.** A column nobody labelled is found by its name and, if you turn it on, by its
-  values and free-text cleaning, which can miss. A column it does not find comes back as
-  stored, and `pseudogate check` lists which is which.
+- **A guess.** A column nobody labelled is found by its name and by a sample of its values,
+  which can miss. Without the presidio extra, the values are checked for email addresses and
+  phone numbers by fixed patterns, and names inside text are not found. A column it does not
+  find comes back as stored, and `pseudogate check` lists which is which.
 - **Not covered.** An agent, tool or script with its own database connection goes around
   it. Tokens are pseudonyms, not anonymous data: the same person has the same token in every
   query, and other columns can still point at someone. See
@@ -67,9 +68,9 @@ It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
 whatever language the agent or the client is written in, and with `pseudogate serve-pg`
 it also speaks the Postgres protocol, so psql, psycopg and other Postgres clients can too.
 
-It works with DuckDB, Postgres, MySQL, MariaDB and BigQuery, and it is read-only. Names, emails, phone
+It works with DuckDB, Postgres, MySQL, MariaDB and BigQuery, and it is read-only. Emails, phone
 numbers, addresses, card numbers, IP addresses and secrets inside free-text cells, such as
-conversation logs, can be tokenized too (see Free text).
+conversation logs, can be tokenized too, and names with the presidio extra (see Free text).
 
 Every way to connect, each with an install form and the one setting that names the database:
 
@@ -85,7 +86,7 @@ Every way to connect, each with an install form and the one setting that names t
 
 - **When to use it.** Your user wants answers from a Postgres, MySQL, MariaDB, BigQuery or DuckDB database, and names, emails or phone numbers must not reach the model. You send one read-only `SELECT` at a time; personal columns come back as tokens you can still join, group and count on.
 - **A masked, SELECT-only database role** fits when the database itself should enforce the masking for every client. To combine both, connect pseudogate as that role: the role limits what the database returns, and pseudogate limits what you can send.
-- **Tokens are made in the database** by a keyed hash (`PSEUDOGATE_TOKEN_KEY`). Raw values of tokenized columns never reach the agent. Columns tokenized by name or label never leave the database; value detection and free-text cleaning, with the presidio extra, and PHI mode's cleaning of text, JSON and binary columns, with the phi extra, read raw values inside pseudogate's own process. `pseudogate reveal` reads the value behind a token and prints it to a person in their own terminal.
+- **Tokens are made in the database** by a keyed hash (`PSEUDOGATE_TOKEN_KEY`). Raw values of tokenized columns never reach the agent. Columns tokenized by name or label never leave the database; value detection and free-text cleaning, and PHI mode's cleaning of text, JSON and binary columns, with the phi extra, read raw values inside pseudogate's own process. Without the presidio extra, value detection and cleaning find email addresses, phone numbers and other fixed patterns inside text, and no names. `pseudogate reveal` reads the value behind a token and prints it to a person in their own terminal.
 - **Read-only is tested:** [69 bypass cases](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/read-only-bypass-tests.md), each refused before the database is called.
 - **Install** (the made-up demo shop; the table above has the other databases):
 
@@ -688,8 +689,9 @@ Columns of type boolean are skipped: `is_mobile` is a flag, not a phone number.
   that has an explicit label keeps that label even when `public:` lists it.
 - If no column at all is personal, pseudogate warns at startup that every value
   reaches the agent as it is.
-- `detect: off` turns the name rules off. `detect: names` uses the name rules only.
-  `detect: values` (the default when Presidio is installed) adds the value checks below.
+- `detect: off` turns the name rules off. `detect: names` uses the name rules only and
+  reads no values. Unset, `detect` adds the value checks below: with Presidio installed it
+  is `values`, and without it the values are checked by fixed patterns.
 - `strict: true` goes further: every unlabelled column that can hold text (text, JSON,
   array, struct, map and user-defined types) becomes a `TEXT` token until you list it under `public:`. It is off by default.
   A secret-named column is hidden instead of tokenized.
@@ -711,11 +713,13 @@ as stored. A column with an explicit label keeps that label. `detect: off` turns
 
 ## Detection by values
 
-Names miss a column called `contact` or `c1`. When the `presidio` extra and the spaCy
-model are installed (see Free text), pseudogate also reads values at startup, with the
-rule `pseudogate suggest` uses, and `detect` defaults to `values`. Without them it uses
-names only. `detect: values` without them keeps pseudogate from serving the database, and
-it says what to install.
+Names miss a column called `contact` or `c1`, so pseudogate also reads values at startup,
+with the rule `pseudogate suggest` uses, unless `detect` is `names` or `off`. When the
+`presidio` extra and the spaCy model are installed (see Free text), it finds names, email
+addresses and phone numbers, and `detect` defaults to `values`. Without them it finds email
+addresses and phone numbers by the fixed patterns listed under Free text, and no names;
+`detect: values` without them keeps pseudogate from serving the database, and it says what
+to install. To read no values, set `detect: names`.
 
 For each table it samples 20 rows into memory, spread through the table. On DuckDB it uses
 `USING SAMPLE`. On Postgres it picks about 100 pages of a table with `TABLESAMPLE SYSTEM`
@@ -730,8 +734,11 @@ skipped and logged. It checks only unlabelled text columns that you have not lis
 
 - If at least half of a column's sampled values are wholly one Presidio kind (`PERSON`,
   `EMAIL_ADDRESS` or `PHONE_NUMBER`, score 0.35 or more), the column becomes a token of
-  that kind. If the sampled values only hold personal data inside longer text, that
-  column's output is cleaned as with `--clean-free-text`. For a plain `SELECT`, pseudogate
+  that kind; without the extra, the kinds are `EMAIL_ADDRESS` and `PHONE_NUMBER`. If the
+  sampled values only hold personal data inside longer text, that column's output is
+  cleaned as with `--clean-free-text`; without the extra, that takes an email address or
+  phone number in the sample, and cleaning then replaces everything the patterns under
+  Free text find, but no names. For a plain `SELECT`, pseudogate
   follows each output column back to the columns it reads, through aliases, and cleans
   only the ones that read the detected column. For anything it cannot follow (`*`,
   `SELECT AS STRUCT`, subqueries, CTEs, `UNION`), it cleans every column of the result.
@@ -794,10 +801,12 @@ takes about 0.15 seconds per table of four text columns on a laptop. Measured on
 the unlabelled demo shop is ready in 1.5 seconds and fully checked in 1.8; a second start
 reads the saved file and is ready in 0.7. A scratch database of 200 tables with four
 text columns and 1,000 rows each is ready to serve in 0.9 seconds and fully checked in
-29; the second start takes 1.6. On Postgres, a table's sample reads about 100 pages
-(800 kB) whatever its size: on a made-up table of 3 million rows (317 MB, 40,576 pages) it
-took under 20 milliseconds, where sorting the whole table by `random()` read every page and
-took about 1 second. A Postgres view is still read whole, and on DuckDB the spread sample
+29; the second start takes 1.6. Without the extra there is no model to load, and the fixed
+patterns are quick: the demo shop is ready in 0.2 seconds, as with no scan, and fully checked
+0.03 seconds later, and the 200 tables are fully checked in 0.6 seconds. On Postgres, a
+table's sample reads about 100 pages (800 kB) whatever its size: on a made-up table of 3
+million rows (317 MB, 40,576 pages) it took under 20 milliseconds, where sorting the whole
+table by `random()` read every page and took about 1 second. A Postgres view is still read whole, and on DuckDB the spread sample
 reads each whole table, so a view over a large join or a very large DuckDB table can hit
 `query_timeout` (30 seconds by default). The scan then checks the table's first rows instead,
 and skips the table only when those also take longer, as for a view that aggregates a large
@@ -823,6 +832,15 @@ what it finds with a token:
 
 A name, email or phone token is the token that value gets in a labeled column, so
 `PERSON_a01d006d94631ace` in a note is the same person as in `customers.full_name`.
+
+Without the presidio extra, as with a plain `uvx pseudogate`, everything in the table but
+names is found by fixed patterns, and a name inside text comes back as stored. Cleaning then
+runs on a column that value detection marks, which takes an email address or a phone number
+among its sampled values; `--clean-free-text`, which cleans every text column, still needs the
+extra. The phone pattern finds a number written with a country code (`+44 20 7946 0958`), a
+North American number with separators (`(202) 555-0142`, `202.555.0143`, `1-800-555-0199`)
+and a national number after a leading 0 (`020 7946 0959`). Ten digits with no separator, such
+as `2025550106`, are not found, and neither are dates, times or order numbers.
 
 ```sh
 pip install 'pseudogate[presidio]'
@@ -1413,7 +1431,7 @@ query_timeout: 30            # seconds a query may run before it is stopped
 refresh_minutes: 10          # minutes between reads of the catalog; 0: only at startup
 clean_free_text: true        # tokenize personal data and secrets inside text cells
 public: [customers.city]     # columns the name rules, secret names and strict mode leave readable
-detect: values               # off | names | values; values when Presidio is installed, else names
+detect: values               # off | names | values; unset: values with Presidio, else fixed patterns
 strict: false                # true: unlabelled text, JSON and array columns become TEXT tokens
 audit_log: pseudogate-audit.jsonl    # one JSON line per query, relative to this file; off when unset
 phi: off                     # safe_harbor: PHI mode, see PHI mode
@@ -1550,7 +1568,7 @@ pseudogate check --demo
 ```
 ok      source: the demo shop of made-up people on DuckDB (from --demo)
 ok      tables: 4 served from main: main.customers, main.newsletter_signups, main.orders, main.support_notes
-warn    extras: columns are checked by name only, not by their values; checking values and cleaning free text need the presidio extra ...
+warn    extras: text columns are checked for email addresses and phone numbers by fixed patterns, and names inside text are found only with the presidio extra ...
 ok      raw: main.customers.id comes back as stored
 ok      token: main.customers.full_name becomes PERSON tokens, labelled in the config file
 ok      token: main.customers.email becomes EMAIL tokens, labelled in the config file
