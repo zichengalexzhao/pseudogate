@@ -394,6 +394,28 @@ def test_a_domain_filter_keeps_duplicate_join_column_names(shop_with_domains):
     )
     assert star.columns == CUSTOMER_COLUMNS + ORDER_COLUMNS
     assert [(row[0], row[len(CUSTOMER_COLUMNS)]) for row in star.rows] == result.rows
+    ordered = shop_with_domains.query(
+        "SELECT c.*, abs(c.id - 20) AS proximity FROM customers c "
+        "WHERE c.email_domain = 'example.com' ORDER BY proximity, c.id LIMIT 2", "run_query",
+    )
+    assert ordered.columns == CUSTOMER_COLUMNS + ["proximity"]
+    assert [(row[0], row[-1]) for row in ordered.rows] == [(19, 1), (22, 2)]
+
+
+def test_a_bare_star_never_exposes_a_domain_part_in_a_using_join(shop_with_domains):
+    # The opt-in plan leaves the part out of SELECT *, even when a filter names it.
+    sql = (
+        "SELECT * FROM customers a JOIN (SELECT customer_id AS id, status FROM orders) b USING (id) "
+        "WHERE id = 1 AND a.email_domain = 'example.com'"
+    )
+    if shop_with_domains.catalog.dialect in ("postgres", "mysql"):
+        stopped = refusal(shop_with_domains, sql)
+        assert stopped.reason == "domain-star"
+        assert "List the output columns" in str(stopped)
+    else:
+        result = shop_with_domains.query(sql, "run_query")
+        assert result.columns == CUSTOMER_COLUMNS + ["status"]
+        assert result.rows[0][0] == 1
 
 
 def test_a_sample_keeps_the_domains_held_by_the_whole_table(demo_duckdb, tmp_path, monkeypatch):
@@ -543,7 +565,12 @@ def test_domain_comparisons_follow_a_scoped_column_not_its_spelling(duckdb_with_
         "SELECT (SELECT email_domain FROM (SELECT 'example.com' AS email_domain) AS note "
         "WHERE email_domain = 'example.com'), n FROM summary"
     )
-    assert str(renamed) == small_domain(duckdb_with_domains, "example.com")
+    correlated = refusal(
+        duckdb_with_domains,
+        "SELECT count(*) FROM newsletter_signups WHERE EXISTS "
+        "(SELECT 1 FROM orders WHERE email_domain = 'example.com' AND id < 0)",
+    )
+    assert str(renamed) == str(correlated) == small_domain(duckdb_with_domains, "example.com")
     assert table_rows(unrelated) == [["example.com", "24"]]
 
 

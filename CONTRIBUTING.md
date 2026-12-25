@@ -83,8 +83,9 @@ Changes must keep these, or say why they change them in the pull request:
   its token: its year, or its first 3 ZIP digits with `000` for an area of 20,000 people or
   fewer, computed in the database by PHI mode's SQL, or its email domain with `other` for a
   domain that fewer than `parts_min_rows` distinct addresses share (5 by default), computed
-  in the result statement over the whole table version by parts.py's SQL. No part exists unless the owner lists its column,
-  `SELECT *` leaves parts out, and the column itself still comes back only as a token.
+  in the result statement over the whole table version by parts.py's SQL. No part exists
+  unless the owner lists its column, `SELECT *` leaves parts out, and the column itself still
+  comes back only as a token.
 - `pseudogate token` turns a value a person types into its token, in pseudogate's process,
   and opens no database. It keeps reveal's terminal, PHI-mode and key checks, since an agent
   that could run it could test any guessed value against the data, and its audit line holds

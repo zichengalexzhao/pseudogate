@@ -1161,7 +1161,8 @@ def _leave_parts_out_of_stars(
     same columns, with the serving subqueries' handled as above. A bare * that cannot be split so,
     over a USING or NATURAL join, an item with no name, a lateral view or with modifiers of its own,
     takes the parts' names in EXCLUDE or EXCEPT on DuckDB and BigQuery, which also leaves out a
-    column of the same name another item has; on Postgres and MySQL it keeps the parts. Only a
+    column of the same name another item has; on Postgres and MySQL it cannot safely omit a domain
+    part and asks for explicit output columns. Only a
     subquery or a CTE splits: ``x.*`` fails on BigQuery when an UNNEST item ``x`` holds no struct.
     DuckDB 1.1 does not parse a qualified name in EXCLUDE, as in ``* EXCLUDE (c.y)``, so a bare *
     never takes one.
@@ -1223,6 +1224,12 @@ def _bare_star_without_parts(
             names = [c.part_name for r in relations if id(r) in served_parts for c in served_parts[id(r)][1]]
             kept = list(star.args.get("except_") or [])
             star.set("except_", kept + [exp.column(name, quoted=True) for name in dict.fromkeys(names)])
+        elif any(column.part == part_rules.DOMAIN for relation in relations if id(relation) in served_parts
+                 for column in served_parts[id(relation)][1]):
+            raise Refused(
+                "domain-star", "This SELECT * cannot omit the email domain part in this join. "
+                "List the output columns or use table-qualified wildcards, such as customers.*.",
+            )
         return [star]
     items: list[exp.Expression] = []
     kinds = [""] + [str(join.args.get("kind") or "").upper() for join in joins]
@@ -1345,7 +1352,6 @@ def _domain_set(left: _DomainOrigin | None, right: _DomainOrigin | None, operati
     return _DomainSet(left, right, isinstance(operation, exp.Intersect))
 
 
-
 def _domain_tests(
     tree: exp.Expression, sources: list[tuple[exp.Table, Table]], named_parts: frozenset[str], catalog: Catalog
 ) -> tuple[tuple[_DomainOrigin, tuple[str, ...]], ...]:
@@ -1377,9 +1383,11 @@ def _domain_tests(
             candidates = [visible[qualifier]] if qualifier in visible else []
         else:
             candidates = list(visible.values())
-        if not candidates or any(layout is None for layout, _ in candidates):
+        if any(layout is None for layout, _ in candidates):
             return None
         matched = [owner for layout, _ in candidates for column, owner in layout if column == key]
+        if not matched and not side.table and scope.can_be_correlated and scope.parent:
+            return resolve(side, scope.parent)
         return matched[0] if len(matched) == 1 else None
 
     for scope in scopes:
@@ -1591,9 +1599,16 @@ def _guarded_result_order(tree: exp.Expression, private: Callable[[str], str], d
             or isinstance(value, exp.Column) and not value.table and item.alias_or_name
             and normalize(value.this, dialect) == normalize(item.args.get("alias") or item.alias_or_name, dialect)
         )), None)
-        if matched is not None and not any(_is_star(item) for item in projections[:matched[0]]):
-            key.set("this", exp.Literal.number(1 + matched[0]))
-        elif isinstance(tree, exp.Select) and not tree.args.get("distinct"):
+        if matched is not None:
+            index, item = matched
+            if not any(_is_star(prior) for prior in projections[:index]):
+                key.set("this", exp.Literal.number(1 + index))
+                continue
+            identifier = item.args.get("alias") if isinstance(item, exp.Alias) else item.this
+            if isinstance(identifier, exp.Identifier):
+                key.set("this", exp.column(normalize(identifier, dialect), quoted=True))
+                continue
+        if isinstance(tree, exp.Select) and not tree.args.get("distinct"):
             name = private("sort")
             inside_key.set("this", exp.column(name, quoted=True))
             tree.append("expressions", exp.alias_(value, name, quoted=True, copy=False))

@@ -703,7 +703,8 @@ leaves it out, so `SELECT * FROM customers` returns the same columns with or wit
 a CTE or subquery that selects `*` from the table does not have it. On Postgres, MySQL and
 MariaDB, a bare `*` in a query that names a part returns that part too when its `FROM` holds a
 `USING` or `NATURAL` join, a lateral join, or an item other than a table, a CTE or a named
-subquery, such as a `VALUES` list or `UNNEST`; `t.*` never does. `schema` marks each part
+subquery, such as a `VALUES` list or `UNNEST`. For an email domain, pseudogate instead refuses
+that bare `*`; list the output columns or use `t.*`, which keeps all parts out. `schema` marks each part
 `part-of:` its column and `describe_table` lists it right after that column; `list_tables`
 names it on its table's line, and the Postgres endpoint's catalog copy lists it after the
 table's columns.
