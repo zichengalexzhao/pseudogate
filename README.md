@@ -931,8 +931,18 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   `detect: names` or `detect: off`, that is every text column. Database error messages
   that quote a cell are cleaned too, with `[personal data]` in place of each value found
   rather than its token.
-- A keyword search such as `note ILIKE '%refund%'` is still refused on cleaned text. The
-  word list such a search is to be held to ships with pseudogate: the 61,612 lower-case words
+- A keyword search such as `note ILIKE '%refund%'` is still refused on cleaned text, with the
+  refusal any filter on it gets. Every other `LIKE` or `ILIKE` on it is refused with reason
+  `search-term`, and the message says what to send instead, never the term: `ILIKE`, `LIKE`,
+  `NOT ILIKE` or `NOT LIKE` on the column itself, read straight from its table in the same
+  `SELECT`, with one quoted pattern holding `%` at both ends and no other wildcard, in `WHERE`,
+  `JOIN ON`, `CASE WHEN` or an aggregate's `FILTER`. So a pattern built with `||` or a
+  function, `ESCAPE`, `COLLATE`, `ILIKE ANY`, `lower(note) LIKE`, a search through a CTE or
+  subquery's name, one in a select item, `ORDER BY`, `GROUP BY` or `HAVING`, one on a JSON
+  column, and a term the word list below does not take, such as a name, a raw email address or
+  digits, get that reason. Other matchers, such as `~`, `SIMILAR TO`, `GLOB`, `REGEXP_LIKE`,
+  `strpos`, `position`, `contains` and `LOCATE`, keep the refusal any function on the text
+  gets. The word list such a search is to be held to ships with pseudogate: the 61,612 lower-case words
   of letters in [SCOWL](http://wordlist.aspell.net/) size 50, American spelling. A term is 1
   to 3 of these words or one whole token, and every other word in the text is hidden before a
   match, so a search reads only listed words and tokens: a name cleaning missed can match only
@@ -1350,7 +1360,10 @@ cannot compute on a text, JSON or binary column in PHI mode. The agent can selec
 `GROUP BY`, `PARTITION BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`. Anything else, such
 as `LIKE`, `=`, a join on it, a function, a cast, sorting, JSON operators or a struct field such
 as `intake.name`, is refused with what it can do instead, since a filter such as
-`notes LIKE '%Lovelace%'` would pick a person's rows by their raw text. A reply shows the first
+`notes LIKE '%Lovelace%'` would pick a person's rows by their raw text. A keyword search is
+refused as outside PHI mode (see Free text), except that its term must be 1 to 3 common English
+words or a stand-in this server run has shown, and any other term, such as `Lovelace` there, is
+refused with reason `phi-unknown-stand-in`. A reply shows the first
 200 characters of a cell (197 and `...` when it is longer), so the agent reads a long cell in
 pieces: `substr(notes, 198, 200)`, as an item of the outermost select list, has the database
 return the whole cell, and pseudogate cuts that piece from the cleaned text. Positions count the

@@ -47,11 +47,13 @@ from sqlglot import exp
 
 from .catalog import Column, Table, ascii_lower
 from .detect import ends_with as _ends_with
-from .detect import is_boolean_type, is_secret_name, name_words
+from .detect import is_boolean_type, is_json_type, is_nested_type, is_secret_name, is_text_type, name_words
 from .extras import install_fix
 from .fakes import Fakes
 from .labels import Label
 from .refusal import Refused
+from .search import SearchWords
+from .tokens import TOKEN_PATTERN
 
 logger = logging.getLogger("pseudogate")
 
@@ -744,6 +746,35 @@ class Piece:
     length: int | None
 
 
+# A keyword search on cleaned text: column ILIKE '%term%', LIKE, or the NOT form of either. Only
+# this shape is accepted, because it can be matched in this process on the cleaned text; every
+# other LIKE that reads cleaned text is refused with SEARCH_TERM. Other matchers, such as ~,
+# SIMILAR TO and strpos, are not searches and stay refused as any function on the text is.
+SEARCHES = (exp.Like, exp.ILike)
+SEARCH_TERM = "search-term"
+# A search sits in WHERE (an aggregate's FILTER holds one too), JOIN ON or a CASE WHEN condition,
+# reached through these alone, so its value only chooses rows or a branch.
+SEARCH_JOINERS = (exp.And, exp.Or, exp.Not, exp.Paren)
+
+
+@dataclass(frozen=True)
+class Search:
+    """A keyword search on cleaned text, as in note ILIKE '%refund%'.
+
+    ``column`` of ``table`` is the cleaned text column, ``name`` as the SQL spells it, and
+    ``term`` the pattern's text between its two % signs. ``negated`` for NOT ILIKE and NOT LIKE
+    (a NOT written before the column stays in the SQL), and ``ilike`` False for LIKE, which
+    matches case as the database's LIKE does.
+    """
+
+    name: str
+    table: Table
+    column: Column
+    term: str
+    negated: bool
+    ilike: bool
+
+
 @dataclass(frozen=True)
 class TextRules:
     """How the checks below word and name a refusal: as PHI mode's, or as free-text cleaning's
@@ -771,14 +802,15 @@ FREE_TEXT = TextRules(
 
 
 def check_query(
-    tree: exp.Expression, sources: list, fakes: Fakes
-) -> tuple[list[tuple[exp.Literal, str]], list[exp.Substring]]:
-    """Refuse what PHI mode does not run, and find the stand-ins and text pieces the agent's SQL names.
+    tree: exp.Expression, sources: list, fakes: Fakes, words: SearchWords
+) -> tuple[list[tuple[exp.Literal, str]], list[exp.Substring], list[Search]]:
+    """Refuse what PHI mode does not run, and find the stand-ins, text pieces and searches the agent's SQL names.
 
     ``sources`` pairs each table reference in the SQL with its catalog table. Returns each
     literal that names a stand-in with the keyed token it stands for: the caller writes the
     token into the SQL the database runs and keeps the stand-in in the SQL it logs. Also
-    returns each substr that reads a piece of a cleaned text column, for cut_pieces.
+    returns each substr that reads a piece of a cleaned text column, for cut_pieces, and each
+    keyword search on one whose term ``words`` accepts or this run gave out as a stand-in.
     """
     _refuse_shapes(tree, PHI_TEXT)
     _refuse_hidden(tree, sources)
@@ -790,13 +822,17 @@ def check_query(
             elif column.change == CLEAN:
                 names.setdefault(ascii_lower(column.name), set()).add(TEXT_KIND)
     swaps: dict[int, tuple[exp.Literal, str]] = {}
-    pieces = _check_names(tree, sources, _identifier_names(tree, names, PHI_TEXT), fakes, swaps, PHI_TEXT)
-    return list(swaps.values()), pieces
+    pieces, searches = _check_names(
+        tree, sources, _identifier_names(tree, names, PHI_TEXT), fakes, swaps, PHI_TEXT,
+        words, lambda column: column.change == CLEAN,
+    )  # fmt: skip
+    return list(swaps.values()), pieces, searches
 
 
-def check_text(tree: exp.Expression, sources: list) -> list[exp.Substring]:
+def check_text(tree: exp.Expression, sources: list, words: SearchWords) -> tuple[list[exp.Substring], list[Search]]:
     """Outside PHI mode, refuse SQL that computes on a column found to hold personal data inside
-    text, and return each substr that reads a piece of one, for cut_pieces.
+    text, and return each substr that reads a piece of one, for cut_pieces, and each keyword
+    search on one whose term ``words`` accepts.
 
     Such a column is read raw and cleaned only once the rows come back, so the database may run
     on it only what reads none of its text, as for a cleaned text column in PHI mode: a filter,
@@ -810,27 +846,43 @@ def check_text(tree: exp.Expression, sources: list) -> list[exp.Substring]:
         if column.clean_text and not column.kind
     }
     if not names:
-        return []
+        return [], []
     _refuse_shapes(tree, FREE_TEXT)
-    return _check_names(tree, sources, _identifier_names(tree, names, FREE_TEXT), None, {}, FREE_TEXT)
+    return _check_names(
+        tree, sources, _identifier_names(tree, names, FREE_TEXT), None, {}, FREE_TEXT,
+        words, lambda column: column.clean_text and not column.kind,
+    )  # fmt: skip
 
 
 def _check_names(
-    tree: exp.Expression, sources: list, names: dict[str, set[str]], fakes: Fakes | None, swaps: dict, rules: TextRules
-) -> list[exp.Substring]:
+    tree: exp.Expression,
+    sources: list,
+    names: dict[str, set[str]],
+    fakes: Fakes | None,
+    swaps: dict,
+    rules: TextRules,
+    words: SearchWords,
+    cleaned: Callable[[Column], bool],
+) -> tuple[list[exp.Substring], list[Search]]:
+    """``cleaned`` tells which catalog columns are cleaned text a search may read; in PHI mode
+    ``fakes`` holds the run's stand-ins, which a search term may name."""
     if not names:
-        return []
+        return [], []
     _refuse_row_reads(tree, sources, names, rules)
     _refuse_text_joins(tree, names, rules)
     _refuse_text_set_operations(tree, names, rules)
     _refuse_text_fields(tree, sources, names, rules)
+    found = _find_searches(tree, sources, names, rules, words, cleaned, fakes)
+    searched = {id(_unwrap(node.this)) for node, _ in found}
     pieces: list[exp.Substring] = []
     for column in tree.find_all(exp.Column):
+        if id(column) in searched:
+            continue
         if not isinstance(column.this, exp.Star) and ascii_lower(column.name) in names:
             _check_use(column, names, fakes, swaps, pieces, rules)
     _check_query_readers(tree, names, rules)
     _check_orders(tree, names, rules)
-    return pieces
+    return pieces, [search for _, search in found]
 
 
 def _refuse_shapes(tree: exp.Expression, rules: TextRules) -> None:
@@ -1131,8 +1183,180 @@ def _refuse_text_fields(tree: exp.Expression, sources: list, names: dict[str, se
                 )
 
 
+def text_refusal(name: str, rules: TextRules) -> Refused:
+    """The refusal of SQL that reads the text of the cleaned text column ``name``."""
+    return rules.refused(
+        "phi-text", f"{name} is {rules.kind} that {rules.who} cleans after the query runs. {TEXT_USES}"
+    )
+
+
 def _refuse_text(name: str, rules: TextRules) -> None:
-    raise rules.refused("phi-text", f"{name} is {rules.kind} that {rules.who} cleans after the query runs. {TEXT_USES}")
+    raise text_refusal(name, rules)
+
+
+def _find_searches(
+    tree: exp.Expression,
+    sources: list,
+    names: dict[str, set[str]],
+    rules: TextRules,
+    words: SearchWords,
+    cleaned: Callable[[Column], bool],
+    fakes: Fakes | None,
+) -> list[tuple[exp.Expression, Search]]:
+    """Each LIKE or ILIKE that reads cleaned text, with its search; refuse one that is not a search.
+
+    A LIKE on a column that only shares its name with cleaned text, and resolves to a column that
+    is not cleaned, is left to the checks every other use of the name goes through.
+    """
+    text = {name for name, kinds in names.items() if kinds & {TEXT_KIND, PIECE_KIND}}
+    found = []
+    for node in tree.find_all(*SEARCHES):
+        named = next(
+            (c for c in node.find_all(exp.Column) if not isinstance(c.this, exp.Star) and ascii_lower(c.name) in text),
+            None,
+        )
+        if named is None:
+            continue
+        read = _read_column(named, sources)
+        if read is not None and not cleaned(read[1]):
+            continue
+        if read is not None and not (is_text_type(read[1].type) and not is_nested_type(read[1].type)):
+            # Before the shape checks, as no shape of search runs on it.
+            kind = read[1].type
+            held = "JSON" if is_json_type(kind) else "binary data" if type_class(kind) == "binary" else f"{kind} values"
+            raise Refused(
+                SEARCH_TERM,
+                f"{named.name} holds {held}, which {rules.who} cleans after the query runs, and a search runs only on a "
+                f"text column. Select {named.name} whole instead.",
+            )
+        found.append((node, _search(node, named.name, sources, rules, words, fakes)))
+    return found
+
+
+def _search(
+    node: exp.Expression,
+    name: str,
+    sources: list,
+    rules: TextRules,
+    words: SearchWords,
+    fakes: Fakes | None,
+) -> Search:
+    """The search ``node`` makes on the cleaned text column ``name``, or a refusal saying what to send.
+
+    No refusal quotes the pattern: an agent may be probing whether a note holds a value it was told.
+    """
+
+    def refuse(problem: str) -> Refused:
+        return Refused(
+            SEARCH_TERM,
+            f"{name} is text that {rules.who} cleans after the query runs. {problem} Send a search on it as "
+            f"{name} ILIKE '%word%', or LIKE, NOT ILIKE or NOT LIKE, with one quoted pattern holding % at both ends "
+            "and no other wildcard, in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER.",
+        )
+
+    if isinstance(node.parent, exp.Escape):
+        raise refuse("ESCAPE is not run with a search, as a search term holds no % or _ to escape.")
+    column, pattern = _unwrap(node.this), _unwrap(node.expression)
+    if not (isinstance(column, exp.Column) and ascii_lower(column.name) == ascii_lower(name)):
+        if any(ascii_lower(c.name) == ascii_lower(name) for c in pattern.find_all(exp.Column)):
+            raise refuse("A search takes the column on the left of ILIKE or LIKE and the pattern on the right.")
+        if isinstance(column, exp.Collate):
+            raise refuse("COLLATE is not run with a search.")
+        raise refuse("A search reads the column itself, not a function, substr, cast or COLLATE of it.")
+    if isinstance(pattern, (exp.Any, exp.All)):
+        raise refuse(
+            "ILIKE ANY, LIKE ANY and LIKE ALL are not run on it; write one search per term, joined by OR or AND."
+        )
+    if isinstance(pattern, exp.Collate):
+        raise refuse("COLLATE is not run with a search.")
+    if not (isinstance(pattern, exp.Literal) and pattern.is_string):
+        raise refuse(
+            "The pattern of a search is one plain quoted string, not built by ||, a function, BINARY or another cast, "
+            "a subquery or a column."
+        )
+    if not _search_place(node):
+        raise refuse(
+            "A search runs only in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER, joined to other conditions by "
+            "AND, OR or NOT, and not in a select item, ORDER BY, GROUP BY or HAVING."
+        )
+    read = _read_column(column, sources)
+    if read is None:
+        raise refuse(
+            "A search reads the column straight from its table in the same SELECT, by its own name or after that "
+            "table's name or alias, not through a CTE, a subquery or another name given with AS."
+        )
+    table, catalog_column = read
+    value = pattern.this
+    term = value[1:-1]
+    if len(value) < 2 or not value.startswith("%") or not value.endswith("%"):
+        raise refuse("A search pattern needs % at both ends, as a search finds its term anywhere in the cleaned text.")
+    # PHI mode's text holds stand-ins, never tokens, and its replies withhold anything shaped like
+    # a token, a refusal included.
+    if not term or "%" in term or ("_" in term and (fakes is not None or not TOKEN_PATTERN.fullmatch(term))):
+        raise refuse(
+            "A search pattern holds a term between its two % signs, with no % or _ inside it."
+            if fakes is not None
+            else "A search pattern holds a term between its two % signs, with no % inside it and _ only inside one "
+            "whole token, such as EMAIL_0123456789abcdef."
+        )
+    if fakes is not None:
+        if not fakes.gave_out(term) and words.check(term) is not None:
+            raise Refused(
+                "phi-unknown-stand-in",
+                f"The term of a search on {name} is neither 1 to 3 common English words nor one of the made-up "
+                "stand-ins this server run has shown. Send a stand-in from an earlier result, or common words.",
+            )
+    elif (reason := words.check(term)) is not None:
+        raise Refused(SEARCH_TERM, f"{name} is text that {rules.who} cleans after the query runs. {reason}")
+    return Search(name, table, catalog_column, term, bool(node.args.get("negate")), isinstance(node, exp.ILike))
+
+
+def _search_place(node: exp.Expression) -> bool:
+    child, parent = node, node.parent
+    while isinstance(parent, SEARCH_JOINERS):
+        child, parent = parent, parent.parent
+    return (
+        isinstance(parent, exp.Where)
+        or (isinstance(parent, exp.Join) and child is parent.args.get("on"))
+        # CASE x WHEN search compares the search's value with x.
+        or (isinstance(parent, exp.If) and child is parent.this and not (
+            isinstance(parent.parent, exp.Case) and parent.parent.this is not None
+        ))
+    )  # fmt: skip
+
+
+def _read_column(column: exp.Column, sources: list) -> tuple[Table, Column] | None:
+    """The catalog table and column that ``column`` reads straight from a table of its own SELECT,
+    or None.
+
+    A qualified name must name one catalog table of that SELECT. A bare name must be a column of
+    exactly one, with nothing else read there, such as a subquery or CTE, that could give the name
+    another meaning, and no select item of that name, which DuckDB lets a filter read.
+    """
+    select = column.find_ancestor(exp.Select)
+    if select is None or column.args.get("db") or column.args.get("catalog"):
+        return None
+    name = ascii_lower(column.name)
+    here = [(node, table) for node, table in sources if node.find_ancestor(exp.Select) is select]
+    if column.table:
+        qualifier = ascii_lower(column.table)
+        matches = [table for node, table in here if ascii_lower(node.alias_or_name) == qualifier]
+    else:
+        catalog_nodes = {id(node) for node, _ in here}
+        from_ = select.args.get("from_")
+        relations = ([from_.this] if from_ else []) + [join.this for join in select.args.get("joins") or []]
+        if select.args.get("laterals") or any(id(relation) not in catalog_nodes for relation in relations):
+            return None
+        matches = [table for _, table in here if any(ascii_lower(c.name) == name for c in table.columns)]
+    if len(matches) != 1:
+        return None
+    for item in select.expressions:
+        if isinstance(item, exp.Alias) and ascii_lower(item.alias) == name:
+            inner = _unwrap(item.this)
+            if not (isinstance(inner, exp.Column) and ascii_lower(inner.name) == name):
+                return None
+    found = next((c for c in matches[0].columns if ascii_lower(c.name) == name), None)
+    return None if found is None else (matches[0], found)
 
 
 def _check_use(

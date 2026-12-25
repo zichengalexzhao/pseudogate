@@ -49,11 +49,15 @@ def test_check_no_longer_reports_the_note_as_stored(presidio_missing, capsys, mo
     assert out[-1] == "ready: an MCP client can start pseudogate with these settings"
 
 
-def test_a_filter_on_the_note_is_refused_with_reason_free_text(presidio_missing, gateway, monkeypatch):
+def test_a_filter_on_the_note_is_refused_before_the_database(presidio_missing, gateway, monkeypatch):
     sent = watch_database(gateway, monkeypatch)
     with pytest.raises(GatewayError) as refusal:
+        gateway.run_query("SELECT id FROM support_notes WHERE length(note) > 40")
+    with pytest.raises(GatewayError) as search:
         gateway.run_query("SELECT id FROM support_notes WHERE note LIKE '%kenji.bauer@example.com%'")
     assert refusal.value.reason == "free-text"
+    # The note holds the address's token, so the raw address is not a search term.
+    assert search.value.reason == "search-term"
     assert sent == []
 
 

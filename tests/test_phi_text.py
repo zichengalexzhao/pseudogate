@@ -893,7 +893,8 @@ def test_a_star_that_replaces_a_changed_column_with_text_still_cleans_it(changed
 
 
 REFUSED_ON_TEXT = [
-    ("SELECT count(*) FROM patients WHERE notes LIKE '%Tybalt%'", "phi-text"),
+    # A search for a name no reply of this run showed: the database would match the raw note.
+    ("SELECT count(*) FROM patients WHERE notes LIKE '%Tybalt%'", "phi-unknown-stand-in"),
     ("SELECT length(notes) FROM patients", "phi-text"),
     ("SELECT CAST(substr(notes, 1, 1) AS INT) FROM patients", "phi-text"),
     ("SELECT intake->>'allergies' FROM patients", "phi-text"),

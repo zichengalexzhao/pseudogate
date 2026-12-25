@@ -387,7 +387,8 @@ def test_a_query_that_computes_on_a_detected_text_column_is_refused_before_the_d
     monkeypatch.setattr(detected_gateway.backend, "execute", lambda query, *rest: sent.append(query.sql))
     with pytest.raises(GatewayError) as refusal:
         detected_gateway.run_query(sql)
-    assert refusal.value.reason == "free-text"
+    # A LIKE on the note is a keyword search, and a raw email address is not a search term.
+    assert refusal.value.reason == ("search-term" if name == "like-oracle" else "free-text")
     assert sent == []
     assert not [raw for raw in NOTE_RAW if raw in str(refusal.value)]
 
