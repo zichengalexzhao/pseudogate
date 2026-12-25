@@ -1315,8 +1315,14 @@ def run_token(args: argparse.Namespace, environ, stdin, stdout) -> int:
     return 0
 
 
-SECRET_NO_TERMINAL = (
-    "pseudogate secret set reads a secret, so it runs only when its input and output are a terminal: "
+# set keeps a secret from passing through an agent; remove keeps an agent from deleting the only
+# copy of a token key, after which earlier tokens can never be matched or revealed again.
+SECRET_NO_TERMINAL = {
+    "set": "pseudogate secret set reads a secret",
+    "remove": "pseudogate secret remove deletes a secret for good",
+}
+_NEEDS_TERMINAL = (
+    ", so it runs only when its input and output are a terminal: "
     "run it yourself in a terminal, not through an agent's shell tool or a pipe"
 )
 # The extra words are not repeated: they may be the secret, typed where it does not belong.
@@ -1346,7 +1352,7 @@ def parse_secret_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     item_help = f"{TOKEN_KEY} or {DATABASE_PASSWORD}"
     for name, help_text in (
         ("set", "read a secret from the terminal, with no echo, and save it; runs only when input and output are a terminal"),
-        ("remove", "delete a saved secret"),
+        ("remove", "delete a saved secret; runs only when input and output are a terminal"),
         ("list", "name each item and whether it is set, never its value"),
     ):
         command = commands.add_parser(name, help=help_text, description=help_text[0].upper() + help_text[1:] + ".")
@@ -1365,8 +1371,8 @@ def run_secret(args: argparse.Namespace, extra: list[str], stdin, stdout) -> int
         logger.error("%s", SECRET_EXTRA.format(command=args.command))
         return 2
     # Checked first, so a run without a terminal asks for nothing and opens no store.
-    if args.command == "set" and not (_is_terminal(stdin) and _is_terminal(stdout)):
-        logger.error("%s", SECRET_NO_TERMINAL)
+    if args.command in SECRET_NO_TERMINAL and not (_is_terminal(stdin) and _is_terminal(stdout)):
+        logger.error("%s", SECRET_NO_TERMINAL[args.command] + _NEEDS_TERMINAL)
         return 2
     connection, item = args.connection, args.item
     try:

@@ -6,7 +6,9 @@ agent's ordinary file read reaches both. `pseudogate secret set|remove|list --co
 [ITEM]` keeps them in the macOS Keychain, Windows Credential Manager, or the Secret Service or
 KWallet on Linux, under service pseudogate and account CONNECTION/ITEM. set reads the value with no echo and
 refuses unless its input and output are a terminal, so an agent's shell tool cannot run it and
-no value is a command argument. list names each item and whether it is set. Where there is no
+no value is a command argument. remove needs a terminal too, so an agent cannot delete a token
+key, after which earlier tokens can never be matched again (the captain's answer to the
+review). list names each item and whether it is set. Where there is no
 system store, each command stops with one error, and a secret never goes to a file instead.
 Nothing prints, logs or returns a secret, also not in an error.
 
@@ -146,11 +148,18 @@ def secret_in_terminal(
     return code, output.decode("utf-8").replace("\r\n", "\n"), json.loads(digests.read_text())
 
 
-def secret(*argv: str) -> tuple[int, str]:
-    """Run `pseudogate secret ARGV` in this process, with no terminal; return the exit code and stdout."""
+class FakeTerminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def secret(*argv: str, terminal: bool = False) -> tuple[int, str]:
+    """Run `pseudogate secret ARGV` in this process, with input and output that are a terminal or
+    not, as an agent's shell tool gives; return the exit code and stdout."""
     args, extra = parse_secret_args(list(argv))
-    stdout = io.StringIO()
-    return run_secret(args, extra, io.StringIO(), stdout), stdout.getvalue()
+    stream = FakeTerminal if terminal else io.StringIO
+    stdout = stream()
+    return run_secret(args, extra, stream(), stdout), stdout.getvalue()
 
 
 @pytest.fixture
@@ -245,11 +254,6 @@ def test_ctrl_d_or_ctrl_c_at_the_prompt_saves_nothing(tmp_path, key):
     assert (code, output, saved) == (2, f"{PROMPT}\npseudogate: stopped at the prompt, so nothing was saved\n", {})
 
 
-class FakeTerminal(io.StringIO):
-    def isatty(self):
-        return True
-
-
 def test_a_terminal_that_cannot_hide_typing_is_refused_before_anything_is_read(store, monkeypatch, caplog, capsys):
     # Where getpass can turn echo off on neither /dev/tty nor stdin, as on Windows when stdin is
     # not the console, it calls its fallback, which warns and then reads with echo on.
@@ -274,7 +278,7 @@ def test_without_a_system_store_set_stops_before_asking_for_the_value(tmp_path):
 def test_without_a_system_store_list_and_remove_stop_with_one_error(monkeypatch, caplog, command):
     # keyring's own choice where it finds no store, as on Linux without a desktop session.
     monkeypatch.setattr(keyring.core, "_keyring_backend", fail.Keyring())
-    code, output = secret(*command)
+    code, output = secret(*command, terminal=True)
     assert (code, output, caplog.messages) == (2, "", [NO_STORE])
 
 
@@ -288,7 +292,7 @@ def test_a_value_on_the_command_line_is_refused_without_repeating_it(store, capl
 
 
 def test_a_mistyped_item_or_connection_is_refused_without_repeating_it(store, caplog):
-    assert secret("remove", "--connection", "shop", MADE_UP_PASSWORD) == (2, "")
+    assert secret("remove", "--connection", "shop", MADE_UP_PASSWORD, terminal=True) == (2, "")
     assert secret("list", "--connection", MADE_UP_PASSWORD + "/x") == (2, "")
     assert caplog.messages == [
         "the item must be token-key or database-password",
@@ -312,16 +316,26 @@ def test_list_names_each_item_and_whether_it_is_set_never_its_value(store, caplo
 def test_remove_deletes_the_item_and_a_second_remove_says_it_was_not_set(store):
     keystore.save("shop", "token-key", MADE_UP_KEY)
     keystore.save("shop", "database-password", MADE_UP_PASSWORD)
-    assert secret("remove", "--connection", "shop", "token-key") == (
+    assert secret("remove", "--connection", "shop", "token-key", terminal=True) == (
         0,
         "removed token-key for connection shop from the test store; tokens made with the earlier key will not match "
         "tokens made with another key\n",
     )
-    assert secret("remove", "--connection", "shop", "token-key") == (
+    assert secret("remove", "--connection", "shop", "token-key", terminal=True) == (
         1,
         "token-key for connection shop is not set in the test store; nothing was removed\n",
     )
     assert store.entries == {("pseudogate", "shop/database-password"): MADE_UP_PASSWORD}
+
+
+def test_remove_without_a_terminal_refuses_and_deletes_nothing(store, caplog):
+    keystore.save("shop", "token-key", MADE_UP_KEY)
+    assert secret("remove", "--connection", "shop", "token-key") == (2, "")
+    assert caplog.messages == [
+        "pseudogate secret remove deletes a secret for good, so it runs only when its input and output are a "
+        "terminal: run it yourself in a terminal, not through an agent's shell tool or a pipe"
+    ]
+    assert store.entries == {("pseudogate", "shop/token-key"): MADE_UP_KEY}
 
 
 def test_each_secret_is_kept_under_service_pseudogate_and_account_connection_slash_item(store):

@@ -1863,11 +1863,13 @@ removed database-password for connection shop from the macOS Keychain
 ```
 
 - `set` reads the value from the terminal with no echo, so it is never a command argument and
-  stays out of shell history. Like `reveal`, it runs only when its input and output are a
-  terminal, so an agent's shell tool cannot run it. A token key must be at least 16 bytes, as
-  the server requires. Setting an item again replaces it.
-- `list` names each item and whether it is set, never its value. `remove` exits with 1 when
-  the item was not set.
+  stays out of shell history. A token key must be at least 16 bytes, as the server requires.
+  Setting an item again replaces it.
+- Like `reveal`, `set` and `remove` run only when their input and output are a terminal, so an
+  agent's shell tool cannot run them: `set` so that no value passes through the agent, and
+  `remove` because a deleted token key cannot be recovered, and tokens made with it then match
+  no new key. `remove` exits with 1 when the item was not set.
+- `list` runs anywhere and names each item and whether it is set, never its value.
 - No command prints, logs or returns a secret, also not in an error.
 - Where there is no secret store, as on Linux without a desktop session or in a container,
   each command stops with one error and saves nothing. pseudogate never saves a secret to a
