@@ -142,6 +142,10 @@ def test_startup_warns_about_an_owner_word_that_is_a_name(demo_duckdb, tmp_path,
     with caplog.at_level(logging.WARNING, logger="pseudogate"):
         args = ["--duckdb", str(demo_duckdb), "--config", str(config), "--detected-file", str(DETECTED_FILE[0])]
         gateway = build_gateway(parse_args(args))
+    # DuckDB refuses to close a connection the background value scan or schema hints still read.
+    for job in (gateway.scan, gateway.hints):
+        if job:
+            job.join()
     gateway.backend.close()
     warned = [r.getMessage() for r in caplog.records if r.getMessage().startswith("search_words holds")]
     assert warned == [
