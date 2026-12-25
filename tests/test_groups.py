@@ -316,6 +316,23 @@ def test_a_column_mariadb_reads_from_one_row_of_a_group_is_refused(shop, sql, pr
     assert str(refused.value).startswith(problem)
 
 
+def test_a_group_by_name_mysql_reads_as_another_columns_output_is_refused(shop):
+    # MySQL without ONLY_FULL_GROUP_BY grouped this by signed_up_on alone and answered one
+    # customer's city for each signup date two customers in different cities share.
+    mark(shop, customers=Rule("id", 2))
+    with pytest.raises(GatewayError) as refused:
+        shop.run_query(
+            "SELECT signed_up_on AS city, city AS place, count(*) FROM customers GROUP BY city, signed_up_on"
+        )
+    assert refused.value.reason == "groups-only"
+    assert str(refused.value) == (
+        "city in GROUP BY names both a column and the output of another expression, which databases read "
+        "differently, so a column could return one row's value. Qualify the column with its table or give the "
+        f"output another name. {name(shop, 'customers')} answers only in groups of at least 2 people, counted by "
+        f"id. {WAY_FORWARD}"
+    )
+
+
 @pytest.mark.parametrize(
     "sql",
     [
@@ -427,6 +444,34 @@ def test_an_output_name_mysql_matches_to_a_column_beyond_ascii_is_not_taken_for_
     assert refused.value.message.startswith("full_name is read outside an aggregate and is not in GROUP BY")
 
 
+@pytest.mark.parametrize(
+    ("column", "output", "grouped"),
+    [
+        pytest.param("catégorie", "CATÉGORIE", "catégorie", id="accented-letter-in-both"),
+        pytest.param("kind", "kind", "\u212aind", id="kelvin-sign-in-group-by"),
+        pytest.param("kind", "\u212aind", "kind", id="kelvin-sign-in-the-output-name"),
+    ],
+)
+def test_a_group_by_name_mysql_matches_to_another_columns_output_beyond_ascii_is_refused(
+    shop_catalog, column, output, grouped
+):
+    # MySQL 8.4 matched CATÉGORIE to catégorie and the Kelvin sign to k both ways, so it would read
+    # each GROUP BY name here as the output signed_up_on, group by it alone and answer one row's city.
+    def renamed(table):
+        columns = [replace(c, name=column) if c.name == "city" else c for c in table.columns]
+        return replace(table, schema="shop", columns=columns)
+
+    catalog = Catalog("mysql", [renamed(table) for table in shop_catalog.tables], ["shop"])
+    with pytest.raises(Refused) as refused:
+        rewrite(f"SELECT signed_up_on AS `{output}`, `{grouped}` AS place, count(*) FROM customers "
+                f"GROUP BY `{grouped}`, signed_up_on", catalog, max_rows=100,
+                groups_only={"shop.customers": Rule("id", 11)})  # fmt: skip
+    assert refused.value.reason == "groups-only"
+    assert refused.value.message.startswith(
+        f"`{grouped}` in GROUP BY names both a column and the output of another expression"
+    )
+
+
 def test_rollup_written_the_mysql_way_is_refused(shop_catalog):
     tables = [replace(table, schema="shop") for table in shop_catalog.tables]
     catalog = Catalog("mysql", tables, ["shop"])
@@ -448,6 +493,8 @@ def test_rollup_written_the_mysql_way_is_refused(shop_catalog):
         "SELECT city, count(*) FROM customers GROUP BY ALL",
         "SELECT city AS place, count(*) FROM customers GROUP BY place",
         "SELECT city AS id, count(*) FROM customers GROUP BY city ORDER BY id",
+        "SELECT customers.city AS city, count(*) FROM customers GROUP BY city",
+        "SELECT signed_up_on AS city, city AS place, count(*) FROM customers GROUP BY customers.city, signed_up_on",
     ],
 )
 def test_a_grouped_query_runs_with_a_people_count_after_its_own_columns(shop_catalog, sql):

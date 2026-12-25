@@ -171,6 +171,13 @@ def check(
             f"{node.sql(dialect=dialect)} is read outside an aggregate and is not in GROUP BY, so it could "
             "return one row's value."
         )
+    two_way = _read_two_ways(tree, sources)
+    if two_way is not None:
+        raise refuse(
+            f"{two_way.sql(dialect=dialect)} in GROUP BY names both a column and the output of another expression, "
+            "which databases read differently, so a column could return one row's value. Qualify the column with "
+            "its table or give the output another name."
+        )
     return marked
 
 
@@ -251,10 +258,14 @@ def _ungrouped(
     subquery; None when there is none."""
     items = [item.this if isinstance(item, exp.Alias) else item for item in select.expressions]
     aliases = frozenset(ascii_lower(item.alias) for item in select.expressions if isinstance(item, exp.Alias))
-    # GROUP BY and HAVING look a name up in the FROM before the select list, on MySQL and MariaDB
-    # as on Postgres, and so does ORDER BY for a name inside a sort expression, so an output name
-    # counts there only when no relation in the FROM can hold a column of that name. A sort key
-    # that is a bare name is looked up in the select list first.
+    # In GROUP BY, HAVING and a sort expression a name counts as an output name only when no
+    # relation in the FROM can hold a column of that name. DuckDB, Postgres and MariaDB read a
+    # GROUP BY name so, but MySQL reads it as the output name when that output is a column read
+    # through a subquery, as the rewrite reads every table, so check refuses a GROUP BY name both
+    # readings could give (_read_two_ways). In HAVING MySQL and MariaDB read the output name, an
+    # expression this check covers too, and all four databases read a name inside a sort
+    # expression from the FROM first. A sort key that is a bare name is looked up in the select
+    # list first.
     held = _held_names(select, sources)
     # MySQL and MariaDB match names in any case beyond ASCII, as CATÉGORIE and catégorie, and
     # match the Kelvin sign to k, which ascii_lower keeps apart: such a name is never an output name.
@@ -304,6 +315,31 @@ def _ungrouped(
         pending.extend(
             (child, frozenset() if query else outputs, inside or query) for child in node.iter_expressions()
         )
+    return None
+
+
+def _read_two_ways(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> exp.Column | None:
+    """The first bare name in GROUP BY that a relation in the FROM can hold as a column and that an
+    output of another expression also carries; None when there is none.
+
+    MySQL groups SELECT signed_up_on AS city, city AS place ... GROUP BY city, signed_up_on by
+    signed_up_on alone and answers one row's city in each group, where DuckDB, Postgres and MariaDB
+    group by both columns. Names match by casefold, which joins every pair MySQL and MariaDB match
+    beyond ASCII, as CATÉGORIE and catégorie or the Kelvin sign and k."""
+    group = select.args.get("group")
+    if group is None:
+        return None
+    held = _held_names(select, sources)
+    for node in group.expressions:
+        if not isinstance(node, exp.Column) or node.table or _is_star(node):
+            continue
+        name = node.name.casefold()
+        # held names are ASCII in lower case, which casefold leaves as they are.
+        if held is not None and name not in held:
+            continue
+        for item in select.expressions:
+            if isinstance(item, exp.Alias) and item.alias.casefold() == name and not _same(item.this, node):
+                return node
     return None
 
 
