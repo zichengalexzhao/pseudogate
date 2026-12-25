@@ -58,9 +58,15 @@ class Table:
     @property
     def parts(self) -> list[Column]:
         """The columns whose part is served: a hidden column serves none, and neither does one whose
-        part's name a column or pseudo-column of the table already has, which a query would read instead."""
-        taken = {ascii_lower(c.name) for c in self.columns} | {ascii_lower(p) for p in self.pseudo_columns}
-        return [c for c in self.columns if c.part and not c.hidden and ascii_lower(c.part_name) not in taken]
+        part's name the table already has, which a query would read instead."""
+        return [c for c in self.columns if c.part and not c.hidden and not self.has_name(c.part_name)]
+
+    def has_name(self, name: str) -> bool:
+        """Whether a column or pseudo-column of the table has this name."""
+        folded = ascii_lower(name)
+        return any(ascii_lower(c.name) == folded for c in self.columns) or any(
+            ascii_lower(p) == folded for p in self.pseudo_columns
+        )
 
 
 def ascii_lower(text: str) -> str:

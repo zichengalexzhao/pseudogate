@@ -248,7 +248,7 @@ class Gateway:
             lines.append(f"tokens-inside: {NAMES_NEED_PRESIDIO}")
         # An agent asked for an age reads schema and stops there, so a part not turned on is said
         # here, not only in the refusal a query on the token would get.
-        off = [(t, c) for t in catalog.tables for c in t.columns if part_rules.unlisted(c)]
+        off = [(t, c) for t in catalog.tables for c in t.columns if part_rules.unlisted(t, c)]
         if off:
             lines.append(part_rules.off_note(off))
         logger.info("schema ok tables=%d", len(catalog.tables))
@@ -802,7 +802,9 @@ def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda t
     served = [] if gateway.phi else table.parts
     shown = []
     for column in table.columns:
-        shown.append(_schema_column(column, gateway, note, hints.get(column.name, ""), gateway.searchable(table, column)))
+        shown.append(
+            _schema_column(table, column, gateway, note, hints.get(column.name, ""), gateway.searchable(table, column))
+        )
         if column in served:
             part_type = part_rules.type_name(column.part, gateway.catalog.dialect).lower()
             shown.append(f"{column.part_name} {part_type} part-of:{column.name}")
@@ -838,12 +840,12 @@ def _schema_note(text: str) -> str:
 
 
 def _schema_column(
-    column: Column, gateway: Gateway, note=lambda text: text, hint: str = "", searchable: bool = False
+    table: Table, column: Column, gateway: Gateway, note=lambda text: text, hint: str = "", searchable: bool = False
 ) -> str:
     parts = [column.name, column.type.lower().replace(" ", "")]
     if column.kind:
         parts.append(f"token:{column.kind}")
-    if off := part_rules.unlisted(column):
+    if off := part_rules.unlisted(table, column):
         parts.append(f"part-off:{off}")
     if column.primary:
         parts.append("pk")

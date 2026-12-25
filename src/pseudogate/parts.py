@@ -146,14 +146,16 @@ def could_take(column: Column) -> str:
     return ""
 
 
-def unlisted(column: Column) -> str:
+def unlisted(table: Table, column: Column) -> str:
     """The name of the part a token column could serve that the owner has not listed under
-    ``parts:``, such as birth_date_year, for schema's part-off: mark; empty for any other column.
-    PHI mode serves a date or ZIP column as its year or 3 digits, never as a token, so it marks none."""
+    ``parts:``, such as birth_date_year, for schema's part-off: mark and the sentence saying how to
+    turn it on; empty for any other column, and when the table already has that name, as listing
+    the column would then serve nothing. PHI mode serves a date or ZIP column as its year or 3
+    digits, never as a token, so it marks none."""
     if not column.kind or column.hidden or column.part:
         return ""
     part = could_take(column)
-    return f"{column.name}_{part}" if part else ""
+    return f"{column.name}_{part}" if part and not table.has_name(f"{column.name}_{part}") else ""
 
 
 def off_note(columns: list[tuple[Table, Column]]) -> str:
@@ -171,8 +173,9 @@ def off_note(columns: list[tuple[Table, Column]]) -> str:
 
 def refusal_hint(table: Table | None, column: Column) -> str:
     """The sentence a refusal on a token column ends with: the part to use instead, or how the
-    owner can turn one on. Empty when the column can take no part, and when its part is listed but
-    not served, which pseudogate check explains."""
+    owner can turn one on. Empty when the column can take no part, when the table already has the
+    name its part would take, and when its part is listed but not served, which pseudogate check
+    explains."""
     if table is not None and column in table.parts:
         part = column.part_name
         if column.part == YEAR:
@@ -184,10 +187,9 @@ def refusal_hint(table: Table | None, column: Column) -> str:
             f" For its first 3 ZIP digits, use {part}, text you can filter and group on; an area of 20,000 "
             "people or fewer comes back as 000."
         )
-    part = could_take(column)
-    if not part or column.part or table is None:
+    if table is None or not unlisted(table, column):
         return ""
-    return _turn_on(table, column, part)
+    return _turn_on(table, column, could_take(column))
 
 
 def _turn_on(table: Table, column: Column, part: str) -> str:
@@ -224,9 +226,8 @@ def unserved_hint(name: str, tables: list[Table]) -> str:
     folded = ascii_lower(name)
     for table in tables:
         for column in table.columns:
-            part = could_take(column)
-            if column.kind and part and not column.part and ascii_lower(f"{column.name}_{part}") == folded:
-                return _turn_on(table, column, part)
+            if ascii_lower(unlisted(table, column)) == folded:
+                return _turn_on(table, column, could_take(column))
     return ""
 
 

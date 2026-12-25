@@ -5,8 +5,8 @@ year, since birth_date comes back only as a DATE token. With customers.birth_dat
 parts:, a query reads birth_date_year, worked out in the database: the average age on the demo
 shop is the number its rows give, the part can be filtered, grouped and computed on, SELECT *
 leaves it out and the token is unchanged, on DuckDB, Postgres, MySQL and MariaDB. With no part
-on, schema marks birth_date part-off: and a refusal on it says how the owner turns it on; with
-it on, the refusal names it. A zip3 part holds the first 3 ZIP digits, 000 for an area of
+on, schema marks birth_date part-off: and a refusal on it says how the owner turns it on, unless
+the table already has a column of the part's name; with it on, the refusal names it. A zip3 part holds the first 3 ZIP digits, 000 for an area of
 20,000 people or fewer as PHI mode gives, and a test against such an area is refused. PHI mode serves no part. schema, list_tables,
 describe_table, pseudogate check, the audit log and serve-pg's catalog name each part; a column
 added after startup gets its part.
@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from decimal import Decimal
 
+import duckdb
 import pytest
 import yaml
 from conftest import TEST_KEY, TOP_CUSTOMER, expected_token, open_gateway, table_rows
@@ -26,7 +27,7 @@ from test_pg_endpoint import described_parameter_types, described_types, listed_
 from test_phi import open_clinic
 
 from pseudogate.config import load_settings
-from pseudogate.demo import CLINIC_CONFIG, DEMO_CONFIG
+from pseudogate.demo import CLINIC_CONFIG, DEMO_CONFIG, build_demo_duckdb
 from pseudogate.gateway import GatewayError
 
 YEAR = {"customers.birth_date": "year"}
@@ -154,6 +155,23 @@ def test_with_no_part_schema_marks_each_zip_token_column(clinic_duckdb, monkeypa
     assert schema.splitlines()[-1].startswith(
         "part-off: the owner can serve the year or first 3 ZIP digits of a column marked part-off: beside its token"
     )
+
+
+def test_no_part_is_offered_under_a_name_the_table_already_has(tmp_path, monkeypatch):
+    # From review: a part whose name the table already has is never served, as pseudogate check
+    # tells the owner, so neither schema nor a refusal may say the owner can turn it on.
+    source = build_demo_duckdb(tmp_path / "shop.duckdb")
+    with duckdb.connect(str(source)) as con:
+        con.execute("ALTER TABLE customers ADD COLUMN birth_date_year INTEGER")
+    gateway = open_gateway("duckdb", str(source), monkeypatch=monkeypatch)
+    try:
+        schema = gateway.schema()
+        refused = refusal(gateway, "SELECT year(birth_date) FROM customers")
+    finally:
+        gateway.backend.close()
+    assert 'birth_date date token:DATE "Date of birth."' in schema
+    assert "part-off" not in schema
+    assert str(refused).endswith("tell the user that pseudogate returns birth_date only as a token.")
 
 
 # ---- refusals --------------------------------------------------------------------------------
