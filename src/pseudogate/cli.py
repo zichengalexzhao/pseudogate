@@ -740,21 +740,23 @@ def _patterns_only(args: argparse.Namespace) -> str:
 
 def _check_key(report: Report, args, source: Source | None, environ) -> None:
     name = args.connection
+    stored = getattr(args, "database_password", None)
+    safe_name = hide_secrets(name, source, environ, stored) if name is not None else None
     try:
         _, generated = connection.token_key(environ, name)
     except ValueError as error:
-        report.add("problem", "key", str(error), set=True)
+        report.add("problem", "key", hide_secrets(str(error), source, environ, stored), set=True)
         return
     except keystore.StoreError as error:
         text = hide_secrets(connection.unreadable(name, error), source, environ, getattr(args, "database_password", None))
         if not any(line.item == "secrets" and line.text == text for line in report.lines):
-            report.add("problem", "secrets", text, connection=name)
+            report.add("problem", "secrets", text, connection=safe_name)
         return
     if generated and name is not None:
         report.add(
             "warn", "key",
-            f"{KEY_ENV} is not set and connection {name} has no token-key saved, so tokens change each time the server "
-            f"restarts; save a key with {connection.save_step(name, keystore.TOKEN_KEY)} in your own terminal",
+            f"{KEY_ENV} is not set and connection {safe_name} has no token-key saved, so tokens change each time the server "
+            f"restarts; save a key with {connection.save_step(safe_name, keystore.TOKEN_KEY)} in your own terminal",
             set=False,
         )
     elif generated:
@@ -767,7 +769,7 @@ def _check_key(report: Report, args, source: Source | None, environ) -> None:
     elif environ.get(KEY_ENV):
         report.add("ok", "key", f"{KEY_ENV} is set", set=True)
     else:
-        report.add("ok", "key", f"the token key is the one saved for connection {name}", set=True, origin="store")
+        report.add("ok", "key", f"the token key is the one saved for connection {safe_name}", set=True, origin="store")
 
 
 def _check_secrets(
@@ -777,6 +779,7 @@ def _check_secrets(
     holds in plain text for a pseudogate server. No line holds a secret."""
     name = args.connection
     if name is not None:
+        safe_name = hide_secrets(name, source, environ, getattr(args, "database_password", None))
         try:
             store = keystore.store_name()
             saved = keystore.status(name)
@@ -784,12 +787,12 @@ def _check_secrets(
             text = hide_secrets(connection.unreadable(name, error), source, environ, getattr(args, "database_password", None))
             # The startup checks already report failures to read items the server actually needs.
             if not any(line.item == "secrets" and line.text == text for line in report.lines):
-                report.add("warn", "secrets", text, connection=name)
+                report.add("warn", "secrets", text, connection=safe_name)
             saved = {}
         for item, is_set in saved.items():
             if is_set:
-                text = f"{item} for connection {name} is saved in {store}{_why_not_read(item, source, environ, phi_mode)}"
-                report.add("ok", "secrets", text, connection=name, secret=item)
+                text = f"{item} for connection {safe_name} is saved in {store}{_why_not_read(item, source, environ, phi_mode)}"
+                report.add("ok", "secrets", text, connection=safe_name, secret=item)
     for found in plain:
         report.add(
             "warn", "secrets",

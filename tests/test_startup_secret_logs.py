@@ -121,3 +121,57 @@ def test_check_uses_one_redacted_store_diagnostic(source, key_set, expected_stat
         (expected_status, "could not read the secrets of connection shop: the store refused [hidden]")
     ]
     assert secret not in report.text() and secret not in report.json()
+
+
+@pytest.mark.parametrize("store_state", ["saved", "empty", "refused", "short-key"])
+@pytest.mark.parametrize("sensitive_name", [True, False])
+def test_check_redacts_a_connection_label_that_matches_a_credential(store_state, sensitive_name, monkeypatch, tmp_path):
+    import json
+    from memory_keyring import MemoryKeyring
+
+    credential = "madeupconnectionkey3848abcd123456"
+    name = credential if sensitive_name else "shop"
+    backend = MemoryKeyring()
+    monkeypatch.setitem(keystore.SYSTEM_STORES, "memory_keyring.MemoryKeyring", "the test store")
+    monkeypatch.setattr(keystore, "_backend", lambda: backend)
+    if store_state == "saved":
+        backend.set_password("pseudogate", f"{name}/token-key", "made-up-store-token-0123456789")
+    elif store_state == "short-key":
+        backend.set_password("pseudogate", f"{name}/token-key", "short")
+    elif store_state == "refused":
+        def refuse(*args):
+            raise keystore.ReadRefused("the test store refused the read")
+        monkeypatch.setattr(backend, "get_password", refuse)
+
+    environ = {"PGPASSWORD": credential}
+    args = cli.parse_args(["--demo", "--connection", name], check=True)
+    report = cli.run_check(args, environ, tmp_path, tmp_path)
+    text, structured = report.text(), report.json()
+    json.loads(structured)
+    if sensitive_name:
+        assert credential not in text and credential not in structured
+        assert "[hidden]" in text and "[hidden]" in structured
+    else:
+        assert credential not in text and credential not in structured
+        assert "connection shop" in text
+        assert "shop" in structured
+
+
+@pytest.mark.parametrize("store_state", ["saved", "refused"])
+def test_check_does_not_print_a_connection_label_matching_the_environment_key(store_state, monkeypatch, tmp_path):
+    from memory_keyring import MemoryKeyring
+
+    key = "madeupconnectionkey3848abcd123456"
+    backend = MemoryKeyring()
+    monkeypatch.setitem(keystore.SYSTEM_STORES, "memory_keyring.MemoryKeyring", "the test store")
+    monkeypatch.setattr(keystore, "_backend", lambda: backend)
+    if store_state == "saved":
+        backend.set_password("pseudogate", f"{key}/database-password", "made-up-store-password")
+    else:
+        def refuse(*args):
+            raise keystore.ReadRefused("the test store refused the read")
+        monkeypatch.setattr(backend, "get_password", refuse)
+    args = cli.parse_args(["--demo", "--connection", key], check=True)
+    report = cli.run_check(args, {"PSEUDOGATE_TOKEN_KEY": key}, tmp_path, tmp_path)
+    assert key not in report.text() and key not in report.json()
+    assert "[hidden]" in report.text() and "[hidden]" in report.json()
