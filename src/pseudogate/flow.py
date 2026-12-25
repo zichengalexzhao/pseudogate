@@ -27,7 +27,7 @@ from pathlib import Path
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
-from sqlglot.errors import SqlglotError
+from sqlglot.errors import ParseError, SqlglotError
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, build_scope
 
@@ -254,9 +254,24 @@ class _Analysis:
             return {}
         try:
             return _ModelAnalysis(self, node).outputs()
+        except _NotSelect:
+            self.not_followed.append((node, "could not read its SQL (the model is not a SELECT)"))
         except SqlglotError as error:
-            self.not_followed.append((node, f"could not read its SQL ({str(error).splitlines()[0]})"))
-            return {}
+            self.not_followed.append((node, _unreadable(error)))
+        return {}
+
+
+class _NotSelect(Exception):
+    pass
+
+
+def _unreadable(error: SqlglotError) -> str:
+    # sqlglot's message can quote the SQL, literals included, and a reason goes into the
+    # reports and the graph, which hold names only, so it gives where reading stopped instead.
+    where = error.errors[0] if isinstance(error, ParseError) and error.errors else {}
+    if where.get("line"):
+        return f"could not read its SQL (stopped at line {where['line']}, column {where['col']} of its compiled SQL)"
+    return "could not read its SQL"
 
 
 def _through(origin: Origin, node: Node) -> Origin:
@@ -298,7 +313,7 @@ class _ModelAnalysis:
         tree = qualify(tree, schema=schema, dialect=self.dialect, validate_qualify_columns=False)
         scope = build_scope(tree)
         if scope is None:
-            raise SqlglotError("the model is not a SELECT")
+            raise _NotSelect
         return {ascii_lower(name): (name, taint) for name, taint in self._scope_outputs(scope)}
 
     def _replace_tables(self, tree: exp.Expression) -> None:

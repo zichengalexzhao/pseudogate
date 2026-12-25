@@ -351,6 +351,19 @@ def test_the_graph_lists_a_model_it_could_not_follow_with_the_reason():
     assert {"from": STG, "to": CONTACTS} in document["edges"]
 
 
+def test_the_graph_names_where_a_model_stopped_reading_but_never_quotes_its_sql():
+    # sqlglot's own message for this SQL quotes the made-up email.
+    sql = f"select c.city {FROM_STG} as c where c.email = 'ada@example.com' or c.note = 'unclosed"
+    document = graph(with_sql(CONTACTS, sql))
+    assert document["not_followed"] == [{"node": CONTACTS, "reason": "could not read its SQL"}]
+    assert "ada@example.com" not in json.dumps(document)
+    unfinished = f"select c.city {FROM_STG} as c where c.email = 'ada@example.com' and ("
+    column = len(unfinished)  # the unclosed parenthesis at the end
+    assert graph(with_sql(CONTACTS, unfinished))["not_followed"] == [
+        {"node": CONTACTS, "reason": f"could not read its SQL (stopped at line 1, column {column} of its compiled SQL)"}
+    ]
+
+
 def test_the_command_writes_the_whole_graph_in_diff_mode_too(tmp_path, capsys):
     options = ("--manifest", str(HEAD), "--base-manifest", str(BASE), "--path-prefix", "examples/shop_dbt/")
     cli(*options)
