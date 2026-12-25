@@ -30,6 +30,7 @@ from .catalog import Catalog
 from .labels import apply_labels, labels_from_config, read_dbt_manifest
 from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, PgServer, open_tls
 from .refresh import Refresh, Rules
+from .search import OWNER_NAMES_WARNING, names_among
 from .source import (
     NO_DATABASE_LOG,
     SOURCE_ENV,
@@ -852,6 +853,9 @@ def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gate
     serve-pg, which has no schema tool; ``value_hints: false`` in the config skips them too."""
     settings, backend, catalog = _prepare(args)
     value_hints = value_hints and settings.value_hints
+    named = names_among(settings.search_words)
+    if named:
+        logger.warning(OWNER_NAMES_WARNING, ", ".join(named))
     if args.phi or settings.phi:
         # A key of its own for every run, never PSEUDOGATE_TOKEN_KEY: with the key a server in
         # normal mode uses, an agent could match a stand-in column against a keyed token that
