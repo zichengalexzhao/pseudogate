@@ -43,6 +43,10 @@ class StoreError(Exception):
     """The system secret store is missing or refused a call. The message never holds a secret."""
 
 
+class ReadRefused(StoreError):
+    """The system secret store is there but refused a read, as a locked keychain does; a later read can succeed."""
+
+
 def check_connection(name: str) -> str:
     """The name, or ValueError; the message does not repeat the name, which may be a mistyped secret."""
     if not _CONNECTION.fullmatch(name or ""):
@@ -122,7 +126,7 @@ def _backend():
         chosen = keyring.get_keyring()
         candidates = list(chosen.backends) if isinstance(chosen, ChainerBackend) else [chosen]
     except Exception as error:  # a PYTHON_KEYRING_BACKEND or keyringrc.cfg naming a backend that does not load
-        raise StoreError(f"keyring could not load the backend it is set to use ({_detail(error)}). {_INSTEAD}") from None
+        raise StoreError(f"keyring could not load the backend it is set to use ({type(error).__name__}). {_INSTEAD}") from None
     for candidate in candidates:
         if _qualified(candidate) in SYSTEM_STORES:
             return candidate
@@ -138,16 +142,22 @@ def _get(backend, where: str) -> str | None:
     try:
         return backend.get_password(SERVICE, where)
     except Exception as error:
-        raise StoreError(_refused(backend, "read", where, error)) from None
+        message = _refused(backend, "read", where, error)
+        raise (StoreError if message == NO_STORE else ReadRefused)(message) from None
 
 
 def _refused(backend, verb: str, where: str, error: Exception, value: str | None = None) -> str:
-    from keyring.errors import NoKeyringError
+    from keyring.errors import KeyringLocked, NoKeyringError
 
     if isinstance(error, NoKeyringError):
         return NO_STORE
     connection, item = where.split("/", 1)
-    return f"{SYSTEM_STORES[_qualified(backend)]} could not {verb} {item} for connection {connection}: {_detail(error, value)}"
+    # A failed read cannot tell us the stored value, so the backend's error may quote it.
+    if verb == "read":
+        detail = "the store is locked" if isinstance(error, KeyringLocked) else type(error).__name__
+    else:
+        detail = _detail(error, value)
+    return f"{SYSTEM_STORES[_qualified(backend)]} could not {verb} {item} for connection {connection}: {detail}"
 
 
 def _detail(error: Exception, value: str | None = None) -> str:

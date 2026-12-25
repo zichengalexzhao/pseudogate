@@ -297,4 +297,4 @@ def test_a_startup_error_that_quotes_the_connection_string_is_logged_without_its
         assert message is not None
         assert "s3cret-made-up" not in message
         assert "env-made-up" not in message
-        assert "[hidden]" in message
+        assert "could not start" in message

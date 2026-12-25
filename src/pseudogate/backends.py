@@ -22,6 +22,7 @@ from sqlglot.tokens import TokenType
 from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table
 from .config import DEFAULT_QUERY_TIMEOUT
 from .credentials import MYSQL_PWD_ENV, parse_mysql_url
+from .diagnostics import ValidationError
 from .detect import is_json_type
 from .extras import MissingExtra
 from .labels import GENERIC_KIND
@@ -43,6 +44,32 @@ class MissingColumn:
     name: str  # as the database reports it
     qualifier: str | None = None  # the table name or alias written before it, as c in c.emial
     matches: tuple[str, ...] = ()  # the database's own close matches, as it wrote them
+
+
+class UnsafeRoleError(RuntimeError):
+    """A first-party refusal with structured role and privilege information."""
+
+    def __init__(self, product: str, login: str, reason: str, *, role: str | None = None, privilege: str | None = None):
+        self.product, self.login, self.reason = product, login, reason
+        self.role, self.privilege = role, privilege
+        super().__init__(self.diagnostic())
+
+    def diagnostic(self) -> str:
+        if self.product == "Postgres":
+            why = {"superuser": "it is a superuser", "superuser-member": f"it is a member of the superuser role {self.role}",
+                   "member": f"it is a member of {self.role}"}[self.reason]
+            return (
+                f"refusing to connect to Postgres as {self.login}: {why}, so it can read files or run programs "
+                "on the database server. Connect as a role that can only SELECT the tables you serve."
+            )
+        held = "every privilege" if self.privilege == "ALL" else f"the {self.privilege} privilege"
+        why = "it is root" if self.reason == "root" else f"it holds {held}"
+        if self.role:
+            why += f" through the role {self.role}"
+        return (
+            f"refusing to connect to {self.product} as {self.login}: {why}, so it can read or write files on the "
+            "database server or change its settings. Connect as a user that can only SELECT the tables you serve."
+        )
 
 
 class DatabaseError(Exception):
@@ -492,7 +519,9 @@ class DuckDBBackend:
 class PostgresBackend:
     dialect = "postgres"
 
-    def __init__(self, dsn: str, timeout: float = DEFAULT_QUERY_TIMEOUT):
+    def __init__(self, dsn: str, timeout: float = DEFAULT_QUERY_TIMEOUT, password: str | None = None):
+        """``password``, when given, is passed to libpq at each connect, in place of the address's
+        or PGPASSWORD's, and never set in os.environ, where programs this process starts would read it."""
         try:
             import psycopg
             from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -511,13 +540,15 @@ class PostgresBackend:
             " -c DateStyle=ISO -c jit=off"
         )
         self._conninfo = make_conninfo(dsn, options=options.strip())
+        self._password = password
         self._conn = self._connect()
         self._lock = threading.Lock()
         self._hint_conn = None  # opened for schema hints and closed once they are read
         self._hint_lock = threading.Lock()
 
     def _connect(self):
-        conn = self._psycopg.connect(self._conninfo, autocommit=False)
+        extra = {} if self._password is None else {"password": self._password}
+        conn = self._psycopg.connect(self._conninfo, autocommit=False, **extra)
         conn.read_only = True
         return conn
 
@@ -557,16 +588,8 @@ class PostgresBackend:
                 self._end_transaction()
         if found:
             login, role, superuser = found[0]
-            if superuser and role == login:
-                why = "it is a superuser"
-            elif superuser:
-                why = f"it is a member of the superuser role {role}"
-            else:
-                why = f"it is a member of {role}"
-            raise RuntimeError(
-                f"refusing to connect to Postgres as {login}: {why}, so it can read files or run programs "
-                "on the database server. Connect as a role that can only SELECT the tables you serve."
-            )
+            reason = "superuser" if superuser and role == login else "superuser-member" if superuser else "member"
+            raise UnsafeRoleError("Postgres", login, reason, role=role)
 
     def load_catalog(self, schemas: list[str]) -> Catalog:
         with self._lock:
@@ -784,24 +807,25 @@ class PostgresBackend:
         self._conn.close()
 
 
-def mysql_connect_args(url: str, environ=os.environ) -> dict:
+def mysql_connect_args(url: str, environ=os.environ, password: str | None = None) -> dict:
     """PyMySQL's connection arguments from a mysql:// or mariadb:// URL.
 
-    The password is the URL's, else MYSQL_PWD's, as the mysql client takes it; PyMySQL reads
-    neither variable nor option file itself. Errors name the part that is wrong, never the URL,
-    which can hold a password.
+    The password is the URL's, else MYSQL_PWD's, as the mysql client takes it, else ``password``,
+    one read from the system's secret store; PyMySQL reads neither variable nor option file itself.
+    Errors name the part that is wrong, never the URL, which can hold a password.
     """
     scheme = url.strip().partition("://")[0].lower()
     parts = parse_mysql_url(url) if scheme in ("mysql", "mariadb") else None
     if parts is None:
-        raise ValueError("a MySQL URL starts with mysql:// or mariadb://")
+        raise ValidationError("a MySQL URL starts with mysql:// or mariadb://")
     if parts["options"]:
-        raise ValueError(f"the MySQL URL has options pseudogate does not read: {', '.join(parts['options'])}")
+        raise ValidationError(f"the MySQL URL has options pseudogate does not read: {', '.join(parts['options'])}",
+                              safe="the MySQL URL has unsupported options; remove those options")
     return {
         "host": parts["host"],
         "port": parts["port"],
         "user": parts["user"],
-        "password": parts["password"] or environ.get(MYSQL_PWD_ENV) or "",
+        "password": parts["password"] or environ.get(MYSQL_PWD_ENV) or password or "",
         "database": parts["database"],
     }
 
@@ -891,14 +915,14 @@ class MySQLBackend:
 
     dialect = "mysql"
 
-    def __init__(self, url: str, timeout: float = DEFAULT_QUERY_TIMEOUT):
+    def __init__(self, url: str, timeout: float = DEFAULT_QUERY_TIMEOUT, password: str | None = None):
         try:
             import pymysql
         except ImportError:
             raise _missing_driver("mysql", "MySQL") from None
         self._pymysql = pymysql
         self.timeout = timeout
-        self._args = mysql_connect_args(url)
+        self._args = mysql_connect_args(url, password=password)
         self.mariadb = False
         self._conn = self._connect()
         self._lock = threading.Lock()
@@ -971,17 +995,10 @@ class MySQLBackend:
             finally:
                 self._end_transaction()
         if login == "root":
-            why = "it is root"
-        elif found is None:
-            return
-        else:
+            raise UnsafeRoleError(self.product, login, "root")
+        if found is not None:
             privilege, role = found
-            held = "every privilege" if privilege == "ALL" else f"the {privilege} privilege"
-            why = f"it holds {held} through the role {role}" if role else f"it holds {held}"
-        raise RuntimeError(
-            f"refusing to connect to {self.product} as {login}: {why}, so it can read or write files on the "
-            "database server or change its settings. Connect as a user that can only SELECT the tables you serve."
-        )
+            raise UnsafeRoleError(self.product, login, "privilege", role=role, privilege=privilege)
 
     def _powerful_grant(self, cursor, login: str, host: str) -> tuple[str, str | None] | None:
         """(privilege, the role it comes through or None) for the first powerful grant, or None.
@@ -1038,7 +1055,7 @@ class MySQLBackend:
                 (current,) = cursor.fetchone()
                 wanted = list(schemas) or ([current] if current else [])
                 if not wanted:
-                    raise ValueError("name a database in the MySQL URL, or the databases to serve as schemas")
+                    raise ValidationError("name a database in the MySQL URL, or the databases to serve as schemas")
                 marks = ", ".join(["%s"] * len(wanted))
                 # MySQL and MariaDB keep BOOLEAN as TINYINT(1), the width connectors read as a yes
                 # or no, so the catalog names it boolean, as the other databases do. PHI mode then

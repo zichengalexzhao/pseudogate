@@ -27,7 +27,7 @@ from .labels import Label
 from .refusal import Refused
 from .rewrite import DIALECT_NAMES, Rewritten, SearchRead, pseudo_column_alias, rewrite
 from .search import SearchWords, like_folds
-from .tokens import RANDOM_KEY_NOTE, TokenKey
+from .tokens import TokenKey, random_key_note
 
 logger = logging.getLogger("pseudogate")
 
@@ -119,6 +119,7 @@ class Gateway:
         audit: AuditLog | None = None,
         phi: phi_rules.Mode | None = None,
         random_key: bool = False,
+        connection: str | None = None,
         phi_cleaner=None,
         hints=None,
         search_words: frozenset[str] = frozenset(),
@@ -135,7 +136,8 @@ class Gateway:
         self.scan = scan
         self.audit = audit
         self.phi = phi  # PHI mode: columns it classifies get a Safe Harbor-style change, identifiers it finds come back as stand-ins
-        self.random_key = random_key  # PSEUDOGATE_TOKEN_KEY is unset: tokens last only until a restart
+        self.random_key = random_key  # no key was set or saved: tokens last only until a restart
+        self.connection = connection  # the connection --connection names, whose items the system's secret store keeps
         self.phi_cleaner = phi_cleaner  # cleans text, JSON and msgpack in this process before the reply
         self.hints = hints  # value lists and date ranges for schema, read in the background (hints.ValueHints)
         self.search_words = search_words  # the owner's words a keyword search may use beyond the bundled list
@@ -203,7 +205,7 @@ class Gateway:
             f"Tables you can read ({DIALECT_NAMES[catalog.dialect]}). "
             "Columns marked as tokens come back as stable tokens such as EMAIL_0123456789abcdef: "
             "the same value always gives the same token, so you can join, group and count on them."
-            + (f" {RANDOM_KEY_NOTE}" if self.random_key else "")
+            + (f" {random_key_note(self.connection)}" if self.random_key else "")
             + (f" {FREE_TEXT_USES}" if self._cleans_text(catalog) else "")
             + (f" {SEARCH_USES.format(places=search_places)}" if self._searches(catalog) else "")
             + (f" {NAMES_NEED_PRESIDIO}" if self._cleans_text(catalog) and not self.names_in_text else "")

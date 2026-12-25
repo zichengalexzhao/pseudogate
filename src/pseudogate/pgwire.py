@@ -119,14 +119,35 @@ def _scram_attributes(text: str) -> dict[str, str]:
 # ---- the server -------------------------------------------------------------------------
 
 
+class TLSConfigError(ValueError):
+    """A certificate and key could not be loaded for the Postgres endpoint."""
+
+    def __init__(self, cert: str, key: str):
+        self.cert, self.key = cert, key
+        super().__init__(self.diagnostic())
+
+    def diagnostic(self) -> str:
+        return f"could not load the TLS certificate {self.cert} and key {self.key}; check that both files are readable and match"
+
+
+class ListenError(OSError):
+    """The Postgres endpoint could not bind its requested address."""
+
+    def __init__(self, host: str, port: int):
+        self.host, self.port = host, port
+        super().__init__(self.diagnostic())
+
+    def diagnostic(self) -> str:
+        return f"could not listen on {self.host} port {self.port}; check the address and whether the port is already in use"
+
+
 def open_tls(cert: str, key: str) -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     try:
         context.load_cert_chain(cert, key)
-    except (ssl.SSLError, OSError) as error:
-        reason = getattr(error, "reason", None) or error.strerror or error
-        raise ValueError(f"could not load the TLS certificate {cert} and key {key}: {reason}") from None
+    except (ssl.SSLError, OSError):
+        raise TLSConfigError(cert, key) from None
     return context
 
 
@@ -169,8 +190,8 @@ class PgServer:
         try:
             info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]
             self._socket = socket.create_server(info[4][:2], family=info[0])
-        except OSError as error:
-            raise OSError(f"could not listen on {host} port {port}: {error.strerror or error}") from None
+        except OSError:
+            raise ListenError(host, port) from None
         self.host, self.port = self._socket.getsockname()[:2]
         self._lock = threading.Lock()
         self._connections: set[socket.socket] = set()

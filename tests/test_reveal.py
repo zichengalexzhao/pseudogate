@@ -73,8 +73,9 @@ def test_without_the_token_key_it_refuses(tmp_path):
     code, output, _ = reveal([KENJI_EMAIL_TOKEN, "--demo"], tmp_path, env=environment(PSEUDOGATE_TOKEN_KEY=None))
     assert (code, output) == (
         2,
-        "pseudogate: PSEUDOGATE_TOKEN_KEY is not set: set it in this terminal to the key the server uses. A server "
-        "without it draws a new key at each start, and its tokens cannot be looked up\n",
+        "pseudogate: PSEUDOGATE_TOKEN_KEY is not set: set it in this terminal to the key the server uses, or give "
+        "the server's --connection when it reads its key from the system's secret store. A server without a key "
+        "draws a new key at each start, and its tokens cannot be looked up\n",
     )
 
 

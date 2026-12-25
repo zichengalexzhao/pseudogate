@@ -75,7 +75,7 @@ Changes must keep these, or say why they change them in the pull request:
   The one way a personal value comes back raw is `pseudogate reveal`, which shows a person
   the value behind a token in their own terminal. It refuses unless its input and output are
   a terminal, which keeps an agent's shell tool from running it; it refuses in PHI mode and
-  without `PSEUDOGATE_TOKEN_KEY`; the database finds the value by computing tokens with the
+  without a key, from `PSEUDOGATE_TOKEN_KEY` or saved for its `--connection`; the database finds the value by computing tokens with the
   pads as bind parameters; and its audit lines hold the token, never the value. The terminal
   check is no boundary against someone who holds the key and the database password, who can
   read raw values anyway.

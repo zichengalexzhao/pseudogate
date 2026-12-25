@@ -102,7 +102,8 @@ Cursor: [add pseudogate](https://cursor.com/en/install-mcp?name=pseudogate&confi
 - **One install command.** `pseudogate install --client claude-code`, `codex` or `gemini`, with `--demo`, `--duckdb PATH`, `--postgres DSN` or `--mysql URL`, writes that client's user-level entry. Without a `pseudogate` on the path, run it as `uvx --python 3.12 pseudogate install ...`, for Postgres as `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate install ...` and for MySQL or MariaDB as `uvx --python 3.12 --from 'pseudogate[mysql]' pseudogate install ...`, so the check can open the database. Saved paths are absolute. Every `uvx` command here passes `--python 3.12`: without it, a default uv Python older than 3.11 silently runs pseudogate 0.2.1, which has no `install`, and `uvx --python 3.12 pseudogate --version` shows which version runs. The token key is written into the entry and is not printed. A database password is not written into the entry or the shell.
 - **A new session is required.** A client does not load a server added during the session that added it. Start a new session.
 - **Before adding it,** run `uvx --python 3.12 pseudogate check --demo` (for a real database, the same options or `PSEUDOGATE_SOURCE`). It lists what would be served and which columns become tokens, prints no value or secret, and exits 0 when ready.
-- **The one user step for a real database:** `pseudogate install` prints it for Claude Code, Codex and Gemini CLI. For Postgres that step is adding `PGPASSWORD` where the step names, and for MySQL or MariaDB adding `MYSQL_PWD`, never in the chat or the shell. The step is printed only when check says the database asked for a password; a Postgres trust sign-in or `~/.pgpass`, or a MySQL user with no password, needs none. For Cursor, VS Code, Claude Desktop and BigQuery, which install does not cover, put the database address, `PGPASSWORD`, `MYSQL_PWD` or `GOOGLE_APPLICATION_CREDENTIALS`, and `PSEUDOGATE_TOKEN_KEY` in that client's secret settings or environment for this server. Never put a password in the chat or in a file of the project. Until the password or credentials are set, every tool says so.
+- **Secrets for a manually added server.** Give it the database address and `--connection NAME`. Ask the user to save the token key and, for a database that needs one, its password in their own terminal with `pseudogate secret set`. See [Secret store](#secret-store). BigQuery still uses `GOOGLE_APPLICATION_CREDENTIALS` or application-default credentials. Where there is no secret store, use the server's environment or the client's secret settings. Never put a password in chat or a project file.
+- **The one user step after `pseudogate install`.** For Claude Code, Codex and Gemini CLI, the command still writes an entry with a token key in the client file and tells the user where to add `PGPASSWORD` or `MYSQL_PWD` if the database asks for one. It prints no password. A Postgres trust sign-in or password file, or a MySQL user with no password, needs no such step. Until the password or other credentials are set, every tool says so.
 - **What to tell your user:** "This adds pseudogate, a Python package from PyPI, as an MCP server that runs on this computer and connects to your database with the credentials you give it, sending only read-only queries. I see tokens in place of the personal columns it tokenizes and every other column as it is, and `pseudogate check` lists which is which."
 
 See [Where the gateway stops](#where-the-gateway-stops) for what it does not cover.
@@ -720,7 +721,11 @@ claude mcp add pseudogate-tokens -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32
   uvx --python 3.12 pseudogate --duckdb "$HOME/data/shop.duckdb" --config pseudogate.yaml
 ```
 
-Without it pseudogate makes a random key, so tokens change when the server restarts.
+Or save the key in the system's [secret store](#secret-store) with
+`pseudogate secret set --connection NAME token-key` and give the server `--connection NAME`,
+so that no client file holds it; `PSEUDOGATE_TOKEN_KEY` wins when both are set.
+
+Without a key pseudogate makes a random key, so tokens change when the server restarts.
 It warns in its log, and since an agent does not see that log, the server's instructions
 and `list_tables` say so too. The key reaches the database only as two bind parameters (the
 HMAC inner and outer pads), never in the SQL pseudogate writes, and pseudogate withholds any
@@ -732,7 +737,8 @@ itself; pseudogate warns at startup when the folder it starts in holds it.
 
 `pseudogate check` warns when a client settings file or a `.env` file in the agent's folder
 sets `PSEUDOGATE_TOKEN_KEY`. Move the key into the MCP client's user-level or secret settings
-for this server. Check does not move it or print it.
+for this server, or save it in the system's [secret store](#secret-store) and give the server
+`--connection`. Check does not move it or print it.
 
 ## Unlabelled columns
 
@@ -1726,7 +1732,7 @@ Command line options override the file:
 
 ```
 pseudogate [--duckdb PATH | --postgres DSN | --mysql URL | --bigquery PROJECT | --demo [shop|clinic]]
-        [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
+        [--connection NAME] [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
         [--max-rows N] [--max-bytes N] [--query-timeout SECONDS] [--clean-free-text] [--phi]
         [--rescan] [--detected-file FILE] [--audit-log FILE]
 pseudogate serve-http <same options> --issuer URL --public-url URL
@@ -1745,9 +1751,13 @@ pseudogate flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-t
              [--sarif FILE] [--comment FILE]
 ```
 
-Give pseudogate its credentials in the environment of a user-level MCP entry (for Claude
-Code, `claude mcp add --scope user -e ...`), not in a project file such as `.mcp.json`,
-which sits in the agent's folder:
+Keep the token key and the Postgres or MySQL password in the system's
+[secret store](#secret-store), saved with `pseudogate secret set` and read with
+`--connection NAME`, so that no client file holds them. Otherwise give pseudogate its
+credentials in the environment of a user-level MCP entry (for Claude Code,
+`claude mcp add --scope user -e ...`), not in a project file such as `.mcp.json`, which sits
+in the agent's folder; `pseudogate check` warns that the user-level file holds them in plain
+text:
 
 - Postgres: `PGPASSWORD`, or `PGPASSFILE` naming a password file outside the agent's
   folder. Not in the DSN, the agent's shell or `~/.pgpass`, where psql and other tools
@@ -1797,8 +1807,13 @@ that still comes back as stored, whether the key is set, a missing extra or spaC
 model, and credentials an agent could find (see [Credential check](#credential-check)). It
 also warns when a client settings file or a `.env` file in the agent's folder sets
 `PSEUDOGATE_TOKEN_KEY`, and, for Postgres, MySQL, MariaDB or BigQuery, names
-the limit on where the HMAC pads can be recorded. It does not move the key or change
-logging. It prints no value from the database and no secret. A `raw` line names a column that
+the limit on where the HMAC pads can be recorded. A `secrets` line warns when a client's
+user-level settings file (`~/.claude.json`, `~/.codex/config.toml`, `~/.gemini/settings.json`,
+`~/.cursor/mcp.json` or Claude Desktop's) holds `PSEUDOGATE_TOKEN_KEY`, `PGPASSWORD` or
+`MYSQL_PWD` in plain text for a pseudogate server, naming the file, the server and the variable.
+The warning points to the [secret store](#secret-store) without choosing a slot or moving any
+credential. With `--connection`, a `secrets` line names each item saved for the connection.
+The check does not change logging. It prints no value from the database and no secret. A `raw` line names a column that
 comes back as stored. A `hidden` line names a column the owner hid. A `part` line names each
 part served beside a token, and warns about each `parts:` entry that serves none.
 
@@ -1829,7 +1844,9 @@ its own key for each run, so the key line says `PSEUDOGATE_TOKEN_KEY` is not use
 extras line says whether the phi extra is installed; with it, check loads the finder and
 runs value detection on text columns as the server would.
 
-When the server cannot open its database, it logs one line with the cause and the fix:
+When the server cannot open its database, it logs one line with the cause and fix when it recognizes them.
+For an unclassified failure it gives general troubleshooting advice without repeating external error details.
+For example, a recognized connection failure says:
 
 ```
 pseudogate: cannot reach Postgres at localhost:5432 (connection refused); start the database server, or fix the host and port in PSEUDOGATE_SOURCE
@@ -1839,7 +1856,9 @@ It keeps running all the same, because an agent cannot see a server that exits b
 what its tools answer. Each tool answers with an error that holds the same line, until the
 cause is fixed and the server restarts. This covers a missing extra, a wrong password, an
 unreachable host, a missing DuckDB file, missing Google credentials, an unreadable
-`PSEUDOGATE_SOURCE` and every other startup failure that has such a line. A command line
+`PSEUDOGATE_SOURCE` and every other startup failure that has such a line. With
+`--connection`, a missing or refused saved password and a locked store are tried again at a
+later tool call, with no restart (see [Secret store](#secret-store)). A command line
 it cannot read, such as an unknown option, still stops it with a usage message.
 `serve-http`, `serve-pg` and `suggest` print the line and exit with 2, since a person runs
 them and reads it.
@@ -1861,7 +1880,9 @@ PERSON_eceb0ea326370c7e = Kenji Bauer (main.customers.full_name)
 ```
 
 For a real key, read it into the terminal without echo or history, such as with
-`read -rs PSEUDOGATE_TOKEN_KEY && export PSEUDOGATE_TOKEN_KEY`.
+`read -rs PSEUDOGATE_TOKEN_KEY && export PSEUDOGATE_TOKEN_KEY`. For a server that reads its key
+from the [secret store](#secret-store), give `reveal` the server's `--connection NAME` instead,
+with no key in the terminal.
 
 - For each token it searches the columns served as the token's kind: labelled, matched by
   name, or found by values as the server saved them in `pseudogate.detected.yaml`. Run it in
@@ -1878,7 +1899,8 @@ For a real key, read it into the terminal without echo or history, such as with
   This is no boundary against someone who holds the key and the database password: they can
   read raw values anyway.
 - It refuses in PHI mode, whose key and stand-ins last for one server run, and when
-  `PSEUDOGATE_TOKEN_KEY` is not set, since a server without it draws a new key at each start.
+  `PSEUDOGATE_TOKEN_KEY` is not set and no key is saved for the `--connection` given, since a
+  server without a key draws a new key at each start.
 - Each lookup keeps `query_timeout` and, on BigQuery, `max_bytes`. A column it could not
   search is named with the reason.
 - With an audit log set, each column it searches writes one line with tool `reveal` and the
@@ -1921,15 +1943,16 @@ The agent can then send `SELECT id, email FROM customers WHERE email = 'EMAIL_46
   the space is part of its token. A token of a BigQuery `BYTES`, `JSON` or `STRUCT` column, or a
   MySQL or MariaDB binary column, is made from its bytes or JSON text, which a typed value may
   not match.
-- It computes the token in its own process, with `PSEUDOGATE_TOKEN_KEY`, as free-text cleaning
-  does, and opens no database, so it needs only the key and, for PHI mode and the audit log, the
+- It computes the token in its own process, with `PSEUDOGATE_TOKEN_KEY` or the key saved for
+  its `--connection`, as free-text cleaning does, and opens no database, so it needs only the key and, for PHI mode and the audit log, the
   server's `--config` or options. It never prints the key.
 - It runs only when its input and output are a terminal, as `pseudogate reveal` does. An agent
   that could run it could turn any value it guesses into a token and learn whether that value is
   in the database. An agent's shell tool has no terminal, so the agent cannot run it. This is no
   boundary against someone who holds the key and the database password.
 - It refuses in PHI mode, whose key and stand-ins last for one server run, and when
-  `PSEUDOGATE_TOKEN_KEY` is not set, since a server without it draws a new key at each start.
+  `PSEUDOGATE_TOKEN_KEY` is not set and no key is saved for the `--connection` given, since a
+  server without a key draws a new key at each start.
 - With an audit log set, each run writes one line with tool `token`, the kind in `token_kinds`
   and how many values in `rows`, never a value or a token (see [Audit log](#audit-log)). When
   the line cannot be written, it prints no token.
@@ -1979,8 +2002,42 @@ removed database-password for connection shop from the macOS Keychain
   each command stops with one error and saves nothing. pseudogate never saves a secret to a
   file instead, and it refuses any other keyring backend, such as the plain-text file of the
   `keyrings.alt` package. Keep the environment variables there.
-- The server, `check`, `reveal`, `token` and `install` do not read the store yet. They read
-  `PSEUDOGATE_TOKEN_KEY`, `PGPASSWORD` and `MYSQL_PWD` as before.
+- `install` does not read the store yet: it writes `PSEUDOGATE_TOKEN_KEY` into the client's
+  settings as before.
+
+Give the server the connection's name with `--connection NAME`, or in `PSEUDOGATE_CONNECTION`,
+and it reads that connection's token key and database password from the store. `check`,
+`reveal`, `token`, `suggest`, `serve-pg` and `serve-http` take the same option.
+
+```json
+"args": ["pseudogate", "--postgres", "postgresql://reader@db.example.com/shop", "--connection", "shop"]
+```
+
+- Without `--connection` or `PSEUDOGATE_CONNECTION`, the server does not read the store. With
+  a named connection, `PSEUDOGATE_TOKEN_KEY` wins over the saved `token-key`. For database sign-in,
+  a password in the address wins first, then `PGPASSWORD` or `MYSQL_PWD`, then the saved
+  `database-password`. Postgres still tries its password file (`PGPASSFILE` or `~/.pgpass`) if
+  none of those supplies a password. A saved password takes precedence over that file.
+- The saved password goes to the database driver as an argument. pseudogate does not put it in
+  its environment, so a program it starts does not get it.
+- With no key in the environment or the store, the server draws a new key at each start, as
+  without `--connection`, and its instructions and `list_tables` give the agent the command
+  that saves one, to pass on to you.
+- When the server over stdio finds no saved password, the database refuses the saved one, or
+  the store refuses a read, as a locked keychain does, it keeps running, and each tool answers
+  with the cause and, for a password, `pseudogate secret set --connection NAME database-password`
+  as the step to run in your own terminal, never in the chat. At a tool call at least five
+  seconds after its last try, it reads the store again and signs in only when the saved
+  password changed, so the tools start working once you save the right password, with no
+  restart, and a refused password is not sent to the database again. A password fixed only at
+  the database, a refused `PGPASSWORD`, `MYSQL_PWD` or password in the address, a missing store
+  and every other startup failure still need a restart.
+- A server that starts serving this way keeps the instructions and tool descriptions it gave
+  the agent at its start, which say that no database could be served, until the agent's next
+  session. Its tool replies are those of the database it now serves.
+- `check --connection NAME` adds a `secrets` line for each item saved for the connection, and
+  says when the environment or the address wins over it, never the value. An unreadable store
+  is a problem if startup needs a saved item from it, and a warning otherwise.
 
 The store keeps secrets out of files, command lines and chats. It does not keep them from a
 program run as the same user: on a Mac, a program run with the same Python reads the entry

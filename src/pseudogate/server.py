@@ -6,6 +6,10 @@ be served.
 
 from __future__ import annotations
 
+import logging
+import threading
+import time
+from collections.abc import Callable
 from typing import Annotated
 from urllib.parse import urlsplit
 
@@ -26,9 +30,14 @@ from .oauth import TokenChecker, caller
 from .phi import STAND_IN_RULE
 from .rewrite import DIALECT_NAMES
 from .source import NO_DATABASE, not_serving
-from .tokens import RANDOM_KEY_NOTE
+from .tokens import random_key_note
 
+logger = logging.getLogger("pseudogate")
 WEBSITE = "https://zichengalexzhao.github.io/pseudogate/"
+# How often a server that could not sign in tries again, at a tool call: often enough that a
+# password the person just saved works at their next question, seldom enough that an agent
+# calling tools in a loop does not read the secret store or sign in to the database each time.
+RETRY_SECONDS = 5
 # Codex's MCP guide asks servers to make the first 512 characters of their instructions stand
 # alone, as that is the guidance it has when deciding how to use a server, and Claude Code cuts
 # instructions at 2,048. So the start alone says what the server is, when to use it, what never
@@ -265,14 +274,16 @@ def instructions(
     http: bool = False,
     names_in_text: bool = True,
     search: bool | None = None,
+    connection: str | None = None,
 ) -> str:
     """The server instructions for a database of this dialect, a demo (shop or clinic), or no database (None).
 
     ``failed`` means a database is set but could not be served; it takes the place of the others.
-    ``random_key`` says PSEUDOGATE_TOKEN_KEY is unset, so tokens last only until a restart, and
-    neither pseudogate reveal nor pseudogate token works. ``http`` says people sign in over HTTP (serve-http).
+    ``random_key`` says no key was set or saved for the connection, so tokens last only until a
+    restart, and neither pseudogate reveal nor pseudogate token works. ``http`` says people sign in over HTTP (serve-http).
     ``names_in_text`` False says fixed patterns clean text, without the presidio extra. ``search``
     says a keyword search on cleaned text can run; None, as it can on every database.
+    ``connection`` is the connection --connection names, whose saved key the random-key note names.
     """
     # "in PHI mode" is not repeated here: the stand-in rule and the line the user can be told already
     # say it, and the first 512 characters also have to name schema.
@@ -300,18 +311,71 @@ def instructions(
         text += f"{SEARCH_NOTE}\n"
     if random_key and not phi:
         # PHI mode's usage text already says its stand-ins are drawn for this server run.
-        text += f"\n{RANDOM_KEY_NOTE}\n"
+        text += f"\n{random_key_note(connection)}\n"
     elif dialect and not phi:
         text += f"{REVEAL_NOTE_OVER_HTTP if http else REVEAL_NOTE}\n"
         text += f"{TOKEN_NOTE_OVER_HTTP if http else TOKEN_NOTE}\n"
     return text
 
 
+# What retries a failed start: the gateway, or None with the new line (None when nothing new was tried)
+# and whether trying again can still help.
+Retry = Callable[[], tuple[Gateway | None, str | None, bool]]
+
+
+class Serving:
+    """The gateway the tools answer from, or why there is none.
+
+    ``retry`` is given when a secret saved in the system's store can fix the failure: then, at a
+    tool call at least RETRY_SECONDS after the last try, it builds the gateway again, so the tools
+    start working once the person saves the secret, with no restart.
+    """
+
+    def __init__(self, gateway: Gateway | None, failure: str | None, retry: Retry | None = None):
+        self.gateway = gateway
+        self._failure = failure
+        self._retry = retry if gateway is None and failure is not None else None
+        self._tried = time.monotonic()  # the start's own try
+        self._lock = threading.Lock()  # tools run in threads; one retry at a time
+
+    def unavailable(self) -> str:
+        if self._failure is None:
+            return NO_DATABASE
+        return not_serving(self._failure, RETRY_SECONDS if self._retry is not None else None)
+
+    def current(self) -> Gateway:
+        """The gateway, built again first when it is time to retry; or ToolError with why there is none."""
+        if self.gateway is not None:
+            return self.gateway
+        with self._lock:
+            if self.gateway is None and self._retry is not None and time.monotonic() - self._tried >= RETRY_SECONDS:
+                try:
+                    gateway, failure, again = self._retry()
+                except Exception as error:
+                    # Only the class: an unexpected error's words could quote a connection string.
+                    logger.error("trying again to serve the database failed with %s; restart this server", type(error).__name__)
+                    gateway, failure, again = None, self._failure, False
+                self._tried = time.monotonic()
+                self.gateway = gateway
+                self._failure = failure or self._failure
+                if not again:
+                    self._retry = None
+            if self.gateway is None:
+                raise ToolError(self.unavailable())
+            return self.gateway
+
+
 def build_server(
-    gateway: Gateway | None, checker: TokenChecker | None = None, *, demo: str | None = None, failure: str | None = None
+    gateway: Gateway | None,
+    checker: TokenChecker | None = None,
+    *,
+    demo: str | None = None,
+    failure: str | None = None,
+    retry: Retry | None = None,
 ) -> MCPServer:
     """The MCP server over ``gateway``. With None, every tool answers with ``failure``, the startup
-    line saying why the database set could not be served, or else that no database is set.
+    line saying why the database set could not be served, or else that no database is set. With
+    ``retry`` as well, the tools try to start serving again (Serving).
 
     With ``checker``, every HTTP request needs a valid access token.
     """
@@ -330,7 +394,7 @@ def build_server(
     # logging.basicConfig call does nothing once cli.main has configured logging.
     phi = gateway is not None and gateway.phi is not None
     random_key = gateway is not None and gateway.random_key
-    unavailable = NO_DATABASE if failure is None else not_serving(failure)
+    serving = Serving(gateway, failure, retry)
     server = MCPServer(
         name="pseudogate",
         instructions=instructions(
@@ -342,6 +406,7 @@ def build_server(
             http=checker is not None,
             names_in_text=gateway is None or gateway.names_in_text,
             search=gateway is not None and gateway.runs_searches,
+            connection=gateway.connection if gateway else None,
         ),
         version=__version__,
         website_url=WEBSITE,
@@ -354,13 +419,13 @@ def build_server(
 
     @server.tool(title=TITLES["schema"], annotations=_read_only("schema"), description=descriptions["schema"])
     def schema() -> str:
-        return _call(gateway, unavailable, "schema")
+        return _call(serving, "schema")
 
     @server.tool(
         title=TITLES["list_tables"], annotations=_read_only("list_tables"), description=descriptions["list_tables"]
     )
     def list_tables() -> str:
-        return _call(gateway, unavailable, "list_tables")
+        return _call(serving, "list_tables")
 
     @server.tool(
         title=TITLES["describe_table"],
@@ -368,11 +433,11 @@ def build_server(
         description=descriptions["describe_table"],
     )
     def describe_table(table: TableName, ctx: Context) -> str:
-        return _call(gateway, unavailable, "describe_table", table, _client_name(ctx), _caller())
+        return _call(serving, "describe_table", table, _client_name(ctx), _caller())
 
     @server.tool(title=TITLES["run_query"], annotations=_read_only("run_query"), description=descriptions["run_query"])
     def run_query(sql: SelectSql, ctx: Context) -> str:
-        return _call(gateway, unavailable, "run_query", sql, _client_name(ctx), _caller())
+        return _call(serving, "run_query", sql, _client_name(ctx), _caller())
 
     return server
 
@@ -408,9 +473,8 @@ def _caller() -> dict | None:
     return caller(token) if token is not None else None
 
 
-def _call(gateway: Gateway | None, unavailable: str, tool: str, *args) -> str:
-    if gateway is None:
-        raise ToolError(unavailable)
+def _call(serving: Serving, tool: str, *args) -> str:
+    gateway = serving.current()
     try:
         return getattr(gateway, tool)(*args)
     except GatewayError as error:

@@ -57,7 +57,14 @@ NAMES_NEED_PRESIDIO = (
 
 
 class DetectionError(RuntimeError):
-    """Presidio failed on a text; the message never quotes the text."""
+    """Presidio failed without exposing the text or arbitrary exception detail."""
+
+    def __init__(self, error: Exception):
+        self.kind = type(error) if type(error) in (ValueError, TypeError, RuntimeError, OSError) else None
+        super().__init__(self.diagnostic())
+
+    def diagnostic(self) -> str:
+        return f"Presidio failed with {self.kind.__name__}" if self.kind else "Presidio failed; check the detector configuration"
 
 
 @dataclass(frozen=True)
@@ -105,7 +112,7 @@ class Detector(_Finder):
                 text=text, language="en", entities=list(entities), score_threshold=MIN_SCORE
             )
         except Exception as error:
-            raise DetectionError(f"Presidio failed with {type(error).__name__}") from None
+            raise DetectionError(error) from None
         return [Span(r.start, r.end, entities[r.entity_type]) for r in found if r.entity_type in entities]
 
 

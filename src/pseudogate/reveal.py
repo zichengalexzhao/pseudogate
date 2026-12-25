@@ -31,10 +31,23 @@ PHI_MODE = (
     "PHI mode draws a new key and new stand-ins for each server run, so a stand-in or token from PHI mode "
     "cannot be looked up; pseudogate reveal works only for a server in normal mode with a fixed key"
 )
-KEY_UNSET = (
-    f"{KEY_ENV} is not set: set it in this terminal to the key the server uses. A server without it "
-    "draws a new key at each start, and its tokens cannot be looked up"
-)
+
+
+def key_unset(connection: str | None) -> str:
+    """Why there is no key to use: PSEUDOGATE_TOKEN_KEY is unset and, when ``connection`` names a
+    connection, the system's secret store holds no token-key for it."""
+    if connection is None:
+        return (
+            f"{KEY_ENV} is not set: set it in this terminal to the key the server uses, or give the server's "
+            "--connection when it reads its key from the system's secret store. A server without a key "
+            "draws a new key at each start, and its tokens cannot be looked up"
+        )
+    return (
+        f"{KEY_ENV} is not set and connection {connection} has no token-key saved: a server with these settings "
+        "draws a new key at each start, and its tokens cannot be looked up"
+    )
+
+
 AUDIT_FAILED = "could not write the audit log, so the value was withheld; check the audit_log path"
 
 
