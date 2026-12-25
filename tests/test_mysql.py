@@ -351,23 +351,27 @@ def test_a_syntax_error_never_quotes_the_sql_that_holds_the_pads(gateway):
 
 
 @pytest.mark.parametrize(
-    "sql",
+    "expression",
     [
-        "SELECT CAST(email AS UNSIGNED) - 1 FROM customers",
-        "SELECT (email + 1e308) * 10 FROM customers",
+        "CAST(email AS UNSIGNED) - 1",
+        "(email + 1e308) * 10",
         # The server cuts its message at 511 characters. 350 characters in front of the token's
         # expression put the cut inside the first pad, where TokenKey.appears_in cannot see it.
-        f"SELECT CAST(CONCAT('{'a' * 350}', email) AS UNSIGNED) - 1 FROM customers",
+        f"CAST(CONCAT('{'a' * 350}', email) AS UNSIGNED) - 1",
     ],
 )
-def test_an_error_that_quotes_the_token_sql_never_shows_a_pad(mysql_server, gateway, sql):
+def test_an_error_that_quotes_the_token_sql_never_shows_a_pad(mysql_server, gateway, expression):
     """An out-of-range error, BIGINT UNSIGNED or DOUBLE, quotes the expression that failed, and over a
-    token column that expression holds the pads in hex. The key must never reach a reply."""
-    with pytest.raises(GatewayError) as rejected:
-        gateway.run_query(sql)
+    token column that expression holds the pads in hex. The key must never reach a reply. The query
+    check refuses a cast or arithmetic on a token column, so the expression goes to the backend as
+    one the check missed would."""
+    query = rewrite("SELECT email FROM customers", gateway.catalog, max_rows=10)
+    past_the_check = replace(query, sql=query.sql.replace("SELECT email FROM (", f"SELECT {expression} FROM (", 1))
+    with pytest.raises(DatabaseError) as rejected:
+        gateway.backend.execute(past_the_check, gateway.key, 10)
     assert str(rejected.value) == (
-        f"The database rejected the query: {mysql_server.product} error 1690 (details withheld because they quote "
-        "the SQL that computes tokens). Token columns hold text, so a cast or arithmetic on one is a likely cause."
+        f"{mysql_server.product} error 1690 (details withheld because they quote the SQL that computes tokens). "
+        "Token columns hold text, so a cast or arithmetic on one is a likely cause."
     )
 
 

@@ -453,7 +453,7 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 596 tokens of tool definitions: 2,383 characters of tool names, parameter names and
+- About 638 tokens of tool definitions: 2,553 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
 - About 1283 characters of server instructions.
 
@@ -594,13 +594,24 @@ pseudogate refuses, with a message saying what to do instead:
 - anything but selecting, grouping, counting and testing for `NULL` on a text column
   found to hold personal data inside text, such as a function, a filter or a sort on it
   (see Detection by values)
-- `ORDER BY`, `MIN`, `MAX`, `substr`, `length`, `left`, `right`, `byte_length`,
-  `bit_length` and `octet_length` on a token column, which would
-  answer from the token rather than the value, also through a position into
-  `*`, such as `SELECT * FROM customers ORDER BY 3`, and through a name a CTE,
-  subquery or `UNION` gives the column. A sort position it cannot follow, such
-  as into `*` over a `USING` join, is refused when the query reads a token
-  column. Group, count, and a filter on a token already seen still work
+- on a token column, any use that needs more than the token, since it would read the token
+  rather than the value (reason `token-math`). A token column can be selected and renamed,
+  grouped, made `DISTINCT`, counted with `COUNT` and `COUNT(DISTINCT ...)`, joined,
+  compared with `=`, `<>`, `IN` or `IS NULL` against a token, passed through `COALESCE`, a
+  `CASE` result, `ANY_VALUE` or another function that picks one row's token, such as
+  `FIRST_VALUE` or `LAG`, gathered by a list or string aggregate, put in a list such as
+  `[email, phone]`, cast to text that keeps the whole token, concatenated, and left out of
+  `*` with `EXCLUDE` or `EXCEPT`. Anything else is refused: `ORDER BY`, `MIN`, `MAX`, `<`,
+  `LIKE`, arithmetic, date functions, an index such as `full_name[1]`, string functions
+  such as `split_part(email, '@', 2)`, `lower(email)` or `md5(email)`, and a cast that cuts
+  the token, such as `CAST(email AS VARCHAR(5))` on Postgres, MySQL or MariaDB, or
+  Postgres's `email::char`, which is `CHAR(1)`. This holds also through a position into
+  `*`, such as `SELECT * FROM customers ORDER BY 3`, through a name a CTE, subquery, column
+  list, `UNION`, a star's `RENAME` or `REPLACE`, or `UNPIVOT` gives the column, through
+  DuckDB's `COLUMNS(...)` and `#3`, and through a subquery compared with `ALL` or `SOME`,
+  wrapped in one of the uses above or not. A sort position it cannot follow, such as into
+  `*` over a `USING` join, or a `COLUMNS(...)` it cannot follow, is refused when the query
+  reads a token column. Functions on columns that come back as stored run as before
 - anything but a single `SELECT`: writes, DDL, `SELECT INTO`, `FOR UPDATE`,
   `SET`, `COPY`, several statements. A statement that asks for the schema, such as
   `DESCRIBE`, `SHOW TABLES`, `SHOW COLUMNS`, `SUMMARIZE` or `PRAGMA table_info`, is
@@ -618,10 +629,10 @@ pseudogate refuses, with a message saying what to do instead:
   (reason `table-alias`); give each an alias. `WITH ORDINALITY` on a table is refused too
   (reason `table-clause`)
 
-When the database rejects a query because it hands a token column to a function, cast,
-arithmetic or comparison that needs the column's stored type, such as `year(birth_date)`
-on a date, pseudogate answers that the column comes back as tokens and what the agent can
-do with it instead, not the database's error.
+When the database rejects a query because it compares a token column with a value of the
+column's stored type, such as `birth_date = current_date` on a date, pseudogate answers that
+the column comes back as tokens and what the agent can do with it instead, not the
+database's error.
 
 When the database reports a column that does not exist, such as `SELECT emial FROM
 customers`, pseudogate answers with the table that lacks it, that table's columns and the
@@ -1915,14 +1926,11 @@ container.
   random UUID, stays as stored until the next start; on such a Postgres table, each read
   looks at about 100 pages picked at random, or about 5,000 for PHI mode's number check,
   so it can take several reads.
-- `ORDER BY`, `MIN`, `MAX`, `substr`, `length`, `left`, `right`, `byte_length`,
-  `bit_length` and `octet_length` on a token column are refused, also through
-  a position into `*` and through a name a CTE, subquery or `UNION` gives it.
-  They would answer from the token: a token sort, or the letters of the token,
-  such as `EMAIL`. Group, count, and a filter on a token already seen still
-  work. Other expressions still run on the token, including in `ORDER BY`:
-  `upper(email)` returns the uppercased token, and so does a CTE column that
-  holds `upper(email)`.
+- A token column allows only uses that need nothing but the token (see What the agent can
+  and cannot do), so a question that needs the stored value, such as each email's domain,
+  cannot be answered from it: `split_part(email, '@', 2)` and the like are refused, since
+  they would read the token. A field read from a whole row is not followed, so a function
+  on `c['email']` or `row_to_json(c)->>'email'` still runs on the token.
 
 ## Privacy law
 

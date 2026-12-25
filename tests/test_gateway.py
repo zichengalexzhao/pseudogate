@@ -106,9 +106,9 @@ def test_select_star_returns_tokens_for_personal_columns_only(gateway):
 
 def test_expressions_over_personal_columns_stay_tokens(gateway, backend_source):
     rows = table_rows(
-        gateway.run_query(f"SELECT upper(email) FROM customers WHERE id = {TOP['id']}")
+        gateway.run_query(f"SELECT coalesce(email, phone) FROM customers WHERE id = {TOP['id']}")
     )
-    assert rows == [[TOP_EMAIL_TOKEN.upper()]]
+    assert rows == [[TOP_EMAIL_TOKEN]]
     whole_row = "row_to_json(c)" if backend_source[0] == "postgres" else "c"
     text = gateway.run_query(f"SELECT {whole_row} FROM customers c WHERE id = {TOP['id']}")
     assert TOP_EMAIL_TOKEN in text and TOP["email"] not in text
@@ -116,24 +116,24 @@ def test_expressions_over_personal_columns_stay_tokens(gateway, backend_source):
 
 # Intent: a token sort, or the letters of the token, is a wrong answer, so normal mode
 # refuses ORDER BY, MIN, MAX, substr and length on a token column. The test fails if
-# ORDER BY email returns rows.
+# ORDER BY email returns rows. The refusal names the operation as the query wrote it.
 TOKEN_MATH = [
     ("SELECT id FROM customers ORDER BY email", "ORDER BY"),
     ("SELECT c.id FROM customers c ORDER BY c.email", "ORDER BY"),
     ("SELECT email AS e FROM customers ORDER BY e", "ORDER BY"),
     ("SELECT email FROM customers ORDER BY 1", "ORDER BY"),
     ("SELECT row_number() OVER (ORDER BY email) FROM customers", "ORDER BY"),
-    ("SELECT min(email) FROM customers", "MIN"),
-    ("SELECT max(email) FROM customers", "MAX"),
+    ("SELECT min(email) FROM customers", "min"),
+    ("SELECT max(email) FROM customers", "max"),
     ("SELECT substr(email, 1, 5) FROM customers", "substr"),
-    ("SELECT substring(email, 1, 5) FROM customers", "substr"),
+    ("SELECT substring(email, 1, 5) FROM customers", "substring"),
     ("SELECT length(email) FROM customers", "length"),
-    ("SELECT char_length(email) FROM customers", "length"),
+    ("SELECT char_length(email) FROM customers", "char_length"),
     ("SELECT left(email, 5) FROM customers", "left"),
     ("SELECT right(email, 5) FROM customers", "right"),
     ("SELECT octet_length(email) FROM customers", "octet_length"),  # Postgres only
     ("SELECT bit_length(email) FROM customers", "bit_length"),
-    ("SELECT min(CASE WHEN id > 0 THEN email END) FROM customers", "MIN"),
+    ("SELECT min(CASE WHEN id > 0 THEN email END) FROM customers", "min"),
     # The same sort reached through a position into * or a name a CTE, subquery, column
     # list or UNION gives the token, which the first review of this refusal found still ran.
     ("SELECT * FROM customers ORDER BY 3", "ORDER BY"),
@@ -144,10 +144,9 @@ TOKEN_MATH = [
     ("SELECT s.e FROM (SELECT id, email AS e FROM customers) s ORDER BY s.e", "ORDER BY"),
     ("SELECT id AS k FROM orders UNION ALL SELECT email FROM customers ORDER BY k", "ORDER BY"),
     ("WITH x AS (SELECT email AS e FROM customers) SELECT row_number() OVER (ORDER BY e) FROM x", "ORDER BY"),
-    ("WITH x AS (SELECT email AS e FROM customers) SELECT min(e) FROM x", "MIN"),
+    ("WITH x AS (SELECT email AS e FROM customers) SELECT min(e) FROM x", "min"),
     ("SELECT email FROM customers ORDER BY #1", "ORDER BY"),  # DuckDB only
 ]
-STILL_WORKS = "Group by it, count it, or filter on a token already seen."
 
 
 @pytest.mark.parametrize(("sql", "operation"), TOKEN_MATH)
@@ -156,13 +155,10 @@ def test_order_by_and_string_math_on_a_token_column_are_refused(gateway, backend
         pytest.skip("octet_length is on the allow list only for Postgres")
     if "#1" in sql and backend_source[0] != "duckdb":
         pytest.skip("#1 is DuckDB's positional reference")
-    with pytest.raises(GatewayError, match="email is a token") as rejected:
+    with pytest.raises(GatewayError) as rejected:
         gateway.run_query(sql)
-    message = str(rejected.value)
-    assert operation in message
-    assert STILL_WORKS in message
     assert rejected.value.reason == "token-math"
-    assert "EMAIL_" not in message
+    assert str(rejected.value).startswith(f"email comes back as a token (EMAIL_...), so {operation} would read the token")
 
 
 def test_group_count_and_a_seen_token_still_run(gateway):
@@ -307,20 +303,38 @@ def test_a_token_value_inside_a_window_or_subquery_is_still_a_typed_filter(gatew
 
 
 @pytest.mark.parametrize(
-    "sql",
+    ("sql", "operation"),
     [
-        "SELECT year(birth_date) AS born, count(*) FROM customers GROUP BY 1",
-        "SELECT extract(year FROM birth_date) FROM customers",
-        "SELECT date_trunc('month', birth_date) FROM customers",
-        "SELECT birth_date + INTERVAL '1 day' FROM customers",
-        "SELECT CAST(birth_date AS DATE) FROM customers",
-        "SELECT id FROM customers WHERE birth_date > current_date",
+        ("SELECT year(birth_date) AS born, count(*) FROM customers GROUP BY 1", "year"),
+        ("SELECT extract(year FROM birth_date) FROM customers", "extract"),
+        ("SELECT date_trunc('month', birth_date) FROM customers", "date_trunc"),
+        ("SELECT birth_date + INTERVAL '1 day' FROM customers", "+"),
+        ("SELECT CAST(birth_date AS DATE) FROM customers", "a cast to DATE"),
+        ("SELECT id FROM customers WHERE birth_date > current_date", ">"),
     ],
 )
-def test_date_functions_on_a_token_column_say_the_column_holds_tokens(gateway, backend_source, sql):
+def test_date_functions_on_a_token_column_say_the_column_holds_tokens(gateway, sql, operation):
     # From the first-use research: year(birth_date) failed with the database's own error, which
     # quoted the rewritten SQL and gave no hint that birth_date is a token. The agent is told
-    # the column holds tokens and what it can do instead.
+    # the column holds tokens and what it can do instead, before the database is called.
+    with pytest.raises(GatewayError) as rejected:
+        gateway.run_query(sql)
+    assert rejected.value.reason == "token-math"
+    assert str(rejected.value).startswith(
+        f"birth_date comes back as a token (DATE_...), so {operation} would read the token, not the stored value"
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM customers WHERE birth_date = current_date",
+        "SELECT id FROM customers WHERE birth_date IN (current_date)",
+    ],
+)
+def test_a_token_compared_with_a_date_says_the_column_holds_tokens(gateway, backend_source, sql):
+    # An = or IN against a token runs, so one against a date reaches the database, whose type
+    # error quoted the rewritten SQL. The agent is told the column holds tokens instead.
     stored = {"duckdb": "DATE", "postgres": "date"}[backend_source[0]]
     with pytest.raises(GatewayError) as rejected:
         gateway.run_query(sql)

@@ -235,14 +235,15 @@ def test_a_parameter_compared_with_a_token_column_is_refused_as_typed_sql(endpoi
         conn.execute("SELECT id FROM customers WHERE email = %s", [TOP_CUSTOMER["email"]])
 
 
-def test_a_date_function_on_a_token_column_keeps_the_databases_error_code(endpoint, backend_source):
+def test_a_date_comparison_on_a_token_column_keeps_the_databases_error_code(endpoint, backend_source):
     # Intent: serve-pg passes on the error code the database gave, since clients tell errors
-    # apart by it, and the gateway answers a date function on a token column with its own
-    # message instead of the database's. Postgres gives 42883 for extract() on text.
+    # apart by it, and the gateway answers a type error on a token column with its own message
+    # instead of the database's. A date function is refused before the database; an = against a
+    # date reaches it, and Postgres gives 42883 for text = date.
     if backend_source[0] != "postgres":
         pytest.skip("DuckDB errors carry no SQLSTATE")
     with endpoint.connect() as conn, pytest.raises(psycopg.errors.UndefinedFunction, match="birth_date comes back as a token"):
-        conn.execute("SELECT extract(year FROM birth_date) FROM customers")
+        conn.execute("SELECT id FROM customers WHERE birth_date = current_date")
 
 
 @pytest.fixture

@@ -8,8 +8,9 @@ server.json, the site's page (its text, alt text and descriptions) and llms.txt,
 server's instructions for each database, in normal mode and in PHI mode and without a
 token key, its tool descriptions and their parameters' descriptions with no database, with
 a database and in PHI mode, its answers when no database is set or the one set could not be
-served, and its answer when a query needs a token column's stored type. CONTRIBUTING.md
-states the rules and so names the banned words; it and this file are left out.
+served, and its answers when a query needs a token column's stored type or runs a function
+on a token column. CONTRIBUTING.md states the rules and so names the banned words; it and
+this file are left out.
 """
 
 from __future__ import annotations
@@ -24,11 +25,12 @@ from pathlib import Path
 import anyio
 import pytest
 
-from pseudogate.catalog import Catalog, Column
+from pseudogate.catalog import Catalog, Column, Table
 from pseudogate.fakes import Fakes
 from pseudogate.gateway import Gateway, token_type_error
 from pseudogate.phi import Mode
-from pseudogate.rewrite import DIALECT_NAMES
+from pseudogate.refusal import Refused
+from pseudogate.rewrite import DIALECT_NAMES, rewrite
 from pseudogate.server import build_server, instructions
 from pseudogate.source import NO_DATABASE, not_serving
 from pseudogate.tokens import TokenKey
@@ -137,6 +139,16 @@ def server_texts() -> dict[str, str]:
     visited_at = Column("visited_at", "TIMESTAMP", kind="DATE")
     texts["tool answer for a date function on a token column"] = token_type_error([birth_date])
     texts["tool answer for date functions on two token columns"] = token_type_error([birth_date, visited_at])
+    customers = Table("main", "customers", [Column("id", "INTEGER"), Column("email", "VARCHAR", kind="EMAIL")])
+    for name, sql in (
+        ("tool answer for a function on a token column", "SELECT lower(email) FROM customers"),
+        ("tool answer for a function on a column pseudogate cannot follow",
+         "SELECT lower(COLUMNS(*)) FROM (SELECT * EXCLUDE (id) FROM customers) s"),
+    ):
+        try:
+            rewrite(sql, Catalog("duckdb", [customers], ["main"]), max_rows=10)
+        except Refused as refused:
+            texts[name] = refused.message
     # build_server reads only the gateway's settings until a tool is called, so a gateway with no
     # database behind it serves the same text.
     key = TokenKey(secrets.token_bytes(32))
@@ -179,6 +191,8 @@ def test_scan_reaches_every_text_it_names():
             "tool answer when the database could not be served"} <= texts.keys()
     assert "PSEUDOGATE_TOKEN_KEY is not set" in texts["server instructions without PSEUDOGATE_TOKEN_KEY"]
     assert "comes back as a token" in texts["tool answer for a date function on a token column"]
+    assert "would read the token" in texts["tool answer for a function on a token column"]
+    assert "cannot tell which column" in texts["tool answer for a function on a column pseudogate cannot follow"]
     assert {"description of tool run_query", "description of tool list_tables"} <= texts.keys()
     assert "PHI mode" in texts["server instructions for Postgres in PHI mode"]
     assert "PHI mode" in texts["server instructions for the demo clinic in PHI mode"]

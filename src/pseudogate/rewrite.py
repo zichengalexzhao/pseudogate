@@ -12,6 +12,7 @@ data by name, and tables outside the catalog.
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -23,7 +24,7 @@ from sqlglot.tokens import TokenType
 from . import phi as phi_rules
 from .catalog import Catalog, Column, Table, ascii_lower, normalize
 from .refusal import Refused
-from .tokens import TOKEN_PATTERN, token_sql
+from .tokens import TOKEN_HEX_DIGITS, TOKEN_PATTERN, token_sql
 
 DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery", "mysql": "MySQL"}
 
@@ -222,7 +223,7 @@ def rewrite(
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
         text_pieces = phi_rules.cut_pieces(tree, phi_rules.check_text(tree, sources))
-        _refuse_token_math(tree, token_column, sources, dialect, pseudo)
+        _refuse_token_math(tree, token_column, sources, dialect, pseudo, sql)
         text_columns = _text_output_columns(tree, sources)
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
     # After cut_pieces, which leaves a piece's whole column where its start and length were,
@@ -957,21 +958,38 @@ TOKEN_SAFE = (exp.Count, exp.AnyValue, exp.Coalesce, exp.ArrayAgg, exp.GroupConc
 TYPED_USES = (exp.Func, exp.Binary, exp.Between, exp.In, exp.Neg)
 
 
-# A sort or a string measure of a token answers about the token, not the value: a token
-# sort, or the letters of the token. Refusing is the point; a wrong answer is worse.
-_TOKEN_MATH = {
-    exp.Min: "MIN",
-    exp.Max: "MAX",
-    exp.Substring: "substr",
-    exp.Length: "length",
-    exp.Left: "left",
-    exp.Right: "right",
-    exp.ByteLength: "byte_length",
-    exp.BitLength: "bit_length",
-}
-# octet_length parses as an unknown function on DuckDB and Postgres, so it goes by name.
-_TOKEN_MATH_NAMES = {"octet_length": "octet_length"}
-_STILL_WORKS = "Group by it, count it, or filter on a token already seen."
+# Outside PHI mode a token column allows only what returns its tokens whole or tests them for
+# equality. Any other function, operator, cast or sort reads the token's letters, length or
+# order, and its answer is about the token, not the stored value: split_part(email, '@', 2) is
+# empty and lower(email) matches no other token. That answer comes with no error, and a wrong
+# answer is worse than a refusal, so the check lists what is allowed, as PHI mode does for its
+# stand-ins, rather than what is refused.
+#
+# Wrappers that give the token back whole, alone or beside other values, under the named
+# argument: the check goes on to what uses the wrapper, which must be allowed too, so
+# split_part(coalesce(email, ''), '@', 2) is refused like split_part(email, '@', 2).
+# The value pickers return one stored token, chosen by row or by another column, as ANY_VALUE
+# does; ARG_MAX's second argument is not one, since it would choose by the token's order.
+_VALUE_PICKERS = (
+    exp.AnyValue, exp.First, exp.Last, exp.FirstValue, exp.LastValue, exp.NthValue, exp.Lag, exp.Lead,
+    exp.ArgMax, exp.ArgMin, exp.Mode,
+)  # fmt: skip
+_TOKEN_AGGREGATES = (exp.ArrayAgg, exp.GroupConcat, exp.JSONArrayAgg)
+_CONCATENATIONS = (exp.DPipe, exp.Concat, exp.ConcatWs)
+# The same for functions that arrive as Anonymous: DuckDB's arbitrary is any_value, and the
+# others collect values into a JSON array.
+_TOKEN_CARRYING_FUNCTIONS = frozenset({"arbitrary", "json_group_array", "jsonb_agg", "json_arrayagg"})
+# Postgres's bpchar is text too: without a length it keeps every character.
+_TEXT_TYPES = (*exp.DataType.TEXT_TYPES, exp.DataType.Type.BPCHAR)
+# How a refusal names an operator, a clause or a part of SQL that is not a function.
+_OPERATIONS = (
+    (exp.Ordered, "ORDER BY"), (exp.Bracket, "an index such as [1]"), (exp.Dot, "a field reference"),
+    (exp.Struct, "a struct"),
+    (exp.Like, "LIKE"), (exp.ILike, "ILIKE"), (exp.SimilarTo, "SIMILAR TO"), (exp.Glob, "GLOB"),
+    (exp.GT, ">"), (exp.GTE, ">="), (exp.LT, "<"), (exp.LTE, "<="), (exp.Between, "BETWEEN"),
+    (exp.Collate, "COLLATE"), (exp.And, "AND"), (exp.Or, "OR"), (exp.Not, "NOT"), (exp.Neg, "-"),
+    (exp.Add, "+"), (exp.Sub, "-"), (exp.Mul, "*"), (exp.Div, "/"), (exp.Mod, "%"),
+)  # fmt: skip
 
 # An output the trace cannot follow, such as a star with EXCLUDE or over a USING join. The
 # outputs after it cannot be counted either, so a list of outputs ends at it.
@@ -979,35 +997,53 @@ _UNKNOWN = object()
 
 
 def _refuse_token_math(
-    tree: exp.Expression, token_column, sources: list[tuple[exp.Table, Table]], dialect: str, pseudo: frozenset[str]
+    tree: exp.Expression,
+    token_column,
+    sources: list[tuple[exp.Table, Table]],
+    dialect: str,
+    pseudo: frozenset[str],
+    sql: str,
 ) -> None:
-    """Refuse ORDER BY, MIN, MAX, substr and length on a token column.
+    """Refuse any use of a token column but those _ends_token and _passes_token allow.
 
-    The answer would be about the token, not the value. PHI mode already refuses
-    the same shapes. A sort is followed through a position into ``*`` and through a
-    name a CTE or subquery gives the token; a position pseudogate cannot follow is
-    refused when the query reads a token column.
+    Each reference to a token column, and each name a CTE, subquery, column list, UNION, star
+    RENAME or REPLACE, or UNPIVOT gives one, is followed up the query to the use that takes its
+    value. So are a scalar subquery or an ANY (SELECT ...) that returns a token, and DuckDB's
+    COLUMNS(...) and #2 when they can stand for a token column. A sort is also followed through
+    a position into ``*``. A position or COLUMNS(...) pseudogate cannot follow is refused when
+    the query reads a token column. ``sql`` is the query as the agent wrote it, for naming a
+    function as written.
     """
     trace = _TokenTrace(tree, token_column, sources, dialect, pseudo)
-    for node in tree.find_all(*_TOKEN_MATH, exp.Anonymous):
-        if isinstance(node, exp.Anonymous):
-            operation = _TOKEN_MATH_NAMES.get(ascii_lower(str(node.name)))
-            argument = node.expressions[0] if node.expressions else None
-        else:
-            operation = _TOKEN_MATH[type(node)]
-            argument = node.this
-        if operation is None:
-            continue
-        found = _token_inside(argument, trace.column)
+    for column in tree.find_all(exp.Column):
+        found = None if isinstance(column.this, exp.Star) or _is_sort_key(column) else trace.column(column)
         if found:
-            raise Refused("token-math", _token_math_message(found.name, operation))
+            _check_token_use(column, found, sql, dialect)
+    for query in tree.find_all(exp.Query):
+        if _read_as_relation(query):
+            continue
+        entries = trace.outputs(query)
+        if entries and entries[0] is not _UNKNOWN and entries[0]:
+            _check_token_use(query, entries[0], sql, dialect)
+    for node in tree.find_all(exp.Columns, exp.PositionalColumn):
+        if isinstance(node, exp.PositionalColumn) and _is_sort_key(node):
+            continue
+        found = trace.chosen(node)
+        if found is _UNKNOWN:
+            use = _token_use(node, None)
+            if use is not None and trace.reads_tokens:
+                operation = _operation(use, sql, dialect)
+                raise Refused(
+                    "token-math",
+                    f"{operation} on {node.sql(dialect=dialect)} is not run here: pseudogate cannot tell which column "
+                    f"{node.sql(dialect=dialect)} stands for, and on a token column {operation} would read the token, "
+                    "not the stored value. Name the column instead.",
+                )
+        elif found:
+            _check_token_use(node, found, sql, dialect)
     for order in tree.find_all(exp.Order):
         parent = order.parent
-        if isinstance(parent, exp.Window):
-            for ordered in order.expressions:
-                found = trace.bare(ordered.this)
-                if found:
-                    raise Refused("token-math", _token_math_message(found.name, "ORDER BY"))
+        if isinstance(parent, exp.Window):  # its keys are refused above, as any other use
             continue
         for ordered in order.expressions:
             found = _ordered_token(ordered.this, trace, parent)
@@ -1020,37 +1056,158 @@ def _refuse_token_math(
                     "column it sorts on, and token columns are not sorted. Sort by a named column.",
                 )
             if found:
-                raise Refused("token-math", _token_math_message(found.name, "ORDER BY"))
+                raise Refused("token-math", _token_math_message(found, "ORDER BY"))
 
 
-def _token_math_message(name: str, operation: str) -> str:
-    return f"{name} is a token, so {operation} is not run on it. {_STILL_WORKS}"
+def _check_token_use(start: exp.Expression, column: Column, sql: str, dialect: str) -> None:
+    use = _token_use(start, column, dialect)
+    if use is not None:
+        raise Refused("token-math", _token_math_message(column, _operation(use, sql, dialect)))
 
 
-def _token_inside(node: exp.Expression | None, token_column) -> Column | None:
-    """The token column whose value reaches the function, if any.
-
-    A column that only feeds a condition (a comparison, IS NULL, a CASE test)
-    never returns its value, so a filter on a token already seen still works there.
-    Subqueries are not followed: a scalar subquery that returns a token is not refused.
-    """
-    if node is None:
-        return None
-    if isinstance(node, exp.Column):
-        return token_column(node)
-    if isinstance(node, (exp.Predicate, exp.Connector, exp.Not, exp.Subquery)):
-        return None
-    for key, child in node.args.items():
-        if isinstance(node, exp.Case) and key == "this":
-            continue
-        if isinstance(node, exp.If) and key == "this":
-            continue
-        for item in child if isinstance(child, list) else [child]:
-            if isinstance(item, exp.Expression):
-                found = _token_inside(item, token_column)
-                if found:
-                    return found
+def _token_use(start: exp.Expression, column: Column | None, dialect: str = "") -> exp.Expression | None:
+    """Follow a token's value from ``start`` up through the wrappers that keep it whole, and return
+    the first use that is not allowed, or None. A cast that cuts ``column``'s tokens is one."""
+    child, node = start, start.parent
+    while node is not None:
+        key = child.arg_key
+        if _ends_token(node, key):
+            return None
+        if not _passes_token(node, key):
+            return node
+        if column is not None and isinstance(node, (exp.Cast, exp.TryCast)) and _cuts_token(node.to, column, dialect):
+            return node
+        child, node = node, node.parent
     return None
+
+
+def _cuts_token(to: exp.DataType, column: Column, dialect: str) -> bool:
+    """Whether a cast to text keeps fewer characters than ``column``'s tokens have: a length
+    shorter than the token, or Postgres's CHAR with no length, which is CHAR(1). Postgres, MySQL
+    and MariaDB cut the value to that length with no error. DuckDB ignores a length, and sqlglot
+    leaves it out of DuckDB's types."""
+    for param in to.expressions:
+        length = param.this if isinstance(param, exp.DataTypeParam) else None
+        if isinstance(length, exp.Literal) and not length.is_string and str(length.this).isdigit():
+            return int(length.this) < len(column.kind) + 1 + TOKEN_HEX_DIGITS
+    return dialect == "postgres" and to.is_type(exp.DataType.Type.CHAR, exp.DataType.Type.NCHAR)
+
+
+def _ends_token(node: exp.Expression, key: str) -> bool:
+    """Whether ``node`` takes a token under ``key`` in a use that needs nothing but the token: the
+    select list, a rename, GROUP BY and GROUPING(), DISTINCT ON, a count, a test with =, <>, IN
+    or IS NULL, the value a simple CASE compares, a window's PARTITION BY, a star's EXCLUDE or
+    EXCEPT list, or the columns DuckDB's UNPIVOT ... ON moves into its value column, where the
+    trace follows them."""
+    if isinstance(node, (exp.Select, exp.Group, exp.Grouping)):
+        return True
+    if isinstance(node, exp.Star):
+        return key == "except_"
+    if isinstance(node, exp.Pivot):
+        return key == "expressions" and bool(node.args.get("unpivot"))
+    if isinstance(node, exp.Alias):
+        return isinstance(node.parent, (exp.Select, exp.Star))
+    if isinstance(node, (exp.Count, exp.ApproxDistinct)):
+        return key in ("this", "expressions")
+    if isinstance(node, phi_rules.EQUALITY):
+        return True
+    if isinstance(node, exp.In):
+        return key in ("this", "expressions")
+    if isinstance(node, exp.Is):
+        return key == "this" and isinstance(node.expression, exp.Null)
+    if isinstance(node, exp.Case):
+        return key == "this"
+    if isinstance(node, exp.Window):
+        return key == "partition_by"
+    return False
+
+
+def _passes_token(node: exp.Expression, key: str) -> bool:
+    """Whether ``node`` gives the token it takes under ``key`` back whole: parentheses, a tuple or
+    grouping set, DISTINCT, COALESCE, a CASE or IF result, a value picker, a list or string
+    aggregate and its ORDER BY, LIMIT, FILTER and OVER, BigQuery's HAVING MAX, a list such as
+    [email, phone], a cast to text, or a concatenation. A named argument, as in e := email,
+    passes the token to the function it is given to, and ANY or ALL to the comparison it is
+    in. A struct is not one: the trace does not follow a field it names. A cast to text that
+    cuts the token is refused in _token_use, which knows the token's length."""
+    if isinstance(node, (exp.Paren, exp.Tuple, exp.Rollup, exp.Cube, exp.GroupingSets, exp.Distinct, exp.Coalesce)):
+        return True
+    if isinstance(node, (exp.IgnoreNulls, exp.RespectNulls, *_CONCATENATIONS)):
+        return True
+    if isinstance(node, exp.Alias):
+        return key == "this"
+    if isinstance(node, exp.Array):
+        return key == "expressions"
+    if isinstance(node, exp.PropertyEQ):
+        return key == "expression"
+    if isinstance(node, (exp.Window, exp.Filter, exp.Order, exp.Limit, exp.HavingMax, exp.Any, exp.All)):
+        return key == "this"
+    if isinstance(node, (*_VALUE_PICKERS, *_TOKEN_AGGREGATES)):
+        return key == "this"
+    if isinstance(node, exp.Case):
+        return key in ("ifs", "default")
+    if isinstance(node, exp.If):
+        return key in ("true", "false")
+    if isinstance(node, (exp.Cast, exp.TryCast)):
+        return key == "this" and node.to.is_type(*_TEXT_TYPES)
+    if isinstance(node, exp.Anonymous):
+        return key == "expressions" and ascii_lower(str(node.name)) in _TOKEN_CARRYING_FUNCTIONS
+    return False
+
+
+def _is_sort_key(column: exp.Expression) -> bool:
+    """Whether a column or DuckDB's #2 is a whole key of a query's ORDER BY, as in ORDER BY e. The
+    sort check reads such a key, since an output name of the query, such as count(*) AS e, comes
+    before a token the name stands for elsewhere in the query, and #2 there names an output."""
+    node = column.parent
+    while isinstance(node, exp.Paren):
+        node = node.parent
+    return isinstance(node, exp.Ordered) and isinstance(node.parent, exp.Order) and not isinstance(node.parent.parent, exp.Window)
+
+
+def _read_as_relation(query: exp.Query) -> bool:
+    """Whether a query or subquery is read as rows, by FROM, JOIN, a set operation, IN or EXISTS,
+    or is the whole statement, rather than read as values, as a scalar subquery, ANY (SELECT ...)
+    and ARRAY(SELECT ...) are."""
+    parent = query.parent
+    if isinstance(parent, exp.In):
+        return query.arg_key == "query"
+    return parent is None or isinstance(
+        parent, (exp.From, exp.Join, exp.Lateral, exp.SetOperation, exp.Exists, exp.Subquery, exp.CTE)
+    )
+
+
+def _operation(node: exp.Expression, sql: str, dialect: str) -> str:
+    """How a refusal names what would read the token: a function as the agent wrote its name."""
+    name = next((name for kind, name in _OPERATIONS if isinstance(node, kind)), None)
+    if name:
+        return name
+    if isinstance(node, (exp.Cast, exp.TryCast)):
+        return f"a cast to {node.to.sql(dialect=dialect)}"
+    if isinstance(node, exp.HavingMax):
+        return "HAVING MAX" if node.args.get("max") else "HAVING MIN"
+    if isinstance(node, exp.Func):
+        # sqlglot keeps where a function's name stood in the SQL; its own name for the function can
+        # differ from the one written, as STR_SPLIT for DuckDB's string_split.
+        start, end = node.meta.get("start"), node.meta.get("end")
+        written = sql[start : end + 1] if isinstance(start, int) and isinstance(end, int) else ""
+        if _NAME.fullmatch(written):
+            return written
+        return node.sql(dialect=dialect).split("(", 1)[0].lower()
+    return node.key.upper()
+
+
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+
+
+def _token_math_message(column: Column, operation: str) -> str:
+    name, kind = column.name, column.kind
+    return (
+        f"{name} comes back as a token ({kind}_...), so {operation} would read the token, not the stored value, "
+        f"and is not run. Send {name} as it is, GROUP BY {name}, COUNT(DISTINCT {name}), a join on {name}, or "
+        f"{name} = '{kind}_0123456789abcdef' with a token from an earlier result instead. If the question needs "
+        f"the stored value, tell the user that pseudogate returns {name} only as a token."
+    )
 
 
 def _ordered_token(key, trace: _TokenTrace, query) -> Column | object | None:
@@ -1073,7 +1230,7 @@ def _ordered_token(key, trace: _TokenTrace, query) -> Column | object | None:
                 None,
             )
             if target is not None:
-                return trace.bare(target)
+                return trace.carried(target)
         elif isinstance(query, exp.SetOperation):
             # A set operation's output takes the first part's name and any part's values.
             position = _first_part_position(query, name)
@@ -1246,12 +1403,13 @@ class _OutputTrace:
 
 
 class _TokenTrace(_OutputTrace):
-    """Which names and output positions of a query hand back a token column's value unchanged.
+    """Which names and output positions of a query hand back a token column's tokens whole.
 
-    That is a token column itself, and each name the query gives one further on: an alias of
-    the bare column, a column list on a CTE, a subquery or a table, and the output name of a
-    set operation. Names are matched without following scopes, as _token_column_finder matches
-    them, so a name that carries a token anywhere in the query counts everywhere in it.
+    That is a token column itself, a wrapper _passes_token lets a token through, such as
+    coalesce(email, ''), and each name the query gives one further on: an alias, a column list
+    on a CTE, a subquery or a table, and the output name of a set operation. Names are matched
+    without following scopes, as _token_column_finder matches them, so a name that carries a
+    token anywhere in the query counts everywhere in it.
     """
 
     def __init__(
@@ -1286,18 +1444,77 @@ class _TokenTrace(_OutputTrace):
             node = node.this
         return self.column(node) if isinstance(node, exp.Column) else None
 
+    def carried(self, node: exp.Expression | None) -> Column | None:
+        """The token column whose tokens an expression gives back whole, if any: the column, or a
+        wrapper _passes_token lets them through, or a scalar subquery that returns one."""
+        queue = deque([node] if node is not None else [])
+        while queue:
+            node = queue.popleft()
+            if isinstance(node, exp.Column):
+                found = self.column(node)
+                if found:
+                    return found
+                continue
+            if isinstance(node, exp.Query):
+                entries = self.outputs(node)
+                if entries and entries[0] is not _UNKNOWN and entries[0]:
+                    return entries[0]
+                continue
+            if isinstance(node, (exp.Columns, exp.PositionalColumn)):
+                found = self.chosen(node)
+                if found and found is not _UNKNOWN:
+                    return found
+                continue
+            queue.extend(child for child in node.iter_expressions() if _passes_token(node, child.arg_key))
+        return None
+
+    def chosen(self, node: exp.Columns | exp.PositionalColumn) -> Column | object | None:
+        """A token column DuckDB's COLUMNS(...) or #2 can stand for, _UNKNOWN when the columns it
+        chooses from cannot be followed, or None. A pattern is matched against each name the
+        query gives the token column, without case, so a pattern Python reads differently from
+        DuckDB, or cannot read, counts as matching."""
+        select = node.find_ancestor(exp.Select)
+        if select is None:
+            return None
+        if isinstance(node, exp.PositionalColumn):
+            return self._from_position(select, node)
+        entries = self._star(select, node.this if isinstance(node.this, exp.Star) else exp.Star())
+        for entry in entries:
+            if entry is _UNKNOWN or (entry is not None and self._may_choose(node.this, entry)):
+                return entry
+        return None
+
+    def _may_choose(self, argument: exp.Expression, column: Column) -> bool:
+        names = {ascii_lower(column.name)} | {name for name, found in self._names.items() if found is column}
+        if isinstance(argument, exp.Literal) and argument.is_string:
+            try:
+                pattern = re.compile(argument.name, re.IGNORECASE)
+            except re.error:
+                return True
+            return any(pattern.search(name) for name in names)
+        if isinstance(argument, exp.Array) and all(
+            isinstance(item, exp.Literal) and item.is_string for item in argument.expressions
+        ):
+            return any(ascii_lower(item.name) in names for item in argument.expressions)
+        return True
+
     def _item(self, node: exp.Expression) -> Column | None:
-        return self.bare(node)
+        return self.carried(node)
 
     def _catalog(self, table: Table) -> list:
         return [column if column is not None and column.kind else None for column in self._served(table)]
 
     def _renames(self, tree: exp.Expression):
         for alias in tree.find_all(exp.Alias):
-            if isinstance(alias.parent, exp.Select):
-                found = self.bare(alias.this)
+            if isinstance(alias.parent, (exp.Select, exp.Star)):  # a star's RENAME or REPLACE
+                found = self.carried(alias.this)
                 if found:
                     yield alias.alias, found
+        for pivot in tree.find_all(exp.Pivot):
+            found = self._unpivoted(pivot) if pivot.args.get("unpivot") else None
+            if found:
+                for name in self._unpivot_values(pivot):
+                    yield name, found
         for table_alias in tree.find_all(exp.TableAlias):
             names = table_alias.args.get("columns") or []
             if not names:
@@ -1318,6 +1535,41 @@ class _TokenTrace(_OutputTrace):
                     break
                 if entry is not None and item.alias_or_name:
                     yield item.alias_or_name, entry
+
+    def _unpivoted(self, pivot: exp.Pivot) -> Column | None:
+        """A token column whose tokens an UNPIVOT moves into its value column: one its IN list, or
+        DuckDB's UNPIVOT ... ON, names, or one a COLUMNS(...) there can stand for."""
+        fields = pivot.args.get("fields")
+        listed = [field.expressions for field in fields if isinstance(field, exp.In)] if fields else [pivot.expressions]
+        source = pivot.parent if fields else pivot.this
+        for item in (item for items in listed for item in items):
+            for node in item.find_all(exp.Column, exp.Columns):
+                if isinstance(node, exp.Columns):
+                    found = next((entry for entry in self._unpivot_source(source) if entry), None)
+                else:
+                    found = self.column(node)
+                if found and found is not _UNKNOWN:
+                    return found
+        return None
+
+    def _unpivot_source(self, node: exp.Expression | None) -> list:
+        if isinstance(node, exp.Table) and id(node) in self._tables:
+            return self._catalog(self._tables[id(node)])
+        if isinstance(node, exp.Table):
+            return self._relation(_cte_for(node, self._dialect))
+        if isinstance(node, exp.Subquery):
+            return self.outputs(node.this)
+        return [_UNKNOWN]
+
+    @staticmethod
+    def _unpivot_values(pivot: exp.Pivot) -> list[str]:
+        """The value columns an UNPIVOT writes: the names before FOR, or DuckDB's VALUE name, which
+        is value when UNPIVOT ... ON gives none."""
+        if pivot.args.get("fields"):
+            names = (name for item in pivot.expressions for name in (item.expressions if isinstance(item, exp.Tuple) else [item]))
+            return [name.name for name in names]
+        into = pivot.args.get("into")
+        return [name.name for name in into.expressions] if into else ["value"]
 
 
 # The ways a query writes a value of its own. A number counts as well as text: a cast, a
