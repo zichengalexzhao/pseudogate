@@ -996,10 +996,25 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   cleaning and that only common English words and whole tokens are searched; through
   `serve-pg` the client gets that line as a notice, and a Describe of a prepared statement
   reads no text. Neither the digests nor the cleaned texts reach the reply or the audit log.
-- A search cleans every different text in the column before it matches, at most `search_rows`
-  of them (100,000 by default). A column holding more is refused with reason `search-rows`,
-  whatever the term, and one holding a text over 200,000 characters, which is never cleaned,
-  with reason `search-too-long`. These two are refused after the first query ran. Reading the
+- When the search is an `AND`-ed condition of the `WHERE` of the `SELECT` that reads its
+  table, the first query also holds that `WHERE`'s other `AND`-ed conditions that read only the
+  same table's columns that are not cleaned text, so `WHERE customer_id = 7 AND note ILIKE
+  '%refund%'` reads only customer 7's notes. A token column's condition compares tokens there,
+  as in the second query. A condition is copied whole, and only when it holds nothing but
+  columns, constants, comparisons, `IN`, `BETWEEN`, `IS`, `LIKE`, `AND`, `OR`, `NOT`,
+  arithmetic, `CAST`, `CASE`, `INTERVAL`, `lower`, `upper`, `coalesce`, `length`, `abs`,
+  `extract` and `date_trunc`, and reads at least one of the table's columns. Nothing is copied
+  for a search under `OR`, or under a `NOT` that covers more than the search, or in `JOIN ON`,
+  `CASE WHEN` or `FILTER`, and no condition that reads another table, a subquery or cleaned
+  text, or calls a function that can answer differently in the two queries, such as `now()` or
+  `random()`, or holds a string Postgres reads as the date, such as `'today'` or `'today
+  10:00'`. A copied condition changes no answer: a row the second query keeps meets it, so the
+  first query read its text.
+- A search cleans every different text it reads before it matches, at most `search_rows` of
+  them (100,000 by default). More is refused with reason `search-rows`, whatever the term, and
+  the message says that a condition on another column of the table narrows it; a text over
+  200,000 characters, which is never cleaned, is refused with reason `search-too-long`. These
+  two are refused after the first query ran. Reading the
   texts and cleaning them count toward `query_timeout`, at the speed given above, and a search
   stopped there says whether it was reading or cleaning, and how many texts it had cleaned.
   If cleaning fails, the result is withheld. On Postgres the two queries are separate
@@ -2089,7 +2104,7 @@ ranges, get no line. It is off unless set. A line holds:
 | `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in; null for `reveal` and `token` |
 | `token` | for `reveal`, the token looked up; absent otherwise |
 | `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
-| `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, one per searched column; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql` and never written |
+| `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, with any conditions copied from the search's `WHERE`, one per different query; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql` and never written |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |
 | `parts` | the parts it read (see [A year or 3-digit ZIP beside a token](#a-year-or-3-digit-zip-beside-a-token)), each with its `table`, `column`, the `part_of` column and the `part`, `year` or `zip3`; absent when it read none |

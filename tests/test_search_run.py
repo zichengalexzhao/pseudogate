@@ -248,11 +248,14 @@ def test_a_column_one_text_over_search_rows_is_refused_alike_for_a_present_and_a
         with pytest.raises(GatewayError) as refusal:
             over.run_query(f"SELECT count(*) FROM notes WHERE note ILIKE '%{word}%'")
         refusals.append((refusal.value.reason, str(refusal.value)))
+    table = TABLE[over.catalog.dialect]
     assert refusals[0] == refusals[1] == (
         "search-rows",
-        "A search on note cleans each different text in the column before it matches, at most 4, and note in "
-        f"{TABLE[over.catalog.dialect]} holds more. Answer without the search, or ask the person running "
-        "pseudogate to raise search_rows.",
+        f"A search on note cleans each different text it reads before it matches, at most 4, and note in {table} "
+        f"holds more. A condition AND-ed with the search at the top of its WHERE that reads only other columns of "
+        f"{table}, not cleaned text, such as a range of IDs or dates, narrows what it reads, unless it calls a "
+        "function such as now(). Otherwise answer without the search, or ask the person running pseudogate to raise "
+        "search_rows.",
     )
     assert len(sent) == 2 and sent[0][0] == sent[1][0]  # the first query alone, the same both times
 

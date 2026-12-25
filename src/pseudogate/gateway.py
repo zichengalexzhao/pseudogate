@@ -10,8 +10,6 @@ import re
 import time
 from dataclasses import replace
 
-from sqlglot import exp
-
 from . import parts as part_rules
 from . import phi as phi_rules
 from .audit import AuditLog, Entry, token_kinds
@@ -27,7 +25,7 @@ from .hints import shape as hint_shape
 from .knowntoken import filter_note
 from .labels import Label
 from .refusal import Refused
-from .rewrite import DIALECT_NAMES, SEARCH_DIALECTS, Rewritten, digest_sql, pseudo_column_alias, rewrite
+from .rewrite import DIALECT_NAMES, SEARCH_DIALECTS, Rewritten, SearchRead, pseudo_column_alias, rewrite
 from .search import SearchWords
 from .tokens import RANDOM_KEY_NOTE, TokenKey
 
@@ -574,10 +572,12 @@ class Gateway:
 
         Each searched column is read by a query of its own that holds no term and no LIKE, as
         SELECT DISTINCT note, md5(note) FROM support_notes WHERE NOT note IS NULL LIMIT
-        search_rows + 1. Each text is cleaned as a reply cleans it, every word a term may not hold
-        is masked, and the term is matched there as the search's LIKE or ILIKE would, a word never
-        inside a token (SearchWords.matches). What reaches the database, how long the cleaning
-        takes and each refusal depend on the column alone, never on the term.
+        search_rows + 1, with any conditions on the table's other columns that narrow it
+        (rewrite.SearchRead). Each text is cleaned as a reply cleans it, every word a term may not
+        hold is masked, and the term is matched there as the search's LIKE or ILIKE would, a word
+        never inside a token (SearchWords.matches). What reaches the database, how long the
+        cleaning takes and each refusal depend on the column and those conditions alone, never on
+        the term.
         """
         # The empty string first in every list, which no digest equals: see rewrite._DIGEST_TESTS.
         if max_rows == 0:
@@ -587,12 +587,14 @@ class Gateway:
         deadline = time.monotonic() + self.backend.timeout
         entry.search_sql = []
         found: list[set[str]] = [set() for _ in query.searches]
-        by_column: dict[tuple[int, str], list[int]] = {}
-        for index, search in enumerate(query.searches):
-            by_column.setdefault((id(search.table), ascii_lower(search.column.name)), []).append(index)
-        for indexes in by_column.values():
+        # Searches whose first queries are the same read the texts once.
+        by_read: dict[str, list[int]] = {}
+        for index in range(len(query.searches)):
+            sql = query.search_reads[index].select.limit(self.search_rows + 1).sql(dialect=catalog.dialect)
+            by_read.setdefault(sql, []).append(index)
+        for sql, indexes in by_read.items():
             first = query.searches[indexes[0]]
-            texts = self._search_texts(first, catalog, entry)
+            texts = self._search_texts(first, query.search_reads[indexes[0]], sql, entry)
             for done, (text, digest) in enumerate(texts):
                 if time.monotonic() > deadline:
                     entry.outcome, entry.reason = "error", "timeout"
@@ -623,22 +625,16 @@ class Gateway:
                         found[index].add(digest)
         return replace(query, digests=tuple(("", *sorted(digests)) for digests in found))
 
-    def _search_texts(self, search: phi_rules.Search, catalog: Catalog, entry: Entry) -> list[tuple[str, str]]:
-        """Each different text in the searched column, with its md5 digest as the database computes
-        it; refuse the search when there are more than search_rows of them, or one is too long to clean."""
-        column = exp.column(search.column.name, quoted=True)
-        sql = (
-            exp.select(column, digest_sql(column.copy()))
-            .distinct()
-            .from_(catalog.table_ref(search.table))
-            .where(exp.Not(this=exp.Is(this=column.copy(), expression=exp.Null())))
-            .limit(self.search_rows + 1)
-            .sql(dialect=catalog.dialect)
-        )
+    def _search_texts(
+        self, search: phi_rules.Search, read: SearchRead, sql: str, entry: Entry
+    ) -> list[tuple[str, str]]:
+        """Each different text ``sql``, the first query ``read`` with its LIMIT, reads in the searched
+        column, with its md5 digest as the database computes it; refuse the search when there are
+        more than search_rows of them, or one is too long to clean."""
         entry.search_sql.append(sql)
-        read = Rewritten(sql=sql, tables=[search.table], uses_key=False, log_sql=sql)
+        first = Rewritten(sql=sql, tables=[search.table], uses_key=read.uses_key, log_sql=sql)
         try:
-            rows = self.backend.execute(read, self.key, self.search_rows + 1).rows
+            rows = self.backend.execute(first, self.key, self.search_rows + 1).rows
         except QueryTimeout as stopped:
             # The general advice, to filter or aggregate, changes nothing about this read.
             entry.outcome, entry.reason = "error", "timeout"
@@ -652,11 +648,21 @@ class Gateway:
                 sqlstate=stopped.sqlstate,
             ) from None
         if len(rows) > self.search_rows:
+            table = search.table.display_name
             raise Refused(
                 "search-rows",
-                f"A search on {search.name} cleans each different text in the column before it matches, at most "
-                f"{self.search_rows:,}, and {search.column.name} in {search.table.display_name} holds more. Answer "
-                "without the search, or ask the person running pseudogate to raise search_rows.",
+                f"A search on {search.name} cleans each different text it reads before it matches, at most "
+                f"{self.search_rows:,}, and "
+                + (
+                    f"the rows of {table} that the conditions it copied choose hold more: those AND-ed with the "
+                    f"search at the top of its WHERE that read only columns of {table} other than cleaned text and "
+                    "call no function such as now(). Narrow those conditions, answer"
+                    if read.narrowed
+                    else f"{search.column.name} in {table} holds more. A condition AND-ed with the search at the top "
+                    f"of its WHERE that reads only other columns of {table}, not cleaned text, such as a range of "
+                    "IDs or dates, narrows what it reads, unless it calls a function such as now(). Otherwise answer"
+                )
+                + " without the search, or ask the person running pseudogate to raise search_rows.",
             )
         if any(len(text) > CLEANED_CELL_CHARS for text, _ in rows):
             # A reply withholds such a cell, so whether it matches cannot be told from its cleaned text.
