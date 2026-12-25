@@ -751,12 +751,18 @@ class Gateway:
         if time.monotonic() > deadline:
             entry.outcome, entry.reason = "error", "timeout"
             logger.info("%s timeout seconds=%g cleaning a search", entry.tool, self.backend.timeout)
+            # How many texts a marked table holds counts its whole table, which can hold fewer
+            # people than its minimum.
+            progress = (
+                f"it had not finished cleaning the different texts in {search.column.name}"
+                if search.table.display_name in self.groups_only
+                else f"it had cleaned {done:,} of the {total:,} different texts in {search.column.name}"
+            )
             raise GatewayError(
                 self._checked(
-                    f"The search on {search.name} was stopped after {self.backend.timeout:g} s: it had cleaned "
-                    f"{done:,} of the {total:,} different texts in {search.column.name}, and a search "
-                    "cleans them all before it matches. Answer without the search, or ask the person "
-                    "running pseudogate to raise query_timeout."
+                    f"The search on {search.name} was stopped after {self.backend.timeout:g} s: {progress}, "
+                    "and a search cleans them all before it matches. Answer without the search, or ask the "
+                    "person running pseudogate to raise query_timeout."
                 ),
                 sqlstate=QUERY_CANCELED,
                 editor_code="timeout",

@@ -201,6 +201,21 @@ def test_the_audit_line_counts_the_groups_left_out(shop_source, monkeypatch, tmp
     assert (refused["outcome"], refused["reason"]) == ("refused", "groups-only")
 
 
+def test_a_search_stopped_on_a_marked_table_does_not_say_how_many_texts_the_table_holds(gateway, monkeypatch):
+    # A keyword search reads every different text of its column, with no filter, before it matches.
+    # Unmarked, the stopped search says it had cleaned 0 of the demo shop's 5 notes
+    # (tests/test_search_run.py): a count of the whole table, which can hold fewer people than its minimum.
+    mark(gateway, support_notes=Rule("customer_id", 2))
+    monkeypatch.setattr(gateway.backend, "timeout", 0.0)
+    with pytest.raises(GatewayError) as stopped:
+        gateway.run_query("SELECT count(*) FROM support_notes WHERE note ILIKE '%refund%'")
+    assert str(stopped.value) == (
+        "The search on note was stopped after 0 s: it had not finished cleaning the different texts in note, and a "
+        "search cleans them all before it matches. Answer without the search, or ask the person running pseudogate "
+        "to raise query_timeout."
+    )
+
+
 def test_groups_are_left_out_before_phi_mode_swaps_in_stand_ins(clinic_source, monkeypatch):
     # Typed from src/pseudogate/demo/clinic.sql: provider PR-01 and provider PR-02 each have 3 of
     # the 8 patients, PR-03 has 1 and 1 has none. PHI mode serves primary_provider_id as stand-ins.
