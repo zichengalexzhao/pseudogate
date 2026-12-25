@@ -211,8 +211,8 @@ which queries are refused, moves between runs on the same data. Across five runs
 from 146 to 167 on DuckDB and from 180 to 221 on Postgres, and refused with a way forward from
 200 to 220 and from 246 to 287; 57 questions on DuckDB and 112 on Postgres took more than one
 class. The baseline holds question 97, which came back changed on Postgres in every run, so
-the run reports it and does not fail on it. The `answer-bench-public` workflow runs it on DuckDB and Postgres each week
-and when started by hand, and keeps the reports as an artifact. A new revision of BIRD
+the run reports it and does not fail on it. The `answer-bench-public` workflow runs it on
+DuckDB and Postgres each week and when started by hand, and keeps the reports as an artifact. A new revision of BIRD
 Mini-Dev needs new pins in `bird.py` and a new baseline.
 
 ### What these numbers do not say
