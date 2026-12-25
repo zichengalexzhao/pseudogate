@@ -45,6 +45,9 @@ as the work does. It holds no dates and makes no promise about when something sh
 
 ## Next: 0.5 right answers
 
+- Token keys and database passwords kept in the system's secret store instead of MCP client
+  files, and a setup page that runs only on your own computer, for Works first try and Safe by
+  design.
 - Finding the token for a value you know, in the terminal, without writing HMAC SQL.
 - The answer bench described under Right answers above.
 - Public text-to-SQL queries added to the bench.

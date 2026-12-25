@@ -179,6 +179,7 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
             "`pseudogate flow --help` for the dbt check, "
             "`pseudogate reveal --help` to see the value behind a token in your own terminal, "
             "`pseudogate token --help` to get the token for a value you know, in your own terminal, "
+            "`pseudogate secret --help` to keep a token key or database password in the system's secret store "
             "and `pseudogate check-env --help` for the credential check.",
         )
     _add_gateway_options(parser)
@@ -1314,6 +1315,134 @@ def run_token(args: argparse.Namespace, environ, stdin, stdout) -> int:
     return 0
 
 
+# set keeps a secret from passing through an agent; remove keeps an agent's shell tool from
+# deleting a token key through pseudogate, since tokens made with a deleted key match no new key.
+# A program run as the same user can still delete the entry through the store itself.
+TERMINAL_ONLY = {
+    "set": "pseudogate secret set reads a secret",
+    "remove": "pseudogate secret remove deletes a secret for good",
+}
+_NEEDS_TERMINAL = (
+    ", so it runs only when its input and output are a terminal: "
+    "run it yourself in a terminal, not through an agent's shell tool or a pipe"
+)
+# The extra words are not repeated: they may be the secret, typed where it does not belong.
+EXTRA_WORDS_REFUSED = (
+    "pseudogate secret {command} takes only --connection NAME and an item; a secret is never given on the "
+    "command line, where shell history and an agent's transcript keep it, so set reads it from the terminal. "
+    "Nothing was changed"
+)
+_ECHO_ON = "this terminal cannot hide what is typed, so the secret was not read. Nothing was saved"
+_STOPPED = "stopped at the prompt, so nothing was saved"
+_NOT_TEXT = "what was typed could not be read as text, so nothing was saved"
+_OTHER_KEY = "tokens made with the earlier key will not match tokens made with another key"
+
+
+def parse_secret_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
+    """The command's arguments, and any words left over, which run_secret refuses without repeating."""
+    from .keystore import DATABASE_PASSWORD, SERVICE, TOKEN_KEY
+
+    parser = argparse.ArgumentParser(
+        prog="pseudogate secret",
+        description="Keep a connection's token key and database password in the operating system's secret store: "
+        "the macOS Keychain, Windows Credential Manager or a Linux desktop session's Secret Service or KWallet. Each is saved "
+        f"under service {SERVICE} and account CONNECTION/ITEM. Where there is no such store, as in a container, each "
+        "command stops with an error; a secret is never saved to a file instead. No command prints a secret.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True, metavar="{set,remove,list}")
+    item_help = f"{TOKEN_KEY} or {DATABASE_PASSWORD}"
+    for name, help_text in (
+        ("set", "read a secret from the terminal, with no echo, and save it; runs only when input and output are a terminal"),
+        ("remove", "delete a saved secret; runs only when input and output are a terminal"),
+        ("list", "name each item and whether it is set, never its value"),
+    ):
+        command = commands.add_parser(name, help=help_text, description=help_text[0].upper() + help_text[1:] + ".")
+        command.add_argument("--connection", required=True, metavar="NAME", help="the connection's name: letters, digits, hyphens or underscores")
+        # Checked by run_secret rather than with choices, whose error would repeat a mistyped word.
+        command.add_argument("item", nargs="?" if name == "list" else None, metavar="ITEM", help=item_help)
+    return parser.parse_known_args(argv)
+
+
+def run_secret(args: argparse.Namespace, extra: list[str], stdin, stdout) -> int:
+    """Run `pseudogate secret set|remove|list` and return the exit code: 0 done, 1 nothing to remove,
+    2 a refusal or an error, which one logged line explains. No output holds a secret."""
+    from . import keystore
+
+    if extra:
+        logger.error("%s", EXTRA_WORDS_REFUSED.format(command=args.command))
+        return 2
+    # Checked first, so a run without a terminal asks for nothing and opens no store.
+    if args.command in TERMINAL_ONLY and not (_is_terminal(stdin) and _is_terminal(stdout)):
+        logger.error("%s", TERMINAL_ONLY[args.command] + _NEEDS_TERMINAL)
+        return 2
+    connection, item = args.connection, args.item
+    try:
+        keystore.check_connection(connection)
+        if item is not None:
+            keystore.check_item(item)
+        # Before the prompt, so a person does not type a secret only to learn there is no store.
+        store = keystore.store_name()
+        if args.command == "list":
+            print(f"connection {connection} in {store}", file=stdout)
+            for name, is_set in keystore.status(connection).items():
+                if item in (None, name):
+                    print(f"{name:<18} {'set' if is_set else 'not set'}", file=stdout)
+            return 0
+        if args.command == "remove":
+            if not keystore.delete(connection, item):
+                print(f"{item} for connection {connection} is not set in {store}; nothing was removed", file=stdout)
+                return 1
+            note = f"; {_OTHER_KEY}" if item == keystore.TOKEN_KEY else ""
+            print(f"removed {item} for connection {connection} from {store}{note}", file=stdout)
+            return 0
+        value = _read_hidden(f"{item} for connection {connection} (typing is hidden): ")
+        if value is None:
+            return 2
+        if item == keystore.TOKEN_KEY:
+            TokenKey(value.encode("utf-8"))  # the server's own length rule
+        replaced = keystore.read(connection, item) is not None
+        keystore.save(connection, item, value)
+    except (ValueError, keystore.StoreError) as error:
+        logger.error("%s", error)
+        return 2
+    if replaced:
+        note = f"; {_OTHER_KEY}" if item == keystore.TOKEN_KEY else ""
+        print(f"replaced {item} for connection {connection} in {store}{note}", file=stdout)
+    else:
+        print(f"saved {item} for connection {connection} in {store}", file=stdout)
+    return 0
+
+
+def _read_hidden(prompt: str) -> str | None:
+    """What the person types, with echo off and encodable as UTF-8, or None after logging why
+    nothing was read. No message quotes what was typed."""
+    import getpass
+    import warnings
+
+    # Where getpass cannot turn echo off it warns, then reads with echo on; the warning stops it first.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            value = getpass.getpass(prompt)
+        except getpass.GetPassWarning:
+            logger.error("%s", _ECHO_ON)
+            return None
+        # A byte the terminal's encoding cannot read raises an error that names the byte and its
+        # position in the secret.
+        except (UnicodeError, EOFError, KeyboardInterrupt) as stopped:
+            print(file=sys.stderr)  # getpass ends the prompt's line only after it read a value
+            logger.error("%s", _NOT_TEXT if isinstance(stopped, UnicodeError) else _STOPPED)
+            return None
+    # Read through stdin's surrogateescape, as in a C locale, such a byte arrives as a character
+    # that encoding the value later would name in the same way.
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        logger.error("%s", _NOT_TEXT)
+        return None
+    return value
+
+
 def prepare_sign_in(args: argparse.Namespace):
     """The token checker for serve-http, after reading the identity provider's metadata and keys."""
     from urllib.parse import urlsplit
@@ -1447,6 +1576,9 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(run_reveal(parse_reveal_args(argv[1:]), os.environ, sys.stdin, sys.stdout))
     if argv and argv[0] == "token":
         raise SystemExit(run_token(parse_token_args(argv[1:]), os.environ, sys.stdin, sys.stdout))
+    if argv and argv[0] == "secret":
+        args, extra = parse_secret_args(argv[1:])
+        raise SystemExit(run_secret(args, extra, sys.stdin, sys.stdout))
     if argv and argv[0] == "check-env":
         try:
             report, code = run_check_env(parse_check_env_args(argv[1:]))

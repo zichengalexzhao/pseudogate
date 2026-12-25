@@ -18,6 +18,7 @@ dependencies = [
     "pyjwt[crypto]>=2.10.1",
     "uvicorn>=0.31.1",
     "anyio>=4.9",
+    "keyring>=25.7",
 ]
 keywords = [
     "mcp", "mcp-server", "model-context-protocol", "ai-agents", "sql", "privacy", "pii",
