@@ -46,6 +46,7 @@ from pseudogate import backends, phi
 from pseudogate.audit import AuditLog
 from pseudogate.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend, MissingColumn
 from pseudogate.catalog import Catalog, Table
+from pseudogate.cli import _apply_phi_detected
 from pseudogate.config import load_settings
 from pseudogate.demo import DEMO_CONFIG
 from pseudogate.fakes import Fakes
@@ -824,7 +825,7 @@ def live_phi_numbers(client, max_bytes: int, saved) -> dict[str, tuple[str, str 
     )
     catalog = backend.load_catalog([])
     phi.classify(catalog.tables, [])
-    scan = ValueScan(backend, catalog, None, [], saved, numbers=True)
+    scan = ValueScan(backend, catalog, None, [], saved, on_kind=_apply_phi_detected, numbers=True)
     scan.start()
     scan.join()
     view = next(t for t in catalog.tables if t.name == "order_tickets")
