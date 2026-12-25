@@ -4,10 +4,10 @@ Intent: from the plan for keyword search on cleaned text, the step that teaches 
 find a search. The checks take column ILIKE, LIKE, NOT ILIKE or NOT LIKE with one quoted pattern
 holding % at both ends and no other wildcard, on a cleaned text column read straight from its
 table in the same SELECT, in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER, with a term the
-search word list accepts, and return each such search on the rewritten query. On DuckDB and
-Postgres outside PHI mode the gateway runs such a search (tests/test_search_run.py); on MySQL and
-MariaDB, and in PHI mode, where later steps of the plan run it, the gateway refuses a query holding
-one with the refusal it gave before, so nothing reaches the database. Every other search shape is refused with reason search-term,
+search word list accepts, and return each such search on the rewritten query. Outside PHI mode
+the gateway runs such a search on every database (tests/test_search_run.py, tests/test_bigquery.py);
+in PHI mode, where a later step of the plan runs it, the gateway refuses a query holding one with
+the refusal it gave before, so nothing reaches the database. Every other search shape is refused with reason search-term,
 whose message says what to send and never repeats the term, and other matchers keep their
 earlier refusal. No refused query reaches the database, on any database pseudogate serves.
 
@@ -38,7 +38,7 @@ from pseudogate.rewrite import rewrite
 DATABASES = ("duckdb", "postgres", "mysql")  # MySQL and MariaDB share one dialect
 
 # What a query reading support_notes.note's text got before searches were found, as main gave it
-# for note ILIKE '%refund%'. An accepted search gets it word for word where searches do not run yet.
+# for note ILIKE '%refund%'. Where keyword search is off, a filter on the column gets it word for word.
 HELD = (
     "note is text or JSON that pseudogate cleans after the query runs. It can be selected, grouped by, "
     "counted and checked for NULL, and substr(column, start, length) as an item of the outermost select "
@@ -124,20 +124,6 @@ def any_shop(shop_source, monkeypatch):
     gateway = open_gateway(*shop_source, monkeypatch=monkeypatch)
     yield gateway, "mysql" if shop_source[0] == "mysql" else shop_source[0]
     gateway.backend.close()
-
-
-@pytest.mark.parametrize("shop_source", ["mysql", "mariadb"], indirect=True)
-@pytest.mark.parametrize("case", ACCEPTED, ids=lambda case: case.id)
-def test_an_accepted_search_is_held_on_mysql_and_mariadb_and_never_reaches_them(any_shop, monkeypatch, case):
-    gateway, database = any_shop
-    if database not in case.sql:
-        pytest.skip(f"{database} has no such form")
-    sent = watch_database(gateway, monkeypatch)
-    with pytest.raises(GatewayError) as refusal:
-        gateway.run_query(case.sql[database])
-    assert refusal.value.reason == "free-text"
-    assert str(refusal.value) == HELD
-    assert sent == []
 
 
 @dataclass(frozen=True)

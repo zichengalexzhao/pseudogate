@@ -9,7 +9,10 @@ gives a column added after startup its policy tag's kind and a new table its key
 unqualified names in the startup dataset, and reads the tables' descriptions several at a time,
 and (its review) the value check reads the last rows of a table too, and (the plan's safe-parts
 part) a year part gives the demo shop's average age, is filtered and grouped and stays out of
-SELECT *, and a 3-digit ZIP part gives 000 for a small area, on BigQuery too. The stand-in tests show
+SELECT *, and a 3-digit ZIP part gives 000 for a small area, on BigQuery too, and (the plan's
+search-dialects part) a keyword search on cleaned text runs on BigQuery: its LIKE keeps case and
+its ILIKE ignores it, no job holds the term, the matching digests reach the second query as an
+array parameter, and max_bytes counts both of the search's queries. The stand-in tests show
 the order of jobs the gateway sends; the live tests run against a real BigQuery project and are
 skipped unless PSEUDOGATE_TEST_BIGQUERY_PROJECT names one (a free sandbox project is enough).
 Set PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN to use an access token instead of Application Default
@@ -19,6 +22,7 @@ Credentials.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
 import secrets
@@ -46,12 +50,13 @@ from conftest import (
 
 from pseudogate import backends, phi
 from pseudogate.audit import AuditLog
-from pseudogate.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend, MissingColumn
+from pseudogate.backends import BigQueryBackend, BigQuerySettings, DuckDBBackend, MissingColumn, human_bytes
 from pseudogate.catalog import Catalog, Table
 from pseudogate.cli import _apply_phi_detected
 from pseudogate.config import load_settings
 from pseudogate.demo import DEMO_CONFIG
 from pseudogate.fakes import Fakes
+from pseudogate.freetext import Cleaner, PatternDetector
 from pseudogate.gateway import Gateway, GatewayError, missing_column_answer
 from pseudogate.hints import ValueHints
 from pseudogate.labels import apply_labels, labels_from_config
@@ -531,6 +536,93 @@ def test_asking_for_the_columns_only_stops_at_the_dry_run(stand_in_gateway):
     assert [job.dry_run for job in client.jobs] == [True]
 
 
+class SearchesNotes(DryRunOnly):
+    """Stands in for the BigQuery client for a keyword search on support_notes.note: a dry run says
+    a search's first query scans ``read`` bytes and any other query ``scanned``. A first query that
+    runs returns ``notes`` with their MD5 digests in hex, as TO_HEX(MD5(note)) gives them, and any
+    other counts the notes whose digest is among those bound to it, as its digest test would."""
+
+    def __init__(self, notes: list[str], read: int, scanned: int):
+        super().__init__(scanned=scanned)
+        self.notes, self.read = notes, read
+        self.sent = []  # (sql, job config) of each dry run and job
+
+    def query(self, sql, job_config):
+        from google.cloud.bigquery import SchemaField
+        from google.cloud.bigquery.table import Row
+
+        self.sent.append((sql, job_config))
+        first = sql.startswith("SELECT DISTINCT")
+        if job_config.dry_run:
+            return SimpleNamespace(statement_type="SELECT", total_bytes_processed=self.read if first else self.scanned)
+
+        class Rows(list):
+            schema = [SchemaField("note", "STRING"), SchemaField("f1_", "STRING")] if first else [SchemaField("f0_", "INTEGER")]
+
+        if first:
+            rows = Rows(Row((note, hashlib.md5(note.encode()).hexdigest()), {"note": 0, "f1_": 1}) for note in self.notes)
+        else:
+            [digests] = [p.values for p in job_config.query_parameters if p.name == "pseudogate_digests_1"]
+            found = sum(hashlib.md5(note.encode()).hexdigest() in digests for note in self.notes)
+            rows = Rows([Row((found,), {"f0_": 0})])
+        return SimpleNamespace(result=lambda **options: rows)
+
+
+@pytest.fixture
+def search_gateway(stand_in_gateway, demo_duckdb):
+    """A stand-in BigQuery gateway whose support_notes.note is cleaned text, as the value scan marks
+    it from the phone numbers and addresses inside, cleaned as on a plain install; call it with the
+    stand-in client. Also the demo notes."""
+    with duckdb.connect(str(demo_duckdb), read_only=True) as con:
+        notes = [note for (note,) in con.execute("SELECT note FROM support_notes ORDER BY id").fetchall()]
+
+    def build(make_client):
+        client = make_client(notes)
+        gateway = stand_in_gateway(client)
+        [note] = [c for t in gateway.catalog.tables if t.name == "support_notes" for c in t.columns if c.name == "note"]
+        note.clean_text = True
+        gateway.column_cleaner = Cleaner(gateway.key, PatternDetector())
+        return gateway, client
+
+    return build
+
+
+def test_a_search_whose_two_queries_together_pass_max_bytes_is_refused_before_either_runs(search_gateway):
+    # The plan: on BigQuery, count both queries against max_bytes and say so in a refusal. Each
+    # alone stays under the limit of 1 GB.
+    gateway, client = search_gateway(lambda notes: SearchesNotes(notes, read=600_000_000, scanned=500_000_000))
+    with pytest.raises(GatewayError) as refusal:
+        gateway.run_query("SELECT count(*) FROM support_notes WHERE note LIKE '%Refund%'")
+    assert refusal.value.reason == "byte-cap"
+    assert str(refusal.value) == (
+        "Refused before running: with its keyword search, this query runs as two queries that would together scan "
+        "1.1 GB, over the limit of 1.0 GB: 600.0 MB to read the different texts in note, and 500.0 MB for the query "
+        "itself. Select fewer columns, filter on a partition or date column, or answer without the search."
+    )
+    assert [job.dry_run for _, job in client.sent] == [True, True]
+
+
+def test_a_bigquery_search_keeps_case_for_like_and_reports_the_bytes_of_both_queries(search_gateway):
+    # The plan: BigQuery's LIKE is case-sensitive. Note 5 alone holds refund, as "Refund".
+    gateway, client = search_gateway(lambda notes: SearchesNotes(notes, read=2_000, scanned=3_000))
+    counted = {}
+    for search in ("note LIKE '%refund%'", "note LIKE '%Refund%'", "note ILIKE '%refund%'"):
+        reply = gateway.run_query(f"SELECT count(*) FROM support_notes WHERE {search}")
+        counted[search] = table_rows(reply)
+    assert counted == {"note LIKE '%refund%'": [["0"]], "note LIKE '%Refund%'": [["1"]], "note ILIKE '%refund%'": [["1"]]}
+    assert "Scanned 5.0 KB." in reply.splitlines()
+    # Each query's dry run is made once, before either query runs.
+    assert [bool(job.dry_run) for _, job in client.sent[-4:]] == [True, True, False, False]
+    (first, _), _, _, (second, config) = client.sent[-4:]
+    assert first == "SELECT DISTINCT `note`, TO_HEX(MD5(`note`)) FROM `demo-project`.`shop`.`support_notes` WHERE NOT `note` IS NULL LIMIT 100001"
+    assert "WHERE (TO_HEX(MD5(note)) IN UNNEST(@pseudogate_digests_1))" in second
+    assert not [sql for sql, _ in client.sent if "refund" in sql.lower() or "like" in sql.lower()]
+    [digests] = [p for p in config.query_parameters if p.name == "pseudogate_digests_1"]
+    refund = hashlib.md5(b"Refund of order 1004 approved by the shop team.").hexdigest()
+    assert (digests.array_type, digests.values) == ("STRING", ["", refund])
+    assert "searchable: note" in gateway.list_tables()
+
+
 class CountsOrders(DryRunOnly):
     """Stands in for the BigQuery client: records the SQL of each job, and each job that runs
     counts customer 7's orders, as BigQuery names an unnamed count."""
@@ -657,7 +749,7 @@ LOAD_DAYS = (_TODAY - datetime.timedelta(days=1), _TODAY)
 
 @pytest.fixture(scope="module")
 def bigquery_demo(bigquery_client, tmp_path_factory):
-    """Copy the demo shop's three tables into the dataset with free load jobs (a sandbox allows no DML)."""
+    """Copy the demo shop's four tables into the dataset with free load jobs (a sandbox allows no DML)."""
     from google.cloud import bigquery
 
     from pseudogate.demo import build_demo_duckdb
@@ -670,7 +762,7 @@ def bigquery_demo(bigquery_client, tmp_path_factory):
     bigquery_client.create_dataset(f"{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}", exists_ok=True)
     loaded = {}
     with duckdb.connect(str(source), read_only=True) as con:
-        for table in ("customers", "orders", "newsletter_signups"):
+        for table in ("customers", "orders", "newsletter_signups", "support_notes"):
             described = con.execute(f"DESCRIBE {table}").fetchall()
             schema = [bigquery.SchemaField(name, BIGQUERY_TYPES[kind]) for name, kind, *_ in described]
             cursor = con.execute(f"SELECT * FROM {table}")
@@ -707,6 +799,60 @@ def live_gateway(client, max_bytes: int, **options) -> Gateway:
 
 def query_jobs_holding(client, marker: str) -> list:
     return [job for job in client.list_jobs(max_results=50) if job.job_type == "query" and marker in (job.query or "")]
+
+
+def live_search_gateway(client, max_bytes: int) -> Gateway:
+    """A live gateway whose support_notes.note is cleaned text, as the value scan marks it from the
+    phone numbers and addresses inside, cleaned as on a plain install."""
+    gateway = live_gateway(client, max_bytes)
+    [note] = [c for t in gateway.catalog.tables if t.name == "support_notes" for c in t.columns if c.name == "note"]
+    note.clean_text = True
+    gateway.column_cleaner = Cleaner(gateway.key, PatternDetector())
+    return gateway
+
+
+# A search's first query, as the live dataset's name gives it.
+LIVE_FIRST_QUERY = "SELECT DISTINCT `note`, TO_HEX(MD5(`note`)) FROM "
+
+
+def test_live_a_search_keeps_case_for_like_and_no_job_holds_its_term(bigquery_demo):
+    # The plan: BigQuery's LIKE is case-sensitive; ILIKE, which BigQuery lacks, pseudogate matches
+    # either case. Note 5 alone holds refund, as "Refund"; note 1 holds parcel and note 4 "Parcel".
+    marker = f"n_{uuid.uuid4().hex[:12]}"
+    started = datetime.datetime.now(datetime.timezone.utc)
+    gateway = live_search_gateway(bigquery_demo, GIGABYTE)
+    searches = ["note LIKE '%refund%'", "note LIKE '%Refund%'", "note ILIKE '%refund%'", "note LIKE '%parcel%'",
+                "note NOT LIKE '%parcel%'"]  # fmt: skip
+    counted = [table_rows(gateway.run_query(f"SELECT count(*) AS {marker} FROM support_notes WHERE {search}")) for search in searches]
+    assert counted == [[["0"]], [["1"]], [["1"]], [["1"]], [["4"]]]
+    jobs = [job for job in bigquery_demo.list_jobs(min_creation_time=started, max_results=100) if job.job_type == "query"]
+    assert len([job for job in jobs if marker in job.query]) == len(searches)
+    assert [job for job in jobs if job.query.startswith(LIVE_FIRST_QUERY)]
+    assert not [job.query for job in jobs if any(word in job.query.lower() for word in ("refund", "parcel", "like"))]
+
+
+def test_live_max_bytes_counts_both_queries_of_a_search(bigquery_demo):
+    # The plan: on BigQuery, count both queries against max_bytes and say so in a refusal. Both
+    # read the note column alone, so each scans its bytes, and a limit of that much lets each run
+    # alone but not both.
+    marker = f"n_{uuid.uuid4().hex[:12]}"
+    sql = f"SELECT count(*) AS {marker} FROM support_notes WHERE note LIKE '%Refund%'"
+    note = dry_run_bytes(bigquery_demo, f"SELECT note FROM `{BIGQUERY_PROJECT}.{BIGQUERY_DATASET}.support_notes`", False)
+    started = datetime.datetime.now(datetime.timezone.utc)
+    with pytest.raises(GatewayError) as refusal:
+        live_search_gateway(bigquery_demo, max_bytes=note).run_query(sql)
+    assert str(refusal.value) == (
+        f"Refused before running: with its keyword search, this query runs as two queries that would together scan "
+        f"{human_bytes(2 * note)}, over the limit of {human_bytes(note)}: {human_bytes(note)} to read the different "
+        f"texts in note, and {human_bytes(note)} for the query itself. Select fewer columns, filter on a partition or "
+        "date column, or answer without the search."
+    )
+    jobs = [job for job in bigquery_demo.list_jobs(min_creation_time=started, max_results=100) if job.job_type == "query"]
+    assert not [job for job in jobs if marker in job.query or job.query.startswith(LIVE_FIRST_QUERY)]
+    # BigQuery bills at least 10 MB a query, so a job under a limit of a few KB would fail: one of 1 GB answers.
+    answered = live_search_gateway(bigquery_demo, max_bytes=GIGABYTE).run_query(sql)
+    assert table_rows(answered) == [["1"]]
+    assert f"Scanned {human_bytes(2 * note)}." in answered.splitlines()
 
 
 def test_live_query_over_the_byte_cap_never_becomes_a_job(bigquery_demo):

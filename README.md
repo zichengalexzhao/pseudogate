@@ -983,19 +983,40 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   `detect: names` or `detect: off`, that is every text column. Database error messages
   that quote a cell are cleaned too, with `[personal data]` in place of each value found
   rather than its token.
-- A keyword search such as `note ILIKE '%refund%'` is matched on the cleaned text, on DuckDB
-  and Postgres outside PHI mode, in two queries. The first reads each different text in the
-  column, as `SELECT DISTINCT note, md5(note) FROM support_notes WHERE NOT note IS NULL LIMIT
-  100001`, with no term and no `LIKE`. pseudogate cleans each text as a reply would, hides every
-  word the word list below does not take, and matches the term by `ILIKE`'s rule (case ignored)
-  or `LIKE`'s (case kept): a word never matches inside a token, so `%phone%` does not match
-  `PHONE_...`, and a token matches only a whole token. The second query is the one sent, with
-  the search replaced by a test of `md5(note)` against the bound digests of the texts that
-  matched, negated for `NOT ILIKE`, so the database never sees the term, and a `NULL` note
-  matches neither form, as in SQL. The reply adds a line saying the column was matched after
+- A keyword search such as `note ILIKE '%refund%'` is matched on the cleaned text outside PHI
+  mode, on every database pseudogate serves, in two queries. The first reads each different
+  text in the column, as `SELECT DISTINCT note, md5(note) FROM support_notes WHERE NOT note IS
+  NULL LIMIT 100001` (`TO_HEX(MD5(note))` on BigQuery), with no term and no `LIKE`. pseudogate
+  cleans each text as a reply would, hides every word the word list below does not take, and
+  matches the term as the database's own `LIKE` or `ILIKE` would (below): a word never matches
+  inside a token, so `%phone%` does not match `PHONE_...`, and a token matches only a whole
+  token. The second query is the one sent, with the search replaced by a test of the column's
+  digest against the digests of the texts that matched, negated for `NOT ILIKE`, so the
+  database never sees the term, and a `NULL` note matches neither form, as in SQL. The digests
+  are bound as an array, or on MySQL and MariaDB, which take none, written into the statement
+  as a list of quoted strings. The database computes the digests of both queries the same
+  way, so they agree in any character set, such as a `latin1` column or a Postgres database
+  whose encoding is not UTF-8. The reply adds a line saying the column was matched after
   cleaning and that only common English words and whole tokens are searched; through
   `serve-pg` the client gets that line as a notice, and a Describe of a prepared statement
-  reads no text. Neither the digests nor the cleaned texts reach the reply or the audit log.
+  reads no text. Neither the digests nor the cleaned texts reach the reply or the audit log,
+  and a MySQL or MariaDB error that quotes them comes back without its details.
+- The match follows each database's own rule. On DuckDB, Postgres and BigQuery, `LIKE` keeps
+  case and `ILIKE` ignores it, and both keep accents. BigQuery, MySQL and MariaDB have no
+  `ILIKE`; pseudogate matches one there as `LOWER(note) LIKE LOWER('%refund%')`, as sqlglot
+  writes it for them. On MySQL and MariaDB, `LIKE` compares letters by the column's collation,
+  as the server does: `_bin` compares them exactly, `_cs` keeps case and `_ci` ignores it, `_as`
+  keeps accents and `_ai` ignores them, and a `_ci` collation that names neither, such as
+  `utf8mb4_general_ci` or `latin1_swedish_ci`, ignores accents too. So on the default
+  `utf8mb4_0900_ai_ci`, `LIKE '%refund%'` also matches `Refund`, and `LIKE '%debut%'` matches
+  `débutante`. Where accents are ignored, a word that is a listed word with other accents, such
+  as `cafe` for `café`, is not hidden, but a term's words are still taken as spelled: `café` is
+  a term and `cafe` is not. pseudogate ignores case and accents by Unicode's rules, which can
+  differ from a collation's rules for one language, such as Swedish `ä` in `latin1_swedish_ci`
+  or the Turkish dotless `ı`.
+- On BigQuery, the dry runs of both queries count toward `max_bytes` before either runs: a
+  search whose queries would together scan more is refused with reason `byte-cap`, and the
+  message gives each query's bytes. The reply's `Scanned` line adds both.
 - When the search is an `AND`-ed condition of the `WHERE` of the `SELECT` that reads its
   table, the first query also holds that `WHERE`'s other `AND`-ed conditions that read only the
   same table's columns that are not cleaned text, so `WHERE customer_id = 7 AND note ILIKE
@@ -1021,8 +1042,8 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   statements, so a note written between them is taken as not matching.
 - `search: false` in the config turns search off, and a list of columns, such as
   `search: [support_notes.note]`, turns it on for those alone. `schema`, `list_tables` and
-  `describe_table` mark each column that takes a search `searchable`. On MySQL, MariaDB and
-  BigQuery, in PHI mode, and on a column the config leaves out, a search is still refused.
+  `describe_table` mark each column that takes a search `searchable`. In PHI mode, and on a
+  column the config leaves out, a search is still refused.
 - Every other `LIKE` or `ILIKE` on cleaned text is refused with reason
   `search-term`, and the message says what to send instead, never the term: `ILIKE`, `LIKE`,
   `NOT ILIKE` or `NOT LIKE` on the column itself, read straight from its table in the same
@@ -2058,7 +2079,8 @@ proxy works the same way when it passes the `Host` header on.
   objects and `dblink`, and on MySQL and MariaDB `LOAD DATA`, `LOCK TABLES`, `CALL`,
   `PREPARE` and `mysql.user`, and what pseudogate answers on each database.
 - BigQuery dry-runs each query first and refuses it before it runs when it would
-  scan more than `max_bytes`; the real job also carries `maximum_bytes_billed`.
+  scan more than `max_bytes`; the real job also carries `maximum_bytes_billed`. A keyword
+  search on cleaned text runs as two queries, and their bytes together count.
 - Results stop at `max_rows` rows, with a note that rows were cut.
 - A query that runs longer than `query_timeout` seconds (30 by default; `--query-timeout`
   on the command line) is stopped: DuckDB interrupts it, Postgres stops it with
@@ -2104,7 +2126,7 @@ ranges, get no line. It is off unless set. A line holds:
 | `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in; null for `reveal` and `token` |
 | `token` | for `reveal`, the token looked up; absent otherwise |
 | `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
-| `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, with any conditions copied from the search's `WHERE`, one per different query; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql` and never written |
+| `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, with any conditions copied from the search's `WHERE`, one per different query; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql`, which on MySQL and MariaDB writes them into the statement the server receives, and never written here |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |
 | `parts` | the parts it read (see [A year or 3-digit ZIP beside a token](#a-year-or-3-digit-zip-beside-a-token)), each with its `table`, `column`, the `part_of` column and the `part`, `year` or `zip3`; absent when it read none |
@@ -2270,6 +2292,11 @@ says how it loads and compares.
   and cannot do), so a question that needs the stored value, such as each email's domain,
   cannot be answered from it: `split_part(email, '@', 2)` and the like are refused, since
   they would read the token.
+- A keyword search on a BigQuery column with a collation, such as `und:ci`, fails with
+  BigQuery's own error, since BigQuery's `MD5` does not take a collated value. The digests of a
+  search's second query travel in its statement on MySQL and MariaDB, and in its job's
+  parameters on BigQuery, so with `search_rows` raised far past its default a large match can
+  pass the server's `max_allowed_packet` or BigQuery's request size, and fails with that error.
 
 ## Privacy law
 
