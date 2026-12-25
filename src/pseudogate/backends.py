@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 
 from sqlglot import exp
@@ -242,11 +243,16 @@ def _sample_sql(
     """
     # A JSON column is read as its text: Postgres has no substring of json, and its driver would
     # hand back a parsed object, not the text the value scan classifies.
-    json_columns = {c.name for c in table.columns if is_json_type(c.type)}
-    cells = [
-        exp.cast(exp.column(c, quoted=True), exp.DataType.build("text")) if c in json_columns else exp.column(c, quoted=True)
-        for c in columns
-    ]
+    json_columns = {c.name for c in table.columns if is_json_type(c.type) or c.sample_as_json}
+    structured = {c.name for c in table.columns if c.sample_as_json}
+    cells = []
+    for name in columns:
+        cell = exp.column(name, quoted=True)
+        if name in structured:
+            cell = exp.Anonymous(this="to_json", expressions=[cell])
+        if name in json_columns:
+            cell = exp.cast(cell, exp.DataType.build("text"))
+        cells.append(cell)
     if cell_chars:
         cells = [exp.Substring(this=c, start=exp.Literal.number(1), length=exp.Literal.number(cell_chars)) for c in cells]
     query = exp.select(*cells)
@@ -319,14 +325,17 @@ class DuckDBBackend:
 
         self._duckdb = duckdb
         self.timeout = timeout
+        self._con = self._connect(path)
+        self._lock = threading.Lock()
+        self._hint_lock = threading.Lock()  # held by a hint query; close() waits for it
+
+    def _connect(self, path: str):
         # External access off: no file, URL or extension reads even if a path slips through.
-        self._con = duckdb.connect(
+        return self._duckdb.connect(
             path,
             read_only=True,
             config={"enable_external_access": False, "lock_configuration": True},
         )
-        self._lock = threading.Lock()
-        self._hint_lock = threading.Lock()  # held by a hint query; close() waits for it
 
     def load_catalog(self, schemas: list[str]) -> Catalog:
         with self._lock:
@@ -381,12 +390,15 @@ class DuckDBBackend:
                 keys.append((schema, table, column, schema, ref_table, ref))
         _mark_keys(catalog, keys)
 
+    def _query_scope(self, deadline: _Deadline) -> AbstractContextManager[_Deadline]:
+        return deadline
+
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         params = query.params(key)
         deadline = _Deadline(self._con, self.timeout)
         with self._lock:
             try:
-                with deadline:
+                with self._query_scope(deadline):
                     cursor = self._con.execute(query.sql, params)
                     columns = [d[0] for d in cursor.description]
                     types = [str(d[1]) for d in cursor.description]
@@ -394,10 +406,15 @@ class DuckDBBackend:
             except self._duckdb.Error as error:
                 if deadline.fired:
                     raise QueryTimeout(self.timeout) from None
-                raise DatabaseError(
-                    str(error), type_error=self._type_error(error), missing_column=self._missing_column(error)
-                ) from None
+                raise self._database_error(error, query=True) from None
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
+
+    def _database_error(self, error, *, query: bool = False) -> DatabaseError:
+        return DatabaseError(
+            str(error),
+            type_error=query and self._type_error(error),
+            missing_column=self._missing_column(error) if query else None,
+        )
 
     def _missing_column(self, error) -> MissingColumn | None:
         if not isinstance(error, self._duckdb.BinderException):
@@ -438,12 +455,12 @@ class DuckDBBackend:
         deadline = _Deadline(self._con, self.timeout)
         with self._lock:
             try:
-                with deadline:
+                with self._query_scope(deadline):
                     return self._con.execute(sql).fetchall()
             except self._duckdb.Error as error:
                 if deadline.fired:
                     raise QueryTimeout(self.timeout) from None
-                raise DatabaseError(str(error)) from None
+                raise self._database_error(error) from None
 
     def hint_rows(self, sql: str, rows: int) -> list[tuple]:
         """Up to ``rows`` rows of a schema hint query, stopped after HINT_SECONDS or query_timeout.
@@ -457,7 +474,7 @@ class DuckDBBackend:
                 with _Deadline(cursor, min(HINT_SECONDS, self.timeout)):
                     return cursor.execute(sql).fetchmany(rows)
             except self._duckdb.Error as error:
-                raise DatabaseError(str(error)) from None
+                raise self._database_error(error) from None
             finally:
                 # Closed only once the deadline is left, so its interrupt never reaches a closed cursor.
                 cursor.close()

@@ -111,6 +111,18 @@ def demo_duckdb(tmp_path_factory) -> Path:
     return build_demo_duckdb(tmp_path_factory.mktemp("demo") / "shop.duckdb")
 
 
+@pytest.fixture
+def export_shop(demo_duckdb):
+    def export(table: str, path: Path, options: str = "") -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        literal = str(path).replace("'", "''")
+        with duckdb.connect(str(demo_duckdb), read_only=True) as con:
+            con.execute(f"COPY {table} TO '{literal}' {options}")
+        return path
+
+    return export
+
+
 @pytest.fixture(scope="session")
 def raw_personal_values(demo_duckdb) -> list[str]:
     """Every raw personal value in the demo shop, read straight from the database."""

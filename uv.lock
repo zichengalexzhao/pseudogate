@@ -1652,6 +1652,7 @@ source = { editable = "." }
 dependencies = [
     { name = "anyio" },
     { name = "duckdb" },
+    { name = "fsspec" },
     { name = "keyring" },
     { name = "mcp" },
     { name = "pyjwt", extra = ["crypto"] },
@@ -1698,7 +1699,8 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anyio", specifier = ">=4.9" },
-    { name = "duckdb", specifier = ">=1.1" },
+    { name = "duckdb", specifier = ">=1.2" },
+    { name = "fsspec", specifier = ">=2024.6" },
     { name = "google-cloud-bigquery", marker = "extra == 'bigquery'", specifier = ">=3.20" },
     { name = "keyring", specifier = ">=25.7" },
     { name = "mcp", specifier = ">=2.3,<3" },
@@ -1718,7 +1720,7 @@ provides-extras = ["postgres", "bigquery", "presidio", "phi", "mysql"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "duckdb", specifier = ">=1.1" },
+    { name = "duckdb", specifier = ">=1.2" },
     { name = "en-core-web-lg", url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl" },
     { name = "google-cloud-bigquery", specifier = ">=3.20" },
     { name = "httpx2", specifier = ">=2.10" },

@@ -1,4 +1,6 @@
-"""Leak fuzzing: generated SELECT statements over the demo shop and clinic, in four setups.
+"""Leak fuzzing: generated SELECT statements over the demo shop and clinic.
+
+The DuckDB run also covers a folder of demo-shop exports with name detection.
 
 Intent (the leak-fuzz part of the plan): the hand-written bypass cases are few and nothing
 generates new ones. Each setup runs a seeded stream of statements through the gateway and fails
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -34,7 +37,10 @@ from leakfuzz import (
 
 from pseudogate.cli import build_gateway, parse_args
 from pseudogate.demo import CLINIC_CONFIG, DEMO_CONFIG
-from pseudogate.gateway import GatewayError
+from pseudogate.detect import detect_columns
+from pseudogate.files import FilesBackend
+from pseudogate.gateway import Gateway, GatewayError
+from pseudogate.tokens import TokenKey
 
 FIXED_SEED = 20240611
 SEED = os.environ.get("PSEUDOGATE_FUZZ_SEED", str(FIXED_SEED))
@@ -111,11 +117,32 @@ def test_generated_statements_leak_no_raw_value_and_fail_only_by_refusal(setup, 
         protected = protected_values(gateway, duck)
         assert protected, "the setup protects no value, so the fuzzer would check nothing"
         schema = schemas["clinic" if setup == "phi" else "shop"]
-        failures, stats = fuzz(gateway.run_query, DIALECT[backend], schema, protected, SEED, COUNT)
+        _assert_fuzz(gateway, schema, protected, setup, backend)
     finally:
         gateway.backend.close()
+
+
+@pytest.mark.skipif("duckdb" not in BACKENDS, reason="files use DuckDB")
+def test_generated_files_statements_leak_no_raw_value(demo_duckdb, tmp_path, export_shop, schemas):
+    """Intent (files-backend): generated DuckDB queries over files never reveal protected shop values."""
+    for table, extension in (
+        ("customers", "csv"), ("orders", "parquet"), ("newsletter_signups", "csv"), ("support_notes", "json")
+    ):
+        export_shop(table, tmp_path / f"{table}.{extension}")
+    with closing(FilesBackend(str(tmp_path))) as backend:
+        catalog = backend.load_catalog([])
+        detect_columns(catalog.tables, [], "names", False)
+        gateway = Gateway(backend, catalog, TokenKey(TEST_KEY.encode()))
+        protected = protected_values(gateway, demo_duckdb)
+        assert protected, "name detection protected no value in the files setup"
+        _assert_fuzz(gateway, schemas["shop"], protected, "files", "duckdb")
+
+
+def _assert_fuzz(gateway, schema, protected, setup, backend):
+    dialect = DIALECT[backend]
+    failures, stats = fuzz(gateway.run_query, dialect, schema, protected, SEED, COUNT)
     print(f"leak fuzz seed={SEED} count={COUNT} setup={setup} backend={backend} outcomes={dict(stats)}")
-    assert not failures, "\n".join(describe(f, seed=SEED, setup=setup, dialect=DIALECT[backend]) for f in failures)
+    assert not failures, "\n".join(describe(f, seed=SEED, setup=setup, dialect=dialect) for f in failures)
     assert stats["answered"] >= MIN_ANSWERED * COUNT, f"only {stats['answered']} of {COUNT} statements got a table: {dict(stats)}"
 
 
