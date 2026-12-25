@@ -283,7 +283,7 @@ def pattern(text: str) -> str:
         # The column comes again where the message writes SQL with it, never inside its own
         # words: a column named text must not turn "is text that" into "is <column> that".
         name = re.escape(subject.group(1))
-        text = re.sub(rf"^{name}|(?<![\w.]){name}(?= =|,|\)| as it is| is text| comes back)", "<column>", text)
+        text = re.sub(rf"^{name}|(?<![\w.]){name}(?= =|,|\)| as it is| is text| comes back| only as)", "<column>", text)
     text = _SOURCE_COLUMN.sub(r"\1 <column>", text)
     text = _ROW.sub("<row>", TOKEN_IN_TEXT.sub("<token>", text))
     text = _QUOTED.sub("<quoted>", text)

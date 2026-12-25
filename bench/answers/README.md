@@ -207,8 +207,11 @@ naming the lowest question id in each group as its example.
 Postgres. `--baseline bench/answers/public-baseline.json` makes the run exit 1 only when a
 question is changed and its baseline class is not; every other move is printed. The value scan
 reads a random sample of each column's rows at each start, so which columns it labels, and
-which queries are refused, moves between runs on the same data: across five runs,
-RANGE_PLACEHOLDER. The `answer-bench-public` workflow runs it on DuckDB and Postgres each week
+which queries are refused, moves between runs on the same data. Across five runs, same ranged
+from 144 to 161 on DuckDB and from 198 to 215 on Postgres, and refused with a way forward from
+209 to 225 and from 243 to 261; 79 questions on DuckDB and 95 on Postgres took more than one
+class. The baseline holds the two questions that came back changed on Postgres, 97 in every
+run and 290 in two of the five, so the run reports them and does not fail on them. The `answer-bench-public` workflow runs it on DuckDB and Postgres each week
 and when started by hand, and keeps the reports as an artifact. A new revision of BIRD
 Mini-Dev needs new pins in `bird.py` and a new baseline.
 

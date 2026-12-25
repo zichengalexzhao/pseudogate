@@ -6,3 +6,5 @@
 {"question_id": 5, "db_id": "pottery_club", "question": "Which events fire hotter than cone 6, and at which cone?", "evidence": "", "SQL": "SELECT event_name, cone FROM event WHERE cone > 6", "difficulty": "simple"}
 {"question_id": 6, "db_id": "pottery_club", "question": "When did the member with the last name Okoro join the club?", "evidence": "", "SQL": "SELECT \"Join Date\" FROM member WHERE last_name = 'Okoro'", "difficulty": "simple"}
 {"question_id": 7, "db_id": "pottery_club", "question": "What is the highest studio key?", "evidence": "", "SQL": "SELECT MAX(studio_key) FROM member", "difficulty": "simple"}
+{"question_id": 8, "db_id": "pottery_club", "question": "List the members' join dates, ordered by first name.", "evidence": "", "SQL": "SELECT \"Join Date\" FROM member ORDER BY first_name", "difficulty": "simple"}
+{"question_id": 9, "db_id": "pottery_club", "question": "List the members' join dates, ordered by last name.", "evidence": "", "SQL": "SELECT \"Join Date\" FROM member ORDER BY last_name", "difficulty": "simple"}

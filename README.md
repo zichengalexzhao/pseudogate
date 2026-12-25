@@ -1992,7 +1992,17 @@ licensed CC BY-SA 4.0, at revision `5b256b5a9c17478f06ed6912612e9a14d17065c8` of
 Face dataset `birdsql/bird_mini_dev`, with pseudogate serving each database with no config.
 One run:
 
-COUNTS_PLACEHOLDER
+| Class | DuckDB | Postgres |
+| --- | ---: | ---: |
+| Same | 157 | 211 |
+| Same through tokens | 21 | 26 |
+| Refused with a way forward | 215 | 253 |
+| Refused bare | 31 | 8 |
+| Changed | 0 | 2 |
+| Not measured | 76 | 0 |
+
+Not measured means the database itself rejected the gold SQL, as written and as sqlglot
+translates it to DuckDB's dialect.
 
 The counts move between runs, since the value scan samples rows at random. To rerun it, which
 downloads about 800 MB:
