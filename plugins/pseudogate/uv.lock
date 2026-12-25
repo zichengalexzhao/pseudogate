@@ -777,7 +777,7 @@ wheels = [
 
 [[package]]
 name = "pseudogate"
-version = "0.3.1"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -788,9 +788,9 @@ dependencies = [
     { name = "sqlglot" },
     { name = "uvicorn" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b9/ad/9d4822ba42b08edae1475049dfe897ecc98ba235096e4dbcd614b0b498e2/pseudogate-0.3.1.tar.gz", hash = "sha256:c291363ea189bb8437b6440e04c4b8aef465f0088dd7dd52d8c16a4f8a1bb2b5", size = 1051633, upload-time = "2026-12-23T16:34:36.066Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f7/aa/acbf3698f22f95793ce80263c895c98dc70afb0d297d60fd10e2a38de813/pseudogate-0.4.0.tar.gz", hash = "sha256:2d10ef0370bd1a6f16baec8b46146c58bacc4a7b867c1539a768a1884973644b", size = 1569734, upload-time = "2026-12-25T17:02:40.392Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/43/5d/d17659f416a38c47214ec7c2c006fac021aad35f08329ddeda4b807d13bb/pseudogate-0.3.1-py3-none-any.whl", hash = "sha256:48951618e060c2df9390a8d6c640b1db171c848fed3365715cd1b7d149c1fe33", size = 265015, upload-time = "2026-12-23T16:34:34.578Z" },
+    { url = "https://files.pythonhosted.org/packages/ca/a3/e7d0711150103565f2460358dd14c70e581f5febdba78616e4faa6a862a4/pseudogate-0.4.0-py3-none-any.whl", hash = "sha256:73ddc19365e3cf9f3459f1c893e48860d8704fc261f004452dc516d84849cb69", size = 567332, upload-time = "2026-12-25T17:02:38.912Z" },
 ]
 
 [package.optional-dependencies]
@@ -803,14 +803,14 @@ postgres = [
 
 [[package]]
 name = "pseudogate-plugin"
-version = "0.3.1"
+version = "0.4.0"
 source = { virtual = "." }
 dependencies = [
     { name = "pseudogate", extra = ["bigquery", "postgres"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "pseudogate", extras = ["postgres", "bigquery"], specifier = "==0.3.1" }]
+requires-dist = [{ name = "pseudogate", extras = ["postgres", "bigquery"], specifier = "==0.4.0" }]
 
 [[package]]
 name = "psycopg"

@@ -23,7 +23,7 @@ fact that is missing, and for secrets the user types themselves.
      secret settings, where they are marked secret. Ask the user to open that settings
      screen and enter them there.
    - **Everyone else** (a client with no pseudogate plugin): run
-     `uvx --python 3.12 --from 'pseudogate[postgres,bigquery]==0.3.1' pseudogate install --client CLIENT`
+     `uvx --python 3.12 --from 'pseudogate[postgres,bigquery]==0.4.0' pseudogate install --client CLIENT`
      with `--demo`, `--duckdb PATH`, `--postgres "postgresql://USER@HOST:5432/DB"` or
      `--mysql "mysql://USER@HOST:3306/DB"`. For MySQL or MariaDB, use `--from 'pseudogate[mysql]'`
      so the check can open the database.
@@ -33,7 +33,7 @@ fact that is missing, and for secrets the user types themselves.
      step. For BigQuery, Cursor, VS Code and Claude Desktop, which `install` does not cover,
      put the database and secrets in that client's settings as the plugin users do.
 3. **Check what it lists.** `pseudogate install` runs the check itself. A plugin user can
-   run `uvx --python 3.12 --from 'pseudogate[postgres,bigquery]==0.3.1' pseudogate check --postgres "postgresql://USER@HOST:5432/DB"`
+   run `uvx --python 3.12 --from 'pseudogate[postgres,bigquery]==0.4.0' pseudogate check --postgres "postgresql://USER@HOST:5432/DB"`
    (or `--mysql URL`, `--bigquery PROJECT` or `--duckdb PATH`) in a terminal. It lists the tables it would
    serve and which columns become tokens, prints no value or secret, and exits 0 when
    ready. A Postgres, MySQL or MariaDB that needs a password does not pass until the password is set, so use
