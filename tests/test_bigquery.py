@@ -19,7 +19,6 @@ Credentials.
 from __future__ import annotations
 
 import datetime
-import decimal
 import json
 import os
 import secrets
@@ -975,8 +974,9 @@ def test_live_the_year_part_gives_the_average_age_and_stays_out_of_select_star(b
     joined = gateway.run_query(
         f"SELECT * FROM customers c JOIN orders o ON o.customer_id = c.id WHERE c.id = {top} AND birth_date_year > 1900 LIMIT 1"
     )
-    # The 40 birth years in shop.sql sum to 78,889: 2026 - 78,889 / 40 = 53.775.
-    assert decimal.Decimal(table_rows(age)[0][0]) == decimal.Decimal("53.775")
+    # The 40 birth years in shop.sql sum to 78,889: 2026 - 78,889 / 40 = 53.775. BigQuery's AVG of
+    # an INT64 is a FLOAT64, so the answer is the nearest double, such as 53.77499999999999.
+    assert float(table_rows(age)[0][0]) == pytest.approx(53.775)
     assert table_rows(grouped) == [[year, "1"] for year in ("1992", "1993", "1994", "1995", "1999", "2003")]
     assert table_rows(named) == [[expected_token("DATE", TOP_CUSTOMER["birth_date"]), TOP_CUSTOMER["birth_date"][:4]]]
     customers = "id | full_name | email | phone | birth_date | city | signed_up_on"
