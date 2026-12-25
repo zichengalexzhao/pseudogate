@@ -100,6 +100,7 @@ COMPARISONS = (
     exp.Like, exp.ILike, exp.SimilarTo, exp.Glob, exp.RegexpLike, exp.RegexpILike,
     exp.StartsWith, exp.EndsWith, exp.Contains, exp.In, exp.Between,
 )
+_EQUALITIES = (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.NullSafeNEQ, exp.In)
 
 # Table clauses that stay on the raw table inside the token subquery: they choose
 # which rows or which version are read, or how, never which values come out. sqlglot writes
@@ -904,6 +905,9 @@ def _refuse_typed_filters(tree: exp.Expression, token_column) -> None:
                     f"typed value. Compare it with a token from an earlier result "
                     f"({name} = '{kind}_0123456789abcdef'), join on {name}, or count it with "
                     f"COUNT(DISTINCT {name}).",
+                    # A token matches only the whole value it was made from, so it can stand in
+                    # for a typed value in an equality, never in a range or a pattern.
+                    token_kind=kind if isinstance(node, _EQUALITIES) else None,
                 )
 
 

@@ -45,7 +45,7 @@ from .source import (
     postgres_target,
 )
 from .suggest import DEFAULT_SAMPLE_ROWS, render, suggest
-from .tokens import KEY_ENV, TOKEN_PATTERN, TokenKey
+from .tokens import KEY_ENV, TOKEN_PATTERN, TokenKey, check_kind
 from .valuescan import SAVED_FILE, ValueScan
 
 logger = logging.getLogger("pseudogate")
@@ -177,7 +177,8 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
             "`pseudogate serve-pg --help` to serve the same queries to Postgres clients, "
             "`pseudogate suggest --help` for the label suggestion command, "
             "`pseudogate flow --help` for the dbt check, "
-            "`pseudogate reveal --help` to see the value behind a token in your own terminal "
+            "`pseudogate reveal --help` to see the value behind a token in your own terminal, "
+            "`pseudogate token --help` to get the token for a value you know, in your own terminal, "
             "and `pseudogate check-env --help` for the credential check.",
         )
     _add_gateway_options(parser)
@@ -297,6 +298,35 @@ def parse_reveal_args(argv: list[str]) -> argparse.Namespace:
     for i, arg in enumerate(argv):
         normalized.append(arg)
         if arg == "--demo" and i + 1 < len(argv) and TOKEN_PATTERN.match(argv[i + 1]):
+            normalized.append("shop")
+    return parser.parse_intermixed_args(normalized)
+
+
+def parse_token_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="pseudogate token",
+        usage="pseudogate token KIND [VALUE ...] [the server's options]",
+        description="Print the token each value has under the server's key, for a person in their own terminal, "
+        "such as the token of a customer's email from a support ticket. It is the token a query returns for that "
+        "stored value, so a query can filter on it: WHERE email = 'EMAIL_...'. A match must be spelled the same as "
+        "the stored value, as the database writes it as text: Kenji.Bauer@example.com and kenji.bauer@example.com "
+        "get different tokens, and a date is written 1983-08-11. Give the values after KIND, or give none and type "
+        f"them at the prompt, so they stay out of your shell history. Give it {KEY_ENV} and the server's config "
+        "or PHI option. It refuses unless its input and output are a terminal, so an agent's shell tool cannot run "
+        f"it, and it refuses in PHI mode and when {KEY_ENV} is not set. It never prints the key and opens no "
+        "database, so other options have no effect. With an audit log set, it writes one line naming the kind and "
+        "how many values, never a value. Exit code 0 means it printed every token, 2 a refusal or an error.",
+    )
+    parser.add_argument("kind", metavar="KIND", help="the token's kind as tokens name it, such as EMAIL or PERSON")
+    parser.add_argument("values", nargs="*", metavar="VALUE", help="a value, such as kenji.bauer@example.com")
+    _add_gateway_options(parser)
+    # --demo takes an optional demo name, so argparse would read a value written right after it
+    # as that name and stop with "invalid choice".
+    normalized = []
+    for i, arg in enumerate(argv):
+        normalized.append(arg)
+        following = argv[i + 1] if i + 1 < len(argv) else "-"
+        if arg == "--demo" and following not in ("shop", "clinic") and not following.startswith("-"):
             normalized.append("shop")
     return parser.parse_intermixed_args(normalized)
 
@@ -1220,6 +1250,51 @@ def run_reveal(args: argparse.Namespace, environ, stdin, stdout) -> int:
             audit.close()
 
 
+def run_token(args: argparse.Namespace, environ, stdin, stdout) -> int:
+    """Print the token of each value and return the exit code: 0 when every token was printed,
+    2 for a refusal or an error, which one logged line explains, and 130 when the person stops
+    the prompt with Ctrl-C."""
+    from . import knowntoken
+    from .demo import DEMO_CONFIGS
+
+    # Checked first, so a run without a terminal reads no key and no value.
+    if not (_is_terminal(stdin) and _is_terminal(stdout)):
+        logger.error("%s", knowntoken.NO_TERMINAL)
+        return 2
+    try:
+        kind = check_kind(args.kind)
+        # A demo's own config is the one the server loads; the clinic's sets PHI mode.
+        config = args.config or (str(DEMO_CONFIGS[args.demo]) if args.demo else None)
+        settings = load_settings(config)
+        if _phi_mode(args, settings):
+            raise ValueError(knowntoken.PHI_MODE)
+        key, generated = TokenKey.from_env(environ)
+        if generated:
+            raise ValueError(knowntoken.KEY_UNSET)
+        values = args.values or knowntoken.read_values(kind, stdin, stdout)
+        if not values:
+            raise ValueError(knowntoken.NO_VALUES)
+        found = knowntoken.tokens(key, kind, values)
+        audit = _open_audit(args, settings)
+    except KeyboardInterrupt:
+        print(file=stdout)
+        return 130
+    except (ValueError, OSError) as error:
+        logger.error("%s", error)
+        return 2
+    try:
+        knowntoken.write_audit(audit, kind, found)
+    except knowntoken.AuditFailed as error:
+        logger.error("%s", error)
+        return 2
+    finally:
+        if audit is not None:
+            audit.close()
+    for line in knowntoken.lines(found, values):
+        print(line, file=stdout, flush=True)
+    return 0
+
+
 def prepare_sign_in(args: argparse.Namespace):
     """The token checker for serve-http, after reading the identity provider's metadata and keys."""
     from urllib.parse import urlsplit
@@ -1351,6 +1426,8 @@ def main(argv: list[str] | None = None) -> None:
         return
     if argv and argv[0] == "reveal":
         raise SystemExit(run_reveal(parse_reveal_args(argv[1:]), os.environ, sys.stdin, sys.stdout))
+    if argv and argv[0] == "token":
+        raise SystemExit(run_token(parse_token_args(argv[1:]), os.environ, sys.stdin, sys.stdout))
     if argv and argv[0] == "check-env":
         try:
             report, code = run_check_env(parse_check_env_args(argv[1:]))

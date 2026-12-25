@@ -62,6 +62,16 @@ REVEAL_NOTE_OVER_HTTP = (
     "Whoever runs this server can see the value behind a token by running pseudogate reveal TOKEN in their "
     "own terminal, with its settings; when the user asks who a token is, tell them to ask that person."
 )
+# Where reveal works, so does pseudogate token: a filter on a value the user knows, such as an
+# email, is refused, and its token is what the filter takes instead.
+TOKEN_NOTE = (
+    "The user can get the token for a value they already know by running pseudogate token KIND, such as "
+    "pseudogate token EMAIL, in their own terminal."
+)
+TOKEN_NOTE_OVER_HTTP = (
+    "Whoever runs this server can get the token for a value the user already knows by running pseudogate token "
+    "KIND, such as pseudogate token EMAIL, in their own terminal."
+)
 
 MCP_PATH = "/mcp"
 TITLES = {
@@ -211,7 +221,7 @@ def instructions(
 
     ``failed`` means a database is set but could not be served; it takes the place of the others.
     ``random_key`` says PSEUDOGATE_TOKEN_KEY is unset, so tokens last only until a restart, and
-    pseudogate reveal cannot look them up. ``http`` says people sign in over HTTP (serve-http).
+    neither pseudogate reveal nor pseudogate token works. ``http`` says people sign in over HTTP (serve-http).
     ``names_in_text`` False says fixed patterns clean text, without the presidio extra.
     """
     # "in PHI mode" is not repeated here: the stand-in rule and the line the user can be told already
@@ -241,6 +251,7 @@ def instructions(
         text += f"\n{RANDOM_KEY_NOTE}\n"
     elif dialect and not phi:
         text += f"{REVEAL_NOTE_OVER_HTTP if http else REVEAL_NOTE}\n"
+        text += f"{TOKEN_NOTE_OVER_HTTP if http else TOKEN_NOTE}\n"
     return text
 
 
