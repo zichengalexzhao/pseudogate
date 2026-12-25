@@ -19,6 +19,7 @@ import pytest
 import sqlglot
 from conftest import CLINIC_SCHEMA, CUSTOMER_COUNT, DETECTED_FILE, TEST_KEY, open_gateway, table_rows
 from test_parts import shop_with_year  # noqa: F401  (a fixture)
+from test_search_run import REPLY_LINE as SEARCH_LINE
 
 from pseudogate.catalog import Catalog
 from pseudogate.cli import build_gateway, parse_args
@@ -199,6 +200,39 @@ def test_the_audit_line_counts_the_groups_left_out(shop_source, monkeypatch, tmp
     grouped, refused = (json.loads(line) for line in log.read_text(encoding="utf-8").splitlines())
     assert (grouped["outcome"], grouped["rows"], grouped["hidden_groups"]) == ("ok", 7, 1)
     assert (refused["outcome"], refused["reason"]) == ("refused", "groups-only")
+
+
+@pytest.mark.parametrize(
+    ("marked", "sql", "rows", "ending"),
+    [
+        pytest.param(
+            ("support_notes", "customer_id"),
+            "SELECT count(*) AS notes FROM support_notes WHERE note ILIKE '%refund%'",
+            [],
+            "0 rows.\n1 group held fewer than 2 people and was left out",
+            id="count-of-matching-notes",
+        ),
+        pytest.param(
+            ("customers", "id"),
+            "SELECT c.city, count(*) AS notes FROM customers c JOIN support_notes s ON s.customer_id = c.id "
+            "WHERE NOT s.note ILIKE '%refund%' GROUP BY c.city ORDER BY notes DESC, c.city",
+            [["Lakeview", "2"]],
+            "1 row.\n1 group held fewer than 2 people and was left out",
+            id="cities-of-notes-not-matching",
+        ),
+    ],
+)
+def test_a_keyword_search_on_a_marked_table_leaves_out_small_groups(gateway, marked, sql, rows, ending):
+    # A keyword search answers from a second query, built after the rewrite added the people counts.
+    # Typed from src/pseudogate/demo/shop.sql: the one note matching refund is customer 5's. The
+    # four others are customer 1's and customer 3's in Lakeview and two of customer 7's in Milltown.
+    table, person = marked
+    mark(gateway, **{table: Rule(person, 2)})
+    text = gateway.run_query(sql)
+    assert table_rows(text) == rows
+    assert text.endswith(
+        f"{ending}: {name(gateway, table)} answers only in groups of at least 2 people.\n{SEARCH_LINE}"
+    )
 
 
 def test_a_search_stopped_on_a_marked_table_does_not_say_how_many_texts_the_table_holds(gateway, monkeypatch):
@@ -633,10 +667,11 @@ def test_a_year_part_groups_a_marked_table_like_a_column(shop_with_year):
 )
 def test_a_part_name_read_two_ways_is_refused(shop_with_year, sql, problem):
     # A part such as birth_date_year is a column of the subquery the rewrite reads in the table's
-    # place, though the table lists no column of that name. MariaDB grouped the first by the year
-    # and answered one customer's city in each year; MySQL without ONLY_FULL_GROUP_BY grouped the
-    # second by signed_up_on alone and the third by c's year, and each answered one customer's year
-    # in each group. DuckDB and Postgres refused all three themselves.
+    # place, though the table lists no column of that name. Unchecked, MariaDB grouped the first by
+    # the year and answered one customer's city in each year; MySQL without ONLY_FULL_GROUP_BY grouped
+    # the second by signed_up_on alone and answered one customer's year in each group; both grouped
+    # the third by c's year and answered one of d's years in each. DuckDB and Postgres rejected the
+    # first and third themselves and grouped the second by both columns.
     mark(shop_with_year, customers=Rule("id", 2))
     with pytest.raises(GatewayError) as refused:
         shop_with_year.run_query(sql)
