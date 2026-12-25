@@ -76,7 +76,7 @@ def test_the_demo_is_ready_with_one_line_per_fact(capsys, monkeypatch):
     assert lines[1] == f"tables: 4 served from main: {', '.join(DEMO_TABLES)}"
     assert [line for line in lines if line.startswith("token: ")] == DEMO_TOKENS
     assert "key: PSEUDOGATE_TOKEN_KEY is set" in lines
-    assert any(line.startswith("extras: columns are checked by name only") for line in lines)
+    assert any(line.startswith("extras: text columns are checked for email addresses and phone numbers by fixed patterns, and names inside text are found only with the presidio extra") for line in lines)
     assert "credentials: the DuckDB file is outside this folder, so an agent working here does not find it" in lines
     assert set(statuses(out)) == {"ok", "warn"}
     assert out[-1] == "ready: an MCP client can start pseudogate with these settings"
@@ -384,7 +384,7 @@ def test_a_missing_duckdb_file_named_inside_the_agents_folder_is_one_problem_lin
 
 def test_value_detection_in_the_config_makes_missing_presidio_a_problem_without_the_driver(capsys, monkeypatch, shell):
     # With detect: values the server stops without presidio, so check must not say it would
-    # check columns by name only, even when the database's driver is missing too.
+    # check text by fixed patterns instead, even when the database's driver is missing too.
     from pseudogate.freetext import Detector
 
     monkeypatch.setattr("pseudogate.cli.Detector", Detector)

@@ -9,7 +9,7 @@ a foreign key the catalog holds fails.
 from __future__ import annotations
 
 import pytest
-from conftest import CUSTOMER_COUNT, ORDER_DATES, STATUS_VALUES, TEST_KEY, open_gateway
+from conftest import CUSTOMER_COUNT, DETECTED_FILE, ORDER_DATES, STATUS_VALUES, TEST_KEY, open_gateway
 
 from pseudogate.catalog import Catalog, Column, Table
 from pseudogate.gateway import Gateway
@@ -307,7 +307,9 @@ def test_startup_does_not_wait_and_a_table_shows_hints_once_all_are_read(demo_du
 
     monkeypatch.setattr(DuckDBBackend, "hint_rows", held)
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
-    gateway = build_gateway(parse_args(["--duckdb", str(demo_duckdb), "--config", str(DEMO_CONFIG)]))
+    gateway = build_gateway(
+        parse_args(["--duckdb", str(demo_duckdb), "--config", str(DEMO_CONFIG), "--detected-file", str(DETECTED_FILE[0])])
+    )
     try:
         assert reached.wait(10)
         text = gateway.schema()
@@ -319,7 +321,8 @@ def test_startup_does_not_wait_and_a_table_shows_hints_once_all_are_read(demo_du
     assert gateway.hints.join(10)
     orders = _line(gateway.schema(), "orders")
     assert ORDER_DATES in orders and STATUS_VALUES in orders
-    assert threads == {"pseudogate-value-hints"}  # no value scan runs without Presidio
+    # Hints are read once the value scan, which runs without the presidio extra too, ends.
+    assert threads == {"pseudogate-value-scan"}
     gateway.backend.close()
 
 

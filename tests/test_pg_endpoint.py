@@ -547,8 +547,9 @@ def test_serve_pg_says_why_it_could_not_start(demo_duckdb, monkeypatch, tmp_path
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "pseudogate-test-key-0123456789")
     monkeypatch.setenv(PASSWORD_ENV, secrets.token_urlsafe(24))
     missing = tmp_path / "missing.pem"
+    saved = tmp_path / "pseudogate.detected.yaml"
     with pytest.raises(SystemExit) as stopped:
-        main(["serve-pg", "--duckdb", str(demo_duckdb), "--port", "0",
+        main(["serve-pg", "--duckdb", str(demo_duckdb), "--port", "0", "--detected-file", str(saved),
               "--tls-cert", str(missing), "--tls-key", str(missing)])
     assert stopped.value.code == 2
     assert f"could not load the TLS certificate {missing} and key {missing}" in caplog.text
@@ -556,7 +557,7 @@ def test_serve_pg_says_why_it_could_not_start(demo_duckdb, monkeypatch, tmp_path
     with socket.create_server(("127.0.0.1", 0)) as taken:
         port = taken.getsockname()[1]
         with pytest.raises(SystemExit) as stopped:
-            main(["serve-pg", "--duckdb", str(demo_duckdb), "--port", str(port)])
+            main(["serve-pg", "--duckdb", str(demo_duckdb), "--port", str(port), "--detected-file", str(saved)])
     assert stopped.value.code == 2
     assert f"could not listen on 127.0.0.1 port {port}" in caplog.text
 
@@ -574,7 +575,7 @@ def test_serve_pg_reads_the_database_from_pseudogate_source(demo_duckdb, monkeyp
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "pseudogate-test-key-0123456789")
     monkeypatch.setenv(PASSWORD_ENV, secrets.token_urlsafe(24))
     monkeypatch.setenv(SOURCE_ENV, f"duckdb:{demo_duckdb}")
-    main(["serve-pg", "--port", "0"])
+    main(["serve-pg", "--port", "0", "--detected-file", str(tmp_path / "pseudogate.detected.yaml")])
     assert served == [SERVED]
     missing = tmp_path / "missing.duckdb"
     monkeypatch.setenv(SOURCE_ENV, f"duckdb:{missing}")
@@ -634,11 +635,12 @@ def _lan_blocks_inbound(lan: str) -> bool:
     return False
 
 
-def test_it_listens_on_localhost_unless_told_otherwise(demo_duckdb, monkeypatch, caplog):
+def test_it_listens_on_localhost_unless_told_otherwise(demo_duckdb, monkeypatch, tmp_path, caplog):
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", "pseudogate-test-key-0123456789")
     monkeypatch.setenv(PASSWORD_ENV, secrets.token_urlsafe(24))
     lan = _lan_address()
-    server = build_endpoint(parse_serve_pg_args(["--duckdb", str(demo_duckdb), "--port", "0"]))
+    saved = str(tmp_path / "pseudogate.detected.yaml")
+    server = build_endpoint(parse_serve_pg_args(["--duckdb", str(demo_duckdb), "--port", "0", "--detected-file", saved]))
     server.start()
     try:
         assert server._socket.getsockname()[0] == "127.0.0.1"
@@ -653,7 +655,9 @@ def test_it_listens_on_localhost_unless_told_otherwise(demo_duckdb, monkeypatch,
     if _lan_blocks_inbound(lan):
         pytest.skip("this computer blocks inbound connections to its own LAN address, even to a bare socket")
     caplog.set_level(logging.WARNING, logger="pseudogate")
-    wide = build_endpoint(parse_serve_pg_args(["--duckdb", str(demo_duckdb), "--port", "0", "--host", "0.0.0.0"]))
+    wide = build_endpoint(
+        parse_serve_pg_args(["--duckdb", str(demo_duckdb), "--port", "0", "--host", "0.0.0.0", "--detected-file", saved])
+    )
     wide.start()
     try:
         socket.create_connection((lan, wide.port), timeout=5).close()
@@ -869,6 +873,29 @@ def test_free_text_is_cleaned_through_the_endpoint(backend_source, monkeypatch, 
     phone = expected_token("PHONE", TOP_CUSTOMER["phone"])
     assert note == f"{KENJI} called from {phone} about a late parcel. Send the update to {KENJI_EMAIL}."
 
+
+
+# Intent: without the presidio extra, the value scan finds the email address and phone number in
+# the demo note by fixed patterns, and serve-pg returns their tokens, refuses a filter on the note
+# and describes it as text whose names come back as stored.
+def test_without_presidio_the_endpoint_cleans_the_note_and_says_names_stay(presidio_missing, endpoint, gateway, monkeypatch):
+    sent = watch_database(gateway, monkeypatch)
+    with endpoint.connect() as conn:
+        (note,) = conn.execute("SELECT note FROM support_notes WHERE id = 1").fetchone()
+        (described,) = conn.execute(
+            "SELECT col_description(c.oid, a.attnum) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+            "WHERE c.relname = 'support_notes' AND a.attname = 'note'"
+        ).fetchone()
+        before = list(sent)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="pseudogate cleans"):
+            conn.execute("SELECT id FROM support_notes WHERE note LIKE '%kenji%'")
+        assert sent == before
+    phone = expected_token("PHONE", TOP_CUSTOMER["phone"])
+    assert note == f"Kenji Bauer called from {phone} about a late parcel. Send the update to {KENJI_EMAIL}."
+    assert described.startswith(  # then the column's own comment
+        "Email addresses, phone numbers, card numbers, IP addresses, street addresses and secrets inside this text "
+        "come back as tokens; names come back as stored."
+    )
 
 
 @pytest.fixture

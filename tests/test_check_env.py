@@ -216,6 +216,8 @@ def warnings_at_start(caplog, *args: str) -> list[str]:
     """The warnings the gateway logs as it starts, with the given source options."""
     with caplog.at_level(logging.WARNING, logger="pseudogate"):
         gateway = build_gateway(parse_args([*args, "--detected-file", str(DETECTED_FILE[0])]))
+    if gateway.scan:
+        gateway.scan.stop()  # as the server does before it closes the backend the scan reads from
     gateway.backend.close()
     return [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
 

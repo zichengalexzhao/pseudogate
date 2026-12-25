@@ -4,6 +4,8 @@ The gateway uses it to give each name, email address and phone number the token 
 value gets in a labeled column, and to tokenize street addresses, card numbers, IP addresses
 and secrets as well. ``pseudogate suggest`` and value detection use its name, email and phone
 finder. Presidio runs in this process on rows already read, so no text goes to a service.
+Without the presidio extra, PatternDetector finds email addresses, phone numbers, card
+numbers and IP addresses by fixed patterns instead, and no names.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import bisect
 import dataclasses
 import hashlib
+import ipaddress
 import json
 import re
 import threading
@@ -44,6 +47,13 @@ MAX_CELL_CHARS = 200_000
 WITHHELD = "[withheld: text too long to clean]"
 # Texts whose spans are kept, by hash, so text repeated across rows, such as a system prompt, is read once.
 CACHE_ENTRIES = 4096
+# What cleaning replaces without the presidio extra: PatternDetector's kinds and the _PATTERNS below.
+PATTERN_FINDS = "email addresses, phone numbers, card numbers, IP addresses, street addresses and secrets"
+# What the agent and the owner are told when PatternDetector cleans text.
+NAMES_NEED_PRESIDIO = (
+    "Names inside text are found only with the presidio extra, which this server runs without, so a name in "
+    f"cleaned text comes back as stored; {PATTERN_FINDS} there come back as tokens."
+)
 
 
 class DetectionError(RuntimeError):
@@ -57,19 +67,13 @@ class Span:
     kind: str
 
 
-class Detector:
-    def __init__(self, analyzer=None):
-        self._analyzer = analyzer or _load_analyzer()
+class _Finder:
+    """What value detection and cleaning call: ``spans`` of the given entities, and ``find``."""
+
+    finds_names = True  # read through finds_names(), as other finders, such as phitext.AsDetector, lack it
 
     def spans(self, text: str, entities: dict[str, str] = ENTITY_KINDS) -> list[Span]:
-        """Every span Presidio finds of the given entities, in token kinds, overlapping ones included."""
-        try:
-            found = self._analyzer.analyze(
-                text=text, language="en", entities=list(entities), score_threshold=MIN_SCORE
-            )
-        except Exception as error:
-            raise DetectionError(f"Presidio failed with {type(error).__name__}") from None
-        return [Span(r.start, r.end, entities[r.entity_type]) for r in found if r.entity_type in entities]
+        raise NotImplementedError
 
     def find(self, text: str) -> list[Span]:
         """Non-overlapping spans of names, emails and phones, with any token already in the text cut out of them."""
@@ -83,6 +87,121 @@ class Detector:
 
     def find_all(self, texts: list[str]) -> list[list[Span]]:
         return [self.find(text) for text in texts]
+
+
+def finds_names(finder) -> bool:
+    """Whether a finder, or a Cleaner, finds names; only PatternDetector, and a Cleaner using it, do not."""
+    return getattr(finder, "finds_names", True)
+
+
+class Detector(_Finder):
+    def __init__(self, analyzer=None):
+        self._analyzer = analyzer or _load_analyzer()
+
+    def spans(self, text: str, entities: dict[str, str] = ENTITY_KINDS) -> list[Span]:
+        """Every span Presidio finds of the given entities, in token kinds, overlapping ones included."""
+        try:
+            found = self._analyzer.analyze(
+                text=text, language="en", entities=list(entities), score_threshold=MIN_SCORE
+            )
+        except Exception as error:
+            raise DetectionError(f"Presidio failed with {type(error).__name__}") from None
+        return [Span(r.start, r.end, entities[r.entity_type]) for r in found if r.entity_type in entities]
+
+
+# PatternDetector's patterns. Each is written to keep a match whole and stop at a sentence's
+# end. A phone number must hold as many digits as one does, a card number must pass the Luhn
+# checksum and an IP address must parse, so dates such as 05.12.2024 or 2024-05-12, clock
+# times and three-part versions are not taken for one, nor is a bare run of digits taken for
+# a phone number. A number written the way a phone number or an IP address is written, such
+# as 0123-456-789 or 1.0.0.1, is.
+_EMAIL = re.compile(
+    # A match starts only where a run of the characters an address may hold starts: starting
+    # at every letter inside a long run, such as a-a-a-..., took minutes on a long cell. Dots
+    # and marks at the run's start, such as a quote, are matched outside the address group,
+    # as Presidio leaves them out; inside it, as in Presidio's pattern, dots may stand anywhere
+    # but at either end of the part before the @.
+    r"(?<![\w.!#$%&'*+/=?^`{|}~-])[.!#$%&'*+/=?^`{|}~-]*"
+    r"(?P<address>\w(?:[\w.!#$%&'*+/=?^`{|}~-]*[\w!#$%&'*+/=?^`{|}~-])?"
+    r"@\w(?:[\w-]*\w)?(?:\.\w(?:[\w-]*\w)?)*\.[^\W\d_]{2,})(?![\w-]|\.\w)"
+)
+_PHONE = re.compile(
+    r"(?<![\w+./-])(?:"
+    # With a country code: +1-202-555-0106, +44 20 7946 0958. The digit runs are possessive, so a
+    # long run of digits is cut one way only instead of every way, which took seconds on a long cell.
+    r"\+\d{1,3}+(?:[ .-]?\(\d{1,4}+\))?(?:[ .-]?\d{1,4}+){1,6}"
+    r"|(?:1[ .-])?(?:\([2-9]\d{2}\)[ .-]?|[2-9]\d{2}[ .-])[2-9]\d{2}[ .-]\d{4}"  # North American: (202) 555-0106
+    r"|0\d{1,4}(?:[ -]\d{2,8}){1,4}"  # national, after a trunk 0: 020 7946 0958, 07700 900123, 01 23 45 67 89
+    r")(?![\w:/-]|[.,]\d)"
+)
+# Digits a phone number holds: E.164 allows at most 15; a national one with its leading 0 has 10 or 11.
+_PHONE_DIGITS = {"+": range(8, 16), "0": range(10, 12)}
+_CARD = re.compile(  # Presidio's card pattern; a match counts only when it passes the Luhn checksum
+    r"\b(?!1\d{12}(?!\d))(?:4\d{3}|5[0-5]\d{2}|6\d{3}|1\d{3}|3\d{3})[- ]?\d{3,4}[- ]?\d{3,4}[- ]?\d{3,5}\b"
+)
+_IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w]|\.\d)")
+# Any run of hex digits, colons and dots up to the longest written address; _ipv6_spans keeps
+# the ones that parse.
+_IPV6 = re.compile(r"(?<![\w:.])[0-9A-Fa-f:.]{2,45}(?![\w:.])")
+
+
+def _phone(match: re.Match) -> bool:
+    digits = sum(c.isdigit() for c in match.group())
+    allowed = _PHONE_DIGITS.get(match.group()[0])
+    return allowed is None or digits in allowed
+
+
+def _luhn(number: str) -> bool:
+    digits = [int(c) for c in number if c.isdigit()]
+    total = sum(digits[-1::-2]) + sum(sum(divmod(2 * d, 10)) for d in digits[-2::-2])
+    return total % 10 == 0
+
+
+def _ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _ipv6_spans(text: str) -> list[tuple[int, int]]:
+    found = []
+    for match in _IPV6.finditer(text):
+        start, end = match.span()
+        while end > start and text[end - 1] == ".":  # a sentence's last period
+            end -= 1
+        candidate = text[start:end]
+        # "::" alone is no address anyone wrote down, and a clock time such as 12:30:45 fails to parse.
+        if candidate.count(":") >= 2 and any(c not in ":." for c in candidate) and _ip(candidate):
+            found.append((start, end))
+    return found
+
+
+class PatternDetector(_Finder):
+    """Email addresses, phone numbers, card numbers and IP addresses found by fixed patterns.
+
+    It needs no extra install, so a server without the presidio extra uses it to check text
+    columns by their values and to clean them. It finds no names: a name inside text comes
+    back as stored. Its phone pattern finds a number written with a country code, a North
+    American number with separators and a national number after a trunk 0; a number written
+    as bare digits, such as 2025550106, is not found.
+    """
+
+    finds_names = False
+
+    def spans(self, text: str, entities: dict[str, str] = ENTITY_KINDS) -> list[Span]:
+        found: list[tuple[int, int, str]] = []
+        if "EMAIL_ADDRESS" in entities:
+            found += [(*m.span("address"), "EMAIL_ADDRESS") for m in _EMAIL.finditer(text)]
+        if "PHONE_NUMBER" in entities:
+            found += [(*m.span(), "PHONE_NUMBER") for m in _PHONE.finditer(text) if _phone(m)]
+        if "CREDIT_CARD" in entities:
+            found += [(*m.span(), "CREDIT_CARD") for m in _CARD.finditer(text) if _luhn(m.group())]
+        if "IP_ADDRESS" in entities:
+            found += [(*m.span(), "IP_ADDRESS") for m in _IPV4.finditer(text) if _ip(m.group())]
+            found += [(*span, "IP_ADDRESS") for span in _ipv6_spans(text)]
+        return [Span(start, end, entities[entity]) for start, end, entity in found]
 
 
 def _load_analyzer():
@@ -302,6 +421,10 @@ class _Names:
         A word is matched in any casing ("ines" after "Ines Weber"), except a common word such as
         "will" or "may", which is matched only as the name spells it.
         """
+        if not self._full:
+            # No full name was found, as always with the fixed patterns. chatnames needs Presidio
+            # and spaCy, which a plain install lacks, so it is imported only when a name is.
+            return []
         if self._pattern is None:
             from .chatnames import NOT_A_NAME
 
@@ -426,12 +549,16 @@ class _Walk:
 class Cleaner:
     """Replaces personal data inside text cells with tokens from the server's key."""
 
-    def __init__(self, key: TokenKey, detector: Detector):
+    def __init__(self, key: TokenKey, detector: _Finder):
         self.key = key
         self.detector = detector
         # Keyed by a hash so the raw text is not kept after the query that read it.
         self._cache: OrderedDict[bytes, tuple[Span, ...]] = OrderedDict()
         self._lock = threading.Lock()
+
+    @property
+    def finds_names(self) -> bool:
+        return finds_names(self.detector)
 
     def clean_text(self, text: str, mark: str | None = None) -> str:
         return self.clean_value(text, mark)

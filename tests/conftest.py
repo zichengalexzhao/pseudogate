@@ -25,6 +25,7 @@ import hashlib
 import hmac
 import os
 import secrets
+import sys
 import threading
 import time
 from concurrent.futures import Future
@@ -432,15 +433,27 @@ def detector():
 
 @pytest.fixture(autouse=True)
 def plain_install(monkeypatch):
-    """Tests start as on a plain install; a test that wants Presidio patches its own detector in.
-
-    Loading the spaCy model takes seconds and would turn on value checks, which run in the background.
+    """Tests start as on a plain install, where value checks find text by fixed patterns; a test
+    that wants Presidio patches its own detector in, as loading the spaCy model takes seconds.
     """
 
     def missing():
         raise RuntimeError("presidio is not installed")
 
     monkeypatch.setattr("pseudogate.cli.Detector", missing)
+
+
+@pytest.fixture
+def presidio_missing(monkeypatch):
+    """presidio and spaCy cannot be imported, as on a plain install. They are installed here for
+    the tests that need them, so without this a plain-install path that imports them still passes."""
+    blocked = ("presidio_analyzer", "presidio_anonymizer", "spacy")
+    # A submodule an earlier test imported stays in sys.modules, and `from spacy.lang.en.stop_words
+    # import STOP_WORDS` takes it from there without looking at spacy, so it is blocked too.
+    for name in [*blocked, *(key for key in sys.modules if key.split(".")[0] in blocked)]:
+        monkeypatch.setitem(sys.modules, name, None)
+    # Imported again under the lines above, as a person's server would import it.
+    monkeypatch.delitem(sys.modules, "pseudogate.chatnames", raising=False)
 
 
 @pytest.fixture(autouse=True)

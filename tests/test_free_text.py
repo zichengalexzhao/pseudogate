@@ -128,10 +128,17 @@ def test_a_token_already_in_the_text_is_left_alone(cleaning_gateway):
     assert table_rows(reply) == [[f"Write to {KENJI_EMAIL}"]]
 
 
-def test_without_the_option_notes_are_returned_as_stored(backend_source, monkeypatch):
-    gateway = open_gateway(*backend_source, monkeypatch=monkeypatch)
+def test_detect_names_without_the_option_returns_notes_as_stored(backend_source, tmp_path, monkeypatch):
+    # What an owner sets to keep notes as stored on an install without the presidio extra, where
+    # the value scan would otherwise find the email address and phone number in them.
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text("detect: names\n", encoding="utf-8")
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    gateway = build_gateway(parse_args([f"--{backend_source[0]}", backend_source[1], "--config", str(config)]))
     try:
-        assert TOP_CUSTOMER["email"] in notes(gateway, "id = 1")[0]
+        assert notes(gateway, "id = 1") == [
+            "Kenji Bauer called from +1-202-555-0106 about a late parcel. Send the update to kenji.bauer@example.com."
+        ]
     finally:
         gateway.backend.close()
 
@@ -610,7 +617,7 @@ def test_a_token_column_joined_to_a_note_marks_the_name_after_the_token(backend_
         ),
         ("SELECT CASE WHEN status = 'paid' THEN status END, max(total) FILTER (WHERE status = 'x') FROM orders", ()),
         ("SELECT coalesce(status, ''), CAST(total AS VARCHAR(20)), upper(status) FROM orders", ()),
-        ("SELECT substr(note, 1, 40), left(note, 3), right(note, 2), trim(note), initcap(note) FROM support_notes", ()),
+        ("SELECT substr(city, 1, 40), left(city, 3), right(city, 2), trim(city), initcap(city) FROM customers", ()),
         ("SELECT * EXCLUDE (id) FROM orders", ()),  # a star it cannot follow, but nothing built
         ("SELECT * REPLACE (upper(status) AS status) FROM orders", ()),
         ("SELECT to_json(c) FROM customers c", ()),  # a catalog table read whole

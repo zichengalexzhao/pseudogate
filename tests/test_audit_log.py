@@ -34,9 +34,16 @@ REJECTED_SQL = "SELECT CAST(city AS INTEGER) FROM customers"  # the database's e
 # Queries the database rejects over stored text. MySQL and MariaDB read text that is not a number
 # as 0 instead of failing, so there the subtraction after the cast fails.
 REJECTED_OVER_TEXT = {
-    "duckdb": (REJECTED_SQL, "SELECT CAST(note AS INTEGER) FROM support_notes"),
-    "postgres": (REJECTED_SQL, "SELECT CAST(note AS INTEGER) FROM support_notes"),
-    "mysql": ("SELECT CAST(city AS UNSIGNED) - 1 FROM customers", "SELECT CAST(note AS UNSIGNED) - 1 FROM support_notes"),
+    "duckdb": REJECTED_SQL,
+    "postgres": REJECTED_SQL,
+    "mysql": "SELECT CAST(city AS UNSIGNED) - 1 FROM customers",
+}
+# The value scan finds email addresses and phone numbers in the note, even without the presidio
+# extra, so a cast of it is refused before the database runs it.
+NOTE_CAST = {
+    "duckdb": "SELECT CAST(note AS INTEGER) FROM support_notes",
+    "postgres": "SELECT CAST(note AS INTEGER) FROM support_notes",
+    "mysql": "SELECT CAST(note AS UNSIGNED) - 1 FROM support_notes",
 }
 FIELDS = [
     "time", "client", "user", "tool", "outcome", "reason", "sql", "rewritten_sql", "tables", "columns",
@@ -142,15 +149,16 @@ def test_the_log_holds_no_stored_value(shop_source, monkeypatch, tmp_path):
             gateway.describe_table(table)
             gateway.run_query(f"SELECT * FROM {table}")
         gateway.run_query(f"SELECT full_name, email, phone, birth_date, city FROM customers WHERE id = {TOP_CUSTOMER['id']}")
-        for rejected in REJECTED_OVER_TEXT[shop_source[0]]:
-            with pytest.raises(GatewayError, match="The database rejected the query"):
-                gateway.run_query(rejected)
+        with pytest.raises(GatewayError, match="The database rejected the query"):
+            gateway.run_query(REJECTED_OVER_TEXT[shop_source[0]])
+        with pytest.raises(GatewayError, match="pseudogate cleans after the query runs"):
+            gateway.run_query(NOTE_CAST[shop_source[0]])
     finally:
         gateway.backend.close()
         gateway.audit.close()
 
     written = lines(log)
-    assert [line["outcome"] for line in written] == ["ok"] * 9 + ["error"] * 2
+    assert [(line["outcome"], line["reason"]) for line in written] == [("ok", None)] * 9 + [("error", None), ("refused", "free-text")]
     # The time field is the clock's, and a demo date could fall on today.
     text = "\n".join(json.dumps({k: v for k, v in line.items() if k != "time"}, ensure_ascii=False) for line in written)
     values = demo_values()
@@ -210,6 +218,7 @@ def test_a_config_path_turns_the_log_on_beside_the_config(tmp_path, demo_duckdb,
     gateway = build_gateway(
         parse_args(["--duckdb", str(demo_duckdb), "--config", str(config), "--detected-file", str(DETECTED_FILE[0])])
     )
+    gateway.scan.join()  # the value scan still reads from the backend this test closes
     gateway.run_query("SELECT count(*) FROM orders")
     gateway.audit.close()
     gateway.backend.close()

@@ -181,9 +181,10 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--edge);
     and pseudogate refuses anything else before the database is called. A column labelled
     personal, or matched by name, comes back as a token the database computes with a keyed
     hash, so its raw values never leave the database.</li>
-    <li><strong>A guess.</strong> A column nobody labelled is found by its name and, if you turn
-    it on, by its values and free-text cleaning, which can miss. A column it does not find comes
-    back as stored.</li>
+    <li><strong>A guess.</strong> A column nobody labelled is found by its name and by a sample of
+    its values, which can miss. Without the presidio extra, the values are checked for email
+    addresses and phone numbers by fixed patterns, and names inside text are not found. A column
+    it does not find comes back as stored.</li>
     <li><strong>Not covered.</strong> An agent, tool or script with its own database connection
     goes around it. Tokens are pseudonyms, not anonymous data: the same person has the same token
     in every query, and other columns can still point at someone.</li>

@@ -27,7 +27,8 @@ does not match comes back as stored.
   CTE or subquery gives the column. Sort by another column.
 - Columns that are not marked come back as they are, except a column named like a secret, such as `api_key` or `password_hash`. The owner hid it: it is left out of results, and a query that names it is refused. List it under `public:` to serve it as stored.
 - Free-text cells can hold names, emails and phone numbers; with free-text cleaning on,
-  those parts come back as the same kinds of tokens.
+  those parts come back as the same kinds of tokens. Without the presidio extra, cleaning
+  finds no names, and `schema` says so.
 - A text column marked "detected by values" is cleaned after the query runs, so SQL can
   only select, group, count and test it for `NULL`. A reply shows a cell's first 197
   characters; read on with `substr(column, 198, 200)` in the outermost select list.
