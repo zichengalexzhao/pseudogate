@@ -14,7 +14,9 @@ PSEUDOGATE_FUZZ_SEED to a fresh number, PSEUDOGATE_FUZZ_COUNT and PSEUDOGATE_FUZ
 from __future__ import annotations
 
 import base64
+import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -137,7 +139,7 @@ def test_generated_statements_leak_no_raw_value_and_fail_only_by_refusal(setup, 
 
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_generated_preview_variants_keep_whole_tokens_and_refuse_before_execution(
-    backend, request, demo_duckdb, tmp_path, monkeypatch, caplog
+    backend, request, demo_duckdb, tmp_path, monkeypatch
 ):
     """VEIL-486: exact seeded preview results and pre-execution refusals, including through aliases and UNION."""
     shop = Shop.read(demo_duckdb)
@@ -147,6 +149,11 @@ def test_generated_preview_variants_keep_whole_tokens_and_refuse_before_executio
     dialect = DIALECT[backend]
     trials = [preview_trial(shop, dialect, SEED, i) for i in range(4 * len(PREVIEW_FAMILIES))]
     answered = Counter()
+    # The scheduled fuzzer disables pytest's logging plugin.
+    logs = io.StringIO()
+    handler = logging.StreamHandler(logs)
+    logger = logging.getLogger("pseudogate")
+    logger.addHandler(handler)
     try:
         sent = watch_database(gateway, monkeypatch)
         for index, trial in enumerate(trials):
@@ -165,10 +172,12 @@ def test_generated_preview_variants_keep_whole_tokens_and_refuse_before_executio
             if trial.reason is None:
                 answered[trial.label] += 1
     finally:
+        logger.removeHandler(handler)
+        handler.close()
         gateway.backend.close()
         gateway.audit.close()
     text = audit.read_text()
-    assert not preview_leaks(text + caplog.text, personal)
+    assert not preview_leaks(text + logs.getvalue(), personal)
     entries = [json.loads(line) for line in text.splitlines()]
     assert [(e["outcome"], e["reason"], bool(e["rewritten_sql"])) for e in entries] == [
         ("refused", trial.reason, False) if trial.reason else ("ok", None, True) for trial in trials
