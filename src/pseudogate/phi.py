@@ -734,7 +734,7 @@ TEXT_USES = (
 TEXT_USES_SEARCH = (
     "It can be selected, grouped by, counted and checked for NULL, substr(column, start, length) as an item "
     "of the outermost select list reads a piece of its cleaned text, and a keyword search such as "
-    "{name} ILIKE '%word%' in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER is matched on its cleaned "
+    "{name} ILIKE '%word%' in {places} is matched on its cleaned "
     "text; nothing else is run on it, because a filter, sort, join or function would read the text before "
     "it is cleaned."
 )
@@ -760,6 +760,14 @@ class Piece:
 # SIMILAR TO and strpos, are not searches and stay refused as any function on the text is.
 SEARCHES = (exp.Like, exp.ILike)
 SEARCH_TERM = "search-term"
+
+
+def search_places(has_filter: bool) -> str:
+    """Where a keyword search may sit, as the text an agent reads names it: MySQL and MariaDB
+    have no aggregate FILTER, so ``has_filter`` is False there."""
+    return "WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER" if has_filter else "WHERE, JOIN ON or CASE WHEN"
+
+
 # A search sits in WHERE (an aggregate's FILTER holds one too), JOIN ON or a CASE WHEN condition,
 # reached through these alone, so its value only chooses rows or a branch.
 SEARCH_JOINERS = (exp.And, exp.Or, exp.Not, exp.Paren)
@@ -797,6 +805,8 @@ class TextRules:
     held: str  # what ORDER BY ALL would sort on
     # Folded names of the query's columns a keyword search runs on, which a refusal names as such.
     searchable: frozenset[str] = frozenset()
+    # Whether the database has an aggregate's FILTER, where a search may sit: MySQL and MariaDB lack it.
+    has_filter: bool = True
 
     def refused(self, reason: str, message: str) -> Refused:
         return Refused(self.reason or reason, message)
@@ -814,7 +824,7 @@ FREE_TEXT = TextRules(
 
 
 def check_query(
-    tree: exp.Expression, sources: list, fakes: Fakes, words: SearchWords
+    tree: exp.Expression, sources: list, fakes: Fakes, words: SearchWords, dialect: str
 ) -> tuple[list[tuple[exp.Literal, str]], list[exp.Substring], list[Search]]:
     """Refuse what PHI mode does not run, and find the stand-ins, text pieces and searches the agent's SQL names.
 
@@ -824,7 +834,8 @@ def check_query(
     returns each substr that reads a piece of a cleaned text column, for cut_pieces, and each
     keyword search on one whose term ``words`` accepts or this run gave out as a stand-in.
     """
-    _refuse_shapes(tree, PHI_TEXT)
+    rules = replace(PHI_TEXT, has_filter=dialect != "mysql")
+    _refuse_shapes(tree, rules)
     _refuse_hidden(tree, sources)
     names: dict[str, set[str]] = {}
     for _, table in sources:
@@ -835,7 +846,7 @@ def check_query(
                 names.setdefault(ascii_lower(column.name), set()).add(TEXT_KIND)
     swaps: dict[int, tuple[exp.Literal, str]] = {}
     pieces, searches = _check_names(
-        tree, sources, _identifier_names(tree, names, PHI_TEXT), fakes, swaps, PHI_TEXT,
+        tree, sources, _identifier_names(tree, names, rules), fakes, swaps, rules,
         words, lambda column: column.change == CLEAN,
     )  # fmt: skip
     return list(swaps.values()), pieces, searches
@@ -846,6 +857,8 @@ def check_text(
     sources: list,
     words: SearchWords,
     searchable: Callable[[Table, Column], bool] = lambda table, column: False,
+    *,
+    dialect: str,
 ) -> tuple[list[exp.Substring], list[Search]]:
     """Outside PHI mode, refuse SQL that computes on a column found to hold personal data inside
     text, and return each substr that reads a piece of one, for cut_pieces, and each keyword
@@ -870,6 +883,7 @@ def check_text(
         searchable=frozenset(
             ascii_lower(column.name) for _, table in sources for column in table.columns if searchable(table, column)
         ),
+        has_filter=dialect != "mysql",
     )
     _refuse_shapes(tree, rules)
     return _check_names(
@@ -1209,7 +1223,8 @@ def _refuse_text_fields(tree: exp.Expression, sources: list, names: dict[str, se
 
 def text_refusal(name: str, rules: TextRules) -> Refused:
     """The refusal of SQL that reads the text of the cleaned text column ``name``."""
-    uses = TEXT_USES_SEARCH.format(name=name) if ascii_lower(name) in rules.searchable else TEXT_USES
+    places = search_places(rules.has_filter)
+    uses = TEXT_USES_SEARCH.format(name=name, places=places) if ascii_lower(name) in rules.searchable else TEXT_USES
     return rules.refused("phi-text", f"{name} is {rules.kind} that {rules.who} cleans after the query runs. {uses}")
 
 
@@ -1274,7 +1289,7 @@ def _search(
             SEARCH_TERM,
             f"{name} is text that {rules.who} cleans after the query runs. {problem} Send a search on it as "
             f"{name} ILIKE '%word%', or LIKE, NOT ILIKE or NOT LIKE, with one quoted pattern holding % at both ends "
-            "and no other wildcard, in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER.",
+            f"and no other wildcard, in {search_places(rules.has_filter)}.",
         )
 
     if isinstance(node.parent, exp.Escape):
@@ -1299,8 +1314,13 @@ def _search(
         )
     if not _search_place(node):
         raise refuse(
-            "A search runs only in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER, joined to other conditions by "
+            f"A search runs only in {search_places(rules.has_filter)}, joined to other conditions by "
             "AND, OR or NOT, and not in a select item, ORDER BY, GROUP BY or HAVING."
+        )
+    if not rules.has_filter and node.find_ancestor(exp.Filter) is not None:
+        raise refuse(
+            "MySQL and MariaDB have no aggregate FILTER: count with CASE WHEN instead, as "
+            f"sum(CASE WHEN {name} ILIKE '%word%' THEN 1 ELSE 0 END)."
         )
     read = _read_column(column, sources)
     if read is None:

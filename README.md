@@ -1038,8 +1038,9 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   two are refused after the first query ran. Reading the
   texts and cleaning them count toward `query_timeout`, at the speed given above, and a search
   stopped there says whether it was reading or cleaning, and how many texts it had cleaned.
-  If cleaning fails, the result is withheld. On Postgres the two queries are separate
-  statements, so a note written between them is taken as not matching.
+  If cleaning fails, the result is withheld. On Postgres, MySQL, MariaDB and BigQuery the two
+  queries are separate statements, or on BigQuery separate jobs, so a note written between
+  them is taken as not matching.
 - `search: false` in the config turns search off, and a list of columns, such as
   `search: [support_notes.note]`, turns it on for those alone. `schema`, `list_tables` and
   `describe_table` mark each column that takes a search `searchable`. In PHI mode, and on a
@@ -1048,7 +1049,9 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   `search-term`, and the message says what to send instead, never the term: `ILIKE`, `LIKE`,
   `NOT ILIKE` or `NOT LIKE` on the column itself, read straight from its table in the same
   `SELECT`, with one quoted pattern holding `%` at both ends and no other wildcard, in `WHERE`,
-  `JOIN ON`, `CASE WHEN` or an aggregate's `FILTER`. So a pattern built with `||` or a
+  `JOIN ON`, `CASE WHEN` or an aggregate's `FILTER`. MySQL and MariaDB have no `FILTER`, so
+  there the message leaves it out, and a search inside one is refused with a `CASE WHEN` count
+  to send instead. So a pattern built with `||` or a
   function, `ESCAPE`, `COLLATE`, `ILIKE ANY`, `lower(note) LIKE`, a search through a CTE or
   subquery's name, one in a select item, `ORDER BY`, `GROUP BY` or `HAVING`, one on a JSON
   column, and a term the word list below does not take, such as a name, a raw email address or

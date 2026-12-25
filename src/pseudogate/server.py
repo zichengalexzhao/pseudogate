@@ -154,6 +154,7 @@ def tool_descriptions(gateway: Gateway | None, *, http: bool = False) -> dict[st
     ``http`` says people sign in over HTTP (serve-http), so they have no terminal holding the key."""
     names = gateway is None or gateway.names_in_text
     searches = gateway is None or gateway.runs_searches
+    mysql = gateway is not None and gateway.catalog.dialect == "mysql"  # no aggregate FILTER there
     if gateway is None:
         phi = False
         dialect = "the database's SQL dialect"
@@ -222,9 +223,9 @@ def tool_descriptions(gateway: Gateway | None, *, http: bool = False) -> dict[st
            "SELECT * leaves parts out, so name each one. " if served else "")
         + (
             "Text detected by values can only be selected, grouped, counted, tested for NULL and, where schema marks "
-            "it searchable, searched with column ILIKE '%word%', or LIKE, NOT ILIKE or NOT LIKE, in WHERE, JOIN ON, "
-            "CASE WHEN or FILTER, with 1 to 3 common English words or one whole token between the % signs, matched "
-            "on the cleaned text; "
+            "it searchable, searched with column ILIKE '%word%', or LIKE, NOT ILIKE or NOT LIKE, in WHERE, JOIN ON"
+            + (" or CASE WHEN" if mysql else ", CASE WHEN or FILTER")
+            + ", with 1 to 3 common English words or one whole token between the % signs, matched on the cleaned text; "
             if searches
             else "Text detected by values can only be selected, grouped, counted and tested for NULL; "
         )

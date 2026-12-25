@@ -26,6 +26,7 @@ import hashlib
 import json
 import re
 import shutil
+from dataclasses import replace
 
 import duckdb
 import pytest
@@ -35,10 +36,11 @@ from test_pg_endpoint import described_types
 from test_pg_endpoint import serve as serve_pg
 from test_search_checks import ACCEPTED, HELD, SEARCHABLE
 
-from pseudogate.backends import QueryTimeout
+from pseudogate.backends import DatabaseError, QueryTimeout
 from pseudogate.cli import _close, build_gateway, parse_args
 from pseudogate.demo import DEMO_CONFIG
 from pseudogate.gateway import GatewayError
+from pseudogate.rewrite import rewrite
 from pseudogate.server import build_server, tool_descriptions
 
 DIGEST = re.compile(r"\b[0-9a-f]{32}\b")
@@ -402,6 +404,21 @@ def test_the_default_collation_matches_refund_in_any_case_and_debut_in_debutante
 
 
 @pytest.mark.parametrize("notes_table", ["mysql", "mariadb"], indirect=True)
+def test_a_collation_changed_while_pseudogate_runs_counts_as_the_server_after_a_reload(notes_table, notes_server):
+    gateway = notes_table(COLLATION_NOTES)
+    assert count(gateway, "SELECT count(*) FROM notes WHERE note LIKE '%Refund%'") == 4
+    conn = notes_server.admin()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("ALTER TABLE search_run.notes MODIFY note MEDIUMTEXT COLLATE utf8mb4_bin")
+    finally:
+        conn.close()
+    gateway.refresh.reload()
+    # utf8mb4_bin compares exactly: "Refund approved ..." alone.
+    assert count(gateway, "SELECT count(*) FROM notes WHERE note LIKE '%Refund%'") == 1
+
+
+@pytest.mark.parametrize("notes_table", ["mysql", "mariadb"], indirect=True)
 def test_a_latin1_columns_digests_are_md5_of_its_latin1_bytes(notes_table, monkeypatch):
     # The plan: a latin1 column's digests match. The database computes both queries' digests.
     gateway = notes_table(COLLATION_NOTES, note_type="VARCHAR(200) CHARACTER SET latin1")
@@ -409,6 +426,27 @@ def test_a_latin1_columns_digests_are_md5_of_its_latin1_bytes(notes_table, monke
     assert count(gateway, "SELECT count(*) FROM notes WHERE note LIKE '%café%'") == 2
     matched = ["Café order left at the door.", "cafe order left at the door."]
     assert sent[1][1] == (("", *sorted(hashlib.md5(text.encode("latin-1")).hexdigest() for text in matched)),)
+
+
+@pytest.mark.parametrize("notes_table", ["mysql", "mariadb"], indirect=True)
+def test_a_mysql_error_that_quotes_a_searchs_digests_comes_back_without_its_details(notes_table, notes_server):
+    # The second query writes the digests of the matched raw texts into the statement, and an
+    # out-of-range error quotes the expression that failed. The checks refuse arithmetic on
+    # cleaned text, so the expression goes to the backend as one the checks missed would.
+    gateway = notes_table(COLLATION_NOTES)
+    query = rewrite("SELECT id FROM notes WHERE note LIKE '%refund%'", gateway.catalog, max_rows=10,
+                    search_words=gateway.search, searchable=gateway.searchable)  # fmt: skip
+    digest = hashlib.md5(COLLATION_NOTES[0].encode()).hexdigest()
+    test = re.compile(r"\((MD5\(\S+\) IN \(:pseudogate_digests_1\))\)")
+    assert test.search(query.sql)
+    past_the_check = replace(
+        query, sql=test.sub(r"(CAST(\1 AS UNSIGNED) - 2 > 0)", query.sql), digests=(("", digest),)
+    )
+    with pytest.raises(DatabaseError) as rejected:
+        gateway.backend.execute(past_the_check, gateway.key, 10)
+    assert str(rejected.value) == (
+        f"{notes_server.product} error 1690 (details withheld because they quote the SQL of a keyword search)."
+    )
 
 
 @pytest.fixture

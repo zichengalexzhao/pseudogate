@@ -59,7 +59,7 @@ FREE_TEXT_USES = (
 )
 SEARCH_USES = (
     "A column marked searchable also takes a keyword search, such as note ILIKE '%refund%', or LIKE, NOT ILIKE or "
-    "NOT LIKE, in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER, with 1 to 3 common English words or one whole "
+    "NOT LIKE, in {places}, with 1 to 3 common English words or one whole "
     "token between the % signs; pseudogate matches it on the cleaned text."
 )
 
@@ -198,13 +198,14 @@ class Gateway:
         catalog = self.catalog
         if self.phi:
             return self._list_phi_tables(catalog)
+        search_places = phi_rules.search_places(catalog.dialect != "mysql")
         lines = [
             f"Tables you can read ({DIALECT_NAMES[catalog.dialect]}). "
             "Columns marked as tokens come back as stable tokens such as EMAIL_0123456789abcdef: "
             "the same value always gives the same token, so you can join, group and count on them."
             + (f" {RANDOM_KEY_NOTE}" if self.random_key else "")
             + (f" {FREE_TEXT_USES}" if self._cleans_text(catalog) else "")
-            + (f" {SEARCH_USES}" if self._searches(catalog) else "")
+            + (f" {SEARCH_USES.format(places=search_places)}" if self._searches(catalog) else "")
             + (f" {NAMES_NEED_PRESIDIO}" if self._cleans_text(catalog) and not self.names_in_text else "")
             + (f" {part_rules.LIST_NOTE}" if any(t.parts for t in catalog.tables) else "")
         ]
@@ -563,7 +564,7 @@ class Gateway:
         for search in query.searches:
             if self.phi:
                 # The database would match it on the raw text, where cleaning never ran.
-                raise phi_rules.text_refusal(search.name, phi_rules.PHI_TEXT if self.phi else phi_rules.FREE_TEXT)
+                raise phi_rules.text_refusal(search.name, phi_rules.PHI_TEXT)
             if not self.searchable(search.table, search.column):
                 raise Refused(
                     "free-text",

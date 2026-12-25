@@ -34,6 +34,7 @@ from pseudogate.cli import _close
 from pseudogate.demo import CLINIC_CONFIG, DEMO_CONFIG, build_demo_duckdb
 from pseudogate.gateway import GatewayError
 from pseudogate.rewrite import rewrite
+from pseudogate.server import tool_descriptions
 
 DATABASES = ("duckdb", "postgres", "mysql")  # MySQL and MariaDB share one dialect
 
@@ -57,11 +58,13 @@ SEARCHABLE = (
 PHI_HELD = HELD.replace("note is", "notes is").replace("pseudogate cleans", "PHI mode cleans")
 
 
-def send(name: str = "note") -> str:
-    """The way forward every shape refusal on the column the SQL calls ``name`` ends with."""
+def send(name: str = "note", database: str = "duckdb") -> str:
+    """The way forward every shape refusal on the column the SQL calls ``name`` ends with. MySQL
+    and MariaDB have no aggregate FILTER."""
+    places = "WHERE, JOIN ON or CASE WHEN" if database == "mysql" else "WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER"
     return (
         f"Send a search on it as {name} ILIKE '%word%', or LIKE, NOT ILIKE or NOT LIKE, with one quoted pattern "
-        "holding % at both ends and no other wildcard, in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER."
+        f"holding % at both ends and no other wildcard, in {places}."
     )
 
 
@@ -77,11 +80,9 @@ class Accepted:
 
 
 ACCEPTED = [
-    Accepted("where-ilike", {"duckdb": "SELECT count(*) FROM support_notes WHERE note ILIKE '%refund%'",
-                             "postgres": "SELECT count(*) FROM support_notes WHERE note ILIKE '%refund%'"},
+    Accepted("where-ilike", every("SELECT count(*) FROM support_notes WHERE note ILIKE '%refund%'"),
              [("refund", False, True)]),
-    Accepted("where-not-ilike", {"duckdb": "SELECT count(*) FROM support_notes WHERE note NOT ILIKE '%refund%'",
-                                 "postgres": "SELECT count(*) FROM support_notes WHERE note NOT ILIKE '%refund%'"},
+    Accepted("where-not-ilike", every("SELECT count(*) FROM support_notes WHERE note NOT ILIKE '%refund%'"),
              [("refund", True, True)]),
     Accepted("where-like", every("SELECT id FROM support_notes WHERE note LIKE '%parcel%'"), [("parcel", False, False)]),
     Accepted("where-not-like", every("SELECT id FROM support_notes WHERE note NOT LIKE '%parcel%'"),
@@ -253,7 +254,30 @@ def test_every_other_search_shape_is_refused_before_the_database_without_its_ter
         assert case.hidden.lower() not in message.lower()
     if case.reason == "search-term":
         assert message.startswith(f"{case.name} is text that pseudogate cleans after the query runs. ")
-    assert message.endswith(send(case.name)) == case.way, message
+    assert message.endswith(send(case.name, database)) == case.way, message
+
+
+@pytest.mark.parametrize("shop_source", ["mysql", "mariadb"], indirect=True)
+def test_mysql_and_mariadb_refuse_a_search_in_filter_with_the_case_when_form_and_never_offer_filter(
+    any_shop, monkeypatch
+):
+    # MySQL and MariaDB have no aggregate FILTER: the second query would fail with a syntax error
+    # after the first had read and cleaned every text.
+    gateway, _ = any_shop
+    sent = watch_database(gateway, monkeypatch)
+    with pytest.raises(GatewayError) as refusal:
+        gateway.run_query("SELECT count(*) FILTER (WHERE note ILIKE '%refund%') AS refunds FROM support_notes")
+    with pytest.raises(GatewayError) as other:
+        gateway.run_query("SELECT count(*) FROM support_notes WHERE length(note) > 40")
+    assert (refusal.value.reason, str(refusal.value)) == (
+        "search-term",
+        "note is text that pseudogate cleans after the query runs. MySQL and MariaDB have no aggregate FILTER: count "
+        "with CASE WHEN instead, as sum(CASE WHEN note ILIKE '%word%' THEN 1 ELSE 0 END). " + send("note", "mysql"),
+    )
+    assert sent == []
+    assert str(other.value) == SEARCHABLE.replace("JOIN ON, CASE WHEN or an aggregate's FILTER", "JOIN ON or CASE WHEN")
+    told = [gateway.list_tables(), tool_descriptions(gateway)["run_query"]]
+    assert [("searchable" in text or "ILIKE" in text, "FILTER" in text) for text in told] == [(True, False)] * 2
 
 
 def test_ilike_escape_keeps_the_text_refusal_once_allowed(shop, monkeypatch):

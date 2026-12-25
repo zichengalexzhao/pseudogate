@@ -296,7 +296,7 @@ def rewrite(
     # database's missing-column error would not say the owner hid it.
     _refuse_owner_hidden(tree, sources)
     if phi:
-        swaps, pieces, searches = phi_rules.check_query(tree, sources, phi.fakes, words)
+        swaps, pieces, searches = phi_rules.check_query(tree, sources, phi.fakes, words, dialect)
         text_pieces = phi_rules.cut_pieces(tree, pieces)
         text_columns: frozenset[int] | None = frozenset()
         settled_outputs = _settled_outputs(tree, sources)
@@ -306,7 +306,7 @@ def rewrite(
         _refuse_small_areas(tree, sources, named_parts)
         # Before the trace: cutting a piece puts its whole column in the select list, which the
         # trace then marks for cleaning.
-        pieces, searches = phi_rules.check_text(tree, sources, words, searchable)
+        pieces, searches = phi_rules.check_text(tree, sources, words, searchable, dialect=dialect)
         text_pieces = phi_rules.cut_pieces(tree, pieces)
         _refuse_token_math(tree, token_column, sources, dialect, pseudo, sql, hint)
         text_columns = _text_output_columns(tree, sources)
