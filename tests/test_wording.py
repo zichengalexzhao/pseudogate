@@ -144,6 +144,9 @@ def server_texts() -> dict[str, str]:
         ("tool answer for a function on a token column", "SELECT lower(email) FROM customers"),
         ("tool answer for a function on a column pseudogate cannot follow",
          "SELECT lower(COLUMNS(*)) FROM (SELECT * EXCLUDE (id) FROM customers) s"),
+        ("tool answer for a function on a whole row", "SELECT lower(CAST(c AS VARCHAR)) FROM customers c"),
+        ("tool answer for a function on a whole row pseudogate cannot follow",
+         "SELECT lower(CAST(s AS VARCHAR)) FROM (SELECT * EXCLUDE (id) FROM customers) s"),
     ):
         try:
             rewrite(sql, Catalog("duckdb", [customers], ["main"]), max_rows=10)

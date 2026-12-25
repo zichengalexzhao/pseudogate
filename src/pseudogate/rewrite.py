@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import sqlglot
 from sqlglot import exp
@@ -993,9 +993,30 @@ _OPERATIONS = (
     (exp.Add, "+"), (exp.Sub, "-"), (exp.Mul, "*"), (exp.Div, "/"), (exp.Mod, "%"),
 )  # fmt: skip
 
+# How a refusal names a JSON operator, which has no name in the SQL to quote.
+_JSON_OPERATORS = (
+    (exp.JSONExtractScalar, "->>"), (exp.JSONExtract, "->"), (exp.JSONBExtractScalar, "#>>"), (exp.JSONBExtract, "#>"),
+)  # fmt: skip
+# Functions that turn a whole row into JSON with one field per column, which keeps each token whole.
+_ROW_TO_JSON_FUNCTIONS = frozenset({"to_json", "to_jsonb", "row_to_json"})
+# Functions that read the field a JSON path names out of their first argument. Postgres's
+# jsonb_extract_path_text takes the path as one argument per key.
+_JSON_PATH_FUNCTIONS = frozenset({"json_value", "jsonb_path_query_first"})
+_JSON_KEYS_FUNCTIONS = frozenset({"jsonb_extract_path_text"})
+
 # An output the trace cannot follow, such as a star with EXCLUDE or over a USING join. The
 # outputs after it cannot be counted either, so a list of outputs ends at it.
 _UNKNOWN = object()
+
+
+@dataclass(frozen=True, eq=False)
+class _Row:
+    """A whole row the query reads as one value, as c is in to_json(c) or c['email'], that holds
+    token columns. ``held`` is empty when pseudogate cannot tell which columns it holds."""
+
+    name: str  # the FROM item's, which qualifies the row's columns
+    held: tuple[Column, ...]
+    shown: str = ""  # the name the query reads it by where the refusal points, when another name carries it
 
 
 def _refuse_token_math(
@@ -1011,30 +1032,32 @@ def _refuse_token_math(
     Each reference to a token column, and each name a CTE, subquery, column list, UNION, star
     RENAME or REPLACE, or UNPIVOT gives one, is followed up the query to the use that takes its
     value. So are a scalar subquery or an ANY (SELECT ...) that returns a token, and DuckDB's
-    COLUMNS(...) and #2 when they can stand for a token column. A sort is also followed through
-    a position into ``*``. A position or COLUMNS(...) pseudogate cannot follow is refused when
-    the query reads a token column. ``sql`` is the query as the agent wrote it, for naming a
-    function as written.
+    COLUMNS(...) and #2 when they can stand for a token column. A whole row that holds a token
+    column, as c is in to_json(c), is followed the same way, and a field read out of it by name,
+    as in c['email'] or to_json(c)->>'email', is followed as the column of that name. A sort is
+    also followed through a position into ``*``. A position or COLUMNS(...) pseudogate cannot
+    follow is refused when the query reads a token column. ``sql`` is the query as the agent
+    wrote it, for naming a function as written.
     """
     trace = _TokenTrace(tree, token_column, sources, dialect, pseudo)
     for column in tree.find_all(exp.Column):
-        found = None if isinstance(column.this, exp.Star) or _is_sort_key(column) else trace.column(column)
+        found = None if _is_sort_key(column) else trace.column(column)
         if found:
-            _check_token_use(column, found, sql, dialect)
+            _check_token_use(column, found, sql, dialect, trace)
     for query in tree.find_all(exp.Query):
         if _read_as_relation(query):
             continue
         entries = trace.outputs(query)
         if entries and entries[0] is not _UNKNOWN and entries[0]:
-            _check_token_use(query, entries[0], sql, dialect)
+            _check_token_use(query, entries[0], sql, dialect, trace)
     for node in tree.find_all(exp.Columns, exp.PositionalColumn):
         if isinstance(node, exp.PositionalColumn) and _is_sort_key(node):
             continue
         found = trace.chosen(node)
         if found is _UNKNOWN:
-            use = _token_use(node, None)
-            if use is not None and trace.reads_tokens:
-                operation = _operation(use, sql, dialect)
+            misuse = _token_use(node, None)
+            if misuse is not None and trace.reads_tokens:
+                operation = _operation(misuse[0], sql, dialect)
                 raise Refused(
                     "token-math",
                     f"{operation} on {node.sql(dialect=dialect)} is not run here: pseudogate cannot tell which column "
@@ -1042,7 +1065,7 @@ def _refuse_token_math(
                     "not the stored value. Name the column instead.",
                 )
         elif found:
-            _check_token_use(node, found, sql, dialect)
+            _check_token_use(node, found, sql, dialect, trace)
     for order in tree.find_all(exp.Order):
         parent = order.parent
         if isinstance(parent, exp.Window):  # its keys are refused above, as any other use
@@ -1061,38 +1084,119 @@ def _refuse_token_math(
                 raise Refused("token-math", _token_math_message(found, "ORDER BY"))
 
 
-def _check_token_use(start: exp.Expression, column: Column, sql: str, dialect: str) -> None:
-    use = _token_use(start, column, dialect)
-    if use is not None:
-        raise Refused("token-math", _token_math_message(column, _operation(use, sql, dialect)))
+def _check_token_use(
+    start: exp.Expression, found: Column | _Row, sql: str, dialect: str, trace: _TokenTrace
+) -> None:
+    misuse = _token_use(start, found, dialect, trace)
+    if misuse is not None:
+        use, read = misuse
+        raise Refused("token-math", _token_math_message(read, _operation(use, sql, dialect)))
 
 
-def _token_use(start: exp.Expression, column: Column | None, dialect: str = "") -> exp.Expression | None:
+def _token_use(
+    start: exp.Expression, found: Column | _Row | None, dialect: str = "", trace: _TokenTrace | None = None
+) -> tuple[exp.Expression, Column | _Row | None] | None:
     """Follow a token's value from ``start`` up through the wrappers that keep it whole, and return
-    the first use that is not allowed, or None. A cast that cuts ``column``'s tokens is one."""
+    the first use that is not allowed with what it reads there, or None. A cast that cuts
+    ``found``'s tokens is one.
+
+    A whole row also goes through what _row_step keeps whole: a JSON conversion, and a field read,
+    after which the walk follows the field's column, or stops when that column comes back as
+    stored. A read further into a token field, as in to_json(c)->'$.email.x', is a use of it."""
     child, node = start, start.parent
     while node is not None:
         key = child.arg_key
+        if isinstance(found, _Row) and trace is not None:
+            step = _row_step(node)
+            if step is not None and step[0] is child:
+                _, name, deeper = step
+                if name is not None:
+                    found = trace.field(found, name)
+                    if found is None:
+                        return None
+                    if deeper and isinstance(found, Column):
+                        return node, found
+                child, node = node, node.parent
+                continue
+            # DuckDB's unnest(c) spreads a row into columns; it runs only at the top of a select item.
+            if isinstance(node, exp.Explode) and isinstance(node.parent, (exp.Select, exp.Alias)):
+                return None
         if _ends_token(node, key):
             return None
         if not _passes_token(node, key):
-            return node
-        if column is not None and isinstance(node, (exp.Cast, exp.TryCast)) and _cuts_token(node.to, column, dialect):
-            return node
+            return node, found
+        if found is not None and isinstance(node, (exp.Cast, exp.TryCast)) and _cuts_token(node.to, found, dialect):
+            return node, found
         child, node = node, node.parent
     return None
 
 
-def _cuts_token(to: exp.DataType, column: Column, dialect: str) -> bool:
-    """Whether a cast to text keeps fewer characters than ``column``'s tokens have: a length
+def _cuts_token(to: exp.DataType, found: Column | _Row, dialect: str) -> bool:
+    """Whether a cast to text keeps fewer characters than ``found``'s tokens have: a length
     shorter than the token, or Postgres's CHAR with no length, which is CHAR(1). Postgres, MySQL
     and MariaDB cut the value to that length with no error. DuckDB ignores a length, and sqlglot
-    leaves it out of DuckDB's types."""
+    leaves it out of DuckDB's types. Any length can cut a whole row's text inside a token."""
     for param in to.expressions:
         length = param.this if isinstance(param, exp.DataTypeParam) else None
         if isinstance(length, exp.Literal) and not length.is_string and str(length.this).isdigit():
-            return int(length.this) < len(column.kind) + 1 + TOKEN_HEX_DIGITS
+            return isinstance(found, _Row) or int(length.this) < len(found.kind) + 1 + TOKEN_HEX_DIGITS
     return dialect == "postgres" and to.is_type(exp.DataType.Type.CHAR, exp.DataType.Type.NCHAR)
+
+
+def _row_step(node: exp.Expression) -> tuple[exp.Expression, str | None, bool] | None:
+    """What ``node`` does with a whole row it takes, when it keeps the row's tokens whole: the
+    argument it takes the row from, the name of the field it reads, and whether it reads further
+    into that field. A JSON conversion, as in to_json(c), reads no field (None), nor does a read
+    whose field is not written as a name, as in c[1] or to_json(c)->'$.*': both still give the
+    whole row's tokens. None when ``node`` is neither, as for a JSON path with a filter, which
+    reads the values."""
+    if isinstance(node, exp.JSONFormat):  # BigQuery's TO_JSON_STRING and TO_JSON
+        return node.this, None, False
+    if isinstance(node, (exp.Cast, exp.TryCast)) and node.to.is_type(exp.DataType.Type.JSON, exp.DataType.Type.JSONB):
+        return node.this, None, False
+    if isinstance(node, exp.Dot):
+        return node.this, node.expression.name if isinstance(node.expression, exp.Identifier) else None, False
+    if isinstance(node, (exp.Bracket, exp.StructExtract)):
+        keys = node.expressions if isinstance(node, exp.Bracket) else [node.expression]
+        named = len(keys) == 1 and isinstance(keys[0], exp.Literal) and keys[0].is_string
+        return node.this, keys[0].name if named else None, False
+    if isinstance(node, (exp.JSONExtract, exp.JSONExtractScalar)):
+        path = node.expression
+        if not isinstance(path, exp.JSONPath):  # a key the query works out, which reads no token
+            return node.this, None, False
+        field = _path_field(path)
+        return (node.this, *field) if field else None
+    if isinstance(node, (exp.JSONBExtract, exp.JSONBExtractScalar)):  # Postgres's #> and #>> '{email}'
+        path = node.expression
+        if not (isinstance(path, exp.Literal) and path.is_string):
+            return node.this, None, False
+        keys = [key.strip().strip('"') for key in path.name.strip().strip("{}").split(",") if key.strip()]
+        return node.this, keys[0] if keys else None, len(keys) > 1
+    if isinstance(node, exp.Anonymous) and node.expressions:
+        name, (source, *rest) = ascii_lower(str(node.name)), node.expressions
+        if name in _ROW_TO_JSON_FUNCTIONS:
+            return source, None, False
+        if name in _JSON_KEYS_FUNCTIONS:
+            named = bool(rest) and all(isinstance(key, exp.Literal) and key.is_string for key in rest)
+            return source, rest[0].name if named else None, len(rest) > 1
+        if name in _JSON_PATH_FUNCTIONS and len(rest) == 1 and isinstance(rest[0], exp.Literal) and rest[0].is_string:
+            try:
+                field = _path_field(sqlglot.jsonpath.parse(rest[0].name))
+            except (ParseError, TokenError):
+                return None
+            return (source, *field) if field else None
+    return None
+
+
+def _path_field(path: exp.JSONPath) -> tuple[str | None, bool] | None:
+    """The field a JSON path reads first, when it names one, and whether it goes further; None
+    for a path with a filter or a script, which reads the values it chooses by."""
+    parts = [part for part in path.expressions if not isinstance(part, exp.JSONPathRoot)]
+    if any(not isinstance(part, (exp.JSONPathKey, exp.JSONPathSubscript, exp.JSONPathWildcard)) for part in parts):
+        return None
+    if parts and isinstance(parts[0], exp.JSONPathKey) and isinstance(parts[0].this, str):
+        return parts[0].this, len(parts) > 1
+    return None, False
 
 
 def _ends_token(node: exp.Expression, key: str) -> bool:
@@ -1211,20 +1315,42 @@ def _operation(node: exp.Expression, sql: str, dialect: str) -> str:
         written = sql[start : end + 1] if isinstance(start, int) and isinstance(end, int) else ""
         if _NAME.fullmatch(written):
             return written
-        return node.sql(dialect=dialect).split("(", 1)[0].lower()
+        operator = next((name for kind, name in _JSON_OPERATORS if type(node) is kind), None)
+        return operator or node.sql(dialect=dialect).split("(", 1)[0].lower()
     return node.key.upper()
 
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 
 
-def _token_math_message(column: Column, operation: str) -> str:
-    name, kind = column.name, column.kind
+def _token_math_message(found: Column | _Row, operation: str) -> str:
+    if isinstance(found, _Row):
+        return _row_math_message(found, operation)
+    name, kind = found.name, found.kind
     return (
         f"{name} comes back as a token ({kind}_...), so {operation} would read the token, not the stored value, "
         f"and is not run. Send {name} as it is, GROUP BY {name}, COUNT(DISTINCT {name}), a join on {name}, or "
         f"{name} = '{kind}_0123456789abcdef' with a token from an earlier result instead. If the question needs "
         f"the stored value, tell the user that pseudogate returns {name} only as a token."
+    )
+
+
+def _row_math_message(row: _Row, operation: str) -> str:
+    names = [column.name for column in row.held]
+    if not names:
+        holds, reads, stored = "may hold a column that comes back as a token", "the token, not the stored value", ""
+    elif len(names) == 1:
+        holds = f"holds {names[0]} as a token ({row.held[0].kind}_...)"
+        reads = "the token, not the stored value"
+        stored = f" If the question needs the stored value, tell the user that pseudogate returns {names[0]} only as a token."
+    else:
+        listed = f"{', '.join(names[:-1])} and {names[-1]}"
+        holds, reads = f"holds {listed} as tokens", "the tokens, not the stored values"
+        stored = f" If the question needs a stored value, tell the user that pseudogate returns {listed} only as tokens."
+    name = row.shown or row.name
+    return (
+        f"{name} is a whole row that {holds}, so {operation} would read {reads}, and is not run. "
+        f"Send {name} as it is, or name the columns the question needs instead.{stored}"
     )
 
 
@@ -1427,7 +1553,8 @@ class _TokenTrace(_OutputTrace):
     coalesce(email, ''), and each name the query gives one further on: an alias, a column list
     on a CTE, a subquery or a table, and the output name of a set operation. Names are matched
     without following scopes, as _token_column_finder matches them, so a name that carries a
-    token anywhere in the query counts everywhere in it.
+    token anywhere in the query counts everywhere in it. A whole row that holds a token column,
+    and a field read out of one, are handed back the same way.
     """
 
     def __init__(
@@ -1442,7 +1569,12 @@ class _TokenTrace(_OutputTrace):
         self.token_column = token_column
         self.reads_tokens = any(table.personal for _, table in sources)
         self._references = {ascii_lower(node.alias_or_name) for node, _ in sources}
-        self._names: dict[str, Column] = {}
+        self._relations: dict[str, list[exp.Expression]] = {}  # each FROM item by its name, for a name no scope places
+        for select in tree.find_all(exp.Select):
+            for relation in _from_relations(select):
+                self._relations.setdefault(ascii_lower(relation.alias_or_name), []).append(relation)
+        self._expanding: set[str] = set()  # rows being worked out, since a subquery can share its name with a table in it
+        self._names: dict[str, Column | _Row] = {}
         changed = True
         while changed:
             changed = False
@@ -1451,20 +1583,109 @@ class _TokenTrace(_OutputTrace):
                     self._names[ascii_lower(name)] = column
                     changed = True
 
-    def column(self, node: exp.Column) -> Column | None:
+    def column(self, node: exp.Column) -> Column | _Row | None:
+        if isinstance(node.this, exp.Star):
+            return self.row(node)
         found = self.token_column(node)
         if found or (node.table and ascii_lower(node.table) in self._references):
             return found
-        return self._names.get(ascii_lower(node.name))
+        carried = self._names.get(ascii_lower(node.name))
+        if isinstance(carried, _Row):
+            return replace(carried, shown=node.name)
+        return carried or self.row(node)
 
-    def bare(self, node: exp.Expression | None) -> Column | None:
+    def row(self, node: exp.Column) -> _Row | None:
+        """The whole row a reference reads, as c does in to_json(c), and Postgres's c.* does
+        anywhere but at the top of a select list, when the row holds a token column."""
+        if isinstance(node.this, exp.Star):
+            if not node.table or node.args.get("db") is not None or isinstance(node.parent, exp.Select):
+                return None
+            name = node.table
+        elif node.table:
+            return None
+        else:
+            name = node.name
+        key = ascii_lower(name)
+        if key in self._expanding:
+            return None
+        self._expanding.add(key)
+        try:
+            relations = self._row_relations(node, key)
+            entries = [entry for relation in relations for entry in self._relation(relation)]
+        finally:
+            self._expanding.discard(key)
+        held: dict[int, Column] = {}
+        for entry in entries:
+            for column in entry.held if isinstance(entry, _Row) else [entry] if isinstance(entry, Column) else []:
+                held.setdefault(id(column), column)
+        if held or (_UNKNOWN in entries and self.reads_tokens):
+            return _Row(name, tuple(held.values()))
+        return None
+
+    def _row_relations(self, node: exp.Column, key: str) -> list[exp.Expression]:
+        """The FROM items a reference named ``key`` reads as whole rows, as the databases find
+        them: in the nearest SELECT around it whose FROM has a column or an item of that name, a
+        column before an item. A name no SELECT around it places is looked up in the whole
+        query. Only a table, CTE or subquery is read as a row: a table function's name, as in
+        FROM unnest(...) AS x, is its column."""
+        star = isinstance(node.this, exp.Star)
+        select = node.find_ancestor(exp.Select)
+        while select is not None:
+            relations = _from_relations(select)
+            if not star and any(key in self._relation_names(relation) for relation in relations):
+                return []
+            named = [relation for relation in relations if ascii_lower(relation.alias_or_name) == key]
+            if named:
+                return named if all(_reads_as_row(relation) for relation in named) else []
+            select = select.find_ancestor(exp.Select)
+        return [relation for relation in self._relations.get(key, []) if _reads_as_row(relation)]
+
+    def _relation_names(self, relation: exp.Expression | None, seen: frozenset[int] = frozenset()) -> list[str]:
+        """The column names a FROM item, CTE or subquery certainly has, in order. A star with
+        EXCLUDE, REPLACE or RENAME gives none, so a name it may give is read as a whole row,
+        which errs toward the check."""
+        if relation is None or id(relation) in seen:
+            return []
+        seen = seen | {id(relation)}
+        alias = relation.args.get("alias")
+        listed = [ascii_lower(name.name) for name in alias.args.get("columns") or []] if isinstance(alias, exp.TableAlias) else []
+        if isinstance(relation, exp.Table) and id(relation) in self._tables:
+            names = [ascii_lower(c.name) for c in self._tables[id(relation)].columns if not c.hidden]
+        elif isinstance(relation, exp.Table):
+            names = self._relation_names(_cte_for(relation, self._dialect), seen)
+        elif isinstance(relation, (exp.CTE, exp.Subquery)):
+            query = relation.this
+            while isinstance(query, (exp.Subquery, exp.Paren, exp.SetOperation)):
+                query = query.this
+            names = []
+            for item in query.expressions if isinstance(query, exp.Select) else []:
+                inner = item.this if isinstance(item, exp.Alias) else item
+                if isinstance(inner, exp.Star) and not any(inner.args.values()):
+                    names += [name for r in _from_relations(query) for name in self._relation_names(r, seen)]
+                elif isinstance(inner, exp.Column) and isinstance(inner.this, exp.Star) and not any(inner.this.args.values()):
+                    qualifier = ascii_lower(inner.table)
+                    named = [r for r in _from_relations(query) if ascii_lower(r.alias_or_name) == qualifier]
+                    names += [name for r in named for name in self._relation_names(r, seen)]
+                elif not _is_star(inner) and item.alias_or_name:
+                    names.append(ascii_lower(item.alias_or_name))
+        else:
+            names = []
+        return listed + names[len(listed):]
+
+    def field(self, row: _Row, name: str) -> Column | _Row | None:
+        """What a field of a whole row hands back, read as a column the row's name qualifies: a
+        token column, a whole row, or None for a column that comes back as stored."""
+        return self.column(exp.column(name, table=row.name))
+
+    def bare(self, node: exp.Expression | None) -> Column | _Row | None:
         while isinstance(node, exp.Paren):
             node = node.this
         return self.column(node) if isinstance(node, exp.Column) else None
 
-    def carried(self, node: exp.Expression | None) -> Column | None:
-        """The token column whose tokens an expression gives back whole, if any: the column, or a
-        wrapper _passes_token lets them through, or a scalar subquery that returns one."""
+    def carried(self, node: exp.Expression | None) -> Column | _Row | None:
+        """The token column, or whole row, whose tokens an expression gives back whole, if any:
+        the column, or a wrapper _passes_token lets them through, or a scalar subquery that
+        returns one, or a JSON conversion of a whole row, or a field read out of one."""
         queue = deque([node] if node is not None else [])
         while queue:
             node = queue.popleft()
@@ -1482,6 +1703,15 @@ class _TokenTrace(_OutputTrace):
                 found = self.chosen(node)
                 if found and found is not _UNKNOWN:
                     return found
+                continue
+            step = _row_step(node)
+            if step is not None:
+                source, name, deeper = step
+                found = self.carried(source)
+                if isinstance(found, _Row):
+                    found = self.field(found, name) if name is not None else found
+                    if found and not (deeper and isinstance(found, Column)):
+                        return found
                 continue
             queue.extend(child for child in node.iter_expressions() if _passes_token(node, child.arg_key))
         return None
@@ -1786,6 +2016,10 @@ class _BuiltTrace(_OutputTrace):
                     break
                 if entry and item.alias_or_name:
                     yield ascii_lower(item.alias_or_name)
+
+
+def _reads_as_row(relation: exp.Expression) -> bool:
+    return isinstance(relation, exp.Table) or (isinstance(relation, exp.Subquery) and isinstance(relation.this, exp.Query))
 
 
 def _from_relations(select: exp.Select) -> list[exp.Expression]:
