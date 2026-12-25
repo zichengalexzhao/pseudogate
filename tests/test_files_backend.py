@@ -7,6 +7,7 @@ import duckdb
 import pytest
 from conftest import TEST_KEY, expected_token
 
+from pseudogate import files
 from pseudogate.backends import DuckDBBackend
 from pseudogate.detect import detect_columns
 from pseudogate.files import FilesBackend
@@ -157,6 +158,48 @@ def test_files_backend_refuses_replaced_and_edited_exports_until_restart(tmp_pat
         for table in ("customers", "events"):
             assert gateway.query(f"SELECT city FROM {table}", "run_query").rows == [("Milltown",)]
         print("The unchanged file still answered. An explicit restart read both updated files.")
+
+
+def test_files_backend_checks_bytes_when_write_times_do_not_change(tmp_path, export_shop, monkeypatch):
+    """Intent (files-backend review): detect changes even when the filesystem has not updated write times."""
+    export = export_shop("(SELECT city FROM customers WHERE id = 1)", tmp_path / "served" / "customers.csv")
+    replacement = export_shop("(SELECT city FROM customers WHERE id = 2)", tmp_path / "customers.csv")
+    before = export.read_bytes()
+    after = replacement.read_bytes()
+    assert len(before) == len(after) and before != after
+    # Keep the real device, inode, mode and size. Model a filesystem that has not reported new times.
+    monkeypatch.setattr(files, "_identity", lambda s: (s.st_dev, s.st_ino, s.st_mode, s.st_size))
+    monkeypatch.setattr(files, "_BLOCK_SIZE", 8)
+    observed = files._Export(export, files._identity(export.lstat()))
+    with files._ExportFile(observed) as initial:
+        observed.fingerprints = initial.fingerprints()
+    with closing(FilesBackend(str(export.parent))) as backend, files._ExportFile(observed) as opened:
+        gateway = Gateway(backend, backend.load_catalog([]), TokenKey(TEST_KEY.encode()))
+        assert gateway.query("SELECT city FROM customers", "run_query").rows == [("Lakeview",)]
+        opened.seek(1)
+        assert opened.read(9) == before[1:10]
+        export.write_bytes(after)
+        assert files._identity(export.lstat()) == observed.identity
+        with pytest.raises(GatewayError, match="Restart pseudogate to check it again") as error:
+            gateway.run_query("SELECT city FROM customers")
+        opened.seek(len(before) - 3)
+        with pytest.raises(OSError, match="Restart pseudogate to check it again"):
+            opened.read(3)
+        print("Same size and unchanged identity fields:", error.value)
+        print("The already-open reader also refused the changed block.")
+        export.write_bytes(before)
+        with pytest.raises(GatewayError, match="Restart pseudogate to check it again"):
+            gateway.run_query("SELECT city FROM customers")
+        print("Restoring the original bytes did not clear the restart requirement.")
+
+
+def test_files_backend_rejects_a_short_block(tmp_path, export_shop):
+    """Intent (files-backend review): an incomplete block is not handed to DuckDB's positional reader."""
+    export = export_shop("customers", tmp_path / "customers.csv")
+    with export.open("rb", buffering=0) as file:
+        file.seek(-1, 2)
+        with pytest.raises(OSError, match="Could not read a complete block"):
+            files._read_exact(file.read, 2)
 
 
 def test_files_backend_matches_duckdb_detection_and_tokens(tmp_path, export_shop, demo_duckdb):

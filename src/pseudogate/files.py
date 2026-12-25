@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NoReturn
 
 from fsspec import AbstractFileSystem
 
@@ -28,30 +31,46 @@ _READERS = {
     ".ndjson": ("read_json_auto", ""),
 }
 _CHANGED = "A served file changed or went away. Restart pseudogate to check it again."
+_BLOCK_SIZE = 1024 * 1024
 
 
 def _identity(status: os.stat_result) -> tuple[int, ...]:
     return (status.st_dev, status.st_ino, status.st_mode, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Export:
     path: Path
     identity: tuple[int, ...]
+    fingerprints: tuple[bytes, ...] = ()
+    changed: bool = False
+
+    def refuse(self) -> NoReturn:
+        self.changed = True
+        raise OSError(_CHANGED) from None
 
     def check(self) -> os.stat_result:
+        if self.changed:
+            raise OSError(_CHANGED)
         try:
             status = self.path.lstat()
         except OSError:
-            raise OSError(_CHANGED) from None
+            self.refuse()
         if _identity(status) != self.identity:
-            raise OSError(_CHANGED)
+            self.refuse()
         return status
 
 
 def _open_readonly(path: str, flags: int) -> int:
     # A replaced file must not turn the open into a symlink traversal or a blocking pipe open.
     return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+
+def _read_exact(read: Callable[[int], bytes], size: int) -> bytes:
+    data = read(size)
+    if len(data) != size:
+        raise OSError("Could not read a complete block from the export.")
+    return data
 
 
 class _ExportFile(io.FileIO):
@@ -64,17 +83,48 @@ class _ExportFile(io.FileIO):
             self.close()
             raise
 
-    def _check(self) -> None:
+    def _check(self) -> int:
         # A pathname check alone cannot tell which file the open actually got.
-        if _identity(os.fstat(self.fileno())) != self._export.identity:
-            raise OSError(_CHANGED)
+        status = os.fstat(self.fileno())
+        if _identity(status) != self._export.identity:
+            self._export.refuse()
         self._export.check()
+        return status.st_size
+
+    def _block(self, start: int, end: int) -> bytes:
+        super().seek(start)
+        # DuckDB 1.2 does not check the positional read's count. Do not give it a
+        # partial block that should be present within the checked file.
+        return _read_exact(super().read, min(_BLOCK_SIZE, end - start))
+
+    def fingerprints(self) -> tuple[bytes, ...]:
+        end = self._check()
+        fingerprints = tuple(
+            hashlib.sha256(self._block(start, end)).digest() for start in range(0, end, _BLOCK_SIZE)
+        )
+        self._check()
+        return fingerprints
 
     def read(self, size: int = -1) -> bytes:
+        end = self._check()
+        offset = self.tell()
+        remaining = max(0, end - offset)
+        count = remaining if size < 0 else min(size, remaining)
+        if not count:
+            return b""
+        stop = offset + count
+        blocks = []
+        # The check at binding cannot vouch for bytes a writer changes afterwards.
+        # Verify blocks on this descriptor and return slices of those same bytes.
+        for index in range(offset // _BLOCK_SIZE, (stop - 1) // _BLOCK_SIZE + 1):
+            start = index * _BLOCK_SIZE
+            data = self._block(start, end)
+            if hashlib.sha256(data).digest() != self._export.fingerprints[index]:
+                self._export.refuse()
+            blocks.append(data[max(offset - start, 0):stop - start])
+        super().seek(stop)
         self._check()
-        data = super().read(size)
-        self._check()
-        return data
+        return b"".join(blocks)
 
 
 class _ExportReader(AbstractFileSystem):
@@ -96,7 +146,11 @@ class _ExportReader(AbstractFileSystem):
         return {"name": path, "type": "file", "size": status.st_size, "mtime": status.st_mtime}
 
     def glob(self, path: str, **kwargs) -> list[str]:
-        self._export(path).check()
+        export = self._export(path)
+        # Bind against the whole checked input, including blocks a filtered query will not read.
+        with _ExportFile(export) as file:
+            if file.fingerprints() != export.fingerprints:
+                export.refuse()
         return [path]
 
     def open(self, path: str, mode: str = "rb", **kwargs) -> _ExportFile:
@@ -155,28 +209,31 @@ class FilesBackend(DuckDBBackend):
             config={"autoinstall_known_extensions": False, "autoload_known_extensions": False, "temp_directory": ""},
         )
         try:
-            # DuckDB gets exact reader addresses, not pathname patterns it could expand.
-            addresses = {
-                table: f"{_ExportReader.protocol}://{index}{export.path.suffix.lower()}"
-                for index, (table, export) in enumerate(candidates.items())
-            }
-            con.register_filesystem(_ExportReader({uri: candidates[table] for table, uri in addresses.items()}))
+            exports: dict[str, _Export] = {}
+            con.register_filesystem(_ExportReader(exports))
             if con.execute("SELECT 1 FROM duckdb_settings() WHERE name = 'enable_external_file_cache'").fetchone():
                 con.execute("SET enable_external_file_cache = false")
             self.served_files: dict[str, Path] = {}
-            for table, export in candidates.items():
-                reader, options = _READERS[export.path.suffix.lower()]
-                source = f"{reader}('{addresses[table]}'{options})"
+            for index, (table, export) in enumerate(candidates.items()):
+                suffix = export.path.suffix.lower()
+                # DuckDB gets exact reader addresses, not pathname patterns it could expand.
+                address = f"{_ExportReader.protocol}://{index}{suffix}"
+                reader, options = _READERS[suffix]
+                source = f"{reader}('{address}'{options})"
                 try:
+                    with _ExportFile(export) as file:
+                        export.fingerprints = file.fingerprints()
+                    exports[address] = export
                     # Count each column so binding alone does not accept an export whose later rows fail.
                     con.execute(f"SELECT count(COLUMNS(*)) FROM {source}")
                     con.execute(f'CREATE VIEW "{table}" AS SELECT * FROM {source}')
-                except self._duckdb.Error as error:
+                except (OSError, self._duckdb.Error) as error:
+                    exports.pop(address, None)
                     # Reader errors can quote rows from the file; only log the filename and error class.
                     logger.warning("Skipping %r: DuckDB could not read it (%s)", export.path.name, type(error).__name__)
                 else:
                     self.served_files[table] = export.path
-            con.execute("SET allowed_paths = $1", [[addresses[table] for table in self.served_files]])
+            con.execute("SET allowed_paths = $1", [list(exports)])
             con.execute("SET enable_external_access = false")
             con.execute("SET lock_configuration = true")
         except BaseException:
