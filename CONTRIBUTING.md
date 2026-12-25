@@ -73,6 +73,10 @@ Changes must keep these, or say why they change them in the pull request:
   pads as bind parameters; and its audit lines hold the token, never the value. The terminal
   check is no boundary against someone who holds the key and the database password, who can
   read raw values anyway.
+- `pseudogate token` turns a value a person types into its token, in pseudogate's process,
+  and opens no database. It keeps reveal's terminal, PHI-mode and key checks, since an agent
+  that could run it could test any guessed value against the data, and its audit line holds
+  the kind and how many values, never a value or a token.
 - The token key never appears in a query, a reply or a log line.
 - PHI mode is never described as compliant, certified or guaranteed, not even to deny
   it. Say what it does and that it can miss PHI. The same words are never used in a

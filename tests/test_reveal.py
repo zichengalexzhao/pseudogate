@@ -13,18 +13,13 @@ The byte cap is tested in test_bigquery.py, beside its BigQuery stand-in.
 from __future__ import annotations
 
 import json
-import os
-import pty
-import select
-import subprocess
-import sys
-import time
 from pathlib import Path
 
 import duckdb
 import pytest
 import yaml
-from conftest import TEST_KEY, TOP_CUSTOMER, expected_token
+from conftest import TOP_CUSTOMER, expected_token
+from terminal import environment, run
 
 from pseudogate.cli import _cached_detected_file, parse_reveal_args
 from pseudogate.demo import DEMO_CONFIG, build_demo_duckdb
@@ -36,56 +31,8 @@ NO_TERMINAL = (
 )
 
 
-def environment(**changes) -> dict:
-    env = {name: value for name, value in os.environ.items() if not name.startswith("PSEUDOGATE_")}
-    env["PSEUDOGATE_TOKEN_KEY"] = TEST_KEY
-    for name, value in changes.items():
-        if value is None:
-            env.pop(name, None)
-        else:
-            env[name] = value
-    return env
-
-
-def reveal(args: list[str], cwd: Path, *, stdin_terminal=True, stdout_terminal=True, env=None, timeout=120):
-    """Run `pseudogate reveal ARGS`; return its exit code, everything it wrote, and the seconds it took.
-
-    stderr always goes to the pseudo-terminal, so a refusal is read the same way in every case.
-    """
-    master, slave = pty.openpty()
-    started = time.monotonic()
-    process = subprocess.Popen(
-        [sys.executable, "-m", "pseudogate", "reveal", *args],
-        stdin=slave if stdin_terminal else subprocess.DEVNULL,
-        stdout=slave if stdout_terminal else subprocess.PIPE,
-        stderr=slave,
-        cwd=cwd,
-        env=environment() if env is None else env,
-    )
-    os.close(slave)
-    output = b""
-    deadline = started + timeout
-    try:
-        while True:
-            ready, _, _ = select.select([master], [], [], max(0.0, deadline - time.monotonic()))
-            if not ready:
-                process.kill()
-                raise AssertionError(f"pseudogate reveal ran past {timeout} s")
-            try:
-                chunk = os.read(master, 4096)
-            except OSError:  # Linux reports the closed far end of a pseudo-terminal as EIO
-                break
-            if not chunk:
-                break
-            output += chunk
-        if process.stdout is not None:
-            output += process.stdout.read()
-        code = process.wait(timeout)
-    finally:
-        os.close(master)
-        if process.stdout is not None:
-            process.stdout.close()
-    return code, output.decode("utf-8").replace("\r\n", "\n"), time.monotonic() - started
+def reveal(args: list[str], cwd: Path, **options):
+    return run(["reveal", *args], cwd, **options)
 
 
 def test_a_customers_email_token_prints_that_email_in_a_terminal(tmp_path):

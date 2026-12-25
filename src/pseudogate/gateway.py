@@ -19,6 +19,7 @@ from .fakes import has_token
 from .freetext import NAMES_NEED_PRESIDIO, finds_names
 from .freetext import WITHHELD as TEXT_WITHHELD
 from .hints import shape as hint_shape
+from .knowntoken import filter_note
 from .refusal import Refused
 from .rewrite import DIALECT_NAMES, Rewritten, pseudo_column_alias, rewrite
 from .tokens import RANDOM_KEY_NOTE, TokenKey
@@ -414,7 +415,11 @@ class Gateway:
         except Refused as refusal:
             entry.outcome, entry.reason = "refused", refusal.reason
             logger.info("%s refused reason=%s", tool, refusal.reason)
-            raise GatewayError(self._checked(refusal.message), refusal.reason) from None
+            message = refusal.message
+            # pseudogate token refuses in PHI mode and without a fixed key, so only here is it a way forward.
+            if refusal.token_kind and self.phi is None and not self.random_key:
+                message += " " + filter_note(refusal.token_kind, http=entry.user is not None)
+            raise GatewayError(self._checked(message), refusal.reason) from None
         except QueryTimeout as stopped:
             entry.outcome, entry.reason = "error", "timeout"
             logger.info("%s timeout seconds=%g", tool, stopped.seconds)

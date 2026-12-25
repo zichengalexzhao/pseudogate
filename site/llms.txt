@@ -27,6 +27,7 @@
 - [Configuration](https://github.com/zichengalexzhao/pseudogate#configuration): the settings of pseudogate.yaml and where personal columns are labelled
 - [Checking a setup](https://github.com/zichengalexzhao/pseudogate#checking-a-setup): pseudogate check, which says what the server would serve with the same options and environment, and exits 0 when ready
 - [Seeing the value behind a token](https://github.com/zichengalexzhao/pseudogate#seeing-the-value-behind-a-token): pseudogate reveal, which prints the value behind a token in the user's own terminal, refuses without a terminal, in PHI mode and without the key, and logs each lookup with the token, never the value
+- [Getting the token for a value you know](https://github.com/zichengalexzhao/pseudogate#getting-the-token-for-a-value-you-know): pseudogate token, which prints the token of a value the user already knows, such as an email from a support ticket, so an agent can filter on it; it refuses without a terminal, in PHI mode and without the key, and logs the kind and how many values, never a value
 - [Serving over HTTP](https://github.com/zichengalexzhao/pseudogate#serving-over-http): the same tools over MCP Streamable HTTP with sign-in through your own identity provider
 - [Read-only and limits](https://github.com/zichengalexzhao/pseudogate#read-only-and-limits): how each database is opened read-only, which queries are refused, and the row, time and byte limits
 - [Audit log](https://github.com/zichengalexzhao/pseudogate#audit-log): one JSON line per query

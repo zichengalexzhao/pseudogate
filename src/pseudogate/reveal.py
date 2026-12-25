@@ -126,7 +126,7 @@ def look_up(backend, catalog: Catalog, key: TokenKey, token: str, audit: AuditLo
         _write(audit, entry)
         found.searched.append(where)
         if result.rows:
-            found.values = [_shown(row[0]) for row in result.rows]
+            found.values = [shown(row[0]) for row in result.rows]
             found.where = where
             return found
     return found
@@ -153,7 +153,7 @@ def _write(audit: AuditLog | None, entry: Entry) -> None:
         raise AuditFailed(AUDIT_FAILED) from None
 
 
-def _shown(value) -> str:
+def shown(value) -> str:
     """The value as text, with control characters escaped, so stored text cannot move the
     cursor or change the terminal it is printed to."""
     if isinstance(value, (bytes, bytearray, memoryview)):

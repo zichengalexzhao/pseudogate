@@ -279,6 +279,38 @@ def test_over_http_the_agent_is_told_whoever_runs_the_server_can_reveal_a_token(
     assert "in their own terminal, with this server's settings; when they ask" not in instructions
 
 
+def test_over_http_the_agent_is_told_whoever_runs_the_server_can_get_a_values_token(idp, duckdb_server):
+    # Intent, from the roadmap's item on finding the token for a value you know: a filter on a
+    # value the user knows is refused, and pseudogate token gives its token. People who sign in
+    # over HTTP have no terminal holding the server's key, so the instructions, run_query's
+    # description and the refusal name whoever runs the server.
+    token = idp.sign(idp.claims("token-note-test", duckdb_server.url, SCOPE))
+    typed_filter = f"SELECT id FROM customers WHERE email = '{TOP_CUSTOMER['email']}'"
+
+    async def run():
+        async with Client(streamable_http_client(duckdb_server.url, http_client=bearer(token))) as client:
+            tools = (await client.list_tools()).tools
+            run_query = next(tool.description for tool in tools if tool.name == "run_query")
+            return client.instructions, run_query, await client.call_tool("run_query", {"sql": typed_filter})
+
+    instructions, run_query, refusal = anyio.run(run)
+    assert (
+        "Whoever runs this server can get the token for a value the user already knows by running pseudogate "
+        "token KIND, such as pseudogate token EMAIL, in their own terminal."
+    ) in instructions
+    assert refusal.is_error
+    assert text_of(refusal).endswith(
+        " Whoever runs this server can get the token for a value the user already knows by running pseudogate "
+        "token EMAIL in their own terminal."
+    )
+    assert (
+        "so filter on a token from an earlier result, or the token whoever runs this server gets for a value the "
+        "user already knows by running pseudogate token KIND in their own terminal."
+    ) in run_query
+    assert "The user can get the token" not in instructions
+    assert "the token the user gets" not in run_query
+
+
 def hmac_signed(claims: dict, secret: bytes) -> str:
     """An HS256 token whose secret is the provider's public key, which anyone can read."""
 
