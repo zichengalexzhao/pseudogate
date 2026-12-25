@@ -156,7 +156,8 @@ def domain_of(value: exp.Expression, dialect: str) -> exp.Expression:
     """Only DNS-style domains of addresses count. The last @ can follow a quoted local part."""
     address = _address(value)
     chars = "[:alnum:]" if dialect == "postgres" else r"\p{L}\p{N}"
-    label = f"[{chars}]([{chars}-]{{0,61}}[{chars}])?"
+    label_middle = "*" if dialect == "duckdb" else "{0,61}"
+    label = f"[{chars}]([{chars}-]{label_middle}[{chars}])?"
     atom = f"[{chars}!#$%&'*+/=?^_`{{|}}~-]+"
     local = rf'({atom}(\.{atom})*|"([^"\\[:cntrl:]]|\\[^[:cntrl:]])+")'
     end = r"\Z" if dialect == "postgres" else r"\z"
@@ -173,6 +174,11 @@ def domain_of(value: exp.Expression, dialect: str) -> exp.Expression:
     domain = exp.Reverse(this=exp.Substring(
         this=backwards, start=exp.Literal.number(1), length=before_at,
     ))
+    if dialect == "duckdb":
+        # Repeating the Unicode character class 61 times slows DuckDB's regex engine. Check the
+        # same 63-character limit separately on each label, after isolating the domain.
+        too_long = exp.RegexpLike(this=domain.copy(), expression=exp.Literal.string(r"(?:^|\.)[^.]{64}"))
+        valid = exp.And(this=valid, expression=exp.Not(this=too_long))
     return exp.Case().when(valid, domain)
 
 

@@ -492,6 +492,31 @@ def test_a_domain_is_served_from_five_different_addresses_counted_in_lowercase(t
     assert table_rows(first) == [["example.org"]]
 
 
+def test_duckdb_domain_label_length_counts_characters_within_each_label(tmp_path, monkeypatch):
+    # The domain part only holds valid DNS-style labels, even where five addresses share a domain.
+    source = build_demo_duckdb(tmp_path / "shop.duckdb")
+    longest = "east-region-service-" + "é" * 43
+    valid = f"accounts.{longest}.example.org"
+    invalid = f"accounts.{longest}é.example.org"
+    with duckdb.connect(str(source)) as con:
+        con.execute("CREATE TABLE service_contacts (email VARCHAR)")
+        con.executemany("INSERT INTO service_contacts VALUES (?)", [
+            (f"buyer{n}@{domain}",) for domain in (valid, invalid) for n in range(5)
+        ])
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(yaml.safe_dump({
+        "personal": {"service_contacts.email": "EMAIL"}, "parts": {"service_contacts.email": "domain"},
+    }))
+    gateway = open_gateway("duckdb", str(source), "--config", str(config), monkeypatch=monkeypatch)
+    try:
+        result = gateway.query(
+            "SELECT email_domain, count(*) FROM service_contacts GROUP BY 1 ORDER BY 1 NULLS LAST", "run_query",
+        )
+    finally:
+        gateway.backend.close()
+    assert result.rows == [(valid, 5), (None, 5)]
+
+
 def test_a_domain_that_differs_only_in_an_accent_is_counted_apart(mysql_server, tmp_path, monkeypatch):
     # MySQL's and MariaDB's default collations compare example.org and exämple.org as equal, so a
     # count by domain under them would give exämple.org's one address the other nine's company.
