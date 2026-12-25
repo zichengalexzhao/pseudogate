@@ -447,7 +447,10 @@ def plain_install(monkeypatch):
 def presidio_missing(monkeypatch):
     """presidio and spaCy cannot be imported, as on a plain install. They are installed here for
     the tests that need them, so without this a plain-install path that imports them still passes."""
-    for name in ("presidio_analyzer", "presidio_anonymizer", "spacy"):
+    blocked = ("presidio_analyzer", "presidio_anonymizer", "spacy")
+    # A submodule an earlier test imported stays in sys.modules, and `from spacy.lang.en.stop_words
+    # import STOP_WORDS` takes it from there without looking at spacy, so it is blocked too.
+    for name in [*blocked, *(key for key in sys.modules if key.split(".")[0] in blocked)]:
         monkeypatch.setitem(sys.modules, name, None)
     # Imported again under the lines above, as a person's server would import it.
     monkeypatch.delitem(sys.modules, "pseudogate.chatnames", raising=False)
