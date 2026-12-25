@@ -302,7 +302,7 @@ def test_the_example_graph_has_the_email_leaking_into_contacts_and_hashed_into_s
 
 def test_the_graph_lists_every_node_and_edge_with_names_and_kinds_only():
     document = graph(load())
-    assert set(document) == {"version", "nodes", "edges", "not_followed"}
+    assert set(document) == {"version", "nodes", "edges", "not_followed", "columns"}
     assert document["version"] == 1
     assert {key for n in document["nodes"] for key in n} == {
         "id", "name", "kind", "file", "ai_facing", "why_ai_facing", "personal_columns"}

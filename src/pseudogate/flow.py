@@ -32,6 +32,7 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, build_scope
 
 from .catalog import Table, ascii_lower
+from .flow_columns import direct_columns
 from .labels import Label, table_name
 from .rewrite import COMPARISONS, _is_cte_reference
 
@@ -96,6 +97,7 @@ class Node:
     raw_sql: str
     language: str
     depends_on: list[str]
+    database: str = ""
 
 
 @dataclass
@@ -106,6 +108,7 @@ class Lineage:
     ai: dict[str, str]  # unique id -> why it is AI-facing
     carried: dict[str, list[tuple[str, Origin]]]  # unique id -> (its column, the label that column carries)
     not_followed: list[tuple[Node, str]]  # (node, reason)
+    dialect: str | None = None
 
     def is_leak(self, unique_id: str, origin: Origin) -> bool:
         return unique_id in self.ai and not origin.masked
@@ -168,6 +171,7 @@ def _nodes(manifest: dict) -> dict[str, Node]:
             unique_id, name, item.get("schema") or "", item["resource_type"], columns,
             _tags(item), _meta(item), item.get("original_file_path") or "", sql, raw,
             item.get("language") or "sql", list((item.get("depends_on") or {}).get("nodes") or []),
+            item.get("database") or "",
         )
     return nodes
 
@@ -457,7 +461,7 @@ def follow(
         ]
         for node in order
     }
-    return Lineage(order, _ai_facing(manifest, nodes, set(ai_tags)), carried, analysis.not_followed)
+    return Lineage(order, _ai_facing(manifest, nodes, set(ai_tags)), carried, analysis.not_followed, analysis.dialect)
 
 
 def check(
@@ -480,7 +484,7 @@ def check(
 
 
 def graph(lineage: Lineage) -> dict:
-    """The whole picture as a JSON object: nodes, edges, personal columns and nodes not followed.
+    """The JSON graph: nodes, edges, personal and direct column lineage, and nodes not followed.
 
     It holds names, kinds and file paths only: no SQL, no description and no value. Nodes
     come upstream first, and every other mention of a node is its dbt unique id.
@@ -516,6 +520,7 @@ def graph(lineage: Lineage) -> dict:
             if parent in known
         ],
         "not_followed": [{"node": node.unique_id, "reason": reason} for node, reason in lineage.not_followed],
+        "columns": direct_columns(lineage.nodes, lineage.dialect),
     }
 
 
