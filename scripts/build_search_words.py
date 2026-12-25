@@ -114,7 +114,7 @@ def main() -> None:
         + ", ".join(SCOWL_LISTS),
         f"# Read {today}; SHA-256: scowl-{SCOWL_VERSION}.tar.gz {SCOWL_SHA256}",
         "# SCOWL's copyright and permission notice is scowl_copyright.txt, beside this file.",
-        "# Rebuild with: python scripts/build_search_words.py",
+        "# Rebuild with: python scripts/build_search_words.py --ssa-names names.zip",
     ]
     (OUT / "search_words.txt").write_text("\n".join(header + words) + "\n", encoding="utf-8")
 
@@ -125,7 +125,7 @@ def main() -> None:
         f"# to boys or to girls in any year from {SSA_FIRST_YEAR} on, in the Social Security Administration's national baby name data.",
         f"# Source: US Social Security Administration, National data (names.zip) at {SSA_PAGE}",
         f"# Read {today}; SHA-256: names.zip {ssa_digest}",
-        "# Rebuild with: python scripts/build_search_words.py",
+        "# Rebuild with: python scripts/build_search_words.py --ssa-names names.zip",
     ]
     (OUT / "popular_first_names.txt").write_text("\n".join(header + names) + "\n", encoding="utf-8")
     print(f"{len(words):,} search words; {len(names):,} popular first names")

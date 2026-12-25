@@ -3,7 +3,7 @@
 # Source: SCOWL 2020.12.07 by Kevin Atkinson and others, http://wordlist.aspell.net/, https://downloads.sourceforge.net/project/wordlist/SCOWL/2020.12.07/scowl-2020.12.07.tar.gz: final/english-words.10, final/english-words.20, final/english-words.35, final/english-words.40, final/english-words.50, final/american-words.10, final/american-words.20, final/american-words.35, final/american-words.40, final/american-words.50
 # Read 2026-12-24; SHA-256: scowl-2020.12.07.tar.gz 5587667caa20c4891390c2d42dbb4d5c4c3f41bee77af1457ece3ba23fb859cc
 # SCOWL's copyright and permission notice is scowl_copyright.txt, beside this file.
-# Rebuild with: python scripts/build_search_words.py
+# Rebuild with: python scripts/build_search_words.py --ssa-names names.zip
 a
 aardvark
 aardvarks

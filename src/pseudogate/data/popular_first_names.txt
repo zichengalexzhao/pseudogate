@@ -2,7 +2,7 @@
 # to boys or to girls in any year from 1920 on, in the Social Security Administration's national baby name data.
 # Source: US Social Security Administration, National data (names.zip) at https://www.ssa.gov/oact/babynames/limits.html
 # Read 2026-12-24; SHA-256: names.zip cd78e975ed7bb358e018dd62fbe14ced89295e9581c49172ca4eedcb011b3724
-# Rebuild with: python scripts/build_search_words.py
+# Rebuild with: python scripts/build_search_words.py --ssa-names names.zip
 Aaden
 Aadhya
 Aaliyah
