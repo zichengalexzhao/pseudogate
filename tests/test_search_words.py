@@ -22,7 +22,15 @@ from pseudogate.cli import build_gateway, parse_args
 from pseudogate.config import load_settings
 from pseudogate.demo import SHOP_SQL
 from pseudogate.freetext import CLEANING_KINDS, Cleaner, PatternDetector
-from pseudogate.search import NAME_WORD, NOT_A_TERM, UNKNOWN_KIND, UNLISTED, SearchWords
+from pseudogate.search import (
+    NAME_TOKEN,
+    NAME_WORD,
+    NOT_A_TERM,
+    UNKNOWN_KIND,
+    UNLISTED,
+    UNLISTED_NO_NAMES,
+    SearchWords,
+)
 from pseudogate.tokens import TokenKey
 
 KENJI = expected_token("PERSON", "Kenji Bauer")
@@ -57,9 +65,11 @@ def ilike(text: str, pattern: str) -> bool:
 
 
 def test_demo_customer_names_are_refused_with_or_without_name_finding(words):
-    """A name cleaning missed must not be a term an agent can probe with."""
+    """A name cleaning missed must not be a term an agent can probe with. Where names are not
+    found, the refusal does not point the agent to a PERSON token, which that server never writes."""
+    refusal = UNLISTED if words.finds_names else UNLISTED_NO_NAMES
     for term in ("kenji", "farah", "bauer", "holm", "Kenji Bauer"):
-        assert words.check(term) == UNLISTED, term
+        assert words.check(term) == refusal, term
 
 
 def test_refund_and_parcel_are_searched_with_or_without_name_finding(words):
@@ -86,6 +96,18 @@ def test_no_word_of_a_demo_customer_name_is_searched_without_name_finding():
     assert [word for name in names for word in name.split() if plain.check(word) is None] == []
 
 
+def test_function_words_and_placeholder_records_are_searched_without_name_finding():
+    """The 1990 Census first-name list holds rare entries such as In and My, and the Social Security
+    list placeholder records such as Unknown and Baby. They are not names a note gives a person, so
+    a plain install searches them; her and will, a surname and a first name in use, stay refused."""
+    plain = SearchWords(finds_names=False, kinds=CLEANING_KINDS)
+    for term in ("in", "my parcel", "so", "unknown", "baby"):
+        assert plain.check(term) is None, term
+    assert plain.mask("Unknown caller asked about my parcel") == "Unknown caller asked about my parcel"
+    for term in ("her", "will"):
+        assert plain.check(term) == NAME_WORD, term
+
+
 def test_after_masking_ken_cannot_match_kenji_in_a_plain_install_note():
     plain = SearchWords(finds_names=False, kinds=CLEANING_KINDS)
     cleaned = [plain_cleaner().clean_text(note) for note in KENJI_NOTES]
@@ -107,10 +129,23 @@ def test_no_customer_name_word_survives_the_mask_on_a_plain_install():
 
 
 def test_a_whole_token_is_searched_and_a_partial_one_refused(words):
-    assert words.check(KENJI) is None
-    assert words.check(KENJI[:11]) == NOT_A_TERM  # PERSON_ and the first 4 hex digits
-    assert words.check(KENJI + "0") == NOT_A_TERM
-    assert words.check(KENJI.replace("PERSON", "ORDER")) == UNKNOWN_KIND  # cleaning writes no ORDER token
+    assert words.check(KENJI_EMAIL) is None
+    assert words.check(KENJI_EMAIL[:10]) == NOT_A_TERM  # EMAIL_ and the first 4 hex digits
+    assert words.check(KENJI_EMAIL + "0") == NOT_A_TERM
+    assert words.check(KENJI_EMAIL.replace("EMAIL", "ORDER")) == UNKNOWN_KIND  # cleaning writes no ORDER token
+
+
+def test_a_person_token_is_searched_only_where_the_cleaner_finds_names(detector):
+    """A plain install leaves Kenji Bauer in the note and writes no PERSON token, so a search for
+    his token would count no notes while they name him: it is refused, with a reason, instead."""
+    key = TokenKey(TEST_KEY.encode())
+    with_names, plain = Cleaner(key, detector), plain_cleaner()
+    assert KENJI in with_names.clean_text(KENJI_NOTES[0])
+    assert KENJI not in plain.clean_text(KENJI_NOTES[0])
+    assert SearchWords(finds_names=with_names.finds_names, kinds=CLEANING_KINDS).check(KENJI) is None
+    refusal = SearchWords(finds_names=plain.finds_names, kinds=CLEANING_KINDS).check(KENJI)
+    assert refusal == NAME_TOKEN
+    assert KENJI not in refusal
 
 
 def test_a_term_is_one_to_three_words_of_letters_and_no_refusal_quotes_it(words):

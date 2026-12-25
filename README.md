@@ -933,10 +933,13 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   word list such a search is to be held to ships with pseudogate: the 61,612 lower-case words
   of letters in [SCOWL](http://wordlist.aspell.net/) size 50, American spelling. A term is 1
   to 3 of these words or one whole token, and every other word in the text is hidden before a
-  match, so a name cleaning missed cannot be searched for. Where names inside text are not
-  found, as without the presidio extra, the 1,163 listed words that are also first names or
-  surnames on the bundled Census and Social Security lists, such as grace, lee, price and
-  person, are left out too. List words of your own, such as product names, under
+  match, so a search reads only listed words and tokens: a name cleaning missed can match only
+  when it is also a listed word, such as grace. Where names inside text are not found, as
+  without the presidio extra, the 1,150 listed words that are also first names or surnames on
+  the bundled Census and Social Security lists, such as grace, lee, her, new and will, are left
+  out too, and so is a `PERSON` token, which such a server never writes. Entries of those lists
+  that are not names given to people, such as the placeholder unknown and the rare Census first
+  names in and my, stay searchable. List words of your own, such as product names, under
   `search_words:` in the config; startup logs a warning for each one on those name lists.
 - Dict keys, lists and structs are cleaned.
 - A personal value found in a result column whose value the query builds shows

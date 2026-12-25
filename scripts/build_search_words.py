@@ -14,7 +14,8 @@ It writes three files into src/pseudogate/data:
 - popular_first_names.txt: every name among the 1,000 the US Social Security Administration
   counted most often for boys or for girls in any year from 1920 on, in its national baby name
   data. On a server that finds no names in text, a word on it or on the Census lists
-  build_phi_data.py writes is not searched.
+  build_phi_data.py writes is not searched, except the few entries pseudogate.search lists in
+  NOT_NAMES as not names given to people, such as the placeholder Unknown.
 
 ssa.gov turns away scripted downloads, so download names.zip from
 https://www.ssa.gov/oact/babynames/limits.html ("National data") in a browser and pass its
@@ -121,7 +122,7 @@ def main() -> None:
     names = popular_first_names(args.ssa_names)
     ssa_digest = hashlib.sha256(args.ssa_names.read_bytes()).hexdigest()
     header = [
-        f"# First names a keyword search refuses on a server that finds no names: every name among the {SSA_TOP:,} most given",
+        f"# First names a keyword search refuses on a server that finds no names, less search.py's NOT_NAMES: every name among the {SSA_TOP:,} most given",
         f"# to boys or to girls in any year from {SSA_FIRST_YEAR} on, in the Social Security Administration's national baby name data.",
         f"# Source: US Social Security Administration, National data (names.zip) at {SSA_PAGE}",
         f"# Read {today}; SHA-256: names.zip {ssa_digest}",
