@@ -1,8 +1,8 @@
 """PHI mode cleans text, JSON and checkpoint blobs in this process before a reply.
 
 Intent: PHI mode with the phi extra installed finds Safe Harbor identifiers in text and JSON
-cells with a pinned model, Presidio's pattern recognizers and our rules (a code rule, dates kept
-as their year, a year 90 or more years back as one group, ages over 89 as "90 or older", a cell of one letter, of two letters in one case or
+cells with a pinned model, Presidio's pattern recognizers and our rules (a code rule, the name a
+line or table row labeled as a name field holds, dates kept as their year, a year 90 or more years back as one group, ages over 89 as "90 or older", a cell of one letter, of two letters in one case or
 of three letters in one case that are not a Census name kept as it is), and swaps each for a fake
 from the table columns use, so one real value gets one fake for the run. JSON keys named like
 identifier columns get that column's change. LangGraph
