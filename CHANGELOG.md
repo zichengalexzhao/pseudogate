@@ -11,6 +11,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Added
 
+- `pseudogate setup` opens a read-only Status page on this computer. It shows the database, served tables, column protection counts, credential presence and check diagnostics without showing database values or secrets. Use `--no-browser` to open the one-time address printed in your terminal yourself.
 - The trusted Python editor API v1 gives local editors the four existing MCP tools with structured refusals. Separate person utilities offer bounded read-only DuckDB reads and known-value token and pattern helpers outside PHI mode when a token key is configured. The MCP tools and terminal commands do not change.
 - `pseudogate flow --what-if MODEL_ID` reads proposed dbt SQL from stdin and reports added, removed and changed columns and opened and closed leaks as JSON. It resolves static `ref()` and `source()` calls from the manifest without running dbt, opening a database or writing a file. The same preview is available from `pseudogate.flow_preview.what_if`.
 - The `pseudogate flow --graph` JSON now lists every named dbt output column and its immediate inputs under `columns`, whether or not it carries personal data. Unknown inputs are `null`, distinct from an empty list for a source column or `COUNT(*)`. The existing version 1 fields are unchanged, and flow opens no database.

@@ -16,6 +16,9 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+
 from . import __version__, connection, credentials, keystore, parts, phi
 from .audit import AuditLog
 from .backends import UnsafeRoleError
@@ -188,7 +191,7 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
             description="MCP server that gives AI agents read-only SQL access with personal data "
             "returned as stable tokens computed in the database. "
             f"Without a database option it reads {SOURCE_ENV}: {SOURCE_FORMS}. "
-            "Run `pseudogate check --help` to check a setup, "
+            "Run `pseudogate setup --help` for the local status page, `pseudogate check --help` to check in the terminal, "
             "`pseudogate install --help` to write a user-level client entry, "
             "`pseudogate serve-http --help` to serve it over HTTP with sign-in, "
             "`pseudogate serve-pg --help` to serve the same queries to Postgres clients, "
@@ -203,6 +206,16 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
     if check:
         parser.add_argument("--json", action="store_true", help="print the lines as JSON")
     parser.add_argument("--version", action="version", version=f"pseudogate {__version__}")
+    return parser.parse_args(argv)
+
+
+def parse_setup_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="pseudogate setup",
+        description="Open a read-only status page in your browser, on this computer only.",
+    )
+    _add_gateway_options(parser)
+    parser.add_argument("--no-browser", action="store_true", help="do not open the browser automatically")
     return parser.parse_args(argv)
 
 
@@ -490,7 +503,9 @@ def run_check_env(args: argparse.Namespace) -> tuple[str, int]:
     return credentials.report(found, folder.resolve(), source), int(bool(found))
 
 
-def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Report:
+def run_check(
+    args: argparse.Namespace, environ, folder: Path, home: Path, *, demo_folder: Path | None = None,
+) -> Report:
     """What the server would do with these options and this environment, as report lines.
 
     It runs the server's own startup steps, so a failure here is the one the server would
@@ -518,8 +533,9 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
 
     settings = backend = catalog = None
     if source is not None:
+        report.password_in_settings = _check_password_presence(source, environ)
         try:
-            settings, backend, catalog = _prepare(args, environ=environ)
+            settings, backend, catalog = _prepare(args, environ=environ, demo_folder=demo_folder)
             if source.kind == "mysql":
                 # A mysql:// URL reaches MariaDB too, so the source line names what answered.
                 report.lines[0].text = describe(source, environ, backend.product)
@@ -530,7 +546,7 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
             if isinstance(error, MissingExtra):
                 report.add("problem", "extras", message, missing=error.extra)
             elif isinstance(error, keystore.StoreError):
-                report.add("problem", "secrets", message)
+                report.add("problem", "secrets", message, fix=_store_read_fix(error))
             elif isinstance(error, RuntimeError) or explain(error, source, environ) is not None:
                 report.add("problem", "database", message)
             else:
@@ -566,7 +582,8 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
         elif source is not None and source.kind == "mysql":
             report.add("warn", "logging", MYSQL_PAD_LIMIT, limit="mysql-statement-text")
         elif source is not None and source.kind == "bigquery":
-            report.add("warn", "logging", BIGQUERY_PAD_LIMIT, limit="bigquery-job-metadata")
+            report.add("warn", "logging", BIGQUERY_PAD_LIMIT, limit="bigquery-job-metadata",
+                       fix="Limit who can read the project’s jobs to people who may hold the key.")
         if settings is not None:
             _check_audit(report, args, settings)
         if source is not None:
@@ -575,6 +592,50 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
         if backend is not None:
             backend.close()
     return report
+
+
+def _check_password_presence(source: Source, environ) -> bool | None:
+    variable = connection.PASSWORD_ENV.get(source.kind)
+    if variable is None:
+        return None
+    if environ.get(variable):
+        return True
+    if source.kind == "postgres":
+        if not source.target:
+            return False
+        params = credentials.parse_conninfo(source.target)
+    else:
+        try:
+            params = credentials.parse_mysql_url(source.target)
+        except ValueError:
+            return None
+    return None if params is None else bool(params.get("password"))
+
+
+def _global_clean_state(type_name: str, dialect: str) -> str:
+    """How the result cleaner treats this declared type, without assuming a shape for mixed cells."""
+    def state(data_type: exp.DataType) -> str:
+        kind = data_type.this
+        if kind in exp.DataType.TEXT_TYPES or kind in (exp.DType.ENUM, exp.DType.JSON, exp.DType.JSONB):
+            return "text"
+        if kind in exp.DataType.NUMERIC_TYPES or kind in exp.DataType.TEMPORAL_TYPES or kind in (
+            exp.DType.BOOLEAN, exp.DType.BINARY, exp.DType.VARBINARY, exp.DType.UUID, exp.DType.INTERVAL,
+        ):
+            return "raw"
+        if kind in (exp.DType.ARRAY, exp.DType.STRUCT, exp.DType.MAP):
+            children = [part.kind if isinstance(part, exp.ColumnDef) else part for part in data_type.expressions]
+            if children and all(isinstance(child, exp.DataType) for child in children):
+                states = {state(child) for child in children}
+                if states == {"raw"}:
+                    return "raw"
+                if kind == exp.DType.ARRAY and states == {"text"}:
+                    return "text"
+        return "mixed"
+
+    try:
+        return state(exp.DataType.build(type_name, dialect=dialect))
+    except (SqlglotError, ValueError):
+        return "mixed"
 
 
 def _check_tables(report: Report, args, settings: Settings, backend, catalog: Catalog) -> None:
@@ -596,23 +657,31 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
             name = f"{table.display_name}.{column.name}"
             how = column.labelled or column.detected
             if column.hidden:
+                state = "hidden"
                 report.add("ok", "hidden", f"{name} is hidden by its name; the owner hid it",
                            column=name, how=column.hidden)
             elif column.kind:
+                state = "token"
                 report.add("ok", "token", f"{name} becomes {column.kind} tokens, {HOW.get(how, how)}",
                            column=name, kind=column.kind, how=how)
             elif how == JSON_KEYS:
+                state = "text"
                 report.add("ok", "text", f"{name}: values matching JSON key rules or text patterns become tokens",
                            column=name, how=how)
-            elif column.clean_text and detector is not None and not finds_names(detector):
-                report.add("ok", "text", f"{name}: {PATTERN_FINDS} inside the text become tokens, {HOW['values']}; "
-                           "names inside it come back as stored, as they are found only with the presidio extra",
-                           column=name, how=how)
             elif column.clean_text:
-                report.add("ok", "text", f"{name}: personal data inside the text becomes tokens, {HOW['values']}",
-                           column=name, how=how)
+                state = "text"
+                if detector is not None and not finds_names(detector):
+                    report.add("ok", "text", f"{name}: {PATTERN_FINDS} inside the text become tokens, {HOW['values']}; "
+                               "names inside it come back as stored, as they are found only with the presidio extra",
+                               column=name, how=how)
+                else:
+                    report.add("ok", "text", f"{name}: personal data inside the text becomes tokens, {HOW['values']}",
+                               column=name, how=how)
             else:
+                state = _global_clean_state(column.type, catalog.dialect) if wanted and detector is not None else "raw"
                 report.add("ok", "raw", f"{name} comes back as stored", column=name)
+            if table.display_name not in report.closed_tables:
+                report.column_counts[state] += 1
     for table in catalog.tables:
         for column in table.parts:
             name = f"{table.display_name}.{column.part_name}"
@@ -620,7 +689,8 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
                        "database, to a query that names it; SELECT * leaves it out",
                        column=name, part=column.part, part_of=column.name)
     for problem in parts.problems(catalog.tables, parts.rules_from_config(settings.parts)):
-        report.add("warn", "part", problem)
+        report.add("warn", "part", problem,
+                   fix="Choose a served column of the expected type with no part-name conflict, or remove the unused parts: entry.")
     if wanted and detector is not None:
         report.add("ok", "text", "personal data inside every text cell becomes tokens (free-text cleaning is on)")
     if not any(c.kind or c.clean_text for t in catalog.tables for c in t.columns):
@@ -645,22 +715,29 @@ def _check_scan(
             numbers=numbers,
         )
     except (ValueError, OSError) as error:
-        report.add("problem", "detected", str(error), path=str(saved))
+        report.add("problem", "detected", str(error), path=str(saved),
+                   fix="Check the detected-column file or point --detected-file to a readable file.")
         return
     scan.start()
     scan.join()
-    for name in sorted(scan.waiting()):
-        report.add("warn", "tables", f"{name} could not be checked for personal data, so the server closes it", table=name)
+    report.closed_tables = scan.waiting()
+    for name in sorted(report.closed_tables):
+        report.add("warn", "tables", f"{name} could not be checked for personal data, so the server closes it", table=name,
+                   fix="Check the pseudogate log for the scan failure, address it, and rerun with --rescan.")
     for name in sorted(scan.unreadable):
         if numbers:
             report.add("warn", "phi", phi.unread_warning(name), table=name)
         else:
-            report.add("warn", "tables", f"{name}'s rows could not be read, so it is served on column names alone", table=name)
+            report.add("warn", "tables", f"{name}'s rows could not be read, so it is served on column names alone", table=name,
+                       fix="Check the table or view and its query timeout, then retry with --rescan or label its personal columns explicitly.")
     for name in scan.measures:
-        report.add("warn", "phi", phi.measure_warning(name), column=name)
+        report.add("warn", "phi", phi.measure_warning(name), column=name,
+                   fix="If this measure should not identify an individual, serve a rounded or aggregated version instead.")
     for finding in scan.singling:
         where = {"column": finding.column} if finding.column else {"tables": list(finding.tables)}
-        report.add("warn", "phi", finding.text, **where)
+        fix = ("Remove the column from public: if it should not identify an individual." if finding.column else
+               "Keep small groups out of the schema the agent can read, or serve an aggregated view instead.")
+        report.add("warn", "phi", finding.text, fix=fix, **where)
 
 
 def _check_phi_extra(report: Report, args) -> bool:
@@ -683,9 +760,11 @@ def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catal
     """One line per column PHI mode changes or passes as public, decided as at startup."""
     clean_text = _check_phi_extra(report, args)
     if wanted:
-        report.add("warn", "text", PHI_CLEANS_TEXT_ITSELF if clean_text else PHI_CLEANS_NO_TEXT)
+        report.add("warn", "text", PHI_CLEANS_TEXT_ITSELF if clean_text else PHI_CLEANS_NO_TEXT,
+                   fix="Leave out --clean-free-text or clean_free_text for a PHI-only configuration.")
     if settings.parts:
-        report.add("warn", "part", PHI_SERVES_NO_PARTS)
+        report.add("warn", "part", PHI_SERVES_NO_PARTS,
+                   fix="Remove parts: from a PHI-only configuration; PHI mode sets its own transformations.")
     report.add("ok", "phi", phi.NOTICE_CLEAN if clean_text else phi.notice(_phi_fix(args)))
     backend.load_keys(catalog)
     phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text, fix=_phi_fix(args))
@@ -697,15 +776,21 @@ def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catal
         try:
             finder = phitext.load_finder()
         except RuntimeError as error:
-            report.add("problem", "extras", str(error), missing="phi")
+            report.add("problem", "extras", str(error), missing="phi",
+                       browser_text="The PHI text finder could not load.",
+                       fix="Check that the phi extra and its model are installed and that the model cache is readable. Then rerun setup.")
         else:
             if settings.detect not in ("off", "names"):
                 detector = phitext.AsDetector(finder)
     _check_scan(report, args, settings, backend, catalog, detector, _apply_phi_detected, numbers=True)
     cutoff = phi.birth_cutoff()
+    states = {phi.VALUE: "raw", phi.PUBLIC: "raw", phi.CLEAN: "text", phi.FAKE: "stand_in",
+              **dict.fromkeys(phi.HIDDEN, "hidden")}
     for table in catalog.tables:
         for column in table.columns:
             name = f"{table.display_name}.{column.name}"
+            if table.display_name not in report.closed_tables:
+                report.column_counts[states.get(column.change, "reduced")] += 1
             if column.change == phi.PUBLIC:
                 report.add("warn", "phi", f"{name} is listed under public:, so its values reach the agent unchanged; "
                            "make sure it holds no PHI", column=name, change=column.change)
@@ -758,6 +843,12 @@ def _patterns_only(args: argparse.Namespace) -> str:
     )
 
 
+def _store_read_fix(error: keystore.StoreError) -> str | None:
+    if isinstance(error, keystore.ReadRefused):
+        return "Unlock the system secret store or allow pseudogate to read the entry, then run setup again."
+    return None
+
+
 def _check_key(report: Report, args, source: Source | None, environ) -> None:
     name = args.connection
     stored = getattr(args, "database_password", None)
@@ -770,7 +861,7 @@ def _check_key(report: Report, args, source: Source | None, environ) -> None:
     except keystore.StoreError as error:
         text = redact_diagnostic(connection.unreadable(name, error), source, environ, getattr(args, "database_password", None))
         if not any(line.item == "secrets" and line.text == text for line in report.lines):
-            report.add("problem", "secrets", text, connection=safe_name)
+            report.add("problem", "secrets", text, connection=safe_name, fix=_store_read_fix(error))
         return
     if generated and name is not None:
         text = (
@@ -806,8 +897,9 @@ def _check_secrets(
             text = redact_diagnostic(connection.unreadable(name, error), source, environ, getattr(args, "database_password", None))
             # The startup checks already report failures to read items the server actually needs.
             if not any(line.item == "secrets" and line.text == text for line in report.lines):
-                report.add("warn", "secrets", text, connection=safe_name)
-            saved = {}
+                report.add("warn", "secrets", text, connection=safe_name, fix=_store_read_fix(error))
+            saved = dict.fromkeys(keystore.ITEMS)
+        report.saved_secrets = saved
         for item, is_set in saved.items():
             if is_set:
                 text = f"{item} for connection {safe_name} is saved in {store}{_why_not_read(item, source, environ, phi_mode)}"
@@ -871,7 +963,8 @@ def _check_credentials(report: Report, args, source: Source, environ, folder: Pa
     for finding in found:
         report.add("problem", "credentials",
                    f"{finding.where}: {finding.what}; an agent that reads it can reach the database without pseudogate",
-                   where=finding.where)
+                   where=finding.where,
+                   fix="Keep the database and its credentials outside the agent’s reach. See Credential check in the README.")
     if found:
         return
     if kind == "duckdb":
@@ -1772,6 +1865,30 @@ def main(argv: list[str] | None = None) -> None:
             logger.setLevel(level)
         print(report.json() if args.json else report.text())
         raise SystemExit(0 if report.ready else 1)
+    if argv and argv[0] == "setup":
+        from .setup import serve_setup, status_payload
+
+        args = parse_setup_args(argv[1:])
+        level = logger.level
+        logger.setLevel(logging.CRITICAL + 1)
+        try:
+            with tempfile.TemporaryDirectory(prefix="pseudogate-setup-") as folder:
+                report = run_check(args, os.environ, Path.cwd(), Path.home(), demo_folder=Path(folder))
+        except KeyboardInterrupt:
+            return
+        except Exception:
+            # A provider or driver may put credentials or sampled data in an exception.
+            report = Report()
+            report.add("problem", "check", "Startup could not be checked. Verify the database and settings, then run setup again.")
+        finally:
+            logger.setLevel(level)
+
+        def safe(text: str) -> str:
+            return redact_diagnostic(text, getattr(args, "source", None), os.environ,
+                                     getattr(args, "database_password", None), args.connection)
+
+        serve_setup(status_payload(report, safe), no_browser=args.no_browser)
+        return
     if argv and argv[0] == "suggest":
         args = parse_suggest_args(argv[1:])
         try:
