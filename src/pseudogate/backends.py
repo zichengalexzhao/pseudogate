@@ -96,7 +96,7 @@ class DatabaseError(Exception):
 
 
 class PostgresLimitsError(DatabaseError):
-    """A connection did not keep the transaction limits pseudogate requires."""
+    """Startup refused rather than drop caller options or serve with unverified limits."""
 
 
 class QueryTimeout(DatabaseError):
