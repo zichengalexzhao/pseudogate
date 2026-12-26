@@ -1674,8 +1674,9 @@ name. This resolves one model; it does not inline its dependencies.
 its upstream models to source-only SQL for a restricted DuckDB subset. It reads the
 models' raw SQL from the same manifest, preserves bound source identities and raises
 `pseudogate.flow.FlowError` if it cannot follow an input or safely expand the SQL. It
-supports flat SELECTs with named outputs and inner or left equality joins, but refuses
-CTEs, subqueries, set operations, projection stars and other unsupported shapes. It
+supports flat SELECTs with named outputs and `JOIN` or `LEFT JOIN` with an `ON`
+equality condition. It refuses explicit `INNER JOIN` and `LEFT OUTER JOIN`, CTEs,
+subqueries, set operations, projection stars and other unsupported shapes. It
 does not run SQL, open a database or establish that a query is permitted or will run.
 
 **Reports.** `--sarif FILE` writes SARIF 2.1.0 for code scanning and `--comment FILE`
