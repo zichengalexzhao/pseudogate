@@ -106,7 +106,7 @@ def finds_names(finder) -> bool:
 
 _LAP_TIME = re.compile(
     r"\b(?:(?P<phone>phone|telephone|tel\.?|mobile|cell(?:phone)?|fax)"
-    r"(?:[ \t]+(?:number|no\.?))?[ \t]+#?[ \t]*)?"
+    r"(?:[ \t]+(?:number|no\.?))?[ \t]+(?:#[ \t]*)?)?"
     r"\d+:(?P<seconds>[0-5]\d\.\d{3})(?!\w|\.\d)",
     re.IGNORECASE,
 )
