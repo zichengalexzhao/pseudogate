@@ -303,17 +303,19 @@ _MONTH = (
     r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?"
     r"|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
 )
-# Only horizontal space separates a cue and value: a later message or line is not its answer.
-_AFTER_CUE = r"(?:[ \t]+(?:is|was)\b)?(?:[ \t]*+[:=#][ \t]*+|[ \t]++)(?:[#(][ \t]*+)?[\"'`]?"
-_BIRTH_CUE = r"(?:DOB|birth[ \t]*date|date[ \t]+of[ \t]+birth|born(?:[ \t]+on)?)\b"
+# Allow a soft wrap inside a label, but not a paragraph break or a value on the next line.
+_HSPACE = r"[^\S\r\n\v\f\x1c-\x1e\x85\u2028\u2029]"
+_LABEL_SPACE = rf"(?:{_HSPACE}*+\r?\n{_HSPACE}*+|{_HSPACE}++)"
+_AFTER_CUE = rf"(?:{_HSPACE}+(?:is|was)\b)?(?:{_HSPACE}*+[:=#]{_HSPACE}*+|{_HSPACE}++)(?:[#(]{_HSPACE}*+)?[\"'`]?"
+_BIRTH_CUE = rf"(?:DOB|birth(?:{_LABEL_SPACE})?date|date{_LABEL_SPACE}of{_LABEL_SPACE}birth|born(?:{_HSPACE}+on)?)\b"
 _BIRTH_DATE = (
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
     r"|[0-9]{1,2}(?P<sep>[-/.])[0-9]{1,2}(?P=sep)[0-9]{4}"
     rf"|{_MONTH}\.?[ \t]+[0-9]{{1,2}}(?:st|nd|rd|th)?,?[ \t]+[0-9]{{4}}"
     rf"|[0-9]{{1,2}}(?:st|nd|rd|th)?[ \t]+{_MONTH}\.?[ \t]+[0-9]{{4}}"
 )
-_ID_LABEL = r"[ \t]+(?:ID|number|no\.?)(?!\w)"
-_ID_CUE = rf"(?:member{_ID_LABEL}|medical[ \t]+record{_ID_LABEL}|MRN\b|insurance(?:[ \t]+policy)?{_ID_LABEL})"
+_ID_LABEL = rf"{_LABEL_SPACE}(?:ID|number|no\.?)(?!\w)"
+_ID_CUE = rf"(?:member{_ID_LABEL}|medical{_LABEL_SPACE}record{_ID_LABEL}|MRN\b|insurance(?:{_LABEL_SPACE}policy)?{_ID_LABEL})"
 # A bounded code with at least one digit keeps prose such as “member ID pending” out.
 _ID_VALUE = r"(?a:(?=[A-Z0-9-]{5,24}(?![A-Z0-9-]))(?=[A-Z0-9-]*[0-9])[A-Z0-9]+(?:-[A-Z0-9]+)*)"
 # Use one scan so the full cue-and-value ranges are ordered and never overlap.

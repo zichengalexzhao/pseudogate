@@ -184,8 +184,10 @@ CONTEXTUAL_SPAN_CASES = [
     ("DATE", "1986-04-16", "Birth date: {}.", "The shipment date is {}."),
     ("DATE", "April 16, 1986", "I was born on {}.", "The shop opened on {}."),
     ("DATE", "16 Apr 1986", "Date of birth: '{}'.", "The shop opened on '{}'."),
+    ("DATE", "04/16/1986", "Date of\nbirth:\u00a0{}.", "Shipped on\u00a0{}."),
     ("ID", "AB-123456", "My member ID is {}.", "Order ID {} shipped."),
     ("ID", "AB-123456", "Member ID: #{}.", "Order ID: #{}."),
+    ("ID", "AB-123456", "Member\r\nID:\u202f{}.", "Order ID:\u202f{}."),
     ("ID", "0048123095", "Medical record number: {}.", "Inventory number: {}."),
     ("ID", "MR-482039", "MRN #{}.", "Order ID {} shipped."),
     ("ID", "PLN-1842-9035", "Insurance policy number: {}.", "Inventory number: {}."),
@@ -213,9 +215,20 @@ def test_contextual_spans_require_an_adjacent_whole_value(no_spans):
     text = (
         "04/16/1986, AB-123456. DOB checked; shipment date: 04/16/1986. "
         "DOB: (\n04/16/1986). Member ID: #\nAB-123456. Member ID pending. Insurance ID AB-123456@example.com. "
-        "MRN: MR-482039/review. DOB: 1986-04-16/archive."
+        "MRN: MR-482039/review. DOB: 1986-04-16/archive. "
+        "Member\n\nID: AB-123456. Date of\u2029birth: 04/16/1986."
     )
     assert cleaner.clean_text(text) == text
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_contextual_spans_require_the_cue_and_value_on_the_same_line(no_spans, line_break):
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), no_spans)
+    for note in (
+        f"DOB{line_break}04/16/1986", f"DOB:{line_break}(04/16/1986)", f"DOB: ({line_break}04/16/1986)",
+        f"Member ID{line_break}AB-123456", f"Member ID:{line_break}#AB-123456", f"Member ID: #{line_break}AB-123456",
+    ):
+        assert cleaner.clean_text(note) == note
 
 
 def test_contextual_spans_keep_the_whole_date_over_a_nested_name_guess():
@@ -242,11 +255,47 @@ def test_contextual_spans_keep_independent_address_and_medical_record_tokens(no_
     )
 
 
-def test_contextual_spans_do_not_split_a_recognized_email():
+@pytest.mark.parametrize(
+    ("before", "after", "before_clean", "after_clean"),
+    [
+        ("Member ID: AB-123456; mail ", ", order ID AB-123456.",
+         f"Member ID: {expected_token('ID', 'AB-123456')}; mail ", ", order ID AB-123456."),
+        ("(", "); MRN: 482039; inventory number 482039.",
+         "(", f"); MRN: {expected_token('ID', '482039')}; inventory number 482039."),
+        ("MRN: 482039; ", "; insurance ID: PLN-1842-9035.",
+         f"MRN: {expected_token('ID', '482039')}; ", f"; insurance ID: {expected_token('ID', 'PLN-1842-9035')}."),
+        ("Order ID AB-123456; contact ", "; inventory number 482039.",
+         "Order ID AB-123456; contact ", "; inventory number 482039."),
+    ],
+)
+def test_contextual_spans_do_not_split_a_recognized_email(before, after, before_clean, after_clean):
     cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
-    email, record = "alerts+MRN=12345!DOB=04/16/1986!copy@example.com", "482039"
-    assert cleaner.clean_text(f"Email {email}. MRN {record}.") == (
-        f"Email {expected_token('EMAIL', email)}. MRN {expected_token('ID', record)}."
+    email = "alerts+MRN=12345!DOB=04/16/1986!copy@example.com"
+    assert cleaner.clean_text(f"{before}{email}{after}") == f"{before_clean}{expected_token('EMAIL', email)}{after_clean}"
+
+
+def test_contextual_spans_keep_independent_phone_uses_of_an_id(detector):
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), detector)
+    number = "202-555-0142"
+    id_token, phone = expected_token("ID", number), expected_token("PHONE", number)
+    assert cleaner.clean_text(number) == phone
+    assert cleaner.clean_text(f"My member ID is {number}.") == f"My member ID is {id_token}."
+    assert cleaner.clean_text(f"Call me at {number}.") == f"Call me at {phone}."
+    assert cleaner.clean_text(f"My member ID is {number}. Call me at {number}.") == (
+        f"My member ID is {id_token}. Call me at {phone}."
+    )
+    assert cleaner.clean_text(f"Call me at {number}. My member ID is {number}.") == (
+        f"Call me at {phone}. My member ID is {id_token}."
+    )
+
+
+def test_contextual_spans_keep_contacts_beside_wrapped_labels():
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    date, member = "04/16/1986", "AB-123456"
+    email, phone = TOP_CUSTOMER["email"], TOP_CUSTOMER["phone"]
+    note = "Date of\nbirth: {}. Member\nID: {}. Reply to {} or call {}."
+    assert cleaner.clean_text(note.format(date, member, email, phone)) == note.format(
+        expected_token("DATE", date), expected_token("ID", member), KENJI_EMAIL, KENJI_PHONE,
     )
 
 

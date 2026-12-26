@@ -943,6 +943,7 @@ A name, email, phone, birth date or ID token is the token the same value gets in
 column labeled with that kind. Birth dates and IDs keep their spelling when tokenized:
 `DOB: 04/16/1986` gets a `DATE_...` token, but `shipped on 04/16/1986` does not.
 Likewise, `member ID AB-123456` gets an `ID_...` token, but `order ID AB-123456` does not.
+A label can wrap between words, but the value must start on the label’s last line.
 These cues apply when the text reaches the cleaner; they do not mark a column for cleaning on their own.
 
 Without the presidio extra, as with a plain `uvx pseudogate`, everything in the table but
