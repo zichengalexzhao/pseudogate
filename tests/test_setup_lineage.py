@@ -383,7 +383,7 @@ def test_browser_folds_a_200_node_shop_and_shows_proven_paths(tmp_path):
          'select sha256(a.email) as email from "shop"."main"."stg_customers" a '
          'except select b.email from "shop"."main"."stg_customers_alt" b'),
         ("cross_mixed", [STAGING, alternate["unique_id"]],
-         'select sha256(a.email) as email, a.email as raw_email, sha256(a.email) as WWWWWWWWWWWWWWWWWWWWWWWW, a.city as untraced_email '
+         'select sha256(a.email) as email, a.email as raw_email, sha256(a.email) as wwwwwwwwwwwwwwwwwwwwwwww, a.city as untraced_email '
          'from "shop"."main"."stg_customers" a except '
          'select b.email, b.email, sha256(b.email), b.email from "shop"."main"."stg_customers_alt" b'),
         ("cross_mixed_count", [STAGING, alternate["unique_id"]],

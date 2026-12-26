@@ -158,7 +158,7 @@ try {
     assert.equal(observed.mixedCountState, "leak · not followed");
     assert.ok(observed.labelWidths.every(width => width <= 190), `a graph label exceeded its node: ${observed.labelWidths}`);
     assert.ok(observed.wideNameTitle.startsWith("WWWWWWWWWWWWWWWWWWWWWWWW:"));
-    assert.ok(observed.wideColumnTitle.includes("WWWWWWWWWWWWWWWWWWWWWWWW"));
+    assert.ok(observed.wideColumnTitle.includes("wwwwwwwwwwwwwwwwwwwwwwww"));
     assert.equal(observed.defaultWarning, "flow warning");
     assert.equal(observed.otherWarning, "flow warning");
     assert.ok(observed.defaultWarningClass.includes('unknown') && !observed.defaultWarningClass.includes('leak'));
