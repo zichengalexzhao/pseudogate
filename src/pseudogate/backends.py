@@ -26,6 +26,7 @@ from .diagnostics import ValidationError
 from .detect import is_json_type
 from .extras import MissingExtra
 from .labels import GENERIC_KIND
+from .pg_grouping import confirm_group_key, group_additions, with_group_additions
 from .refusal import Refused
 from .rewrite import Rewritten, digest_parameter
 from .tokens import BIGQUERY_PARAM_NAMES, MYSQL_PARAM_NAMES, TokenKey
@@ -759,7 +760,13 @@ class PostgresBackend:
                 # RawCursor sends the SQL with $1 placeholders as is and the pads, and a keyword
                 # search's digests, as bind parameters, so the SQL text never carries them.
                 with self._transaction_cursor(self._open(), self.timeout, raw=True) as cursor:
-                    cursor.execute(query.sql, params)
+                    sql = query.sql
+                    additions = group_additions(sql, query.tables, lambda *key: confirm_group_key(cursor, *key))
+                    if additions:
+                        sql = with_group_additions(sql, additions)
+                        logged = query.log_sql or query.sql
+                        query.log_sql = sql if logged == query.sql else with_group_additions(logged, additions)
+                    cursor.execute(sql, params)
                     columns = [d.name for d in cursor.description]
                     types = [d.type_code for d in cursor.description]
                     if query.json_key_columns:
