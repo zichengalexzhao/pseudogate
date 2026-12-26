@@ -27,7 +27,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Fixed
 
-- Explicit `detect: names` now applies name rules inside stored `JSON` and `JSONB`, keeping document structure and whole-column labels. Select cleaned columns whole rather than extracting fields in SQL. JSON stored as text does not get the new key rules.
+- Explicit `detect: names` now applies name rules inside stored `JSON` and `JSONB`, keeping document structure and whole-column labels. Select cleaned columns whole rather than extracting fields in SQL. A text column is not marked for cleaning just because it holds serialized JSON.
 
 ## [0.4.0] - 2026-12-25
 

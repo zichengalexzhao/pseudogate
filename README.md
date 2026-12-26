@@ -796,8 +796,8 @@ under keys such as `first_name` and `email` with the tokens those values get in 
 that kind. Fixed patterns also find values such as email addresses under other keys. Other
 values can remain, including names under unrecognized keys. Select the column whole: SQL
 cannot extract a field from it before cleaning. An explicit whole-column label still yields
-one token. JSON stored in a text column does not receive this JSON-key protection; the usual
-column name rules and any enabled free-text cleaning still apply.
+one token. Storing JSON in a text column does not mark it for JSON-key protection. When
+selected on its own, it follows the usual column name rules and any enabled free-text cleaning.
 
 ## Detection by values
 
