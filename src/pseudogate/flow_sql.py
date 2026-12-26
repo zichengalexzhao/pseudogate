@@ -140,3 +140,44 @@ def _lookup(manifest: dict, call: str, args: str, packages: tuple[str, ...]) -> 
     if len(candidates) > 1:
         raise FlowError(f"Jinja {call}() is ambiguous in the manifest; use an unambiguous dbt name.")
     return candidates[0]
+
+
+def resolve_model_dependencies(manifest: dict, model_id: str) -> dict[str, tuple[ResolvedSQL, dict[int, str]]]:
+    """Resolve a model graph without substituting relations or opening a database.
+
+    Each returned binding belongs to the corresponding unmodified resolved SQL.
+    Sources terminate traversal; other non-model dependencies are refused.
+    """
+    nodes = manifest.get("nodes") or {}
+    sources = manifest.get("sources") or {}
+    resolved_models: dict[str, tuple[ResolvedSQL, dict[int, str]]] = {}
+    active: set[str] = set()
+
+    def visit(unique_id: str) -> None:
+        if unique_id in active:
+            raise FlowError("The dbt model graph has a circular dependency.")
+        if unique_id in resolved_models:
+            return
+        if len(active) >= 24 or len(resolved_models) + len(active) >= 128:
+            raise FlowError("The dbt model graph exceeds the expansion limits.")
+        item = nodes.get(unique_id)
+        if not isinstance(item, dict) or item.get("resource_type") != "model":
+            raise FlowError("A dbt dependency is missing or is not a SQL model.")
+        if item.get("language", "sql") != "sql":
+            raise FlowError("A dbt dependency is not a SQL model.")
+        sql = item.get("raw_code") or item.get("raw_sql")
+        if not isinstance(sql, str) or not sql.strip():
+            raise FlowError("A dbt model has no raw SQL to resolve.")
+        active.add(unique_id)
+        result, bindings = resolve_bound_model_sql(manifest, sql, model_id=unique_id)
+        for dependency in result.dependencies:
+            if dependency in sources:
+                if dependency in nodes:
+                    raise FlowError("A dbt dependency has inconsistent manifest bindings.")
+            else:
+                visit(dependency)
+        active.remove(unique_id)
+        resolved_models[unique_id] = (result, bindings)
+
+    visit(model_id)
+    return resolved_models
