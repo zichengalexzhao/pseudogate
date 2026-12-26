@@ -19,7 +19,6 @@ from pseudogate.cli import parse_flow_args, run_flow
 SHOP = Path(__file__).parent / "fixtures" / "flow" / "manifest.json"
 SOURCE = "source.shop_demo.shop.customers"
 CONTACTS = "model.shop_demo.ai_customer_contacts"
-SPEND = "model.shop_demo.ai_customer_spend"
 STAGING = "model.shop_demo.stg_customers"
 ORIGIN = "http://127.0.0.1:45231"
 TAB = "2b" * 32
@@ -27,6 +26,10 @@ TAB = "2b" * 32
 
 def shop():
     return json.loads(SHOP.read_text())
+
+
+def node_id(data, name):
+    return next(node["id"] for node in data["nodes"] if node["name"] == name)
 
 
 def test_shop_page_findings_match_the_flow_cli():
@@ -40,7 +43,7 @@ def test_shop_page_findings_match_the_flow_cli():
         "ai_customer_contacts.sample_email", "customer_directory.display_name"]
     for _, _, file, line in findings:
         assert f"{file}:{line}" in report
-    spend = next(node for node in data["nodes"] if node["id"] == SPEND)
+    spend = next(node for node in data["nodes"] if node["name"] == "ai_customer_spend")
     assert any(c["column"] == "customer_key" and c["masked"] and not c["leak"] for c in spend["personal_columns"])
 
 
@@ -51,25 +54,29 @@ def test_counted_and_unfollowed_paths_are_distinct_from_absent_data():
         'from "shop"."main"."stg_customers" as c'
     )
     data = setup.lineage_payload(manifest, [], str)
-    assert data["counted_columns"][CONTACTS] == [{
-        "column": "emails", "from": {"node": SOURCE, "column": "email", "kind": "EMAIL"},
-        "path": [SOURCE, STAGING, CONTACTS],
-    }]
+    source = node_id(data, "customers")
+    staging = node_id(data, "stg_customers")
+    contacts = node_id(data, "ai_customer_contacts")
+    counted, = data["counted_columns"][contacts]
+    assert counted["column"] == "emails"
+    assert counted["from"]["node"] == source and counted["from"]["column"] == "email"
+    assert counted["path"] == [source, staging, contacts]
+    assert sorted(counted["edges"]) == sorted([[source, staging], [staging, contacts]])
     assert any(f["table"] == "ai_customer_contacts" and f["column"] == "sample_email" for f in data["findings"])
     manifest["nodes"][CONTACTS]["compiled_code"] = None
     unknown = setup.lineage_payload(manifest, [], str)
-    assert unknown["counted_columns"][CONTACTS] == []
-    assert any(item["node"] == CONTACTS for item in unknown["not_followed"])
+    assert unknown["counted_columns"][node_id(unknown, "ai_customer_contacts")] == []
+    assert any(item["node"] == node_id(unknown, "ai_customer_contacts") for item in unknown["not_followed"])
     manifest = shop()
     manifest["nodes"][STAGING]["compiled_code"] = None
     unknown = setup.lineage_payload(manifest, [], str)
-    assert any(item["node"] == STAGING for item in unknown["not_followed"])
-    assert any(item["node"] == CONTACTS for item in unknown["incomplete"])
+    assert any(item["node"] == node_id(unknown, "stg_customers") for item in unknown["not_followed"])
+    assert any(item["node"] == node_id(unknown, "ai_customer_contacts") for item in unknown["incomplete"])
     manifest = shop()
     manifest["sources"][SOURCE]["columns"] = {}
     unknown = setup.lineage_payload(manifest, [], str)
-    assert any(item["node"] == SOURCE for item in unknown["incomplete"])
-    assert any(item["node"] == CONTACTS for item in unknown["incomplete"])
+    assert any(item["node"] == node_id(unknown, "customers") for item in unknown["incomplete"])
+    assert any(item["node"] == node_id(unknown, "ai_customer_contacts") for item in unknown["incomplete"])
 
 
 def test_count_does_not_make_a_mixed_raw_output_safe():
@@ -80,7 +87,56 @@ def test_count_does_not_make_a_mixed_raw_output_safe():
     )
     data = setup.lineage_payload(manifest, [], str)
     assert any(f["table"] == "ai_customer_contacts" and f["column"] == "sample_email" for f in data["findings"])
-    assert not any(c["column"] == "sample_email" for c in data["counted_columns"][CONTACTS])
+    contacts = node_id(data, "ai_customer_contacts")
+    assert any(c["column"] == "sample_email" for c in data["counted_columns"][contacts])
+    assert any(c["column"] == "sample_email" and c["leak"] for c in next(n for n in data["nodes"] if n["id"] == contacts)["personal_columns"])
+
+
+def test_case_condition_does_not_add_a_personal_value_route():
+    manifest = shop()
+    alternate = copy.deepcopy(manifest["nodes"][STAGING])
+    alt_id = "model.shop_demo.stg_customers_alt"
+    alternate.update(unique_id=alt_id, name="stg_customers_alt", alias="stg_customers_alt")
+    manifest["nodes"][alt_id] = alternate
+    contacts = manifest["nodes"][CONTACTS]
+    contacts["depends_on"]["nodes"].append(alt_id)
+    contacts["compiled_code"] = (
+        'select case when b.email is not null then a.email end as sample_email '
+        'from "shop"."main"."stg_customers" a join "shop"."main"."stg_customers_alt" b on a.id = b.id'
+    )
+    data = setup.lineage_payload(manifest, [], str)
+    node = next(n for n in data["nodes"] if n["name"] == "ai_customer_contacts")
+    column = next(c for c in node["personal_columns"] if c["column"] == "sample_email" and c["from"]["column"] == "email")
+    assert [node_id(data, "stg_customers"), node["id"]] in column["edges"]
+    assert [node_id(data, "stg_customers_alt"), node["id"]] not in column["edges"]
+
+
+def test_duplicate_model_names_do_not_share_a_finding():
+    manifest = shop()
+    alternate = copy.deepcopy(manifest["nodes"][CONTACTS])
+    alternate.update(unique_id="model.shop_demo.other_contacts", schema="archive",
+                     original_file_path="models/ai/archive_contacts.sql",
+                     compiled_code='select count(c.email) as sample_email from "shop"."main"."stg_customers" c')
+    manifest["nodes"][alternate["unique_id"]] = alternate
+    data = setup.lineage_payload(manifest, [], str)
+    contacts = [n for n in data["nodes"] if n["name"].endswith(".ai_customer_contacts")]
+    assert len(contacts) == 2 and contacts[0]["id"] != contacts[1]["id"]
+    leak, = [f for f in data["findings"] if f["column"] == "sample_email"]
+    assert leak["file"] == "models/ai/ai_customer_contacts.sql"
+    assert leak["node"] == next(n["id"] for n in contacts if n["file"] == leak["file"])
+    safe_node = next(n for n in contacts if n["file"] == "models/ai/archive_contacts.sql")
+    assert any(c["column"] == "sample_email" for c in data["counted_columns"][safe_node["id"]])
+    assert not any(f["node"] == safe_node["id"] for f in data["findings"])
+
+
+def test_redaction_keeps_schema_and_opaque_joins_distinct():
+    data = setup.lineage_payload(shop(), [], lambda text: text.replace("nodes", "[hidden]").replace("shop_demo", "[hidden]").replace("model", "[hidden]"))
+    assert "nodes" in data and "not_followed" in data
+    ids = [node["id"] for node in data["nodes"]]
+    assert len(ids) == len(set(ids)) and all("shop_demo" not in value for value in ids)
+    assert all(edge["from"] in ids and edge["to"] in ids for edge in data["edges"])
+    assert all(f["node"] in ids for f in data["findings"])
+    assert any(node["is_model"] for node in data["nodes"])
 
 
 def test_lineage_upload_requires_the_tab_and_exact_origin_and_returns_only_metadata():
@@ -139,6 +195,37 @@ def test_configured_manifest_reaches_the_authorized_setup_session(tmp_path):
         proc.communicate(timeout=10)
 
 
+@pytest.mark.parametrize("invalid", [False, True])
+def test_bad_label_configuration_keeps_status_and_refuses_both_lineage_routes(tmp_path, invalid):
+    config = tmp_path / "bad.yaml"
+    if invalid:
+        config.write_text("personal:\n  customers.email: not-a-valid-kind\n")
+    with command(tmp_path, "--no-browser", "--config", str(config), "--dbt-manifest", str(SHOP.resolve()),
+                 terminal=True) as (proc, terminal):
+        address = urlsplit(read_line(terminal))
+        origin = f"http://{address.netloc}"
+        client = http.client.HTTPConnection(address.hostname, address.port, timeout=10)
+        client.request("POST", "/session", headers={"Origin": origin, "X-Pseudogate-Launch": address.fragment,
+                                                    "X-Pseudogate-Tab": TAB})
+        response = client.getresponse()
+        assert response.status == 204
+        cookie = response.getheader("Set-Cookie").split(";", 1)[0]
+        response.read()
+        headers = {"Cookie": cookie, "X-Pseudogate-Tab": TAB}
+        client.request("GET", "/status", headers=headers)
+        response = client.getresponse()
+        assert response.status == 200 and "findings" in json.loads(response.read())
+        client.request("GET", "/lineage", headers=headers)
+        response = client.getresponse()
+        assert response.status == 200 and "Could not load lineage labels" in json.loads(response.read())["error"]
+        client.request("POST", "/lineage", body=SHOP.read_bytes(), headers={**headers, "Origin": origin})
+        response = client.getresponse()
+        assert response.status == 400 and "Could not load lineage labels" in json.loads(response.read())["error"]
+        client.close()
+        proc.send_signal(signal.SIGINT)
+        proc.communicate(timeout=10)
+
+
 @pytest.mark.skipif(not os.environ.get("PSEUDOGATE_TEST_SETUP_BROWSER"), reason="a Chromium executable is required")
 def test_browser_without_manifest_explains_how_to_make_one(tmp_path):
     os.mkfifo(tmp_path / "browser-outcome")
@@ -159,17 +246,28 @@ def test_browser_without_manifest_explains_how_to_make_one(tmp_path):
 @pytest.mark.skipif(not os.environ.get("PSEUDOGATE_TEST_SETUP_BROWSER"), reason="a Chromium executable is required")
 def test_browser_folds_a_200_node_shop_and_shows_proven_paths(tmp_path):
     manifest = shop()
-    manifest["nodes"][CONTACTS]["compiled_code"] = (
-        'select count(c.email) as emails, min(c.email) as sample_email '
-        'from "shop"."main"."stg_customers" as c'
+    alternate = copy.deepcopy(manifest["nodes"][STAGING])
+    alternate.update(unique_id="model.shop_demo.stg_customers_alt", name="stg_customers_alt", alias="stg_customers_alt")
+    manifest["nodes"][alternate["unique_id"]] = alternate
+    contacts = manifest["nodes"][CONTACTS]
+    contacts["depends_on"]["nodes"].append(alternate["unique_id"])
+    contacts["compiled_code"] = (
+        'select count(c.email) as emails, case when max(b.email) is not null then min(c.email) end as sample_email '
+        'from "shop"."main"."stg_customers" c join "shop"."main"."stg_customers_alt" b on c.id = b.id'
     )
+    directory = manifest["nodes"]["model.shop_demo.customer_directory"]
+    directory["depends_on"]["nodes"].append(CONTACTS)
+    directory["compiled_code"] = directory["compiled_code"].replace("city\n", "city, missing as mystery\n")
     original = manifest["nodes"]["model.shop_demo.stg_orders"]
-    for index in range(192):
+    for index in range(191):
         model = copy.deepcopy(original)
         name = f"warehouse_model_{index:03}"
+        previous = f"warehouse_model_{index - 1:03}"
+        sql = "select 1 as order_count" if index <= 1 else f'select order_count from "shop"."main"."{previous}"'
+        parents = [] if index <= 1 else [f"model.shop_demo.{previous}"]
         model.update(unique_id=f"model.shop_demo.{name}", name=name, alias=name,
-                     compiled_code="select 1 as order_count", raw_code="select 1 as order_count",
-                     depends_on={"nodes": [], "macros": []}, columns={}, tags=[],
+                     compiled_code=sql, raw_code=sql,
+                     depends_on={"nodes": parents, "macros": []}, columns={}, tags=[],
                      language="python" if index == 0 else "sql")
         model["config"]["tags"] = []
         manifest["nodes"][model["unique_id"]] = model
@@ -177,6 +275,8 @@ def test_browser_folds_a_200_node_shop_and_shows_proven_paths(tmp_path):
     manifest_path.write_text(json.dumps(manifest))
     selected = shop()
     selected["nodes"][CONTACTS]["compiled_code"] = None
+    for model in selected["nodes"].values():
+        model["tags"] = ["ai"]
     selected_path = tmp_path / "selected.json"
     selected_path.write_text(json.dumps(selected))
     os.mkfifo(tmp_path / "browser-outcome")

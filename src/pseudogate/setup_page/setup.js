@@ -68,7 +68,7 @@ function svgElement(tag, attributes, text) {
 }
 
 function originKey(origin) {
-  return JSON.stringify([origin.node, origin.column]);
+  return origin.key;
 }
 
 function setLineage(data) {
@@ -111,19 +111,19 @@ function drawLineage() {
   graph.replaceChildren();
   const selected = byId("lineage-column").value;
   const notFollowed = new Set([...lineage.not_followed, ...lineage.incomplete].map((item) => item.node));
-  const folded = new Set(lineage.nodes.filter((node) => node.kind === "model" && !node.ai_facing &&
+  const folded = new Set(lineage.nodes.filter((node) => node.is_model && !node.ai_facing &&
     !node.personal_columns.length && !(lineage.counted_columns[node.id] || []).length && !notFollowed.has(node.id)).map((node) => node.id));
   const foldButton = byId("lineage-fold");
   foldButton.hidden = !folded.size;
   foldButton.textContent = showFolded ? `Hide ${folded.size} other models` : `Show ${folded.size} other models`;
   const nodes = lineage.nodes.filter((node) => showFolded || !folded.has(node.id));
   const ranks = new Map();
-  for (const node of lineage.nodes) {
-    const parents = lineage.edges.filter((edge) => edge.to === node.id);
+  const visible = new Set(nodes.map((node) => node.id));
+  for (const node of nodes) {
+    const parents = lineage.edges.filter((edge) => edge.to === node.id && visible.has(edge.from));
     ranks.set(node.id, Math.max(0, ...parents.map((edge) => (ranks.get(edge.from) ?? -1) + 1)));
   }
   const maxRank = Math.max(1, ...ranks.values());
-  for (const node of nodes) if (node.ai_facing) ranks.set(node.id, maxRank);
   const rows = new Map();
   const positions = new Map();
   for (const node of nodes) {
@@ -149,38 +149,48 @@ function drawLineage() {
   for (const node of lineage.nodes) {
     const carried = [...node.personal_columns, ...(lineage.counted_columns[node.id] || [])];
     for (const column of carried) if (originKey(column.from) === selected) {
-      for (let i = 1; i < column.path.length; i++) highlighted.add(JSON.stringify([column.path[i - 1], column.path[i]]));
-    }
-  }
-  const matching = new Map();
-  for (const node of lineage.nodes) {
-    const carried = [...node.personal_columns, ...(lineage.counted_columns[node.id] || [])];
-    matching.set(node.id, new Set(carried.filter((column) => originKey(column.from) === selected).map((column) => column.column)));
-  }
-  for (const node of lineage.nodes) {
-    for (const column of lineage.columns[node.id] || []) {
-      if (!matching.get(node.id).has(column.column) || !column.from) continue;
-      for (const input of column.from) {
-        if (matching.get(input.node)?.has(input.column)) highlighted.add(JSON.stringify([input.node, node.id]));
-      }
+      for (const edge of column.edges) highlighted.add(JSON.stringify(edge));
     }
   }
   const paths = byId("lineage-paths");
   paths.replaceChildren();
+  const names = new Map(lineage.nodes.map((node) => [node.id, node.name]));
+  function routes(column, destination) {
+    const outgoing = new Map();
+    for (const [from, to] of column.edges) {
+      if (!outgoing.has(from)) outgoing.set(from, []);
+      outgoing.get(from).push(to);
+    }
+    const found = [];
+    let omitted = false;
+    function visit(id, path) {
+      if (found.length >= 1000) { omitted = true; return; }
+      if (id === destination) { found.push(path); return; }
+      for (const next of outgoing.get(id) || []) if (!path.includes(next)) visit(next, [...path, next]);
+    }
+    visit(column.from.node, [column.from.node]);
+    return {found: found.map((path) => path.map((id, index) => index === 0 ?
+      `${names.get(id)}.${column.from.column}` : names.get(id)).join(" → ")), omitted};
+  }
+  function addPath(node, column, state) {
+    const traced = routes(column, node.id);
+    for (const route of traced.found) paths.append(element("li", `${node.name}.${column.column}: ${state} · ${route}`));
+    if (traced.omitted) paths.append(element("li", `${node.name}.${column.column}: additional paths not shown`));
+  }
   if (selected) {
     for (const node of lineage.nodes.filter((item) => item.ai_facing)) {
       const carried = node.personal_columns.filter((column) => originKey(column.from) === selected);
       const counted = (lineage.counted_columns[node.id] || []).filter((column) => originKey(column.from) === selected);
       for (const column of carried) {
-        const finding = lineage.findings.find((f) => f.table === node.name && f.column === column.column &&
-          originKey({node: f.source, column: f.source_column}) === selected);
+        const finding = lineage.findings.find((f) => f.node === node.id && f.output_key === column.output_key &&
+          f.source_key === selected);
         const state = finding ? `leak · ${finding.file}:${finding.line}` : notFollowed.has(node.id) ? "not followed" :
           column.masked ? "hashed or masked · safe" : "not followed";
-        paths.append(element("li", `${node.name}.${column.column}: ${state}`));
+        addPath(node, column, state);
       }
       for (const column of counted) {
-        if (!carried.some((item) => item.column === column.column)) {
-          paths.append(element("li", `${node.name}.${column.column}: ${notFollowed.has(node.id) ? "not followed" : "counted · safe"}`));
+        if (!carried.some((item) => item.output_key === column.output_key)) {
+          addPath(node, column, notFollowed.has(node.id) ? "not followed" : "counted · safe");
         }
       }
     }
@@ -191,17 +201,19 @@ function drawLineage() {
     if (!from || !to) continue;
     const active = highlighted.has(JSON.stringify([edge.from, edge.to]));
     graph.append(svgElement("line", {x1: from.x + 210, y1: from.y + 38, x2: to.x, y2: to.y + 38,
+      "data-from": edge.from, "data-to": edge.to,
       class: active ? "edge selected" : "edge", "marker-end": active ? "url(#arrow-selected)" : "url(#arrow-normal)"}));
   }
   for (const node of nodes) {
     const pos = positions.get(node.id);
     const carried = node.personal_columns.filter((column) => originKey(column.from) === selected);
     const counted = (lineage.counted_columns[node.id] || []).filter((column) => originKey(column.from) === selected);
-    const leak = carried.some((column) => column.leak);
-    const state = notFollowed.has(node.id) ? "not followed" : leak ? "leak" :
+    const leak = lineage.findings.some((finding) => finding.node === node.id);
+    const state = leak && notFollowed.has(node.id) ? "leak · not followed" : notFollowed.has(node.id) ? "not followed" : leak ? "leak" :
       node.ai_facing && carried.some((column) => column.masked) ? "hashed or masked · safe" :
       node.ai_facing && counted.length ? "counted · safe" : node.ai_facing ? "AI-facing" : node.kind;
-    const group = svgElement("g", {class: `graph-node${leak ? " leak" : ""}${notFollowed.has(node.id) ? " unknown" : ""}`});
+    const group = svgElement("g", {"data-node": node.id,
+      class: `graph-node${leak ? " leak" : ""}${notFollowed.has(node.id) ? " unknown" : ""}`});
     group.append(svgElement("rect", {x: pos.x, y: pos.y, width: 210, height: 76, rx: 6}));
     const columnNames = [...new Set([...carried, ...counted].map((column) => column.column))].join(", ");
     const title = svgElement("title", {}, `${node.name}: ${state}${columnNames ? ` · ${columnNames}` : ""}`);

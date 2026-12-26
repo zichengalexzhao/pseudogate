@@ -1894,10 +1894,15 @@ def main(argv: list[str] | None = None) -> None:
                                      getattr(args, "database_password", None), args.connection)
 
         settings = _readable_settings(args)
-        labels = labels_from_config(settings.personal) if settings else []
+        labels_error = settings is None
+        try:
+            labels = labels_from_config(settings.personal) if settings else []
+        except ValueError:
+            labels = []
+            labels_error = True
         manifest_path = args.dbt_manifest or (settings.dbt_manifest if settings else None)
-        lineage = None
-        if manifest_path:
+        lineage = {"error": "Could not load lineage labels. Check the configuration and run setup again."} if labels_error else None
+        if manifest_path and not labels_error:
             try:
                 import json
 
@@ -1911,7 +1916,8 @@ def main(argv: list[str] | None = None) -> None:
                 lineage = lineage_payload(manifest, labels, safe)
             except Exception:
                 lineage = {"error": "Could not read the configured manifest. Run dbt compile or choose manifest.json."}
-        serve_setup(status_payload(report, safe), no_browser=args.no_browser, labels=labels, safe=safe, manifest=lineage)
+        serve_setup(status_payload(report, safe), no_browser=args.no_browser, labels=labels, safe=safe,
+                    manifest=lineage, labels_error=labels_error)
         return
     if argv and argv[0] == "suggest":
         args = parse_suggest_args(argv[1:])

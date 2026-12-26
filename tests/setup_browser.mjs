@@ -96,11 +96,24 @@ try {
           select.value = option.value;
           select.dispatchEvent(new Event('change'));
           const fold = document.getElementById('lineage-fold');
-          const before = {label: fold.textContent, count: document.querySelectorAll('#lineage-graph rect').length,
+          const nodes = [...document.querySelectorAll('#lineage-graph g.graph-node')];
+          const named = name => nodes.find(node => node.querySelector('.node-name').textContent === name);
+          const x = name => Number(named(name).querySelector('rect').getAttribute('x'));
+          const conditionEdge = [...document.querySelectorAll('#lineage-graph .edge')].find(edge =>
+            edge.dataset.from === named('stg_customers_alt').dataset.node && edge.dataset.to === named('ai_customer_contacts').dataset.node);
+          const before = {label: fold.textContent, count: nodes.length,
+            conditionEdge: conditionEdge && conditionEdge.classList.contains('selected'),
             selectedEdges: document.querySelectorAll('#lineage-graph .edge.selected').length,
+            width: Number(document.getElementById('lineage-graph').getAttribute('width')),
+            contactsX: x('ai_customer_contacts'), directoryX: x('customer_directory'),
             paths: document.getElementById('lineage-paths').innerText,
             findings: [...document.querySelectorAll('#lineage-findings li')].map(item => item.textContent),
             unknown: document.getElementById('lineage-unfollowed').innerText};
+          select.value = [...select.options].find(item => item.textContent === 'customers.full_name (PERSON)').value;
+          select.dispatchEvent(new Event('change'));
+          const directory = [...document.querySelectorAll('#lineage-graph g.graph-node')].find(node => node.querySelector('.node-name').textContent === 'customer_directory');
+          before.partial = directory.querySelector('.node-state').textContent;
+          before.partialClass = directory.getAttribute('class');
           fold.click();
           resolve({...before, expandedLabel: fold.textContent,
             expandedCount: document.querySelectorAll('#lineage-graph rect').length});
@@ -111,14 +124,21 @@ try {
     })`, awaitPromise: true, returnByValue: true});
     const observed = result.result.value;
     assert.equal(observed.error, undefined);
-    assert.equal(observed.label, "Show 192 other models");
-    assert.equal(observed.expandedLabel, "Hide 192 other models");
-    assert.equal(observed.count, 8);
-    assert.equal(observed.selectedEdges, 3);
+    assert.equal(observed.label, "Show 191 other models");
+    assert.equal(observed.expandedLabel, "Hide 191 other models");
+    assert.equal(observed.count, 9);
+    assert.equal(observed.conditionEdge, false, "a condition-only dependency was highlighted");
+    assert.equal(observed.selectedEdges, 4);
+    assert.ok(observed.width <= 1010, `folded graph was ${observed.width}px wide`);
+    assert.ok(observed.directoryX > observed.contactsX, "AI dependency ran backwards");
+    assert.equal(observed.partial, "leak · not followed");
+    assert.ok(observed.partialClass.includes('leak') && observed.partialClass.includes('unknown'));
     assert.equal(observed.expandedCount, 200);
     assert.ok(observed.paths.includes("ai_customer_contacts.emails: counted · safe"));
     assert.ok(observed.paths.includes("ai_customer_contacts.sample_email: leak"));
     assert.ok(observed.paths.includes("ai_customer_spend.customer_key: hashed or masked · safe"));
+    assert.ok(observed.paths.includes("customers.email → stg_customers → ai_customer_contacts"));
+    assert.ok(observed.paths.includes("customers.email → stg_customers → ai_customer_spend"));
     assert.deepEqual(observed.findings, [
       "ai_customer_contacts.sample_email: leak · models/ai/ai_customer_contacts.sql:5",
       "customer_directory.display_name: leak · models/customer_directory.sql:2",
@@ -137,6 +157,10 @@ try {
       check();
     })`, awaitPromise: true, returnByValue: true});
     assert.ok(selected.result.value.includes("ai_customer_contacts: no compiled SQL"));
+    const foldVisibility = await call("Runtime.evaluate", {expression: `({hidden: document.getElementById('lineage-fold').hidden,
+      display: getComputedStyle(document.getElementById('lineage-fold')).display})`, returnByValue: true});
+    assert.equal(foldVisibility.result.value.hidden, true);
+    assert.equal(foldVisibility.result.value.display, "none");
   }
   const {cookies} = await call("Network.getCookies", {urls: [origin]});
   assert.equal(cookies.length, 1);
