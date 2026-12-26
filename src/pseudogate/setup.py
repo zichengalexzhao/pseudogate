@@ -161,7 +161,8 @@ def lineage_payload(manifest: dict, labels: list, safe: Callable[[str], str]) ->
                 "path": [ids[item] for item in origin.ids] if origin.proven else [],
                 "proven": origin.proven,
                 "edges": [[ids[a], ids[b]] for a, b in sorted(origin.edges)],
-                "masked": origin.masked, "leak": not counted and result.lineage.is_leak(node_id, origin)}
+                "masked": origin.path_masked if origin.proven else origin.masked,
+                "leak": not counted and result.lineage.is_leak(node_id, origin)}
 
     nodes = []
     for node in result.lineage.nodes:

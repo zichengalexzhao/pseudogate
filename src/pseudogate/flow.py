@@ -71,6 +71,7 @@ class Origin:
     edges: frozenset[tuple[str, str]] = frozenset()
     ends: frozenset[str] = frozenset()
     proven: bool = True
+    path_masked: bool = False
 
 
 Taint = dict[tuple[str, str, bool], Origin]  # label identity and whether the value was counted
@@ -323,11 +324,14 @@ def _merge(*taints: Taint) -> Taint:
                 merged[key] = origin
             else:
                 previous = merged[key]
-                chosen = origin if (previous.masked and not origin.masked or
-                                    previous.masked == origin.masked and not previous.proven and origin.proven) else previous
-                if chosen.proven and (previous.edges or origin.edges or previous.ends or origin.ends):
-                    proven = [item for item in (previous, origin) if item.proven]
-                    merged[key] = replace(chosen, edges=frozenset().union(*(item.edges for item in proven)),
+                chosen = origin if previous.masked and not origin.masked else previous
+                proven = [item for item in (previous, origin) if item.proven]
+                if proven and (previous.edges or origin.edges or previous.ends or origin.ends or
+                               not previous.proven or not origin.proven):
+                    route = next((item for item in proven if not item.path_masked), proven[0])
+                    merged[key] = replace(chosen, path=route.path, ids=route.ids, proven=True,
+                                          path_masked=route.path_masked,
+                                          edges=frozenset().union(*(item.edges for item in proven)),
                                           ends=frozenset().union(*(item.ends or frozenset({item.ids[-1]}) for item in proven)))
                 else:
                     merged[key] = chosen
@@ -338,15 +342,16 @@ def _value_provenance(merged: Taint, values: Taint) -> Taint:
     result = {}
     for key, origin in merged.items():
         source = values.get(key)
-        if source is not None and source.masked == origin.masked and source.proven:
-            result[key] = replace(origin, path=source.path, ids=source.ids, edges=source.edges, ends=source.ends)
+        if source is not None and source.proven:
+            result[key] = replace(origin, path=source.path, ids=source.ids, edges=source.edges, ends=source.ends,
+                                  proven=True, path_masked=source.path_masked)
         else:
             result[key] = replace(origin, edges=frozenset(), ends=frozenset(), proven=False)
     return result
 
 
 def _masked(taint: Taint) -> Taint:
-    return {key: replace(origin, masked=True) for key, origin in taint.items()}
+    return {key: replace(origin, masked=True, path_masked=True) for key, origin in taint.items()}
 
 
 class _ModelAnalysis:
@@ -495,7 +500,7 @@ class _ModelAnalysis:
         if self._clears(node):
             if self.analysis.trace and isinstance(node, (exp.Count, exp.ApproxDistinct)):
                 inputs = _merge(*(self._taint(child, scope) for child in node.iter_expressions()))
-                return _merge(*({(key[0], key[1], True): replace(origin, masked=True, counted=True)}
+                return _merge(*({(key[0], key[1], True): replace(origin, masked=True, path_masked=True, counted=True)}
                                 for key, origin in inputs.items()))
             return {}
         if self._masks(node):

@@ -109,6 +109,7 @@ try {
             }).sort(),
             width: Number(document.getElementById('lineage-graph').getAttribute('width')),
             contactsX: x('ai_customer_contacts'), directoryX: x('customer_directory'),
+            warningState: named('cross_warning').querySelector('.node-state').textContent,
             paths: document.getElementById('lineage-paths').innerText,
             dependencies: document.getElementById('lineage-dependencies').innerText,
             findings: [...document.querySelectorAll('#lineage-findings li')].map(item => item.textContent),
@@ -130,18 +131,19 @@ try {
     })`, awaitPromise: true, returnByValue: true});
     const observed = result.result.value;
     assert.equal(observed.error, undefined);
-    assert.equal(observed.label, "Show 187 other models");
-    assert.equal(observed.expandedLabel, "Hide 187 other models");
-    assert.equal(observed.count, 13);
+    assert.equal(observed.label, "Show 186 other models");
+    assert.equal(observed.expandedLabel, "Hide 186 other models");
+    assert.equal(observed.count, 14);
     assert.equal(observed.conditionEdge, false, "a condition-only dependency was highlighted");
     assert.deepEqual(observed.selectedEdges, [
       "cross_left → cross_final", "cross_merge → cross_left", "cross_merge → cross_right", "cross_right → cross_final",
       "customers → stg_customers", "customers → stg_customers_alt", "stg_customers → ai_customer_contacts",
-      "stg_customers → ai_customer_spend", "stg_customers → cross_merge", "stg_customers_alt → cross_merge",
+      "stg_customers → ai_customer_spend", "stg_customers → cross_merge", "stg_customers → cross_warning", "stg_customers_alt → cross_merge",
     ]);
     assert.ok(observed.width <= 1260, `folded graph was ${observed.width}px wide`);
     assert.ok(observed.directoryX > observed.contactsX, "AI dependency ran backwards");
     assert.equal(observed.partial, "leak · not followed");
+    assert.equal(observed.warningState, "masked · traced · warning");
     assert.equal(observed.otherLeak, "masked · safe · other leak");
     assert.ok(observed.partialClass.includes('leak') && observed.partialClass.includes('unknown'));
     assert.equal(observed.expandedCount, 200);
@@ -150,6 +152,8 @@ try {
     assert.ok(observed.paths.includes("ai_customer_spend.customer_key: hashed or masked · safe"));
     assert.ok(observed.paths.includes("customers.email → stg_customers → ai_customer_contacts"));
     assert.ok(observed.paths.includes("customers.email → stg_customers → ai_customer_spend"));
+    assert.ok(observed.paths.includes("cross_warning.email: hashed or masked · traced · flow warning"));
+    assert.ok(observed.paths.includes("customers.email → stg_customers → cross_warning"));
     const finalPaths = observed.paths.split("\n").filter(line => line.startsWith("cross_final.email:"));
     assert.equal(finalPaths.length, 1, "model edges invented crossover routes");
     assert.ok(finalPaths[0].includes("customers.email → stg_customers → cross_merge → cross_left → cross_final"));
@@ -157,7 +161,7 @@ try {
     assert.ok(observed.dependencies.includes("cross_left → cross_final"));
     assert.ok(observed.findings.includes("ai_customer_contacts.sample_email: leak · models/ai/ai_customer_contacts.sql:5"));
     assert.ok(observed.findings.includes("customer_directory.display_name: leak · models/customer_directory.sql:2"));
-    assert.equal(observed.findings.length, 3);
+    assert.equal(observed.findings.length, 4);
     assert.ok(observed.unknown.includes("warehouse_model_000: python models cannot be followed"));
     const {root} = await call("DOM.getDocument");
     const {nodeId} = await call("DOM.querySelector", {nodeId: root.nodeId, selector: "#manifest-file"});

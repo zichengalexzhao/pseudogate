@@ -153,6 +153,43 @@ def test_set_operations_trace_only_value_operands_without_changing_flow_findings
     assert any(f["node"] == node["id"] and f["column"] == "sample_email" for f in data["findings"])
 
 
+@pytest.mark.parametrize("operator", ["except", "intersect"])
+@pytest.mark.parametrize("left", ["sha256(a.email)", "a.city"])
+def test_masked_value_route_survives_an_untraced_flow_warning(operator, left):
+    manifest = shop()
+    alternate = copy.deepcopy(manifest["nodes"][STAGING])
+    alt_id = "model.shop_demo.stg_customers_alt"
+    alternate.update(unique_id=alt_id, name="stg_customers_alt", alias="stg_customers_alt")
+    manifest["nodes"][alt_id] = alternate
+    contacts = manifest["nodes"][CONTACTS]
+    contacts["depends_on"]["nodes"].append(alt_id)
+    contacts["compiled_code"] = (
+        f'select {left} as sample_email from "shop"."main"."stg_customers" a '
+        f'{operator} select b.email from "shop"."main"."stg_customers_alt" b'
+    )
+    directory = manifest["nodes"]["model.shop_demo.customer_directory"]
+    directory["depends_on"]["nodes"].append(CONTACTS)
+    directory["compiled_code"] = (
+        'select sample_email as display_name from "shop"."main"."ai_customer_contacts" '
+        'union all select sha256(email) from "shop"."main"."stg_customers"'
+    )
+    data = setup.lineage_payload(manifest, [], str)
+    ids = {node["name"]: node["id"] for node in data["nodes"]}
+    for name, output in [("ai_customer_contacts", "sample_email"), ("customer_directory", "display_name")]:
+        node = next(node for node in data["nodes"] if node["name"] == name)
+        column = next(column for column in node["personal_columns"] if column["column"] == output)
+        assert column["leak"]
+        assert any(f["node"] == node["id"] and f["column"] == output for f in data["findings"])
+        if name == "ai_customer_contacts" and left == "a.city":
+            assert not column["proven"] and not column["edges"]
+        else:
+            assert column["proven"] and column["masked"]
+            assert column["path"][0] == ids["customers"] and column["path"][-1] == node["id"]
+            assert [ids["stg_customers_alt"], ids["ai_customer_contacts"]] not in column["edges"]
+    cli = flow.check(manifest, dbt_docs(manifest).labels)
+    assert {(f.table, f.column) for f in cli.findings} == {(f["table"], f["column"]) for f in data["findings"]}
+
+
 def test_postgres_unicode_column_identities_use_ascii_equivalence():
     manifest = shop()
     manifest["metadata"]["adapter_type"] = "postgres"
@@ -342,15 +379,18 @@ def test_browser_folds_a_200_node_shop_and_shows_proven_paths(tmp_path):
          'select right_value as email from "shop"."main"."cross_merge"'),
         ("cross_final", ["model.shop_demo.cross_left", "model.shop_demo.cross_right"],
          'select email from "shop"."main"."cross_left" union all select email from "shop"."main"."cross_right"'),
+        ("cross_warning", [STAGING, alternate["unique_id"]],
+         'select sha256(a.email) as email from "shop"."main"."stg_customers" a '
+         'except select b.email from "shop"."main"."stg_customers_alt" b'),
     ]
     for name, parents, sql in crossover:
         model = copy.deepcopy(manifest["nodes"][STAGING])
         model.update(unique_id=f"model.shop_demo.{name}", name=name, alias=name,
-                     depends_on={"nodes": parents, "macros": []}, columns={}, tags=["ai"] if name == "cross_final" else [],
+                     depends_on={"nodes": parents, "macros": []}, columns={}, tags=["ai"] if name in {"cross_final", "cross_warning"} else [],
                      config={**model["config"], "tags": []}, compiled_code=sql, raw_code=sql)
         manifest["nodes"][model["unique_id"]] = model
     original = manifest["nodes"]["model.shop_demo.stg_orders"]
-    for index in range(187):
+    for index in range(186):
         model = copy.deepcopy(original)
         name = f"warehouse_model_{index:03}"
         previous = f"warehouse_model_{index - 1:03}"
