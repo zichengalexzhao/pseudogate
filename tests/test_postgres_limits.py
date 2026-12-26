@@ -1,7 +1,8 @@
 """Intent: VEIL-364's pool-limits part keeps Postgres read-only and bounded per transaction.
 
 Use the optional Postgres suite's demo shop. Set PSEUDOGATE_TEST_PGBOUNCER_PORT to
-also run against a transaction-mode pooler on the scratch server's host.
+run against a transaction-mode pooler on the scratch server's host, or
+PSEUDOGATE_TEST_PGBOUNCER_STATEMENT_PORT to check refusal in statement mode.
 """
 
 from __future__ import annotations
@@ -104,6 +105,73 @@ def test_preparation_is_disabled_on_a_pooler_and_kept_on_direct_postgres(postgre
             assert backend._conn.prepare_threshold is not None
     finally:
         backend.close()
+
+
+def test_pooler_detection_follows_the_primary_connection_not_the_hint_connection(postgres_demo, monkeypatch):
+    port = os.environ.get("PSEUDOGATE_TEST_PGBOUNCER_PORT")
+    if not port:
+        pytest.skip("set PSEUDOGATE_TEST_PGBOUNCER_PORT for the scratch transaction pooler")
+    connect = psycopg.connect
+
+    def connect_via_pooler(conninfo, **kwargs):
+        return connect(make_conninfo(conninfo, port=port), **kwargs)
+
+    backend = PostgresBackend(postgres_demo)
+    query = Rewritten("SELECT id FROM public.customers WHERE id = 7", [], False)
+    key = TokenKey(TEST_KEY.encode())
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(psycopg, "connect", connect_via_pooler)
+            assert backend.hint_rows("SHOW transaction_read_only", 1) == [("on",)]
+            assert not backend.pooler
+            backend._conn.close()
+            assert backend.execute(query, key, 1).rows == [(TOP_CUSTOMER["id"],)]
+            assert backend.pooler
+        backend._conn.close()
+        assert backend.execute(query, key, 1).rows == [(TOP_CUSTOMER["id"],)]
+        assert not backend.pooler
+        assert backend._conn.prepare_threshold is not None
+    finally:
+        backend.close()
+
+
+def test_postgres_keeps_supported_options_from_the_address(postgres_path):
+    dsn, _ = postgres_path
+    dsn = make_conninfo(dsn, options="-c TimeZone=Pacific/Honolulu")
+    backend = PostgresBackend(dsn)
+    try:
+        query = Rewritten("SHOW TimeZone", [], False)
+        assert backend.execute(query, TokenKey(TEST_KEY.encode()), 1).rows == [("Pacific/Honolulu",)]
+    finally:
+        backend.close()
+
+
+def test_check_refuses_to_drop_custom_options_the_pooler_rejects(postgres_path, tmp_path):
+    dsn, pooled = postgres_path
+    if not pooled:
+        pytest.skip("requires a transaction pooler that rejects untracked options")
+    dsn = make_conninfo(dsn, options="-c lock_timeout=250")
+    try:
+        psycopg.connect(dsn).close()
+    except psycopg.OperationalError as error:
+        if "unsupported startup parameter in options: lock_timeout" not in str(error):
+            raise
+    else:
+        pytest.skip("the pooler accepts or ignores untracked startup options")
+    report = _check(dsn, tmp_path)
+    assert not report.ready
+    assert any(line.status == "problem" and line.item == "database" and "refused startup options" in line.text
+               for line in report.lines)
+
+
+def test_check_names_the_pool_mode_when_statement_pooling_rejects_transactions(postgres_demo, tmp_path):
+    port = os.environ.get("PSEUDOGATE_TEST_PGBOUNCER_STATEMENT_PORT")
+    if not port:
+        pytest.skip("set PSEUDOGATE_TEST_PGBOUNCER_STATEMENT_PORT for the scratch statement pooler")
+    report = _check(make_conninfo(postgres_demo, port=port), tmp_path)
+    assert not report.ready
+    assert any(line.status == "problem" and line.item == "database" and "Set pool_mode = transaction" in line.text
+               for line in report.lines)
 
 
 @pytest.mark.parametrize("setting", ["transaction_read_only", "statement_timeout"])
