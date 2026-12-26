@@ -109,6 +109,7 @@ def read_duckdb(
         raise PersonError("configuration", "The person read limits could not be used.") from None
     source, settings = _settings(config)
     rows_limit = min(settings.max_rows, rows_limit) if rows_limit is not None else settings.max_rows
+    caller_timeout = timeout is not None and timeout < settings.query_timeout
     timeout = min(settings.query_timeout, timeout) if timeout is not None else settings.query_timeout
     _configured_key()
     if source is None or source.kind != "duckdb" or not Path(source.target).is_file():
@@ -137,7 +138,9 @@ def read_duckdb(
                 if not deadline.fired:
                     raise
             if deadline.fired:
-                raise PersonError("timeout", "The person read ran past the configured time limit.")
+                message = ("The person read ran past the caller time limit." if caller_timeout
+                           else "The person read ran past the configured time limit.")
+                raise PersonError("timeout", message)
     except duckdb.Error:
         raise PersonError("duckdb", "DuckDB could not read the configured file or SELECT.") from None
     return PersonRows(columns, tuple(rows[:rows_limit]), len(rows) > rows_limit)
