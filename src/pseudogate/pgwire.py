@@ -26,6 +26,7 @@ import unicodedata
 
 from .gateway import Gateway
 from .pgcatalog import CatalogCopy
+from .fakes import shown_tokens
 from .pgsession import (
     SERVER_VERSION,
     Notice,
@@ -322,6 +323,7 @@ class Connection:
         self.server = server
         self.sock: socket.socket | ssl.SSLSocket = client
         self.out = bytearray()
+        self.shown: set[str] = set()
         self.session: Session | None = None
         self.skipping = False  # after an error in the extended protocol, until Sync
 
@@ -337,8 +339,10 @@ class Connection:
             remaining -= len(chunk)
         return b"".join(chunks)
 
-    def send(self, kind: bytes, body: bytes = b"") -> None:
+    def send(self, kind: bytes, body: bytes = b"", *, shown=()) -> None:
         self.out += _message(kind, body)
+        if self.session is not None and self.session.gateway.phi:
+            self.shown.update(shown)
         if len(self.out) >= SEND_BUFFER_BYTES:
             self.flush()
 
@@ -346,6 +350,10 @@ class Connection:
         if self.out:
             self.sock.sendall(self.out)
             self.out.clear()
+            # A portal can hold rows that never reach the client, and a buffered send can fail.
+            if self.session is not None and self.shown:
+                self.session.gateway.show_stand_ins(self.shown)
+                self.shown.clear()
 
     def close(self) -> None:
         try:
@@ -546,7 +554,7 @@ class Connection:
                     self.skipping = True
 
     def _error(self, error: PgError) -> None:
-        self.send(b"E", _error_fields(error.severity, error.code, error.message, error.hint, error.routine))
+        self.send(b"E", _error_fields(error.severity, error.code, error.message, error.hint, error.routine), shown=error.shown)
 
     def _notice(self, notice: Notice) -> None:
         self.send(b"N", _error_fields(notice.severity, notice.code, notice.message))
@@ -663,7 +671,7 @@ class Connection:
         body = struct.pack("!h", len(described))
         for name, oid, length, fmt in described:
             body += _cstring(name) + struct.pack("!ihihih", 0, 0, oid, length, -1, fmt)
-        self.send(b"T", body)
+        self.send(b"T", body, shown=shown_tokens(fields))
 
     def _send_outcome(self, outcome: Outcome, formats: list[int], start: int, limit: int) -> int:
         """Send the rows from ``start`` (up to ``limit``, 0 for all) and the completion; return rows sent so far."""
@@ -680,7 +688,7 @@ class Connection:
         described = encode_fields(outcome.fields, formats)
         end = len(outcome.rows) if limit <= 0 else min(len(outcome.rows), start + limit)
         for row in outcome.rows[start:end]:
-            self.send(b"D", _data_row(row, described))
+            self.send(b"D", _data_row(row, described), shown=shown_tokens(row))
         if end < len(outcome.rows):
             self.send(b"s")
         else:

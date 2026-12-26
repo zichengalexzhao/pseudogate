@@ -792,6 +792,8 @@ class Search:
     negated: bool
     ilike: bool
     node: exp.Expression | None = field(default=None, compare=False, repr=False)
+    stand_in_tokens: tuple[str, ...] = field(default=(), repr=False)
+    pattern: exp.Literal | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -825,7 +827,12 @@ FREE_TEXT = TextRules(
 
 
 def check_query(
-    tree: exp.Expression, sources: list, fakes: Fakes, words: SearchWords, dialect: str
+    tree: exp.Expression,
+    sources: list,
+    fakes: Fakes,
+    words: SearchWords,
+    dialect: str,
+    searchable: Callable[[Table, Column], bool] = lambda table, column: False,
 ) -> tuple[list[tuple[exp.Literal, str]], list[exp.Substring], list[Search]]:
     """Refuse what PHI mode does not run, and find the stand-ins, text pieces and searches the agent's SQL names.
 
@@ -834,8 +841,15 @@ def check_query(
     token into the SQL the database runs and keeps the stand-in in the SQL it logs. Also
     returns each substr that reads a piece of a cleaned text column, for cut_pieces, and each
     keyword search on one whose term ``words`` accepts or this run gave out as a stand-in.
+    ``searchable`` tells which columns a search runs on, for the wording of a refusal.
     """
-    rules = replace(PHI_TEXT, has_filter=dialect != "mysql")
+    rules = replace(
+        PHI_TEXT,
+        searchable=frozenset(
+            ascii_lower(column.name) for _, table in sources for column in table.columns if searchable(table, column)
+        ),
+        has_filter=dialect != "mysql",
+    )
     _refuse_shapes(tree, rules)
     _refuse_hidden(tree, sources)
     names: dict[str, set[str]] = {}
@@ -1371,8 +1385,10 @@ def _search(
             else "A search pattern holds a term between its two % signs, with no % inside it and _ only inside one "
             "whole token, such as EMAIL_0123456789abcdef."
         )
+    stand_in_tokens = ()
     if fakes is not None:
-        if not fakes.gave_out(term) and words.check(term) is not None:
+        stand_in_tokens = tuple(sorted(fakes.shown_tokens_for(term)))
+        if not stand_in_tokens and words.check(term) is not None:
             raise Refused(
                 "phi-unknown-stand-in",
                 f"The term of a search on {name} is neither 1 to 3 common English words nor one of the made-up "
@@ -1381,7 +1397,8 @@ def _search(
     elif (reason := words.check(term)) is not None:
         raise Refused(SEARCH_TERM, f"{name} is text that {rules.who} cleans after the query runs. {reason}")
     return Search(
-        name, table, catalog_column, term, bool(node.args.get("negate")), isinstance(node, exp.ILike), node
+        name, table, catalog_column, term, bool(node.args.get("negate")), isinstance(node, exp.ILike), node, stand_in_tokens,
+        pattern,
     )
 
 

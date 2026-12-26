@@ -112,6 +112,7 @@ class PgError(Exception):
         hint: str | None = None,
         reason: str | None = None,
         routine: str | None = None,
+        shown: set[str] | None = None,
     ):
         super().__init__(message)
         self.code = code
@@ -120,6 +121,7 @@ class PgError(Exception):
         self.hint = hint
         self.reason = reason or ENDPOINT_REFUSALS.get(code, "unsupported")  # for the audit line
         self.routine = routine  # the Postgres function that would raise it, for clients that read the R field
+        self.shown = shown or set()
 
 
 @dataclass
@@ -565,7 +567,8 @@ class Session:
                 f"pseudogate cut the result at {len(result.rows)} rows; add filters, GROUP BY or a LIMIT to read fewer",
             ))
         if result.searched:
-            outcome.notices.append(Notice("NOTICE", "00000", search_note(result.searched)))
+            phi = self.gateway.phi is not None
+            outcome.notices.append(Notice("NOTICE", "00000", search_note(result.searched, phi=phi)))
         return outcome
 
     def _record(self, entry: Entry) -> None:
@@ -878,7 +881,7 @@ def _gateway_error(error: GatewayError) -> PgError:
         code = REFUSAL_CODES.get(error.reason, REFUSED)
     else:
         code = error.sqlstate or "XX000"
-    return PgError(code, message)
+    return PgError(code, message, shown=error.shown)
 
 
 def encode_fields(fields: list[tuple[str, int]], formats: list[int]) -> list[tuple[str, int, int, int]]:

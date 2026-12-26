@@ -26,7 +26,7 @@ from functools import lru_cache
 
 from .backends import Result
 from .detect import name_words
-from .fakes import SHAPES, Fakes, names
+from .fakes import SHAPES, Fakes, join_stand_in_text, names, stand_in_json
 from .freetext import MAX_CELL_CHARS, WALK_ON, WITHHELD, outside_tokens, walk
 from .phi import (
     AGE,
@@ -44,6 +44,7 @@ from .phi import (
     json_key_change,
     large_zip_areas,
 )
+from .search import MASK
 from .tokens import TOKEN_PATTERN
 
 MODEL = "OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1"
@@ -489,6 +490,11 @@ def _as_text(value) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
+# Passed down as the mark by clean_keyed: an identifier found becomes its keyed token, not a mark.
+_KEYED = object()
+_TRACKED = object()
+
+
 class Cleaner:
     """Replaces identifiers in text, JSON and msgpack with fakes from the shared table.
 
@@ -507,14 +513,23 @@ class Cleaner:
     def cutoff(self) -> int:
         return self._cutoff() if callable(self._cutoff) else self._cutoff
 
-    def clean_text(self, text: str, mark: str | None = None) -> str:
-        return self.clean_value(text, mark)
+    def clean_text(self, text: str, mark: str | None = None, *, track: bool = False) -> str:
+        return self.clean_value(text, _TRACKED if track else mark)
 
-    def clean_value(self, value, mark: str | None = None):
+    def clean_value(self, value, mark: str | object | None = None):
         """A cell cleaned. With ``mark``, each identifier found becomes the mark instead of its
         stand-in; dates, ages and ZIP codes still get their changes."""
         cell = self._prepare(value, msgpack=False)
         return self._finish(cell, self._found([cell]), mark)
+
+    def clean_keyed(self, values: list) -> list:
+        """Cells cleaned as a reply cleans them, but with each identifier found written as its keyed
+        token, so no stand-in is drawn (Fakes.keyed): each is the text a reply would show, with
+        every stand-in in it as the token it stands for. A keyword search matches these, and
+        reads notes no reply has shown, which must not get stand-ins of their own."""
+        cells = [self._prepare(value, msgpack=False) for value in values]
+        found = self._found(cells)
+        return [self._finish(cell, found, _KEYED) for cell in cells]
 
     def clean(
         self,
@@ -523,6 +538,7 @@ class Cleaner:
         *,
         mark: str | None = None,
         mark_at: frozenset[int] | None = frozenset(),
+        track: bool = False,
     ) -> Result:
         """Clean every column, or only the columns at the positions in ``only``. At the positions
         in ``mark_at``, all of them when it is None, each identifier found becomes ``mark``."""
@@ -533,9 +549,10 @@ class Cleaner:
             msgpack = any(isinstance(cell, str) and cell == "msgpack" for cell in row)
             rows.append([self._prepare(cell, msgpack) if only is None or i in only else cell for i, cell in enumerate(row)])
         found = self._found(cell for row in rows for i, cell in enumerate(row) if only is None or i in only)
+        unmarked = _TRACKED if track else None
         cleaned = [
             tuple(
-                self._finish(cell, found, mark if mark_at is None or i in mark_at else None)
+                self._finish(cell, found, mark if mark_at is None or i in mark_at else unmarked)
                 if only is None or i in only
                 else cell
                 for i, cell in enumerate(row)
@@ -594,13 +611,13 @@ class Cleaner:
                     self.fakes.note(span.kind, text[span.start : span.end])
         return found
 
-    def _finish(self, cell, found: dict[str, list[Span]], mark: str | None = None):
+    def _finish(self, cell, found: dict[str, list[Span]], mark: str | object | None = None):
         if cell is WITHHELD:
             return cell
 
         def replace(text: str, secret: bool) -> str:
             if secret:
-                return self.fakes.for_value("SECRET", text) if mark is None else mark
+                return self._stand_in("SECRET", text, mark)
             stripped = _strip_media(text)
             if stripped != text and not stripped.strip():
                 return ""
@@ -615,9 +632,13 @@ class Cleaner:
             change = _key_change(key, value)
             return WALK_ON if change is None else self._keyed(change, value, mark)
 
-        return walk(cell, replace, keyed, every_key=True, keep_key=_field_key)
+        return walk(
+            cell, replace, keyed, every_key=True, keep_key=_field_key,
+            dump=stand_in_json if mark is _TRACKED else None,
+            suffix=(lambda key, tail: join_stand_in_text((key, tail))) if mark is _TRACKED else None,
+        )
 
-    def _keyed(self, change: tuple[str, str | None], value, mark: str | None = None):
+    def _keyed(self, change: tuple[str, str | None], value, mark: str | object | None = None):
         """A JSON field named like an identifier column: its whole value gets that column's change."""
         action, kind = change
         if action == REMOVED:
@@ -630,18 +651,18 @@ class Cleaner:
             return birth_year_text(value, self.cutoff) or None
         if action == AGE:
             return age_value(value)
-        return self.fakes.for_value(kind, _as_text(value)) if mark is None else mark
+        return self._stand_in(kind, _as_text(value), mark)
 
-    def _replace(self, text: str, spans: list[Span], mark: str | None = None) -> str:
+    def _replace(self, text: str, spans: list[Span], mark: str | object | None = None) -> str:
         out, last = [], 0
         for span in spans:
             out.append(text[last : span.start])
             out.append(self._replacement(text[span.start : span.end], span.kind, mark))
             last = span.end
         out.append(text[last:])
-        return "".join(out)
+        return join_stand_in_text(out) if mark is _TRACKED else "".join(out)
 
-    def _replacement(self, text: str, kind: str, mark: str | None = None) -> str:
+    def _replacement(self, text: str, kind: str, mark: str | object | None = None) -> str:
         if kind in ("DATE", "YEAR"):
             return birth_year_text(text, self.cutoff)
         if kind == "AGE":
@@ -650,7 +671,16 @@ class Cleaner:
             return zip3_text(text)
         if kind == "REMOVE":
             return ""
-        return self.fakes.for_value(kind, text) if mark is None else mark
+        return self._stand_in(kind, text, mark)
+
+    def _stand_in(self, kind: str, text: str, mark: str | object | None) -> str:
+        """What an identifier found becomes: its stand-in, ``mark``, or with _KEYED its keyed token."""
+        if mark is None or mark is _TRACKED:
+            return self.fakes.for_value(kind, text, track=mark is _TRACKED)
+        if mark is _KEYED:
+            # A bare token can merge with adjoining prose and stop looking like a whole token.
+            return MASK + self.fakes.keyed(kind, text) + MASK
+        return mark
 
 
 def unpack_msgpack(data: bytes):

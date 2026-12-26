@@ -33,7 +33,7 @@ from .search import SearchWords
 from .tokens import TOKEN_HEX_DIGITS, TOKEN_PATTERN, TokenKey, key_params, token_sql
 
 DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery", "mysql": "MySQL"}
-# Outside PHI mode a keyword search on cleaned text runs as two queries (gateway.py), and the
+# A keyword search on cleaned text runs as two queries (gateway.py), and the
 # second becomes a test of the column's md5 digest against a list of digests, never written into
 # the SQL by the rewrite. The list always holds the empty string, which no digest equals, so the
 # test is NULL for a NULL cell, as the LIKE was, even when no cell matched. Both queries compute
@@ -170,9 +170,17 @@ class SearchRead:
     uses_key: bool = False
     # It holds conditions copied from the search's WHERE, so it reads only the rows they choose.
     narrowed: bool = False
+    # In PHI mode, the same query naming the stand-ins its copied conditions compare with, where
+    # ``select`` has the keyed tokens the database compares, which the audit log must not hold; None when
+    # the two agree.
+    log_select: exp.Select | None = None
 
     def sql(self, limit: int, dialect: str) -> str:
         return _generate(self.select.limit(limit), dialect)
+
+    def log_sql(self, limit: int, dialect: str) -> str:
+        """The SQL as the audit log keeps it."""
+        return _generate((self.log_select or self.select).limit(limit), dialect)
 
 
 @dataclass
@@ -291,7 +299,6 @@ def rewrite(
             return ""
         return part_rules.refusal_hint(owners.get(id(found)), found)
 
-    typed_text = _typed_text(tree)
     swaps: list[tuple[exp.Literal, str]] = []
     typed_tokens: list[Column] = []
     settled_outputs = None
@@ -303,7 +310,7 @@ def rewrite(
     # database's missing-column error would not say the owner hid it.
     _refuse_owner_hidden(tree, sources)
     if phi:
-        swaps, pieces, searches = phi_rules.check_query(tree, sources, phi.fakes, words, dialect)
+        swaps, pieces, searches = phi_rules.check_query(tree, sources, phi.fakes, words, dialect, searchable)
         text_pieces = phi_rules.cut_pieces(tree, pieces)
         text_columns: frozenset[int] | None = frozenset()
         settled_outputs = _settled_outputs(tree, sources)
@@ -327,6 +334,7 @@ def rewrite(
         if text_columns is not None:
             text_columns |= json_key_columns
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
+    typed_text = _typed_text(tree, {id(search.pattern) for search in searches if search.pattern is not None})
     # After cut_pieces, which leaves a piece's whole column where its start and length were,
     # and before the token subqueries, whose own SQL holds literals the client did not type.
     built_outputs = _built_outputs(tree, sources, dialect, pseudo, phi=phi is not None)
@@ -337,18 +345,19 @@ def rewrite(
         if ascii_lower(column.name) in pseudo:
             column.set("this", exp.to_identifier(pseudo_column_alias(column.name)))
 
-    runs_searches = bool(searches) and not phi
     # Before the tables become token subqueries, after which a column no longer finds its table.
-    narrowing = [_narrowing(search, sources) for search in searches] if runs_searches else []
+    narrowing = [_narrowing(search, sources) for search in searches]
 
     # Every table is replaced, not only those with personal columns: the subquery's column list
     # is what keeps a column the catalog does not hold away from the agent.
     _refuse_shared_names(tree, sources, dialect)
     uses_key = False
     served_parts: dict[int, tuple[Table, list[Column]]] = {}  # each subquery that serves a part
+    # One cutoff for the query and the first queries of its searches, which read its tables alike.
+    cutoff = phi.cutoff() if phi else None
     for node, table in sources:
         _unqualify_columns(tree, node, table, catalog)
-        subquery = _token_subquery(node, table, catalog, phi.cutoff() if phi else None, pseudo, named_parts)
+        subquery = _token_subquery(node, table, catalog, cutoff, pseudo, named_parts)
         node.replace(subquery)
         listed = [c for c in table.parts if ascii_lower(c.part_name) in named_parts]
         if listed:
@@ -358,10 +367,12 @@ def rewrite(
         else:
             uses_key = uses_key or bool(table.personal)
 
-    search_reads: tuple[SearchRead, ...] = ()
-    if runs_searches:
+    def search_reads_now() -> tuple[SearchRead, ...]:
         # After the tables were replaced, so each copied condition reads as the second query does.
-        search_reads = tuple(_search_read(search, found, catalog, pseudo) for search, found in zip(searches, narrowing))
+        return tuple(_search_read(search, found, catalog, pseudo, cutoff) for search, found in zip(searches, narrowing))
+
+    search_reads = search_reads_now()
+    if searches:
         first = len(key_params(dialect)) + 1 if uses_key else 1
         for index, search in enumerate(searches):
             parameter = f"${first + index}" if dialect in ("duckdb", "postgres") else digest_parameter(index)
@@ -374,6 +385,12 @@ def rewrite(
     for literal, token in swaps:
         literal.set("this", token)
         literal.set("is_string", True)
+    if swaps:
+        # Copied again from conditions that now hold the keyed tokens the database compares;
+        # the first copies, which name the stand-ins, are what the audit log keeps.
+        search_reads = tuple(
+            replace(read, log_select=logged.select) for read, logged in zip(search_reads_now(), search_reads)
+        )
     return Rewritten(
         sql=_generate(tree, dialect) if swaps else log_sql,
         tables=unique,
@@ -479,7 +496,7 @@ def _narrows(condition: exp.Expression, node: exp.Table, sources: list) -> bool:
     for part in condition.walk():
         if isinstance(part, exp.Column):
             read = phi_rules.read_source(part, sources)
-            if read is None or read[0] is not node or (read[2].clean_text and not read[2].kind):
+            if read is None or read[0] is not node or _cleaned_text(read[2]):
                 return False
             reads = True
         elif isinstance(part, exp.Var):
@@ -494,14 +511,20 @@ def _narrows(condition: exp.Expression, node: exp.Table, sources: list) -> bool:
     return reads
 
 
+def _cleaned_text(column: Column) -> bool:
+    """Whether ``column`` is text cleaned after the query runs, in PHI mode or by value detection."""
+    return column.change == phi_rules.CLEAN or (column.clean_text and not column.kind)
+
+
 def _search_read(
     search: phi_rules.Search,
     narrowing: tuple[exp.Table, Table, list[exp.Expression]] | None,
     catalog: Catalog,
     pseudo: frozenset[str],
+    cutoff: int | None = None,
 ) -> SearchRead:
     """The first query of ``search``: the different texts of its column, with the conditions
-    ``narrowing`` found, if any."""
+    ``narrowing`` found, if any. ``cutoff`` is PHI mode's, for whose changes the table is read."""
     column = exp.column(search.column.name, quoted=True)
     # The digest is part of DISTINCT: a MySQL _ci collation, or a PAD SPACE one, would otherwise
     # take refund and Refund, or a text and the same text with spaces after it, for one text.
@@ -514,9 +537,13 @@ def _search_read(
     # columns there and a token column gives its token; but without TABLESAMPLE or another clause
     # that could leave out a row the second query reads.
     kept = {key: node.args[key].copy() for key in ("this", "db", "catalog", "alias") if node.args.get(key)}
-    source = _token_subquery(exp.Table(**kept), table, catalog, None, pseudo)
+    source = _token_subquery(exp.Table(**kept), table, catalog, cutoff, pseudo)
     select = select.from_(source).where(exp.and_(unread, *(condition.copy() for condition in conditions)))
-    return SearchRead(select, uses_key=bool(table.personal), narrowed=True)
+    if cutoff is None:
+        uses_key = bool(table.personal)
+    else:
+        uses_key = any(column.change == phi_rules.FAKE for column in table.columns)
+    return SearchRead(select, uses_key=uses_key, narrowed=True)
 
 
 def _digest_test(search: phi_rules.Search, parameter: str, dialect: str) -> exp.Expression:
@@ -550,11 +577,11 @@ def _references(sources: list[tuple[exp.Table, Table]]) -> dict[str, Table]:
 _FILTER_CLAUSES = (exp.Where, exp.Having, exp.Qualify, exp.Limit, exp.Offset)
 
 
-def _typed_text(tree: exp.Expression) -> tuple[str, ...]:
+def _typed_text(tree: exp.Expression, search_patterns: set[int]) -> tuple[str, ...]:
     """The distinct text literals of a query that sit outside a filter, in the order typed."""
     found: dict[str, None] = {}
     for node in tree.find_all(exp.Literal):
-        if not node.is_string or not str(node.this).strip():
+        if id(node) in search_patterns or not node.is_string or not str(node.this).strip():
             continue
         if node.find_ancestor(*_FILTER_CLAUSES) is not None:
             continue
