@@ -1665,6 +1665,19 @@ sql, model_id=...)` returns the expanded `sql` and the referenced dbt ids in `de
 without compiling or validating that the SQL can run. The resolver looks in the root
 project first, then in the calling model's package if you pass `model_id`.
 
+`pseudogate.flow_sql.resolve_bound_model_sql(manifest, sql, model_id=...)` also
+returns an occurrence map from inclusive character offsets in the resolved SQL to dbt
+unique ids. It refuses relations it cannot bind, rather than guessing from a relation
+name. This resolves one model; it does not inline its dependencies.
+
+`pseudogate.flow_inline.inline_model_sources(manifest, model_id)` expands a model and
+its upstream models to source-only SQL for a restricted DuckDB subset. It reads the
+models' raw SQL from the same manifest, preserves bound source identities and raises
+`pseudogate.flow.FlowError` if it cannot follow an input or safely expand the SQL. It
+supports flat SELECTs with named outputs and inner or left equality joins, but refuses
+CTEs, subqueries, set operations, projection stars and other unsupported shapes. It
+does not run SQL, open a database or establish that a query is permitted or will run.
+
 **Reports.** `--sarif FILE` writes SARIF 2.1.0 for code scanning and `--comment FILE`
 a markdown pull request comment. `--path-prefix DIR` puts the dbt project's folder
 before file paths when it is not the repository root.

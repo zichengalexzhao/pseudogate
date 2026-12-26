@@ -11,6 +11,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Added
 
+- The Python model resolver can return exact bound dbt relation occurrences and expand supported flat DuckDB models to source-only SQL. It refuses unsupported or ambiguous inputs without executing SQL.
 - The setup page can draw dbt lineage from a configured or selected manifest, highlight labelled columns, and show flow's leak locations, traced hashes and counts, and models it could not follow. Large graphs fold models with no personal columns. The selected manifest is processed in memory; run `dbt compile` to create one.
 - `pseudogate setup` opens a read-only Status page on this computer. It shows the database, served tables, column protection counts, credential presence and check diagnostics without showing database values or secrets. Use `--no-browser` to open the one-time address printed in your terminal yourself.
 - The trusted Python editor API v1 gives local editors the four existing MCP tools with structured refusals. Separate person utilities offer bounded read-only DuckDB reads and known-value token and pattern helpers outside PHI mode when a token key is configured. The MCP tools and terminal commands do not change.
