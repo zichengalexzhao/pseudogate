@@ -93,7 +93,8 @@ try {
           const select = document.getElementById('lineage-column');
           const warningNode = () => [...document.querySelectorAll('#lineage-graph g.graph-node')].find(node =>
             node.querySelector('.node-name').textContent === 'cross_warning');
-          const defaultWarning = warningNode().querySelector('.node-state').textContent;
+          const states = node => [...node.querySelectorAll('.state-label')].map(item => item.textContent).join(' | ');
+          const defaultWarning = states(warningNode());
           const defaultWarningClass = warningNode().getAttribute('class');
           const option = [...select.options].find(item => item.textContent === 'customers.email (EMAIL)');
           if (!option) { resolve({error: 'personal column missing'}); return; }
@@ -113,7 +114,8 @@ try {
             }).sort(),
             width: Number(document.getElementById('lineage-graph').getAttribute('width')),
             contactsX: x('ai_customer_contacts'), directoryX: x('customer_directory'),
-            warningState: named('cross_warning').querySelector('.node-state').textContent,
+            warningState: states(named('cross_warning')), mixedState: states(named('cross_mixed')),
+            stateWidths: [...document.querySelectorAll('#lineage-graph .state-label')].map(item => item.getComputedTextLength()),
             paths: document.getElementById('lineage-paths').innerText,
             dependencies: document.getElementById('lineage-dependencies').innerText,
             findings: [...document.querySelectorAll('#lineage-findings li')].map(item => item.textContent),
@@ -122,10 +124,10 @@ try {
           select.dispatchEvent(new Event('change'));
           const updated = [...document.querySelectorAll('#lineage-graph g.graph-node')];
           const directory = updated.find(node => node.querySelector('.node-name').textContent === 'customer_directory');
-          before.partial = directory.querySelector('.node-state').textContent;
+          before.partial = states(directory);
           before.partialClass = directory.getAttribute('class');
-          before.otherLeak = updated.find(node => node.querySelector('.node-name').textContent === 'ai_customer_contacts').querySelector('.node-state').textContent;
-          before.otherWarning = warningNode().querySelector('.node-state').textContent;
+          before.otherLeak = states(updated.find(node => node.querySelector('.node-name').textContent === 'ai_customer_contacts'));
+          before.otherWarning = states(warningNode());
           fold.click();
           resolve({...before, expandedLabel: fold.textContent,
             expandedCount: document.querySelectorAll('#lineage-graph rect').length});
@@ -136,23 +138,25 @@ try {
     })`, awaitPromise: true, returnByValue: true});
     const observed = result.result.value;
     assert.equal(observed.error, undefined);
-    assert.equal(observed.label, "Show 186 other models");
-    assert.equal(observed.expandedLabel, "Hide 186 other models");
-    assert.equal(observed.count, 14);
+    assert.equal(observed.label, "Show 185 other models");
+    assert.equal(observed.expandedLabel, "Hide 185 other models");
+    assert.equal(observed.count, 15);
     assert.equal(observed.conditionEdge, false, "a condition-only dependency was highlighted");
     assert.deepEqual(observed.selectedEdges, [
       "cross_left → cross_final", "cross_merge → cross_left", "cross_merge → cross_right", "cross_right → cross_final",
       "customers → stg_customers", "customers → stg_customers_alt", "stg_customers → ai_customer_contacts",
-      "stg_customers → ai_customer_spend", "stg_customers → cross_merge", "stg_customers → cross_warning", "stg_customers_alt → cross_merge",
+      "stg_customers → ai_customer_spend", "stg_customers → cross_merge", "stg_customers → cross_mixed", "stg_customers → cross_warning", "stg_customers_alt → cross_merge",
     ]);
     assert.ok(observed.width <= 1260, `folded graph was ${observed.width}px wide`);
     assert.ok(observed.directoryX > observed.contactsX, "AI dependency ran backwards");
     assert.equal(observed.partial, "leak · not followed");
-    assert.equal(observed.warningState, "masked · traced · warning");
+    assert.equal(observed.warningState, "masked warning");
+    assert.equal(observed.mixedState, "masked warning · leak | masked safe | flow warning");
+    assert.ok(observed.stateWidths.every(width => width <= 190), `a graph state exceeded its node: ${observed.stateWidths}`);
     assert.equal(observed.defaultWarning, "flow warning");
     assert.equal(observed.otherWarning, "flow warning");
     assert.ok(observed.defaultWarningClass.includes('unknown') && !observed.defaultWarningClass.includes('leak'));
-    assert.equal(observed.otherLeak, "masked · safe · other leak");
+    assert.equal(observed.otherLeak, "masked safe | other leak");
     assert.ok(observed.partialClass.includes('leak') && observed.partialClass.includes('unknown'));
     assert.equal(observed.expandedCount, 200);
     assert.ok(observed.paths.includes("ai_customer_contacts.emails: counted · safe"));
@@ -169,7 +173,7 @@ try {
     assert.ok(observed.dependencies.includes("cross_left → cross_final"));
     assert.ok(observed.findings.includes("ai_customer_contacts.sample_email: leak · models/ai/ai_customer_contacts.sql:5"));
     assert.ok(observed.findings.includes("customer_directory.display_name: leak · models/customer_directory.sql:2"));
-    assert.equal(observed.findings.length, 4);
+    assert.equal(observed.findings.length, 7);
     assert.ok(observed.findings.includes("cross_warning.email: flow warning · raw path not followed · models/staging/stg_customers.sql:1"));
     assert.ok(observed.unknown.includes("warehouse_model_000: python models cannot be followed"));
     const {root} = await call("DOM.getDocument");

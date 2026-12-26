@@ -382,15 +382,19 @@ def test_browser_folds_a_200_node_shop_and_shows_proven_paths(tmp_path):
         ("cross_warning", [STAGING, alternate["unique_id"]],
          'select sha256(a.email) as email from "shop"."main"."stg_customers" a '
          'except select b.email from "shop"."main"."stg_customers_alt" b'),
+        ("cross_mixed", [STAGING, alternate["unique_id"]],
+         'select sha256(a.email) as email, a.email as raw_email, sha256(a.email) as safe_email, a.city as untraced_email '
+         'from "shop"."main"."stg_customers" a except '
+         'select b.email, b.email, sha256(b.email), b.email from "shop"."main"."stg_customers_alt" b'),
     ]
     for name, parents, sql in crossover:
         model = copy.deepcopy(manifest["nodes"][STAGING])
         model.update(unique_id=f"model.shop_demo.{name}", name=name, alias=name,
-                     depends_on={"nodes": parents, "macros": []}, columns={}, tags=["ai"] if name in {"cross_final", "cross_warning"} else [],
+                     depends_on={"nodes": parents, "macros": []}, columns={}, tags=["ai"] if name in {"cross_final", "cross_warning", "cross_mixed"} else [],
                      config={**model["config"], "tags": []}, compiled_code=sql, raw_code=sql)
         manifest["nodes"][model["unique_id"]] = model
     original = manifest["nodes"]["model.shop_demo.stg_orders"]
-    for index in range(186):
+    for index in range(185):
         model = copy.deepcopy(original)
         name = f"warehouse_model_{index:03}"
         previous = f"warehouse_model_{index - 1:03}"

@@ -141,10 +141,10 @@ function drawLineage() {
     const rank = ranks.get(node.id);
     const row = rows.get(rank) || 0;
     rows.set(rank, row + 1);
-    positions.set(node.id, {x: 20 + rank * 250, y: 20 + row * 100});
+    positions.set(node.id, {x: 20 + rank * 250, y: 20 + row * 140});
   }
   const width = Math.max(500, 260 + maxRank * 250);
-  const height = Math.max(120, 20 + Math.max(0, ...rows.values()) * 100);
+  const height = Math.max(120, 20 + Math.max(0, ...rows.values()) * 140);
   graph.setAttribute("viewBox", `0 0 ${width} ${height}`);
   graph.setAttribute("width", width);
   graph.setAttribute("height", height);
@@ -215,28 +215,37 @@ function drawLineage() {
     const findings = lineage.findings.filter((finding) => finding.node === node.id);
     const leak = findings.some((finding) => findingIsLeak(lineage, finding));
     const warning = findings.some((finding) => !findingIsLeak(lineage, finding));
-    const selectedWarning = carried.some((column) => column.leak);
     const selectedLeak = carried.some((column) => column.leak && tracedLeak(column));
-    const selectedUntraced = carried.some((column) => column.leak && !tracedLeak(column));
-    const selectedMasked = carried.some((column) => column.masked && column.proven);
-    const selectedCounted = counted.some((column) => column.proven);
-    const selectedSafe = node.ai_facing && !notFollowed.has(node.id) && !selectedWarning && (selectedMasked || selectedCounted);
-    const selectedState = selectedLeak ? "leak" : selectedWarning ? (selectedMasked ? "masked · traced · warning" : "untraced warning") :
-      selectedSafe ? (selectedMasked ? "masked · safe" : "counted · safe") : "";
-    let state = selectedState || (leak ? "leak" : warning ? "flow warning" : node.ai_facing ? "AI-facing" : node.kind);
-    if (notFollowed.has(node.id)) state += " · not followed";
-    if (selectedState && leak && !selectedLeak) state += " · other leak";
-    if (warning && (selectedState ? !selectedUntraced : leak)) state += " · other warning";
+    const selectedWarning = carried.some((column) => column.leak && !tracedLeak(column));
+    const hasSelection = carried.length > 0 || counted.length > 0;
+    const states = new Set();
+    for (const column of carried) {
+      if (column.leak) states.add(tracedLeak(column) ? "leak" : column.proven && column.masked ? "masked warning" : "flow warning");
+      else if (column.proven && column.masked) states.add(node.ai_facing && !notFollowed.has(node.id) ? "masked safe" : "masked");
+      else if (column.proven) states.add("traced");
+    }
+    if (counted.some((column) => column.proven)) states.add(node.ai_facing && !notFollowed.has(node.id) ? "counted safe" : "counted");
+    if (leak && !selectedLeak) states.add(hasSelection ? "other leak" : "leak");
+    if (warning && !selectedWarning) states.add(hasSelection ? "other warning" : "flow warning");
+    if (notFollowed.has(node.id)) states.add("not followed");
+    if (!states.size) states.add(node.ai_facing ? "AI-facing" : node.kind);
+    const lines = [];
+    for (const state of states) {
+      const last = lines.length - 1;
+      if (last >= 0 && lines[last].length + state.length + 3 <= 21) lines[last] += ` · ${state}`;
+      else lines.push(state);
+    }
+    const columnNames = [...new Set([...carried, ...counted].map((column) => column.column))].join(", ");
     const group = svgElement("g", {"data-node": node.id,
       class: `graph-node${leak ? " leak" : ""}${notFollowed.has(node.id) || warning ? " unknown" : ""}`});
-    group.append(svgElement("rect", {x: pos.x, y: pos.y, width: 210, height: 76, rx: 6}));
-    const columnNames = [...new Set([...carried, ...counted].map((column) => column.column))].join(", ");
-    const title = svgElement("title", {}, `${node.name}: ${state}${columnNames ? ` · ${columnNames}` : ""}`);
+    group.append(svgElement("rect", {x: pos.x, y: pos.y, width: 210,
+      height: 58 + (lines.length - 1) * 16 + (columnNames ? 16 : 0), rx: 6}));
+    const title = svgElement("title", {}, `${node.name}: ${[...states].join(" · ")}${columnNames ? ` · ${columnNames}` : ""}`);
     group.append(title);
     const name = node.name.length > 26 ? `${node.name.slice(0, 25)}…` : node.name;
     group.append(svgElement("text", {x: pos.x + 10, y: pos.y + 25, class: "node-name"}, name));
-    group.append(svgElement("text", {x: pos.x + 10, y: pos.y + 47, class: "node-state"}, state));
-    if (columnNames) group.append(svgElement("text", {x: pos.x + 10, y: pos.y + 65, class: "node-state"},
+    lines.forEach((line, index) => group.append(svgElement("text", {x: pos.x + 10, y: pos.y + 47 + index * 16, class: "node-state state-label"}, line)));
+    if (columnNames) group.append(svgElement("text", {x: pos.x + 10, y: pos.y + 47 + lines.length * 16, class: "node-state"},
       columnNames.length > 26 ? `${columnNames.slice(0, 25)}…` : columnNames));
     graph.append(group);
   }
