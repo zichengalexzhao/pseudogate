@@ -1764,9 +1764,13 @@ start its gateway. Close the context only after calls have finished.
 not an agent tool. It advertises `bounded_duckdb_read`, `pattern_cleaning` and
 `known_value_token` in `CAPABILITIES`:
 
-- `read_duckdb(sql, config=...)` reads one `SELECT` against the local file in
-  `PSEUDOGATE_SOURCE=duckdb:PATH`, using the configured `max_rows` and `query_timeout`.
-  It returns `columns`, `rows` and `truncated`, never a connection. Rows may hold
+- `read_duckdb(sql, config=..., max_rows=..., query_timeout=...)` reads one `SELECT`
+  against the local file in `PSEUDOGATE_SOURCE=duckdb:PATH`. The optional caller
+  `max_rows` and `query_timeout` limits can tighten, but never loosen, the configured
+  limits read for that operation. `max_rows` must be a positive integer;
+  `query_timeout` is seconds above zero and at most 86,400. Invalid caller limits
+  raise `PersonError` with code `configuration`. Omitted limits use the configured
+  values. It returns `columns`, `rows` and `truncated`, never a connection. Rows may hold
   stored values. Use only current-model SQL from the trusted editor and do not
   serialize these results to the agent, disk or logs.
 - `token_for_value(kind, value, config=...)` computes the same token as the gateway
