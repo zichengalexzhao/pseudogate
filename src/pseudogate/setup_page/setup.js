@@ -71,6 +71,16 @@ function originKey(origin) {
   return origin.key;
 }
 
+function tracedLeak(column) {
+  return column.proven && !column.masked;
+}
+
+function findingIsLeak(data, finding) {
+  const node = data.nodes.find((item) => item.id === finding.node);
+  return node?.personal_columns.some((column) => column.output_key === finding.output_key &&
+    originKey(column.from) === finding.source_key && tracedLeak(column));
+}
+
 function setLineage(data) {
   lineage = data;
   showFolded = false;
@@ -92,7 +102,8 @@ function setLineage(data) {
   const findings = byId("lineage-findings");
   findings.replaceChildren();
   for (const finding of data.findings) {
-    findings.append(element("li", `${finding.table}.${finding.column}: leak · ${finding.file}:${finding.line}`));
+    const state = findingIsLeak(data, finding) ? "leak" : "flow warning · raw path not followed";
+    findings.append(element("li", `${finding.table}.${finding.column}: ${state} · ${finding.file}:${finding.line}`));
   }
   if (!data.findings.length) findings.append(element("li", "No leaks reported. Not-followed models may hide paths."));
   const unfollowed = byId("lineage-unfollowed");
@@ -175,7 +186,7 @@ function drawLineage() {
       for (const column of carried) {
         const finding = lineage.findings.find((f) => f.node === node.id && f.output_key === column.output_key &&
           f.source_key === selected);
-        const state = finding ? (column.proven && !column.masked ? `leak · ${finding.file}:${finding.line}` :
+        const state = finding ? (tracedLeak(column) ? `leak · ${finding.file}:${finding.line}` :
           `${column.proven ? "hashed or masked · traced" : "not followed"} · flow warning · ${finding.file}:${finding.line}`) :
           !column.proven || notFollowed.has(node.id) ? "not followed" :
           !node.ai_facing ? "traced" : column.masked ? "hashed or masked · safe" : "not followed";
@@ -201,19 +212,23 @@ function drawLineage() {
     const pos = positions.get(node.id);
     const carried = node.personal_columns.filter((column) => originKey(column.from) === selected);
     const counted = (lineage.counted_columns[node.id] || []).filter((column) => originKey(column.from) === selected);
-    const leak = lineage.findings.some((finding) => finding.node === node.id);
+    const findings = lineage.findings.filter((finding) => finding.node === node.id);
+    const leak = findings.some((finding) => findingIsLeak(lineage, finding));
+    const warning = findings.some((finding) => !findingIsLeak(lineage, finding));
     const selectedWarning = carried.some((column) => column.leak);
-    const selectedLeak = carried.some((column) => column.leak && column.proven && !column.masked);
+    const selectedLeak = carried.some((column) => column.leak && tracedLeak(column));
+    const selectedUntraced = carried.some((column) => column.leak && !tracedLeak(column));
     const selectedMasked = carried.some((column) => column.masked && column.proven);
     const selectedCounted = counted.some((column) => column.proven);
     const selectedSafe = node.ai_facing && !notFollowed.has(node.id) && !selectedWarning && (selectedMasked || selectedCounted);
     const selectedState = selectedLeak ? "leak" : selectedWarning ? (selectedMasked ? "masked · traced · warning" : "untraced warning") :
       selectedSafe ? (selectedMasked ? "masked · safe" : "counted · safe") : "";
-    let state = selectedState || (leak ? "leak" : node.ai_facing ? "AI-facing" : node.kind);
+    let state = selectedState || (leak ? "leak" : warning ? "flow warning" : node.ai_facing ? "AI-facing" : node.kind);
     if (notFollowed.has(node.id)) state += " · not followed";
-    if (selectedState && leak && !selectedWarning) state += " · other leak";
+    if (selectedState && leak && !selectedLeak) state += " · other leak";
+    if (warning && (selectedState ? !selectedUntraced : leak)) state += " · other warning";
     const group = svgElement("g", {"data-node": node.id,
-      class: `graph-node${leak ? " leak" : ""}${notFollowed.has(node.id) ? " unknown" : ""}`});
+      class: `graph-node${leak ? " leak" : ""}${notFollowed.has(node.id) || warning ? " unknown" : ""}`});
     group.append(svgElement("rect", {x: pos.x, y: pos.y, width: 210, height: 76, rx: 6}));
     const columnNames = [...new Set([...carried, ...counted].map((column) => column.column))].join(", ");
     const title = svgElement("title", {}, `${node.name}: ${state}${columnNames ? ` · ${columnNames}` : ""}`);

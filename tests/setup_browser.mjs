@@ -91,6 +91,10 @@ try {
         const content = document.getElementById('lineage-content');
         if (!content.hidden) {
           const select = document.getElementById('lineage-column');
+          const warningNode = () => [...document.querySelectorAll('#lineage-graph g.graph-node')].find(node =>
+            node.querySelector('.node-name').textContent === 'cross_warning');
+          const defaultWarning = warningNode().querySelector('.node-state').textContent;
+          const defaultWarningClass = warningNode().getAttribute('class');
           const option = [...select.options].find(item => item.textContent === 'customers.email (EMAIL)');
           if (!option) { resolve({error: 'personal column missing'}); return; }
           select.value = option.value;
@@ -101,7 +105,7 @@ try {
           const x = name => Number(named(name).querySelector('rect').getAttribute('x'));
           const conditionEdge = [...document.querySelectorAll('#lineage-graph .edge')].find(edge =>
             edge.dataset.from === named('stg_customers_alt').dataset.node && edge.dataset.to === named('ai_customer_contacts').dataset.node);
-          const before = {label: fold.textContent, count: nodes.length,
+          const before = {label: fold.textContent, count: nodes.length, defaultWarning, defaultWarningClass,
             conditionEdge: conditionEdge && conditionEdge.classList.contains('selected'),
             selectedEdges: [...document.querySelectorAll('#lineage-graph .edge.selected')].map(edge => {
               const name = id => nodes.find(node => node.dataset.node === id).querySelector('.node-name').textContent;
@@ -121,6 +125,7 @@ try {
           before.partial = directory.querySelector('.node-state').textContent;
           before.partialClass = directory.getAttribute('class');
           before.otherLeak = updated.find(node => node.querySelector('.node-name').textContent === 'ai_customer_contacts').querySelector('.node-state').textContent;
+          before.otherWarning = warningNode().querySelector('.node-state').textContent;
           fold.click();
           resolve({...before, expandedLabel: fold.textContent,
             expandedCount: document.querySelectorAll('#lineage-graph rect').length});
@@ -144,6 +149,9 @@ try {
     assert.ok(observed.directoryX > observed.contactsX, "AI dependency ran backwards");
     assert.equal(observed.partial, "leak · not followed");
     assert.equal(observed.warningState, "masked · traced · warning");
+    assert.equal(observed.defaultWarning, "flow warning");
+    assert.equal(observed.otherWarning, "flow warning");
+    assert.ok(observed.defaultWarningClass.includes('unknown') && !observed.defaultWarningClass.includes('leak'));
     assert.equal(observed.otherLeak, "masked · safe · other leak");
     assert.ok(observed.partialClass.includes('leak') && observed.partialClass.includes('unknown'));
     assert.equal(observed.expandedCount, 200);
@@ -162,6 +170,7 @@ try {
     assert.ok(observed.findings.includes("ai_customer_contacts.sample_email: leak · models/ai/ai_customer_contacts.sql:5"));
     assert.ok(observed.findings.includes("customer_directory.display_name: leak · models/customer_directory.sql:2"));
     assert.equal(observed.findings.length, 4);
+    assert.ok(observed.findings.includes("cross_warning.email: flow warning · raw path not followed · models/staging/stg_customers.sql:1"));
     assert.ok(observed.unknown.includes("warehouse_model_000: python models cannot be followed"));
     const {root} = await call("DOM.getDocument");
     const {nodeId} = await call("DOM.querySelector", {nodeId: root.nodeId, selector: "#manifest-file"});
