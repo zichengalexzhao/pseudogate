@@ -104,7 +104,8 @@ def main():
         constraints = scratch / "dev-constraints.txt"
         with constraints.open("w") as file:
             run("uv", "export", "--locked", "--only-group", "dev", "--no-hashes", cwd=scratch / head, stdout=file)
-        run("uv", "pip", "install", "--python", candidate_python, "--constraint", constraints, "pytest", cwd=scratch)
+        # uv splits --constraint values at spaces even when given one argument.
+        run("uv", "pip", "install", "--python", candidate_python, "--constraint", constraints.name, "pytest", cwd=scratch)
         tests = scratch / "contract"
         tests.mkdir()
         (tests / "fixtures").mkdir()
