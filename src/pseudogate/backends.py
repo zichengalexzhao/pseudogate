@@ -6,6 +6,7 @@ Each driver is an optional extra and is imported only when its backend is used.
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import logging
 import math
 import os
@@ -190,6 +191,8 @@ class Result:
     # Output positions PHI mode's cleaner rewrote, None for every position. It writes bytes,
     # JSON, arrays and structs there as JSON text, so ``types`` no longer says what they hold.
     cleaned: frozenset[int] | None = frozenset()
+    # The response slices these positions after cleaning; their wire type is text even with no rows.
+    pieces: frozenset[int] = frozenset()
     # The columns whose cleaned text keyword searches matched to choose the rows; a reply says so.
     searched: tuple[str, ...] = ()
 
@@ -673,10 +676,21 @@ class PostgresBackend:
                 # RawCursor sends the SQL with $1 placeholders as is and the pads, and a keyword
                 # search's digests, as bind parameters, so the SQL text never carries them.
                 with self._psycopg.RawCursor(self._open()) as cursor:
+                    if query.json_key_columns:
+                        # Keep the digits at protected JSON positions; the default loader makes floats.
+                        from psycopg.types.string import TextLoader
+
+                        cursor.adapters.register_loader("json", TextLoader)
+                        cursor.adapters.register_loader("jsonb", TextLoader)
                     cursor.execute(query.sql, params)
                     columns = [d.name for d in cursor.description]
                     types = [d.type_code for d in cursor.description]
                     rows = cursor.fetchmany(max_rows + 1)
+                    if query.json_key_columns:
+                        ordinary_json = {i for i, oid in enumerate(types) if oid in (114, 3802)} - query.json_key_columns
+                        if ordinary_json:
+                            rows = [tuple(json.loads(v) if i in ordinary_json and v is not None else v
+                                          for i, v in enumerate(row)) for row in rows]
             except self._psycopg.Error as error:
                 if self._timed_out(error, started):
                     raise QueryTimeout(self.timeout) from None

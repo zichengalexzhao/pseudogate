@@ -859,6 +859,7 @@ def check_text(
     searchable: Callable[[Table, Column], bool] = lambda table, column: False,
     *,
     dialect: str,
+    cleaned: Callable[[Column], bool] = lambda column: column.clean_text and not column.kind,
 ) -> tuple[list[exp.Substring], list[Search]]:
     """Outside PHI mode, refuse SQL that computes on a column found to hold personal data inside
     text, and return each substr that reads a piece of one, for cut_pieces, and each keyword
@@ -874,7 +875,7 @@ def check_text(
         ascii_lower(column.name): {TEXT_KIND}
         for _, table in sources
         for column in table.columns
-        if column.clean_text and not column.kind
+        if cleaned(column)
     }
     if not names:
         return [], []
@@ -888,7 +889,7 @@ def check_text(
     _refuse_shapes(tree, rules)
     return _check_names(
         tree, sources, _identifier_names(tree, names, rules), None, {}, rules,
-        words, lambda column: column.clean_text and not column.kind,
+        words, cleaned,
     )  # fmt: skip
 
 
@@ -916,8 +917,8 @@ def _check_names(
     for column in tree.find_all(exp.Column):
         if id(column) in searched:
             continue
-        if not isinstance(column.this, exp.Star) and ascii_lower(column.name) in names:
-            _check_use(column, names, fakes, swaps, pieces, rules)
+        if not isinstance(column.this, exp.Star) and (kinds := names.get(ascii_lower(column.name))):
+            _check_use(column, kinds, fakes, swaps, pieces, rules)
     _check_query_readers(tree, names, rules)
     _check_orders(tree, names, rules)
     return pieces, [search for _, search in found]
@@ -1413,7 +1414,7 @@ def read_source(column: exp.Column, sources: list) -> tuple[exp.Table, Table, Co
 
 
 def _check_use(
-    column: exp.Column, names: dict[str, set[str]], fakes: Fakes | None, swaps: dict, pieces: list, rules: TextRules
+    column: exp.Column, kinds: set[str], fakes: Fakes | None, swaps: dict, pieces: list, rules: TextRules
 ) -> None:
     child, node = column, column.parent
     while isinstance(node, exp.Paren):
@@ -1422,7 +1423,6 @@ def _check_use(
         return
     if isinstance(node, exp.Alias) and isinstance(node.parent, (exp.Select, exp.Star)):
         return
-    kinds = names[ascii_lower(column.name)]
     if TEXT_KIND in kinds or PIECE_KIND in kinds:
         _check_text_use(column, child, node, kinds, pieces, rules)
         return
@@ -1454,6 +1454,10 @@ def _check_use(
             f"{column.name} holds made-up stand-ins in PHI mode, so it cannot be sorted. Sort by another column.",
         )
     _refuse_use(column)
+
+
+def check_json_reference(column: exp.Column, pieces: list[exp.Substring]) -> None:
+    _check_use(column, {TEXT_KIND}, None, {}, pieces, FREE_TEXT)
 
 
 def _check_text_use(

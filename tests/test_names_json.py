@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import os
+from decimal import Decimal
 
 import duckdb
 import pytest
@@ -23,34 +23,43 @@ def order_document(tmp_path, request, monkeypatch):
             "packages": [2, {"gift_wrap": True, "color": "blue"}],
         },
     }
+    payload = json.dumps(document)
+    serialized = '{"first_name":"Meg"}'
+    public = '{"color":"blue","first_name":"Meg"}'
+    precision = '{"rate":0.12345678901234567890123456789,"package_count":9007199254740993}'
     if request.param == "duckdb":
-        payload = json.dumps(document)
         path = tmp_path / "shipments.duckdb"
         with duckdb.connect(str(path)) as con:
-            con.execute("CREATE TABLE shipments (email VARCHAR, details JSON, sealed JSON)")
-            con.execute("INSERT INTO shipments VALUES (?, ?, ?)", [email, payload, payload])
+            con.execute("CREATE TABLE shipments (email VARCHAR, details JSON, sealed JSON, note VARCHAR, rate JSON)")
+            con.execute("INSERT INTO shipments VALUES (?, ?, ?, ?, ?)", [email, payload, payload, serialized, precision])
+            con.execute("CREATE TABLE palette (details JSON)")
+            con.execute("INSERT INTO palette VALUES (?)", [public])
         yield ["--duckdb", str(path)], json.loads
     else:
         import psycopg
         from psycopg import sql
         from psycopg.conninfo import conninfo_to_dict, make_conninfo
-        from psycopg.types.json import Jsonb
 
         source = conninfo_to_dict(request.getfixturevalue("postgres_demo"))
         monkeypatch.setenv("PGPASSWORD", source.pop("password"))
         with psycopg.connect(POSTGRES_DSN, autocommit=True) as con:
-            con.execute("CREATE TABLE shipments (email VARCHAR, details JSONB, sealed JSONB)")
+            con.execute("CREATE TABLE shipments (email VARCHAR, details JSONB, sealed JSONB, note VARCHAR, rate JSONB)")
+            con.execute("CREATE TABLE palette (details JSONB)")
             try:
-                con.execute("INSERT INTO shipments VALUES (%s, %s, %s)", [email, Jsonb(document), Jsonb(document)])
-                con.execute(sql.SQL("GRANT SELECT ON shipments TO {}").format(sql.Identifier(READER_ROLE)))
-                yield ["--postgres", make_conninfo(**source), "--schema", "public"], ast.literal_eval
+                con.execute("INSERT INTO shipments VALUES (%s, %s, %s, %s, %s)", [email, payload, payload, serialized, precision])
+                con.execute("INSERT INTO palette VALUES (%s)", [public])
+                con.execute(sql.SQL("GRANT SELECT ON shipments, palette TO {}").format(sql.Identifier(READER_ROLE)))
+                yield ["--postgres", make_conninfo(**source), "--schema", "public"], json.loads
             finally:
-                con.execute("DROP TABLE shipments")
+                con.execute("DROP TABLE shipments, palette")
 
 
 def names_config(tmp_path):
     config = tmp_path / "pseudogate.yaml"
-    config.write_text("detect: names\nvalue_hints: false\npersonal:\n  shipments.sealed: METADATA\n", encoding="utf-8")
+    config.write_text(
+        "detect: names\nvalue_hints: false\npersonal:\n  shipments.sealed: METADATA\npublic:\n  - palette.details\n",
+        encoding="utf-8",
+    )
     return config
 
 
@@ -111,9 +120,109 @@ def test_names_only_protects_jsonb_added_after_startup(tmp_path, order_document,
         with psycopg.connect(POSTGRES_DSN, autocommit=True) as con:
             con.execute("ALTER TABLE shipments ADD COLUMN revised_details JSONB")
             con.execute("UPDATE shipments SET revised_details = details")
-        gateway.refresh.reload()
         updated = gateway.run_query("SELECT revised_details FROM shipments")
     finally:
         _close(gateway)
     assert TOP_CUSTOMER["email"] not in updated
     assert table_rows(updated) == original
+
+
+def _open_names(tmp_path, order_document, monkeypatch):
+    args, _ = order_document
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    return build_gateway(parse_args([*args, "--config", str(names_config(tmp_path))]))
+
+
+def test_names_only_discovery_keeps_serialized_text_as_stored(tmp_path, order_document, monkeypatch):
+    gateway = _open_names(tmp_path, order_document, monkeypatch)
+    try:
+        sample = gateway.describe_table("shipments").split("Sample rows", 1)[1]
+    finally:
+        _close(gateway)
+    [row] = table_rows(sample)
+    assert row[3] == '{"first_name":"Meg"}'
+    assert expected_token("PERSON", "Kenji") in row[1]
+
+
+def test_names_only_resolves_joined_columns_before_checking_json_functions(tmp_path, order_document):
+    args, _ = order_document
+    star = ('SELECT "P".*, p.details FROM shipments p CROSS JOIN palette "P"' if args[0] == "--postgres"
+            else "SELECT p.*, s.details FROM palette p CROSS JOIN shipments s")
+    public, joined, protected = names_session(
+        tmp_path, args,
+        "SELECT p.details->>'color', s.details FROM palette p CROSS JOIN shipments s",
+        star,
+        "WITH parcels AS (SELECT details AS info FROM shipments) "
+        "SELECT d.info->>'shipment' FROM (SELECT * FROM parcels) d",
+    )
+    assert not public.is_error, text_of(public)
+    assert table_rows(text_of(public))[0][0] == "blue"
+    assert not joined.is_error, text_of(joined)
+    [[palette, shipment]] = table_rows(text_of(joined))
+    assert "Meg" in palette and expected_token("PERSON", "Kenji") in shipment
+    assert protected.is_error and "pseudogate cleans" in text_of(protected)
+
+
+def test_names_only_tracks_set_arm_positions_through_stars(tmp_path, order_document):
+    args, _ = order_document
+    [combined] = names_session(
+        tmp_path, args,
+        "WITH parcels AS (SELECT note, details FROM shipments) "
+        "SELECT * FROM parcels UNION ALL SELECT * FROM (SELECT note AS memo, details AS info FROM shipments) d",
+    )
+    assert not combined.is_error, text_of(combined)
+    rows = table_rows(text_of(combined))
+    assert len(rows) == 2
+    for note, details in rows:
+        assert note == '{"first_name":"Meg"}'
+        assert expected_token("PERSON", "Kenji") in details
+
+
+def test_names_only_retains_exact_json_numbers(tmp_path, order_document):
+    args, _ = order_document
+    [reply] = names_session(tmp_path, args, "SELECT rate FROM shipments")
+    assert not reply.is_error, text_of(reply)
+    [[rate]] = table_rows(text_of(reply))
+    assert json.loads(rate, parse_float=Decimal) == {
+        "rate": Decimal("0.12345678901234567890123456789"), "package_count": 9007199254740993,
+    }
+
+
+def test_names_only_withholds_an_unreadable_native_document(tmp_path, monkeypatch):
+    path = tmp_path / "shipments.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE shipments (details JSON)")
+        con.execute("INSERT INTO shipments VALUES (?)", ['{"first_name":"Mei",}'])
+    gateway = _open_names(tmp_path, (["--duckdb", str(path)], json.loads), monkeypatch)
+    try:
+        [[details]] = table_rows(gateway.run_query("SELECT details FROM shipments"))
+    finally:
+        _close(gateway)
+    assert "withheld" in details and "Mei" not in details
+
+
+@pytest.mark.parametrize("order_document", ["postgres"], indirect=True)
+def test_names_only_prepared_paging_is_text_but_the_cleaned_document_keeps_its_type(tmp_path, order_document, monkeypatch):
+    from test_pg_endpoint import described_types, serve
+
+    gateway = _open_names(tmp_path, order_document, monkeypatch)
+    served = serve(gateway)
+    whole = "SELECT details FROM shipments"
+    page = "SELECT substr(details, 2, 16) AS page, substr(details, 2, 999) AS remainder FROM shipments"
+    name = expected_token("PERSON", "Kenji")
+    try:
+        assert described_types(served, whole) == [("details", 3802)]
+        assert described_types(served, page) == [("page", 25), ("remainder", 25)]
+        with served.connect() as conn:
+            cursor = conn.cursor(binary=True)
+            cursor.execute(page, prepare=True)
+            first, rest = cursor.fetchone()
+            assert first.startswith('"shipment": {') and len(first) == 16
+            assert json.loads("{" + rest)["shipment"]["recipients"][0]["first_name"] == name
+            cursor.execute(whole, prepare=True)
+            [details] = cursor.fetchone()
+            assert details["shipment"]["recipients"][0]["first_name"] == name
+    finally:
+        served.server.close()
+        _close(gateway)

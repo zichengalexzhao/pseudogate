@@ -5,6 +5,10 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Upgrading
+
+- `detect: names` still skips the value scan, but no longer serves unlabelled native JSON as stored. Select the cleaned document instead of extracting fields in SQL. Only list JSON with no personal data under `public:`.
+
 ### Added
 
 - The trusted Python editor API v1 gives local editors the four existing MCP tools with structured refusals. Separate person utilities offer bounded read-only DuckDB reads and known-value token and pattern helpers outside PHI mode when a token key is configured. The MCP tools and terminal commands do not change.
@@ -27,7 +31,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Fixed
 
-- Explicit `detect: names` now applies name rules inside stored `JSON` and `JSONB`, keeping document structure and whole-column labels. Select cleaned columns whole rather than extracting fields in SQL. A text column is not marked for cleaning just because it holds serialized JSON.
+- Explicit `detect: names` now applies name rules inside stored `JSON` and `JSONB`, keeping document structure, exact numbers, and whole-column labels. Read cleaned documents whole or page them with outermost `substr`; SQL cannot extract fields before cleaning. This does not mark text columns that hold serialized JSON.
 
 ## [0.4.0] - 2026-12-25
 

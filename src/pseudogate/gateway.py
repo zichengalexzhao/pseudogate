@@ -18,7 +18,7 @@ from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table, ascii_lower
 from .config import DEFAULT_MAX_ROWS, DEFAULT_SEARCH_ROWS
 from .detect import JSON_KEYS, is_nested_type, is_text_type
 from .fakes import has_token
-from .freetext import CLEANING_KINDS, NAMES_NEED_PRESIDIO, Cleaner, PatternDetector, finds_names
+from .freetext import CLEANING_KINDS, JSON_WITHHELD, NAMES_NEED_PRESIDIO, Cleaner, PatternDetector, finds_names
 from .freetext import MAX_CELL_CHARS as CLEANED_CELL_CHARS
 from .freetext import WITHHELD as TEXT_WITHHELD
 from .hints import shape as hint_shape
@@ -460,7 +460,7 @@ class Gateway:
                         searchable=self.searchable,
                     )
                 except Refused as refusal:
-                    if refusal.reason == "unknown-table" and on_demand.reloaded(catalog):
+                    if refusal.reason in ("unknown-table", "unknown-column") and on_demand.reloaded(catalog):
                         raise _ReadAgain from None
                     raise
                 unchecked = [table for table in query.tables if table.display_name in waiting]
@@ -489,6 +489,12 @@ class Gateway:
                 query, read_bytes = self._match_searches(query, catalog, entry, max_rows)
                 entry.query = query
             result = self.backend.execute(query, self.key, max_rows)
+            if query.json_output_width is not None:
+                if len(result.columns) != query.json_output_width:
+                    entry.outcome = "withheld"
+                    raise GatewayError("The result was withheld because pseudogate could not locate the JSON to clean.")
+                if catalog.dialect == "bigquery" and result.types is not None:
+                    result = replace(result, types=["JSON" if i in query.json_key_columns else t for i, t in enumerate(result.types)])
             if read_bytes is not None and result.bytes_scanned is not None:
                 result = replace(result, bytes_scanned=result.bytes_scanned + read_bytes)
             built = _built_positions(query.built_outputs, result.columns)
@@ -511,7 +517,7 @@ class Gateway:
                 marked = only
                 result = self._clean(result, cleaner, only, built, entry, json_keys_at=query.json_key_columns)
                 if query.text_pieces is not None:
-                    result = _cut_pieces(result, query.text_pieces, phi_rules.FREE_TEXT)
+                    result = _cut_pieces(result, query.text_pieces, phi_rules.FREE_TEXT, query.json_key_columns)
         except Refused as refusal:
             entry.outcome, entry.reason = "refused", refusal.reason
             logger.info("%s refused reason=%s", tool, refusal.reason)
@@ -820,13 +826,15 @@ class Gateway:
 
     def _clean(
         self, result: Result, cleaner, only, built: frozenset[int] | None, entry: Entry,
-        *, json_keys_at: frozenset[int] | None = frozenset(),
+        *, json_keys_at: frozenset[int] = frozenset(),
     ) -> Result:
         """The result cleaned at the positions in ``only``, with PERSONAL_MARK for each value found
         at the positions in ``built``; None in either means every position."""
         marks = {"mark": PERSONAL_MARK, "mark_at": built}
-        if json_keys_at != frozenset():
+        if json_keys_at:
             marks["json_keys_at"] = json_keys_at
+            # The JSON trace only lets stored documents reach these positions, even through a star or CTE.
+            marks["mark_at"] = (frozenset(range(len(result.columns))) if built is None else built) - json_keys_at
         try:
             cleaned = cleaner.clean(result, only, **marks)
         except Exception as error:
@@ -1126,7 +1134,10 @@ def _gained_mark(before: Result, after: Result, built: frozenset[int] | None) ->
     return False
 
 
-def _cut_pieces(result: Result, pieces: tuple[phi_rules.Piece | None, ...], rules: phi_rules.TextRules) -> Result:
+def _cut_pieces(
+    result: Result, pieces: tuple[phi_rules.Piece | None, ...], rules: phi_rules.TextRules,
+    json_keys_at: frozenset[int] = frozenset(),
+) -> Result:
     """Each piece of cleaned text cut from its whole cell, as substr(column, start, length) would."""
     if len(pieces) != len(result.columns) or any(
         piece is not None and ascii_lower(piece.name) != ascii_lower(column) for piece, column in zip(pieces, result.columns)
@@ -1136,12 +1147,15 @@ def _cut_pieces(result: Result, pieces: tuple[phi_rules.Piece | None, ...], rule
             f"{rules.who} could not line up each substr on text with a column of the reply; select each piece "
             "as its own column, without table functions that return several columns.",
         )
-    rows = [tuple(cell if piece is None else _piece(cell, piece) for cell, piece in zip(row, pieces)) for row in result.rows]
-    return replace(result, rows=rows)
+    rows = [tuple(cell if piece is None else _piece(cell, piece, native_json=i in json_keys_at)
+                  for i, (cell, piece) in enumerate(zip(row, pieces))) for row in result.rows]
+    return replace(result, rows=rows, pieces=frozenset(i for i in json_keys_at if pieces[i] is not None))
 
 
-def _piece(cell, piece: phi_rules.Piece):
-    # A cell too long to clean keeps its notice whole rather than a cut of it.
+def _piece(cell, piece: phi_rules.Piece, *, native_json: bool):
+    # A native document's notice is a JSON string, but a page keeps it whole as plain text.
+    if native_json and cell in (JSON_WITHHELD, f'"{TEXT_WITHHELD}"'):
+        return cell[1:-1]
     if not isinstance(cell, str) or cell == TEXT_WITHHELD:
         return cell
     begin = piece.start - 1
