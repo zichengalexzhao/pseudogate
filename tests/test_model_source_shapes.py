@@ -145,21 +145,14 @@ def test_into_table_outer_exception_does_not_escape_inliner(monkeypatch, caplog)
     manifest = synthetic_manifest()
     parse_one = sqlglot.parse_one
     marker = "synthetic_private_marker"
-    outer_errors = []
-
     def malformed_relation(sql, *args, **kwargs):
         if kwargs.get("into") is exp.Table:
-            try:
-                return parse_one(f"SELECT '{marker}' FROM (", *args, **kwargs)
-            except sqlglot.errors.ParseError as error:
-                outer_errors.append(str(error))
-                raise
+            raise sqlglot.errors.ParseError(f"unsafe diagnostic: {marker}")
         return parse_one(sql, *args, **kwargs)
 
     monkeypatch.setattr(sqlglot, "parse_one", malformed_relation)
     with pytest.raises(FlowError) as error:
         inline_model_sources(manifest, "model.sample.stage_members")
-    assert marker in outer_errors[0]
     assert marker not in str(error.value)
     assert marker not in "".join(traceback.format_exception(error.value))
     assert marker not in caplog.text

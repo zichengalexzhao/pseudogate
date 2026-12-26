@@ -4,6 +4,7 @@ import logging
 
 import pytest
 
+from pseudogate import flow_sql
 from pseudogate.flow import FlowError
 from pseudogate.flow_sql import resolve_bound_model_sql, resolve_model_dependencies
 
@@ -69,6 +70,24 @@ def test_malformed_nodes_have_typed_refusal(manifest, bad_nodes):
         resolve_bound_model_sql(manifest, "select * from {{ ref('items') }}")
     with pytest.raises(FlowError):
         resolve_model_dependencies(manifest, "model.shop.items")
+
+
+def test_dependency_graph_validates_manifest_once(manifest, monkeypatch):
+    manifest["nodes"]["model.shop.root"] = {
+        "resource_type": "model", "name": "root", "package_name": "shop",
+        "relation_name": '"main"."root"', "raw_code": "select id from {{ ref('items') }}",
+    }
+    validations = []
+    validate = flow_sql._validate_manifest
+
+    def record(value):
+        validations.append(value)
+        validate(value)
+
+    monkeypatch.setattr(flow_sql, "_validate_manifest", record)
+    result = resolve_model_dependencies(manifest, "model.shop.root")
+    assert tuple(result) == ("model.shop.items", "model.shop.root")
+    assert len(validations) == 1
 
 
 def test_unsupported_command_does_not_log_sql(manifest, caplog):

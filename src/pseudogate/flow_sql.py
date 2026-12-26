@@ -32,7 +32,8 @@ def resolve_model_sql(manifest: dict, sql: str, *, model_id: str | None = None) 
     return _resolve_model_sql(manifest, sql, model_id)[0]
 
 
-def _resolve_model_sql(manifest: dict, sql: str, model_id: str | None) -> tuple[ResolvedSQL, dict[int, str]]:
+def _resolve_model_sql(manifest: dict, sql: str, model_id: str | None,
+                       starts: dict[int, int] | None = None) -> tuple[ResolvedSQL, dict[int, str]]:
     parts: list[str] = []
     dependencies: dict[str, None] = {}
     occurrences: dict[int, str] = {}
@@ -72,6 +73,8 @@ def _resolve_model_sql(manifest: dict, sql: str, model_id: str | None) -> tuple[
         length += len(text) + len(relation)
         # SQLGlot's final table identifier ends at this offset in the rendered SQL.
         occurrences[length - 1] = unique_id
+        if starts is not None:
+            starts[length - 1] = length - len(relation)
         dependencies[unique_id] = None
         cursor = close
     return ResolvedSQL("".join((*parts, sql[cursor:])), tuple(dependencies)), occurrences
@@ -99,8 +102,13 @@ def resolve_bound_model_sql(
     call occupies a physical relation position. This function opens no database.
     """
     _validate_manifest(manifest)
+    return _bind_model_sql(manifest, sql, model_id)
+
+
+def _bind_model_sql(manifest: dict, sql: str, model_id: str | None) -> tuple[ResolvedSQL, dict[int, str]]:
     try:
-        resolved, occurrences = _resolve_model_sql(manifest, sql, model_id)
+        starts: dict[int, int] = {}
+        resolved, occurrences = _resolve_model_sql(manifest, sql, model_id, starts)
         dialect = _dialect(manifest)
         statements = [statement for statement in sqlglot.parse(resolved.sql, read=dialect, error_message_context=0)
                       if statement is not None]
@@ -110,15 +118,12 @@ def resolve_bound_model_sql(
             raise FlowError("A model relation is not bound to a dbt ref() or source() call.")
         if any(scope.udtfs for scope in traverse_scope(statements[0])):
             raise FlowError("A model relation is not bound to a dbt ref() or source() call.")
-        items = {**(manifest.get("nodes") or {}), **(manifest.get("sources") or {})}
         bound: dict[int, str] = {}
         for table in _physical_tables(statements[0], dialect):
             end = table.this.meta.get("end")
             if type(end) is not int or end not in occurrences or end in bound:
                 raise FlowError("A model relation is not bound to a dbt ref() or source() call.")
-            relation = relation_sql(items[occurrences[end]], dialect).strip()
-            start = end + 1 - len(relation)
-            if not table.parts or table.parts[0].meta.get("start") != start or resolved.sql[start:end + 1] != relation:
+            if not table.parts or table.parts[0].meta.get("start") != starts[end]:
                 raise FlowError("A model relation is not bound to a dbt ref() or source() call.")
             bound[end] = occurrences[end]
         if bound != occurrences:
@@ -193,7 +198,7 @@ def resolve_model_dependencies(manifest: dict, model_id: str) -> dict[str, tuple
         if not isinstance(sql, str) or not sql.strip():
             raise FlowError("A dbt model has no raw SQL to resolve.")
         active.add(unique_id)
-        result, bindings = resolve_bound_model_sql(manifest, sql, model_id=unique_id)
+        result, bindings = _bind_model_sql(manifest, sql, unique_id)
         for dependency in result.dependencies:
             if dependency in sources:
                 if dependency in nodes:

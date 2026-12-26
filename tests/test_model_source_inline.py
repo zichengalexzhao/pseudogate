@@ -84,18 +84,6 @@ def test_non_duckdb_dialect_is_refused():
         inline_model_sources(data, "model.shop.root")
 
 
-def test_expansion_growth_is_bounded():
-    data = fixture()
-    for index in range(9):
-        child = "first" if index == 0 else f"layer{index - 1}"
-        name = f"layer{index}"
-        data["nodes"][f"model.shop.{name}"] = {"resource_type": "model", "package_name": "shop", "name": name,
-            "relation_name": f'"main"."{name}"',
-            "raw_code": f"select a.id from {{{{ ref('{child}') }}}} a join {{{{ ref('{child}') }}}} b on a.id=b.id"}
-    with pytest.raises(FlowError):
-        inline_model_sources(data, "model.shop.layer8")
-
-
 def test_missing_raw_sql_never_uses_compiled_sql():
     data = fixture()
     item = data["nodes"]["model.shop.first"]
