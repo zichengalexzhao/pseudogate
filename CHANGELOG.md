@@ -38,6 +38,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Fixed
 
+- MySQL and MariaDB errors that quote token or keyword-search SQL now keep the error number and pseudogate’s troubleshooting notice readable. The database’s quoted details are still withheld.
 - Refusals of `UNION`, `INTERSECT` and `EXCEPT` on cleaned text or JSON now say to send the input `SELECT`s separately and apply the set operation to the complete cleaned results. A top-level `UNION ALL` can still append rows without comparing them.
 - Cleaned free text now tokenizes values after explicit birth-date, member ID, medical record and insurance ID cues. The cues leave an identical shipment date or ordinary order ID unchanged.
 - DuckDB queries can use backtick-quoted names when the installed DuckDB supports them. The same read-only and column protection rules apply as for double-quoted names.
