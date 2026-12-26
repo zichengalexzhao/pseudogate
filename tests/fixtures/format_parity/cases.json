@@ -1,0 +1,27 @@
+{
+  "nested": {
+    "source": {
+      "records": [{"message": "Email: ada@example.test", "safe": [0, 9007199254740993, true, null]}],
+      "arguments": "{\"contact\":\"ada@example.test\",\"items\":[false,42]}",
+      "note": "delivery complete"
+    },
+    "expected": {
+      "records": [{"message": "Email: <EMAIL>", "safe": [0, 9007199254740993, true, null]}],
+      "arguments": "{\"contact\":\"<EMAIL>\",\"items\":[false,42]}",
+      "note": "delivery complete"
+    },
+    "sensitive": "ada@example.test",
+    "replacement": "<EMAIL>"
+  },
+  "collision": {
+    "source": {"ada@example.test": "first", "<EMAIL>": "second", "other": "third"},
+    "expected_pairs": [["<EMAIL>", "first"], ["<EMAIL> (2)", "second"], ["other", "third"]],
+    "sensitive": "ada@example.test",
+    "replacement": "<EMAIL>"
+  },
+  "typed": {
+    "source": [{"message": "ada@example.test", "count": 7, "active": false, "extra": null}],
+    "expected": [{"message": "<EMAIL>", "count": 7, "active": false, "extra": null}],
+    "type": "LIST<STRUCT<message VARCHAR, count BIGINT, active BOOLEAN, extra VARCHAR>>"
+  }
+}
