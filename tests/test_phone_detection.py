@@ -1,9 +1,11 @@
 """Lap times do not look like phone numbers, without losing regional phone formats."""
 
 import pytest
+from conftest import TEST_KEY, expected_token
 
-from pseudogate.freetext import CLEANING_ENTITY_KINDS, PatternDetector
+from pseudogate.freetext import CLEANING_ENTITY_KINDS, Cleaner, PatternDetector
 from pseudogate.suggest import classify_values
+from pseudogate.tokens import TokenKey
 
 
 @pytest.fixture(params=["plain", "presidio"])
@@ -31,6 +33,14 @@ def phone_spans(finder, text):
 )
 def test_lap_times_do_not_hide_nearby_phones(phone_finder, text, phones):
     assert phone_spans(phone_finder, text) == phones
+
+
+def test_clean_text_keeps_the_lap_time_but_tokens_the_adjacent_contacts(phone_finder):
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), phone_finder)
+    phone, email = "(202) 555-0142", "pit@example.com"
+    assert cleaner.clean_text(f"Lap 1:16.806; call {phone} or email {email}.") == (
+        f"Lap 1:16.806; call {expected_token('PHONE', phone)} or email {expected_token('EMAIL', email)}."
+    )
 
 
 @pytest.mark.parametrize(
