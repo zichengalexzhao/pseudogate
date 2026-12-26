@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+import sqlglot
 from sqlglot import exp
+from sqlglot.errors import SqlglotError
 
-from .flow import FlowError, _dialect
+from .flow import FlowError, _dialect, _physical_tables
 from .labels import table_name
 
 _OPEN = re.compile(r"{{-|{{|{%|{#")
@@ -72,6 +74,35 @@ def _resolve_model_sql(manifest: dict, sql: str, model_id: str | None) -> tuple[
         dependencies[unique_id] = None
         cursor = close
     return ResolvedSQL("".join((*parts, sql[cursor:])), tuple(dependencies)), occurrences
+
+
+def resolve_bound_model_sql(
+    manifest: dict, sql: str, *, model_id: str | None = None
+) -> tuple[ResolvedSQL, dict[int, str]]:
+    """Return resolved SQL and inclusive identifier-end offsets mapped to dbt IDs.
+
+    Refuse SQL unless every physical relation is an exact static dbt call and every
+    call occupies a physical relation position. This function opens no database.
+    """
+    resolved, occurrences = _resolve_model_sql(manifest, sql, model_id)
+    dialect = _dialect(manifest)
+    try:
+        statements = [statement for statement in sqlglot.parse(resolved.sql, read=dialect) if statement is not None]
+        if len(statements) != 1 or not isinstance(statements[0], exp.Query):
+            raise FlowError("The model must be a single query with bound dbt relations.")
+        if any(not isinstance(table.this, exp.Identifier) for table in statements[0].find_all(exp.Table)):
+            raise FlowError("A model relation is not bound to a dbt ref() or source() call.")
+        bound: dict[int, str] = {}
+        for table in _physical_tables(statements[0], dialect):
+            end = table.this.meta.get("end")
+            if type(end) is not int or end not in occurrences or end in bound:
+                raise FlowError("A model relation is not bound to a dbt ref() or source() call.")
+            bound[end] = occurrences[end]
+        if bound != occurrences:
+            raise FlowError("A dbt ref() or source() call is not a physical table relation.")
+        return resolved, bound
+    except (SqlglotError, RecursionError):
+        raise FlowError("The model SQL could not be read for dbt relation binding.") from None
 
 
 def relation_sql(item: dict, dialect: str | None) -> str:
