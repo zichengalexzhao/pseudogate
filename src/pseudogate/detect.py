@@ -18,6 +18,7 @@ logger = logging.getLogger("pseudogate")
 
 DETECT_MODES = ("off", "names", "values")
 STRICT_KIND = "TEXT"
+JSON_KEYS = "json-keys"
 NO_PERSONAL_WARNING = (
     "no column is marked personal, so every value it serves reaches the agent as it is. "
     "Label columns in pseudogate.yaml, or run `pseudogate suggest`"
@@ -119,8 +120,13 @@ def is_secret_name(column: str) -> bool:
     return ends_with(name_words(column), SECRET_NAMES)
 
 
-def detect_columns(tables: list[Table], public: list[Label], mode: str, strict: bool) -> None:
-    """Label still-unlabelled columns: by name when ``mode`` is not off, then every text column when strict.
+def detect_columns(
+    tables: list[Table], public: list[Label], mode: str | None, strict: bool, *, phi_mode: bool = False
+) -> None:
+    """Apply name and strict rules to columns, and in names-only mode clean native JSON by key.
+
+    An unset mode still applies the column name rules; any JSON cleaning is then up to
+    the value scan or PHI mode, not the explicit names-only rule.
 
     A labelled column is never touched, so explicit labels win. A column that matches ``public``
     is left as it is. Of the rest, a secret name is hidden instead of tokenized.
@@ -144,6 +150,8 @@ def detect_columns(tables: list[Table], public: list[Label], mode: str, strict: 
                 column.kind, column.detected = kind, "name"
             elif strict and holds_text(column.type):
                 column.kind, column.detected = STRICT_KIND, "strict"
+            elif mode == "names" and not phi_mode and is_json_type(column.type):
+                column.clean_text, column.detected = True, JSON_KEYS
 
 
 def log_detected(tables: list[Table]) -> None:
@@ -151,6 +159,7 @@ def log_detected(tables: list[Table]) -> None:
     for how, text in (
         ("name", "detected by name"),
         ("values", "detected by values"),
+        (JSON_KEYS, "cleaned by JSON key"),
         ("strict", "tokenized by strict mode"),
     ):
         found = [f"{t.display_name}.{c.name} ({c.kind or 'free text'})" for t in tables for c in t.columns if c.detected == how]

@@ -25,6 +25,10 @@ All notable changes to pseudogate are listed here. The format follows
 
 - A `LIKE` or `ILIKE` on cleaned text that is not a keyword search pseudogate is to run is now refused with reason `search-term`, and its message says what to send instead, never the term: `ILIKE`, `LIKE`, `NOT ILIKE` or `NOT LIKE` on the column itself, read straight from its table in the same `SELECT`, with one quoted pattern holding `%` at both ends and no other wildcard, in `WHERE`, `JOIN ON`, `CASE WHEN` or an aggregate's `FILTER`. That covers a pattern built with `||` or a function, `ESCAPE`, `COLLATE` and MySQL's `LIKE BINARY`, `ILIKE ANY`, `lower(note) LIKE`, a search through a CTE or subquery's name, one in a select item, `ORDER BY`, `GROUP BY` or `HAVING`, one on a JSON column, and a term the search word list does not take, such as a name, a raw email address or digits; these had reason `free-text`. A search of the shape above now runs outside PHI mode (see Added), and is still refused with reason `phi-text` in PHI mode. In PHI mode, a search whose term is neither 1 to 3 common English words nor a stand-in this server run has shown is refused with reason `phi-unknown-stand-in`. Other matchers, such as `~`, `SIMILAR TO`, `GLOB`, `REGEXP_LIKE`, `strpos`, `position`, `contains` and `LOCATE`, keep their reason.
 
+### Fixed
+
+- Explicit `detect: names` now applies name rules inside stored `JSON` and `JSONB`, keeping document structure and whole-column labels. Select cleaned columns whole rather than extracting fields in SQL. JSON stored as text does not get the new key rules.
+
 ## [0.4.0] - 2026-12-25
 
 ### Upgrading

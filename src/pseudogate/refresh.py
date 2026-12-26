@@ -49,7 +49,7 @@ class Rules:
     schemas: list[str]  # as given; empty for the database's default
     labels: list[Label]  # personal: in pseudogate.yaml
     public: list[Label]
-    detect: str  # off, names or values
+    detect: str | None  # None keeps the default value scan; names applies the JSON key rule instead
     strict: bool
     manifest: Path | None = None
     phi_clean_text: bool = False  # PHI mode cleans text in this process
@@ -239,7 +239,7 @@ class Refresh:
         gateway = self._gateway
         docs = self._docs()
         apply_labels(parts, rules.labels + (docs.labels if docs else []), docs)
-        detect_columns(parts, rules.public, rules.detect, rules.strict)
+        detect_columns(parts, rules.public, rules.detect, rules.strict, phi_mode=gateway.phi is not None)
         gateway.backend.load_keys(Catalog(current.dialect, parts, search_schemas=current.search_schemas, database=current.database))
         if gateway.phi is not None:
             phi_rules.classify(parts, rules.public, clean_text=rules.phi_clean_text, fix=rules.phi_fix, served=kept)

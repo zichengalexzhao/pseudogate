@@ -24,7 +24,7 @@ from .config import (
     DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, ConfigReadError, ConfigSyntaxError, Settings, load_settings, positive_int, query_seconds,
 )
 from .diagnostics import ValidationError
-from .detect import NO_PERSONAL_WARNING, detect_columns, log_detected
+from .detect import JSON_KEYS, NO_PERSONAL_WARNING, detect_columns, log_detected
 from .extras import NLP_MODEL, MissingExtra, install_fix
 from .fakes import Fakes
 from .freetext import PATTERN_FINDS, Cleaner, DetectionError, Detector, PatternDetector, finds_names
@@ -601,6 +601,9 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
             elif column.kind:
                 report.add("ok", "token", f"{name} becomes {column.kind} tokens, {HOW.get(how, how)}",
                            column=name, kind=column.kind, how=how)
+            elif how == JSON_KEYS:
+                report.add("ok", "text", f"{name}: values matching JSON key rules or text patterns become tokens",
+                           column=name, how=how)
             elif column.clean_text and detector is not None and not finds_names(detector):
                 report.add("ok", "text", f"{name}: {PATTERN_FINDS} inside the text become tokens, {HOW['values']}; "
                            "names inside it come back as stored, as they are found only with the presidio extra",
@@ -1025,11 +1028,12 @@ def _prepare(
             docs = read_dbt_manifest(manifest)
             labels += docs.labels
         apply_labels(catalog.tables, labels, docs)
+        phi_mode = _phi_mode(args, settings)
         # PHI mode serves no part: each of its columns already comes back as its own change.
-        if settings.parts and not _phi_mode(args, settings):
+        if settings.parts and not phi_mode:
             parts.apply_parts(catalog.tables, parts.rules_from_config(settings.parts))
         if detect:
-            detect_columns(catalog.tables, _public_labels(settings), settings.detect or "names", settings.strict)
+            detect_columns(catalog.tables, _public_labels(settings), settings.detect, settings.strict, phi_mode=phi_mode)
     except BaseException:
         backend.close()
         raise
@@ -1115,7 +1119,7 @@ def _build_normal_gateway(
     scan_pending = bool(scan and scan.waiting())
     log_detected(catalog.tables)
     parts.log_parts(catalog.tables, parts.rules_from_config(settings.parts))
-    if not personal and not scan_pending:
+    if not personal and not scan_pending and not any(c.clean_text for t in catalog.tables for c in t.columns):
         logger.warning(NO_PERSONAL_WARNING)
     logger.info(
         "serving %d tables with %d personal columns from %s%s",
@@ -1165,7 +1169,7 @@ def _refresh(
         schemas=args.schema or settings.schemas,
         labels=labels_from_config(settings.personal),
         public=_public_labels(settings),
-        detect=settings.detect or "names",
+        detect=settings.detect,
         strict=settings.strict,
         manifest=Path(manifest) if manifest else None,
         phi_clean_text=phi_clean_text,

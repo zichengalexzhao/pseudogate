@@ -26,6 +26,7 @@ from sqlglot.tokens import TokenType
 from . import parts as part_rules
 from . import phi as phi_rules
 from .catalog import Catalog, Column, Table, ascii_lower, normalize
+from .detect import JSON_KEYS
 from .refusal import Refused
 from .search import SearchWords
 from .tokens import TOKEN_HEX_DIGITS, TOKEN_PATTERN, TokenKey, key_params, token_sql
@@ -222,6 +223,8 @@ class Rewritten:
     # BigQuery: the bytes a dry run already made for this SQL said it scans, so the backend need
     # not make another. None when no dry run was made.
     scanned: int | None = None
+    # The subset of cleaned outputs that can carry JSON protected by key names.
+    json_key_columns: frozenset[int] | None = frozenset()
 
     def params(self, key: TokenKey) -> list | None:
         """The bind parameters for ``sql`` on DuckDB or Postgres, or None when it takes none."""
@@ -291,6 +294,7 @@ def rewrite(
     typed_tokens: list[Column] = []
     settled_outputs = None
     text_pieces = None
+    json_key_columns: frozenset[int] | None = frozenset()
     searches: list[phi_rules.Search] = []
     # Before PHI's own hidden-column check: a secret name is hidden in both modes, and the
     # database's missing-column error would not say the owner hid it.
@@ -310,6 +314,7 @@ def rewrite(
         text_pieces = phi_rules.cut_pieces(tree, pieces)
         _refuse_token_math(tree, token_column, sources, dialect, pseudo, sql, hint)
         text_columns = _text_output_columns(tree, sources)
+        json_key_columns = _text_output_columns(tree, sources, detected=JSON_KEYS)
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
     # After cut_pieces, which leaves a piece's whole column where its start and length were,
     # and before the token subqueries, whose own SQL holds literals the client did not type.
@@ -363,6 +368,7 @@ def rewrite(
         tables=unique,
         uses_key=uses_key,
         text_columns=text_columns,
+        json_key_columns=json_key_columns,
         columns=columns,
         log_sql=log_sql,
         typed_tokens=typed_tokens,
@@ -634,8 +640,10 @@ def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) 
     return read
 
 
-def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> frozenset[int] | None:
-    """Which output columns may carry text from a column detected to hold personal data inside text.
+def _text_output_columns(
+    tree: exp.Expression, sources: list[tuple[exp.Table, Table]], *, detected: str | None = None
+) -> frozenset[int] | None:
+    """Which output columns may carry text that needs cleaning, optionally by one detection rule.
 
     Traced only for one plain SELECT whose output columns line up with its select list. The
     trace is by name: a select item is marked when it mentions such a column, a table (a
@@ -643,7 +651,12 @@ def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Ta
     Anything it cannot follow (stars, ``COLUMNS()``, ``#2`` positions, ``SELECT AS STRUCT``, subqueries, set operations, CTEs, column
     alias lists, table functions) gives None, which means every output column is cleaned.
     """
-    flagged = {ascii_lower(c.name) for _, table in sources for c in table.columns if c.clean_text}
+    flagged, holders = set(), set()
+    for node, table in sources:
+        for column in table.columns:
+            if column.clean_text and (detected is None or column.detected == detected):
+                flagged.add(ascii_lower(column.name))
+                holders.add(ascii_lower(node.alias_or_name))
     if not flagged:
         return frozenset()
     if not isinstance(tree, exp.Select) or len(list(tree.find_all(exp.Select))) != 1:
@@ -656,11 +669,6 @@ def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Ta
         return None
     if any(alias.args.get("columns") for alias in tree.find_all(exp.TableAlias)):
         return None
-    holders = {  # a table's names in this query, for whole-row reads
-        ascii_lower(node.alias_or_name)
-        for node, table in sources
-        if any(c.clean_text for c in table.columns)
-    }
     marked = flagged | holders
     found: set[int] = set()
     changed = True
