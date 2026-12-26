@@ -1,5 +1,7 @@
 """Lap times do not look like phone numbers, without losing regional phone formats."""
 
+import json
+
 import pytest
 from conftest import TEST_KEY, expected_token
 
@@ -49,11 +51,16 @@ def test_clean_text_keeps_the_lap_time_but_tokens_the_adjacent_contacts(phone_fi
         ("Contact 2:2025550142", "2025550142"),
         ("(202) 555-0142 ext. 42", "(202) 555-0142 ext. 42"),
         ("Phone: 16.806", "16.806"),
+        ("Phone 1:16.806", "16.806"),
+        ("Tel. #2:16.806", "16.806"),
         ("0600123", "0600123"),
         ("03023125000123", "03023125000123"),
         ("+49 30 23125000321", "+49 30 23125000321"),
     ],
-    ids=["number-after-colon", "extension", "seconds-alone", "bare-short", "bare-long", "formatted-long"],
+    ids=[
+        "number-after-colon", "extension", "seconds-alone", "numbered-phone", "numbered-tel",
+        "bare-short", "bare-long", "formatted-long",
+    ],
 )
 def test_presidio_keeps_phone_formats(detector, text, phone):
     assert phone_spans(detector, text) == [phone]
@@ -61,3 +68,23 @@ def test_presidio_keeps_phone_formats(detector, text, phone):
 
 def test_presidio_still_labels_a_column_of_bare_full_phone_numbers(detector):
     assert classify_values(detector, ["2025550142", "2025550143"]) == ("PHONE", 2)
+
+
+def test_value_scan_finds_a_number_after_an_explicit_numbered_phone_label(detector):
+    assert classify_values(detector, ["Phone 1:16.806"]) == (None, 1)
+
+
+@pytest.mark.parametrize("label", ["Lap 1:", "Phone 1:"])
+def test_cleaning_uses_phone_context_across_a_chunk_start(detector, monkeypatch, label):
+    from pseudogate import freetext
+
+    number, adjacent = "16.806", "(202) 555-0142"
+    ending = " ok" * 80
+    text = f"{label}{number}; call {adjacent}." + ending
+    cut = len(label)
+    monkeypatch.setattr(freetext, "chunks", lambda _: [(0, len(text) - 1), (cut, len(text))])
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), detector)
+    value = expected_token("PHONE", number) if label.startswith("Phone") else number
+    expected = f"{label}{value}; call {expected_token('PHONE', adjacent)}." + ending
+    assert cleaner.clean_text(text) == expected
+    assert json.loads(cleaner.clean_value(json.dumps({"note": text}), json_keys=True)) == {"note": expected}
