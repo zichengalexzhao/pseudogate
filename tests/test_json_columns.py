@@ -367,3 +367,16 @@ def test_approved_format_parity_backend_values_match_a_labeled_column(tmp_path):
         assert json.loads(parsed["nested"]) == {"value": reference}
     assert typed == [{"message": reference, "active": False}]
     assert (cleaned.columns, cleaned.types, cleaned.truncated) == (result.columns, result.types, result.truncated)
+
+
+def test_approved_format_parity_withholds_unencodable_broad_output():
+    from pseudogate.freetext import Cleaner, JSON_WITHHELD, PatternDetector, WITHHELD
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    document = '{"message":"\\ud800", "safe": 1.234567890123456789}'
+    assert cleaner.clean_value(document, content_policy=True) == WITHHELD
+    assert cleaner.clean_value(document, json_keys=True, content_policy=True) == JSON_WITHHELD
+    assert cleaner.clean_value([{"message": "\ud800"}], content_policy=True) == WITHHELD
+    assert cleaner.clean_value({"\ud800": "safe"}, content_policy=True) == WITHHELD
+    assert json.loads(cleaner.clean_value('{"message":"café"}', content_policy=True)) == {"message": "café"}

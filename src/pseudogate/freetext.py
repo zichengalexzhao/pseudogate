@@ -720,6 +720,17 @@ class Cleaner:
                 return all(isinstance(k, str) and supported(v) for k, v in item.items())
             return False
 
+        def check_encoding(item):
+            if isinstance(item, str):
+                item.encode("utf-8")
+            elif isinstance(item, (list, tuple)):
+                for child in item:
+                    check_encoding(child)
+            elif isinstance(item, dict):
+                for key, child in item.items():
+                    check_encoding(key)
+                    check_encoding(child)
+
         if content_policy and not json_keys and not supported(value):
             return WITHHELD
         if _text_size(value) > MAX_CELL_CHARS:
@@ -777,7 +788,9 @@ class Cleaner:
             replacement = _Walk(replace, keyed, content_policy, None, True)
             if not json_keys:
                 collector.cell(value)
-                return replacement.cell(value)
+                cleaned = replacement.cell(value)
+                check_encoding(cleaned)
+                return cleaned
             collector.parsed(value)
             cleaned = _dump_native_json(replacement.parsed(value))
             cleaned.encode("utf-8")  # A database may store an unpaired surrogate in a JSON escape.
