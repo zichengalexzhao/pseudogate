@@ -1002,9 +1002,10 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   found there by a hash of the text, not the text.
 - A cell with more than 200,000 characters of text in all is replaced by a note saying
   it was too long to clean. If cleaning fails, the whole result is withheld.
-- A note token equals the labeled column's only when that column is labeled `PERSON`,
-  `EMAIL` or `PHONE`. A column labeled with another kind (including `PII` from dbt
-  `pii: true` or an unmapped BigQuery policy tag) gives tokens that never match.
+- A note token matches a labeled column's token for the same token kind and exact
+  spelling, including `DATE` and `ID`. Dates and IDs are not normalized across spellings.
+  A column labeled with a different kind, such as `PII` from dbt `pii: true` or an
+  unmapped BigQuery policy tag, gives a different token.
 - SQL can only select, group, count and test for `NULL` a column marked for cleaning by
   value detection or by the native JSON key rules. Outermost `substr` reads a piece of the cleaned
   cell. A column marked searchable also takes a keyword search as below. With free-text cleaning
