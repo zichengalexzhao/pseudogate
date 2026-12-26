@@ -43,7 +43,7 @@ from pseudogate.backends import Result
 from pseudogate.cli import build_gateway, parse_args
 from pseudogate.config import load_settings
 from pseudogate.demo import DEMO_CONFIG
-from pseudogate.freetext import MAX_CELL_CHARS, WITHHELD, Cleaner, DetectionError, Detector
+from pseudogate.freetext import MAX_CELL_CHARS, WITHHELD, Cleaner, DetectionError, Detector, PatternDetector
 from pseudogate.gateway import PERSONAL_MARK, BUILT_MARK_NOTE, GatewayError
 from pseudogate.rewrite import rewrite
 from pseudogate.tokens import TokenKey
@@ -239,6 +239,14 @@ def test_contextual_spans_keep_independent_address_and_medical_record_tokens(no_
     address, record = "12 Maple Street", "12345"
     assert cleaner.clean_text(f"{address}, MRN {record}") == (
         f"{expected_token('ADDRESS', address)}, MRN {expected_token('ID', record)}"
+    )
+
+
+def test_contextual_spans_do_not_split_a_recognized_email():
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    email, record = "alerts+MRN=12345!DOB=04/16/1986!copy@example.com", "482039"
+    assert cleaner.clean_text(f"Email {email}. MRN {record}.") == (
+        f"Email {expected_token('EMAIL', email)}. MRN {expected_token('ID', record)}."
     )
 
 

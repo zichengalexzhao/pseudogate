@@ -17,6 +17,7 @@ import json
 import re
 import threading
 from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from .backends import Result
@@ -322,6 +323,25 @@ _CONTEXTUAL = re.compile(
     re.IGNORECASE,
 )
 CLEANING_KINDS = frozenset(CLEANING_ENTITY_KINDS.values()) | frozenset(kind for kind, _ in _PATTERNS) | {"DATE", "ID"}
+
+
+def contextual_spans(text: str, *, emails: Iterable[Span] = ()) -> list[tuple[tuple[int, int], Span]]:
+    """Return each cue-and-value range and its value span, excluding cues inside recognized emails."""
+    matches = list(_CONTEXTUAL.finditer(text))
+    if not matches:
+        return []
+    addresses = sorted(((span.start, span.end) for span in emails), reverse=True)
+    email_end = 0
+    found = []
+    for match in matches:
+        while addresses and addresses[-1][0] <= match.start():
+            _, end = addresses.pop()
+            email_end = max(email_end, end)
+        if match.end() > email_end:
+            kind = "DATE" if match["DATE"] is not None else "ID"
+            found.append((match.span(), Span(*match.span(kind), kind)))
+    return found
+
 
 # A JSON object key that looks like a field name, such as role, content or tool_calls, is kept as it
 # is. Any other key, such as a person's name used as a key, is cleaned like a value.
@@ -795,16 +815,14 @@ class Cleaner:
         for start, end in chunks(text):
             for span in self.detector.spans(text[start:end], CLEANING_ENTITY_KINDS):
                 found.append(Span(start + span.start, start + span.end, span.kind))
-        cues = list(_CONTEXTUAL.finditer(text))
-        if cues:
+        contextual = contextual_spans(text, emails=(span for span in found if span.kind == "EMAIL"))
+        if contextual:
             # A wide hit can sweep up a cue, as when an address recognizer treats an MRN as a ZIP.
             # Keep secrets whole even when a cue looks like part of one.
             found = [span for span in found if span.kind == "SECRET"] + _outside_ranges(
-                (span for span in found if span.kind != "SECRET"), text, [m.span() for m in cues]
+                (span for span in found if span.kind != "SECRET"), text, [cue for cue, _ in contextual]
             )
-            for match in cues:
-                kind = "DATE" if match["DATE"] is not None else "ID"
-                found.append(Span(*match.span(kind), kind))
+            found.extend(span for _, span in contextual)
         return _merge(found, text)
 
     def _replace(self, text: str, spans: tuple[Span, ...], names: _Names, mark: str | None = None) -> str:
