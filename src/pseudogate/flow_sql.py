@@ -1,0 +1,111 @@
+"""Resolve static dbt relation calls without compiling a project or running Jinja."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from sqlglot import exp
+
+from .flow import FlowError, _dialect
+from .labels import table_name
+
+_OPEN = re.compile(r"{{-|{{|{%|{#")
+_NAME = r"(?:'[^'\\]*'|\"[^\"\\]*\")"
+_REF = re.compile(rf"(?:(?P<package>{_NAME})\s*,\s*)?(?P<name>{_NAME})(?:\s*,\s*(?:version|v)\s*=\s*(?P<version>{_NAME}|\d+))?")
+_SOURCE = re.compile(rf"(?P<source>{_NAME})\s*,\s*(?P<name>{_NAME})")
+_CALL = re.compile(r"(ref|source)\s*\(\s*(.*?)\s*\)", re.DOTALL)
+_JINJA_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+
+
+@dataclass(frozen=True)
+class ResolvedSQL:
+    sql: str
+    dependencies: tuple[str, ...]
+
+
+def resolve_model_sql(manifest: dict, sql: str, *, model_id: str | None = None) -> ResolvedSQL:
+    """Replace static calls with manifest relations, preferring dbt's root then calling package."""
+    return _resolve_model_sql(manifest, sql, model_id)[0]
+
+
+def _resolve_model_sql(manifest: dict, sql: str, model_id: str | None) -> tuple[ResolvedSQL, dict[int, str]]:
+    parts: list[str] = []
+    dependencies: dict[str, None] = {}
+    occurrences: dict[int, str] = {}
+    length = 0
+    dialect = _dialect(manifest)
+    root = (manifest.get("metadata") or {}).get("project_name")
+    caller = ((manifest.get("nodes") or {}).get(model_id) or {}).get("package_name")
+    packages = tuple(dict.fromkeys(package for package in (root, caller) if package))
+    cursor = 0
+    while opening := _OPEN.search(sql, cursor):
+        marker = opening[0]
+        if not marker.startswith("{{"):
+            name = _JINJA_NAME.match(sql[opening.end():].lstrip("- \t\r\n"))
+            what = "comment" if marker == "{#" else name[0] if marker == "{%" and name else "delimiter"
+            raise FlowError(f"Unsupported Jinja {what}; only static ref() and source() calls are allowed.")
+        ending = sql.find("}}", opening.end())
+        if ending == -1:
+            raise FlowError("Unclosed Jinja expression; expected }} after ref() or source().")
+        close = ending + 2
+        if sql[ending - 1] == "-":
+            ending -= 1
+            while close < len(sql) and sql[close].isspace():
+                close += 1
+        body = sql[opening.end():ending].strip()
+        call = _CALL.fullmatch(body)
+        if not call:
+            name = _JINJA_NAME.match(body)
+            what = name[0] if name else "expression"
+            raise FlowError(f"Unsupported Jinja {what}; only static ref() and source() calls are allowed.")
+        name, args = call.groups()
+        unique_id, item = _lookup(manifest, name, args, packages)
+        relation = relation_sql(item, dialect).strip()
+        text = sql[cursor:opening.start()]
+        if marker == "{{-":
+            text = text.rstrip()
+        parts.extend((text, relation))
+        length += len(text) + len(relation)
+        # SQLGlot's final table identifier ends at this offset in the rendered SQL.
+        occurrences[length - 1] = unique_id
+        dependencies[unique_id] = None
+        cursor = close
+    return ResolvedSQL("".join((*parts, sql[cursor:])), tuple(dependencies)), occurrences
+
+
+def relation_sql(item: dict, dialect: str | None) -> str:
+    # Older manifests may omit relation_name; the components still belong to the same dbt node.
+    return item.get("relation_name") or ".".join(
+        exp.to_identifier(part, quoted=True).sql(dialect=dialect)
+        for part in (item.get("database"), item.get("schema"), table_name(item)) if part
+    )
+
+
+def _lookup(manifest: dict, call: str, args: str, packages: tuple[str, ...]) -> tuple[str, dict]:
+    match = (_REF if call == "ref" else _SOURCE).fullmatch(args)
+    if not match:
+        raise FlowError(f"Unsupported arguments to Jinja {call}(); use literal dbt names.")
+    values = {key: value[1:-1] if value[0] in "'\"" else value
+              for key, value in match.groupdict().items() if value is not None}
+    if call == "source":
+        candidates = [(key, item) for key, item in (manifest.get("sources") or {}).items()
+                      if item.get("source_name") == values["source"] and item.get("name") == values["name"]]
+    else:
+        candidates = [(key, item) for key, item in (manifest.get("nodes") or {}).items()
+                      if item.get("resource_type") in ("model", "seed", "snapshot")
+                      and item.get("name") == values["name"]
+                      and ("package" not in values or item.get("package_name") == values["package"])
+                      and (str(item.get("version")) == values["version"] if "version" in values
+                           else item.get("version") == item.get("latest_version"))]
+    if not candidates:
+        raise FlowError(f"Jinja {call}() did not match a relation in the manifest.")
+    if "package" not in values:
+        for package in packages:
+            preferred = [(key, item) for key, item in candidates if item.get("package_name") == package]
+            if preferred:
+                candidates = preferred
+                break
+    if len(candidates) > 1:
+        raise FlowError(f"Jinja {call}() is ambiguous in the manifest; use an unambiguous dbt name.")
+    return candidates[0]

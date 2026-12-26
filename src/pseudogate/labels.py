@@ -86,7 +86,11 @@ def read_dbt_manifest(path: str | Path) -> DbtDocs:
     Labels match the table name in any schema, because a manifest built for one target
     (a dev schema) must still label the same table in another.
     """
-    manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+    return dbt_docs(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def dbt_docs(manifest: dict) -> DbtDocs:
+    """Labels and descriptions from a manifest already in memory."""
     nodes = list(manifest.get("nodes", {}).values()) + list(manifest.get("sources", {}).values())
     labels: list[Label] = []
     tables: dict[str, str] = {}

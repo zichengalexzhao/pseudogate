@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import count, product
 from typing import TYPE_CHECKING
 
@@ -15,13 +15,24 @@ from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify_columns import qualify_columns
 from sqlglot.optimizer.qualify_tables import qualify_tables
 from sqlglot.optimizer.resolver import Resolver
-from sqlglot.optimizer.scope import Scope, build_scope
+from sqlglot.optimizer.scope import Scope, build_scope, find_all_in_scope
 from sqlglot.schema import MappingSchema
 
 if TYPE_CHECKING:
     from .flow import Node
 
 Inputs = frozenset[tuple[str, str]] | None
+RelationPath = tuple[str, str, str]
+
+
+@dataclass
+class _PreviewColumns:
+    paths: dict[str, RelationPath]
+    refresh: set[str]
+    edited: str
+    signatures: dict[tuple, int]
+    unknown_shapes: set[str] = field(default_factory=set)
+    definitions: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -35,7 +46,47 @@ def _column_key(dialect: Dialect, name: str) -> str:
     return dialect.normalize_identifier(exp.to_identifier(name, quoted=True)).name
 
 
-def direct_columns(nodes: list[Node], dialect_name: str | None) -> dict[str, list[dict]]:
+def _relation_key(table: exp.Table, dialect: str | Dialect | None) -> RelationPath:
+    normalized = normalize_identifiers(table.copy(), dialect=dialect)
+    return normalized.name, normalized.db, normalized.catalog
+
+
+def _node_relation(node: Node, dialect: Dialect) -> RelationPath:
+    return _relation_key(exp.Table(this=exp.to_identifier(node.name, quoted=True),
+                                   db=exp.to_identifier(node.schema, quoted=True),
+                                   catalog=exp.to_identifier(node.database, quoted=True)), dialect)
+
+
+def _relation_matches(table: RelationPath, path: RelationPath) -> bool:
+    name, schema, catalog = table
+    return name == path[0] and (not schema or schema == path[1]) and (not catalog or catalog == path[2])
+
+
+@dataclass(frozen=True)
+class _CallBinding:
+    node_id: str
+
+
+def _bound_relation(table: exp.Table, node_id: str, path: RelationPath, *, preview: bool) -> bool:
+    # SQLGlot accepts comment metadata, but only the resolver can attach a typed binding.
+    resolved = table.meta.get("flow_dbt_id") if preview else None
+    if isinstance(resolved, _CallBinding):
+        return resolved.node_id == node_id
+    return _relation_matches((table.name, table.db, table.catalog), path)
+
+
+def _set_names(scope: Scope, schema: MappingSchema) -> list[str]:
+    query = scope.expression
+    columns = Resolver(scope, schema).get_source_columns_from_set_op(query)
+    if query.kind == "INNER" and not query.args.get("on"):
+        # The resolver uses a set intersection; keep the order of the left operand's headings.
+        matched = set(columns)
+        return [name for name in query.named_selects if name in matched]
+    return columns
+
+
+def direct_columns(nodes: list[Node], dialect_name: str | None, *,
+                   preview: _PreviewColumns | None = None) -> dict[str, list[dict]]:
     """Walk dbt nodes upstream first so models can use their parents' output names."""
     dialect = Dialect.get_or_raise(dialect_name)
     names: dict[str, list[str]] = {}
@@ -48,10 +99,23 @@ def direct_columns(nodes: list[Node], dialect_name: str | None) -> dict[str, lis
         }
         if node.resource_type == "model" and node.language == "sql" and node.sql:
             parents = [by_id[key] for key in dict.fromkeys(node.depends_on) if key in by_id]
-            for name, inputs in _QueryInputs(dialect, parents, names).outputs(node.sql).items():
+            query = _QueryInputs(dialect, parents, names, preview)
+            outputs = query.outputs(node.preview_query if node.preview_query is not None else node.sql)
+            if preview is not None:
+                if not query.complete:
+                    preview.unknown_shapes.add(node.unique_id)
+                elif node.unique_id in preview.refresh:
+                    # Old YAML names are hints only when the proposed shape cannot be established.
+                    output_keys = {_column_key(dialect, name) for name in outputs}
+                    columns = {key: value for key, value in columns.items() if key in output_keys}
+                if node.unique_id == preview.edited:
+                    preview.definitions = query.definitions(preview.signatures)
+            for name, inputs in outputs.items():
                 key = _column_key(dialect, name)
                 spelling = columns[key][0] if key in columns else name
                 columns[key] = (spelling, inputs)
+        elif preview is not None and (node.resource_type == "model" or not columns):
+            preview.unknown_shapes.add(node.unique_id)
         names[node.unique_id] = [name for name, _ in columns.values()]
         graph[node.unique_id] = [
             {"column": name, "from": None if inputs is None else [
@@ -72,10 +136,15 @@ def _merge(parts: Iterable[Inputs]) -> Inputs:
 
 
 class _QueryInputs:
-    def __init__(self, dialect: Dialect, parents: list[Node], names: dict[str, list[str]]):
+    def __init__(self, dialect: Dialect, parents: list[Node], names: dict[str, list[str]],
+                 preview: _PreviewColumns | None):
         self.dialect = dialect
         self.parents = parents
         self.names = names
+        self.paths = preview.paths if preview else None
+        self.unknown_shapes = preview.unknown_shapes if preview else set()
+        self.scope: Scope | None = None
+        self.complete = False
         self.schema = MappingSchema(dialect=dialect, normalize=False)
         self.relations: dict[str, tuple[str, dict[str, str]]] = {}
         self.memo: dict[tuple[Scope, int, bool], Inputs] = {}
@@ -83,9 +152,11 @@ class _QueryInputs:
         self.join_sides: dict[Scope, dict[str, str]] = {}
         self.unnamed: set[str] = set()
 
-    def outputs(self, sql: str) -> dict[str, Inputs]:
+    def outputs(self, sql: str | exp.Expr) -> dict[str, Inputs]:
         try:
-            tree = sqlglot.parse_one(sql, read=self.dialect)
+            tree = sql.copy() if isinstance(sql, exp.Expr) else sqlglot.parse_one(sql, read=self.dialect)
+            if self.paths is not None:
+                tree = tree.unnest()
         except SqlglotError:
             return {}
         if not isinstance(tree, exp.Query):
@@ -119,10 +190,12 @@ class _QueryInputs:
             scope = build_scope(tree)
             if scope is None:
                 return known
-            return {
-                name: self._projection(scope, index) if index is not None else None
-                for name, index in self._selects(scope).positions.items()
-            }
+            projections = self._selects(scope)
+            outputs = {name: self._projection(scope, index) if index is not None else None
+                       for name, index in projections.positions.items()}
+            self.scope = scope
+            self.complete = projections.first_star == len(projections.expressions) == len(outputs)
+            return outputs
         except (SqlglotError, RecursionError):
             return known
 
@@ -193,13 +266,6 @@ class _QueryInputs:
                 projection.replace(replacement)
                 replacement.set("this", projection)
 
-    def _parent_path(self, parent: Node) -> tuple[str, str, str]:
-        table = exp.Table(this=exp.to_identifier(parent.name, quoted=True),
-                          db=exp.to_identifier(parent.schema, quoted=True),
-                          catalog=exp.to_identifier(parent.database, quoted=True))
-        normalize_identifiers(table, dialect=self.dialect)
-        return table.name, table.db, table.catalog
-
     def _bind_tables(self, scope: Scope) -> None:
         tables = {
             id(source): source for inner in scope.traverse()
@@ -207,12 +273,12 @@ class _QueryInputs:
             if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)
         }
         used_names = {i.name for i in scope.expression.find_all(exp.Identifier)}
-        paths = [(parent, self._parent_path(parent)) for parent in self.parents]
+        paths = [(parent, self.paths[parent.unique_id] if self.paths is not None else _node_relation(parent, self.dialect))
+                 for parent in self.parents]
         index = 0
         for table in tables.values():
-            matches = [parent for parent, (name, schema_name, catalog) in paths
-                       if table.name == name and (not table.db or table.db == schema_name)
-                       and (not table.catalog or table.catalog == catalog)]
+            matches = [parent for parent, path in paths
+                       if _bound_relation(table, parent.unique_id, path, preview=self.paths is not None)]
             # A placeholder separates same-named relations and leaves unmatched relations without a schema.
             while (key := f"__flow_table_{index}") in used_names:
                 index += 1
@@ -227,7 +293,7 @@ class _QueryInputs:
                 parent = matches[0].unique_id
                 columns = {_column_key(self.dialect, col): col for col in self.names.get(parent, [])}
                 self.relations[key] = (parent, columns)
-                if columns:
+                if columns and parent not in self.unknown_shapes:
                     self.schema.add_table(table, dict.fromkeys(columns, "UNKNOWN"))
 
     def _selects(self, scope: Scope) -> _Projections:
@@ -238,18 +304,15 @@ class _QueryInputs:
         if isinstance(query, exp.SetOperation):
             if not query.args.get("by_name"):
                 return self._selects(scope.set_operation_scopes[0])
-            columns = Resolver(scope, self.schema).get_source_columns_from_set_op(query)
-            if query.kind == "INNER" and not query.args.get("on"):
-                # The resolver uses a set intersection; keep the order of the left operand's headings.
-                matched = set(columns)
-                columns = [name for name in query.named_selects if name in matched]
+            columns = _set_names(scope, self.schema)
             names = [name for name in dict.fromkeys(columns) if name and name != "*" and name not in self.unnamed]
             expressions: list[exp.Expr] = [exp.column(name) for name in names]
             # A BY NAME modifier can omit the star from its output list without resolving that arm's schema.
             arms = map(self._selects, scope.set_operation_scopes)
             if "*" in columns or any(arm.first_star < len(arm.expressions) for arm in arms):
                 expressions.append(exp.Star())
-            projections = _Projections(expressions, dict.fromkeys(names), len(names))
+            positions = {name: index for index, name in enumerate(names)} if self.paths is not None else dict.fromkeys(names)
+            projections = _Projections(expressions, positions, len(names))
             self.projections[scope] = projections
             return projections
         expressions = []
@@ -278,7 +341,9 @@ class _QueryInputs:
             if len(projections.positions) == len(projections.expressions):
                 return projections.positions.keys()
         elif isinstance(source, exp.Table) and source.name in self.relations:
-            return self.relations[source.name][1].keys()
+            parent, columns = self.relations[source.name]
+            if parent not in self.unknown_shapes:
+                return columns.keys()
         return ()
 
     def _projection(self, scope: Scope, index: int, *, by_position: bool = False) -> Inputs:
@@ -287,7 +352,10 @@ class _QueryInputs:
             self.memo[key] = None  # a recursive CTE cannot resolve through its own active projection
             query = scope.expression
             if isinstance(query, exp.SetOperation):
-                if not query.args.get("by_name"):
+                if query.args.get("by_name"):
+                    if self.paths is not None and (named := self._named_arms(scope, index)) is not None:
+                        self.memo[key] = _merge(self._projection(arm, position) for arm, position in named)
+                else:
                     arms = scope.set_operation_scopes
                     # The right arm of EXCEPT or INTERSECT selects rows; the left arm supplies the values.
                     self.memo[key] = _merge(
@@ -299,6 +367,24 @@ class _QueryInputs:
                 if index < len(projections.expressions) and (not by_position or index < projections.first_star):
                     self.memo[key] = self._expression(projections.expressions[index], scope)
         return self.memo[key]
+
+    def _named_arms(self, scope: Scope, index: int) -> list[tuple[Scope, int]] | None:
+        outputs = self._selects(scope)
+        if index >= outputs.first_star:
+            return None
+        name = outputs.expressions[index].output_name
+        arms = scope.set_operation_scopes
+        known = []
+        for arm in (arms if isinstance(scope.expression, exp.Union) else arms[:1]):
+            projections = self._selects(arm)
+            if projections.first_star < len(projections.expressions):
+                return None
+            if name in projections.positions:
+                position = projections.positions[name]
+                if position is None:
+                    return None
+                known.append((arm, position))
+        return known or None
 
     def _expression(self, expression: exp.Expr, scope: Scope) -> Inputs:
         if isinstance(expression, exp.Column):
@@ -319,6 +405,54 @@ class _QueryInputs:
         if isinstance(expression, exp.Coalesce) and not expression.meta.get("flow_explicit"):
             return self._merged_key(expression, scope)
         return _merge(self._expression(child, scope) for child in expression.iter_expressions())
+
+    def definitions(self, signatures: dict[tuple, int]) -> dict[str, int]:
+        """Compare value projections, including those reached through nested scopes."""
+        memo: dict[tuple[Scope, int], int | None] = {}
+
+        def definition(scope: Scope, index: int) -> int | None:
+            key = (scope, index)
+            if key in memo:
+                return memo[key]
+            memo[key] = None
+            query = scope.expression
+            if isinstance(query, exp.SetOperation):
+                arms = scope.set_operation_scopes
+                if query.args.get("by_name"):
+                    named = self._named_arms(scope, index)
+                    if named is None:
+                        return None
+                    children = tuple(definition(arm, position) for arm, position in named)
+                else:
+                    children = tuple(definition(arm, index) for arm in (arms if isinstance(query, exp.Union) else arms[:1]))
+                if None in children:
+                    return None
+                signature = (type(query), children)
+            else:
+                projections = self._selects(scope)
+                if index >= projections.first_star:
+                    return None
+                expr = projections.expressions[index].unalias().unnest()
+                children = []
+                for column in find_all_in_scope(expr, exp.Column):
+                    source = self._column_source(column, scope)
+                    if isinstance(source, Scope):
+                        child_index = self._selects(source).positions.get(column.name)
+                        if child_index is None or (child := definition(source, child_index)) is None:
+                            return None
+                        children.append(child)
+                signature = (expr, tuple(children))
+            # Intern subexpressions instead of copying SQL or recursively expanding reused CTEs.
+            memo[key] = signatures.setdefault(signature, len(signatures))
+            return memo[key]
+
+        if self.scope is None:
+            return {}
+        try:
+            return {_column_key(self.dialect, name): value for name, index in self._selects(self.scope).positions.items()
+                    if index is not None and (value := definition(self.scope, index)) is not None}
+        except (SqlglotError, RecursionError):
+            return {}
 
     def _merged_key(self, expression: exp.Coalesce, scope: Scope) -> Inputs:
         columns = list(expression.iter_expressions())
@@ -343,7 +477,7 @@ class _QueryInputs:
                 selected.append(column)
         return _merge(self._column(column, scope) for column in selected)
 
-    def _column(self, column: exp.Column, scope: Scope) -> Inputs:
+    def _column_source(self, column: exp.Column, scope: Scope) -> Scope | exp.Expr | None:
         if column.is_star or not column.table or column.db or column.catalog:
             return None
         current: Scope | None = scope
@@ -352,17 +486,20 @@ class _QueryInputs:
             if column.meta.get("flow_unqualified") and any(not self._source_names(src) for _, src in sources.values()):
                 return None
             if column.table in sources:
-                _, source = sources[column.table]
-                if isinstance(source, Scope):
-                    projections = self._selects(source)
-                    index = projections.positions.get(column.name)
-                    if index is None or projections.first_star < len(projections.expressions):
-                        return None
-                    return self._projection(source, index)
-                if isinstance(source, exp.Table) and source.name in self.relations and not source.args.get("pivots"):
-                    parent, names = self.relations[source.name]
-                    name = names.get(column.name)
-                    return frozenset({(parent, name)}) if name is not None else None
-                return None
+                return sources[column.table][1]
             current = current.parent if current.can_be_correlated else None
+        return None
+
+    def _column(self, column: exp.Column, scope: Scope) -> Inputs:
+        source = self._column_source(column, scope)
+        if isinstance(source, Scope):
+            projections = self._selects(source)
+            index = projections.positions.get(column.name)
+            if index is not None and projections.first_star == len(projections.expressions):
+                return self._projection(source, index)
+        if isinstance(source, exp.Table) and source.name in self.relations and not source.args.get("pivots"):
+            parent, names = self.relations[source.name]
+            name = names.get(column.name)
+            if name is not None:
+                return frozenset({(parent, name)})
         return None
