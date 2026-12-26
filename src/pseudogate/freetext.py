@@ -674,10 +674,13 @@ class _Walk:
         parsed = _json_container(text, exact=self.normalize_json, reject_duplicates=self.preserve_json)
         if parsed is None:
             return self.clean(text, False)
-        cleaned = self.parsed(parsed)
+        return self.finish_json(text, parsed, self.parsed(parsed))
+
+    def finish_json(self, text, parsed, cleaned):
         if self.normalize_json:
             rendered = _dump_native_json(cleaned)
-            rendered.encode("utf-8")
+            if self.preserve_json:
+                rendered.encode("utf-8")
             return text if self.preserve_json and cleaned == parsed else rendered
         # Unchanged JSON keeps its own spacing; changed JSON is written again, still valid JSON.
         return text if cleaned == parsed else self.dump(cleaned)
@@ -803,11 +806,9 @@ class Cleaner:
                 parsed = _json_container(value, exact=True, reject_duplicates=True)
                 if isinstance(parsed, list):
                     cleaned = named_value(parsed, kind, replacement.parsed)
-                    rendered = _dump_native_json(cleaned)
-                    rendered.encode("utf-8")
-                    return value if cleaned == parsed else rendered
+                    return replacement.finish_json(value, parsed, cleaned)
                 if parsed is not None:
-                    return walk_value(value)
+                    return replacement.finish_json(value, parsed, replacement.parsed(parsed))
             text = value.literal if isinstance(value, _JsonNumber) else str(value)
             if not text.strip() or TOKEN_PATTERN.fullmatch(text):
                 return value

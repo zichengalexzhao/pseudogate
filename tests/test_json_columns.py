@@ -468,3 +468,15 @@ def test_approved_format_parity_preserves_legacy_recursion_failure():
     assert cleaner.clean_value(nested, content_policy=True) == CELL_WITHHELD
     with pytest.raises(RecursionError):
         cleaner.clean_value(nested)
+
+
+def test_approved_format_parity_legacy_native_checks_only_returned_encoding():
+    from pseudogate.freetext import Cleaner, JSON_WITHHELD, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    nested = '{"message":"\\ud800"}'
+    document = json.dumps({"address": nested})
+    legacy = cleaner.clean_value(document, json_keys=True)
+    assert json.loads(legacy) == {"address": expected_token("ADDRESS", nested)}
+    assert cleaner.clean_value(document, json_keys=True, content_policy=True) == JSON_WITHHELD
