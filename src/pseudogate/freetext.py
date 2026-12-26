@@ -19,6 +19,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass
+from decimal import Decimal
 
 from .backends import Result
 from .detect import SECRET_FIELDS, kind_for_name
@@ -711,7 +712,7 @@ class Cleaner:
         each value found becomes the mark instead of its token.
         """
         def supported(item):
-            if item is None or isinstance(item, (str, bool, int, float, _JsonNumber)):
+            if item is None or isinstance(item, (str, bool, int, float, Decimal, _JsonNumber)):
                 return True
             if isinstance(item, (list, tuple)):
                 return all(supported(v) for v in item)

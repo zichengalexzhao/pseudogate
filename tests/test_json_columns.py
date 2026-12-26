@@ -260,11 +260,14 @@ def test_approved_format_parity_nested_documents_and_typed_cells():
         actual = json.loads(result)
         assert json.loads(actual.pop("arguments")) == json.loads(expected["arguments"])
         assert actual == {k: v for k, v in expected.items() if k != "arguments"}
+    from decimal import Decimal
     from pseudogate.backends import Result
 
     typed_case = cases["typed"]
+    typed_case["source"][0]["amount"] = Decimal("123456789.123456789")
     expected_typed = typed_case["expected"]
     expected_typed[0]["message"] = token
+    expected_typed[0]["amount"] = Decimal("123456789.123456789")
     result = Result(["payload"], [(typed_case["source"],)], False, types=[typed_case["type"]])
     cleaned = cleaner.clean(result, content_policy=True)
     assert cleaned.rows == [(expected_typed,)]
