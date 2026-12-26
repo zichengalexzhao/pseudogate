@@ -1,4 +1,4 @@
-"""The real MCP server over stdio, started the way an agent's config line starts it.
+"""The real MCP server over stdio and the in-process SDK client.
 
 Intent: the gateway as an MCP client sees it. The
 server offers four read-only tools; one customer keeps one token across calls and
@@ -15,25 +15,36 @@ in its input schema, in normal mode, PHI mode and with no database (Glama's tool
 found 0% of them described), and run_query's description names the row cap the server
 enforces. From a reported leak: a column found by its values to hold personal data inside
 text gives an agent no raw value through run_query, on DuckDB and on Postgres, and, from the
-plan's MySQL proof part, on MySQL and MariaDB.
+plan's MySQL proof part, on MySQL and MariaDB. From the content protection plan's safe delivery
+part: after a late detector failure, the Gateway and MCP withhold the whole result and keep the
+raw value out of the reply and both logs. A protected native JSON document is cleaned before
+clipping or paging, and either cell withholding notice survives a page.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
+import duckdb
 import pytest
 from conftest import DETECTED_FILE, TEST_KEY, TOP_CUSTOMER, expected_token, leaked_values, table_rows
 from mcp import Client, StdioServerParameters, stdio_client
 from test_free_text import KENJI_NOTE, MYSQL_RAW_TEXT_QUERIES, NOTE_RAW, RAW_TEXT_QUERIES
 
+from pseudogate.cli import _close, build_gateway, parse_args
 from pseudogate.demo import DEMO_CONFIG
-from pseudogate.server import SELF_CONTAINED_CHARS, instructions
+from pseudogate.freetext import MAX_CELL_CHARS, Detector
+from pseudogate.gateway import GatewayError
+from pseudogate.server import SELF_CONTAINED_CHARS, build_server, instructions
 from pseudogate.tokens import TokenKey
 
 TOP_EMAIL_SQL = f"SELECT email FROM customers WHERE id = {TOP_CUSTOMER['id']}"
@@ -154,6 +165,150 @@ def test_a_detected_text_column_gives_the_agent_no_raw_value(tmp_path, shop_sour
     seen = "\n".join(text_of(result) for result in session.results) + errlog.read_text(encoding="utf-8")
     assert "run_query refused reason=free-text" in seen, "the server log was not captured"
     assert not leaked_values(raw_personal_values + NOTE_RAW, seen)
+
+
+SHIPMENT_CANARY = "Maris Thistlewick"
+
+
+class ShipmentAnalyzer:
+    def __init__(self, *target_notes: str, fail: bool = False):
+        self.target_notes = target_notes
+        self.fail = fail
+        self.seen: list[str] = []
+
+    def analyze(self, *, text, **_):
+        self.seen.append(text)
+        # A container with the same canary is not an analyzer hit; only the decoded note is.
+        if text not in self.target_notes:
+            return []
+        if self.fail:
+            raise ValueError(f"Could not analyze the delivery note: {text}")
+        start = text.index(SHIPMENT_CANARY)
+        return [SimpleNamespace(entity_type="PERSON", start=start, end=start + len(SHIPMENT_CANARY))]
+
+
+def shipment_documents(tmp_path, *documents):
+    db = tmp_path / "shipments.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE shipments (parcel_no INTEGER, details JSON)")
+        con.executemany("INSERT INTO shipments VALUES (?, ?)", list(enumerate(documents, 1)))
+    return db
+
+
+@pytest.fixture
+def open_shipment_gateway(tmp_path, monkeypatch):
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text("detect: names\nclean_free_text: true\nvalue_hints: false\n", encoding="utf-8")
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    monkeypatch.chdir(tmp_path)
+
+    @contextmanager
+    def open_gateway(db, analyzer, *, audit=None):
+        # Each query variant gets a fresh cleaner so a cached span cannot bypass the failure seam.
+        monkeypatch.setattr("pseudogate.cli.Detector", lambda: Detector(analyzer))
+        args = ["--duckdb", str(db), "--config", str(config)]
+        if audit is not None:
+            args += ["--audit-log", str(audit)]
+        gateway = build_gateway(parse_args(args))
+        try:
+            yield gateway
+        finally:
+            _close(gateway, drain_workers=True)
+
+    return open_gateway
+
+
+@pytest.mark.parametrize("boundary", ["gateway", "mcp"])
+def test_late_nested_detector_error_withholds_the_whole_reply(boundary, tmp_path, open_shipment_gateway, caplog):
+    first_note = "Parcel left with the neighbour."
+    first = {"note": first_note}
+    target_note = f"Collect for {SHIPMENT_CANARY}."
+
+    def pickup(note):
+        return {"parcels": [{"events": [{"payload": ["Please hold the parcel", note]}]}]}
+
+    db = shipment_documents(tmp_path, json.dumps(first), json.dumps(pickup(target_note)))
+    sql = "SELECT details FROM shipments ORDER BY parcel_no"
+    audit = tmp_path / "audit.jsonl"
+    safe = (
+        "The result was withheld because pseudogate could not clean the free text in it. "
+        "Select fewer text columns, or ask the person running pseudogate to check it."
+    )
+
+    async def call(gateway):
+        async with Client(build_server(gateway)) as client:
+            return await client.call_tool("run_query", {"sql": sql})
+
+    with caplog.at_level(logging.INFO):
+        with open_shipment_gateway(db, ShipmentAnalyzer(target_note), audit=audit) as gateway:
+            if boundary == "mcp":
+                control = anyio.run(call, gateway)
+                assert not control.is_error
+                assert SHIPMENT_CANARY not in control.model_dump_json()
+                reply = text_of(control)
+            else:
+                reply = gateway.run_query(sql)
+        protected_note = target_note.replace(SHIPMENT_CANARY, expected_token("PERSON", SHIPMENT_CANARY))
+        assert [json.loads(cell) for (cell,) in table_rows(reply)] == [first, pickup(protected_note)]
+        assert SHIPMENT_CANARY not in reply
+
+        broken = ShipmentAnalyzer(target_note, fail=True)
+        with open_shipment_gateway(db, broken, audit=audit) as gateway:
+            if boundary == "mcp":
+                failure = anyio.run(call, gateway)
+                assert failure.is_error
+                reply = text_of(failure)
+                wire = failure.model_dump_json()
+            else:
+                with pytest.raises(GatewayError) as withheld:
+                    gateway.run_query(sql)
+                reply = wire = str(withheld.value)
+        assert reply.removeprefix("Error executing tool run_query: ") == safe
+        assert [text for text in broken.seen if text in (first_note, target_note)] == [first_note, target_note]
+        assert first_note not in wire and "Please hold the parcel" not in wire
+        assert SHIPMENT_CANARY not in wire
+        assert "free-text cleaning failed error=DetectionError" in caplog.text
+        assert SHIPMENT_CANARY not in caplog.text
+
+    audit_text = audit.read_text(encoding="utf-8")
+    assert SHIPMENT_CANARY not in audit_text
+    entries = [json.loads(line) for line in audit_text.splitlines()]
+    assert [(entry["tool"], entry["outcome"], entry["rows"]) for entry in entries] == [
+        ("run_query", "ok", 2), ("run_query", "withheld", None),
+    ]
+
+
+def test_protected_native_json_is_clean_before_clipping_and_paging(tmp_path, open_shipment_gateway):
+    history = "Parcel scanned at the depot. " * 7
+    notes = [f"{SHIPMENT_CANARY} requested an update.", f"{history}Hold for {SHIPMENT_CANARY}."]
+    document = json.dumps({"events": notes})
+    db = shipment_documents(tmp_path, document)
+    cleaned = document.replace(SHIPMENT_CANARY, expected_token("PERSON", SHIPMENT_CANARY))
+    with open_shipment_gateway(db, ShipmentAnalyzer(*notes)) as gateway:
+        whole = gateway.run_query("SELECT details FROM shipments")
+        page = gateway.run_query("SELECT substr(details, 198, 200) AS page FROM shipments")
+
+    assert table_rows(whole) == [[cleaned[:197] + "..."]]
+    assert f"| {cleaned[197:397]} |" in page
+    assert SHIPMENT_CANARY not in whole + page
+
+
+def test_protected_native_json_keeps_distinct_cell_notices_in_pages(tmp_path, open_shipment_gateway):
+    readable = '{"status": "Ready for pickup"}'
+    # DuckDB accepts a trailing comma in native JSON; the result cleaner's parser does not.
+    unreadable = f'{{"contact": "{SHIPMENT_CANARY}",}}'
+    event = "Parcel scanned at the depot. "
+    history = event * (MAX_CELL_CHARS // len(event) + 1)
+    over_cap = json.dumps({"history": f"Hold for {SHIPMENT_CANARY}. {history}"})
+    db = shipment_documents(tmp_path, readable, unreadable, over_cap)
+    with open_shipment_gateway(db, ShipmentAnalyzer()) as gateway:
+        whole = gateway.run_query("SELECT details FROM shipments ORDER BY parcel_no")
+        pages = gateway.run_query("SELECT substr(details, 2, 8) AS page FROM shipments ORDER BY parcel_no")
+
+    notices = ["[withheld: could not clean the native JSON document]", "[withheld: text too long to clean]"]
+    assert [json.loads(cell) for (cell,) in table_rows(whole)] == [json.loads(readable), *notices]
+    assert table_rows(pages) == [[readable[1:9]], *[[notice] for notice in notices]]
+    assert SHIPMENT_CANARY not in whole + pages
 
 
 def test_without_a_token_key_the_agent_is_told_tokens_change_on_restart(tmp_path):
