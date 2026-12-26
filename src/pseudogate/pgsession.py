@@ -759,7 +759,7 @@ def _fields(result: Result, dialect: str, rows: list[tuple]) -> list[tuple[str, 
     fields = []
     for i, name in enumerate(result.columns):
         oid = column_oid(dialect, types[i], [row[i] for row in rows])
-        if i in result.pieces or ((result.cleaned is None or i in result.cleaned) and _cleaned_as_text(oid)):
+        if (result.cleaned is None or i in result.cleaned) and _cleaned_as_text(oid):
             oid = TEXT
         fields.append((name, oid))
     return fields

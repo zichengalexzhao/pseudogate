@@ -1149,7 +1149,11 @@ def _cut_pieces(
         )
     rows = [tuple(cell if piece is None else _piece(cell, piece, native_json=i in json_keys_at)
                   for i, (cell, piece) in enumerate(zip(row, pieces))) for row in result.rows]
-    return replace(result, rows=rows, pieces=frozenset(i for i in json_keys_at if pieces[i] is not None))
+    types = result.types
+    if types is not None and json_keys_at:
+        # The document's database type does not describe its page. With no type, a Describe reports text.
+        types = [None if i in json_keys_at and pieces[i] is not None else kind for i, kind in enumerate(types)]
+    return replace(result, rows=rows, types=types)
 
 
 def _piece(cell, piece: phi_rules.Piece, *, native_json: bool):

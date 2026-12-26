@@ -190,8 +190,6 @@ class Result:
     # Output positions PHI mode's cleaner rewrote, None for every position. It writes bytes,
     # JSON, arrays and structs there as JSON text, so ``types`` no longer says what they hold.
     cleaned: frozenset[int] | None = frozenset()
-    # The response slices these positions after cleaning; their wire type is text even with no rows.
-    pieces: frozenset[int] = frozenset()
     # The columns whose cleaned text keyword searches matched to choose the rows; a reply says so.
     searched: tuple[str, ...] = ()
 

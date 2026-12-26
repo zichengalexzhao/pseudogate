@@ -311,16 +311,14 @@ def rewrite(
         token_column = _token_column_finder(sources)
         _refuse_typed_filters(tree, token_column, dialect, hint)
         _refuse_small_areas(tree, sources, named_parts)
-        # Before the trace: cutting a piece puts its whole column in the select list, which the
-        # trace then marks for cleaning.
+        trace = (_NativeJsonTrace(sources, dialect, pseudo, named_parts)
+                 if any(_native_json(c) for _, table in sources for c in table.columns) else None)
         pieces, searches = phi_rules.check_text(
-            tree, sources, words, searchable, dialect=dialect,
+            tree, sources, words, searchable, dialect=dialect, scoped=trace,
             cleaned=lambda c: c.clean_text and not c.kind and c.detected != JSON_KEYS,
         )
-        if any(_native_json(c) for _, table in sources for c in table.columns):
-            trace = _NativeJsonTrace(sources, dialect, pseudo, named_parts)
-            native_pieces, projected = trace.check(tree)
-            pieces = list({id(piece): piece for piece in [*pieces, *native_pieces]}.values())
+        if trace is not None:
+            projected = trace.outputs(tree)
             json_key_columns = frozenset(i for i, (_, protected) in enumerate(projected) if protected)
             json_output_width = len(projected) if json_key_columns else None
         text_pieces = phi_rules.cut_pieces(tree, pieces)
@@ -2035,9 +2033,9 @@ class _NativeJsonTrace(_OutputTrace):
             name.name if isinstance(name, exp.Identifier) else name
         )
 
-    def _shape(self, query: exp.Expression) -> list:
+    def outputs(self, query: exp.Expression) -> list[tuple[str, bool]]:
         if id(query) not in self._shapes:
-            entries = self.outputs(query)
+            entries = super().outputs(query)
             if _UNKNOWN in entries:
                 self._unknown()
             self._shapes[id(query)] = entries
@@ -2088,9 +2086,9 @@ class _NativeJsonTrace(_OutputTrace):
             inner = phi_rules._unwrap(inner.this)
         if isinstance(inner, exp.Column):
             name = self._key(alias or inner.this) if isinstance(node, exp.Column) or alias else ""
-            return name, self._column(inner)
+            return name, self.reads(inner)
         if isinstance(inner, exp.Query):
-            entries = self._shape(inner)
+            entries = self.outputs(inner)
             return self._key(alias) if alias else "", len(entries) == 1 and entries[0][1]
         return self._key(alias) if alias else "", False
 
@@ -2122,9 +2120,12 @@ class _NativeJsonTrace(_OutputTrace):
             raise Refused("free-text", "A whole row can hold JSON that pseudogate cleans. Name its columns instead.")
         return found
 
-    def _column(self, column: exp.Column) -> bool:
+    def reads(self, column: exp.Column) -> bool:
         name = self._key(column.this)
         qualifier = self._key(column.args["table"]) if column.table else ""
+        order = column.find_ancestor(exp.Order, exp.Select)
+        if isinstance(order, exp.Order) and isinstance(order.parent, exp.SetOperation):
+            return any(held for heading, held in self.outputs(order.parent) if heading == name)
         select = column.find_ancestor(exp.Select)
         while select is not None:
             own = self._relations(select, name, qualifier, column)
@@ -2144,69 +2145,18 @@ class _NativeJsonTrace(_OutputTrace):
             select = select.find_ancestor(exp.Select)
         raise Refused("unknown-column", f"pseudogate could not bind {column.sql(dialect=self._dialect)} to a served column.")
 
-    def check(self, tree: exp.Expression) -> tuple[list[exp.Substring], list[tuple[str, bool]]]:
-        projected = self._shape(tree)
-        pieces: list[exp.Substring] = []
-        set_order_keys: set[int] = set()
-        top = [tree]
-        top_unions = set()
-        while top:
-            query = top.pop()
-            if isinstance(query, (exp.Subquery, exp.Paren)):
-                top.append(query.this)
-            elif isinstance(query, exp.Union) and query.args.get("distinct") is False:
-                top_unions.add(id(query))
-                top += [query.this, query.expression]
-        for node in tree.walk():
-            if isinstance(node, (exp.Columns, exp.PositionalColumn, exp.Pivot, exp.Unnest, exp.Lateral)) or (
-                isinstance(node, exp.TableAlias) and node.args.get("columns")
-            ):
-                self._unknown()
-            if isinstance(node, exp.Star) and not phi_rules._star_in_place(node):
-                self._unknown()
-            if isinstance(node, exp.Join) and (node.method == "NATURAL" or node.args.get("using")):
-                select = node.find_ancestor(exp.Select)
-                for relation in _from_relations(select):
-                    entries = self._relation(relation)
-                    if _UNKNOWN in entries or any(
-                        protected and (node.method == "NATURAL" or any(self._key(k) == name for k in node.args["using"]))
-                        for name, protected in entries
-                    ):
-                        raise Refused("free-text", "A join cannot compare JSON that pseudogate cleans. Join on another column with ON.")
-            if isinstance(node, exp.SetOperation) and id(node) not in top_unions and any(p for _, p in self._shape(node)):
-                raise Refused("free-text", "JSON that pseudogate cleans can only be combined with UNION ALL at the top of the query.")
-            if isinstance(node, (exp.Select, exp.SetOperation)) and node is not tree:
-                parent = node.parent
-                while isinstance(parent, (exp.Subquery, exp.Paren)):
-                    parent = parent.parent
-                if not isinstance(parent, phi_rules.QUERY_READERS) and not (
-                    isinstance(parent, exp.Alias) and isinstance(parent.parent, exp.Select)
-                ) and any(p for _, p in self._shape(node)):
-                    raise Refused("free-text", "Select a subquery that returns JSON that pseudogate cleans under a name given with AS.")
-            if isinstance(node, exp.Order) and isinstance(node.parent, exp.Query):
-                entries = self._shape(node.parent)
-                for item in node.expressions:
-                    key = phi_rules._unwrap(item.this)
-                    if isinstance(key, exp.Var) and key.name.upper() == "ALL":
-                        protected = any(p for _, p in entries)
-                    elif isinstance(key, exp.Literal) and not key.is_string and key.this.isdigit():
-                        index = int(key.this) - 1
-                        protected = 0 <= index < len(entries) and entries[index][1]
-                    elif isinstance(node.parent, exp.SetOperation):
-                        if not isinstance(key, exp.Column) or key.table:
-                            self._unknown()
-                        set_order_keys.add(id(key))
-                        protected = any(p for name, p in entries if name == self._key(key.this))
-                    else:
-                        continue
-                    if protected:
-                        raise Refused("free-text", "JSON that pseudogate cleans cannot be sorted. Sort by another column.")
-        for column in tree.find_all(exp.Column):
-            if isinstance(column.parent, exp.Star) and column.arg_key == "except_":
-                continue
-            if not _is_star(column) and id(column) not in set_order_keys and self._column(column):
-                phi_rules.check_json_reference(column, pieces)
-        return pieces, projected
+    def compares(self, join: exp.Join) -> bool:
+        keys = {self._key(key) for key in join.args.get("using") or []}
+        natural = join.method == "NATURAL"
+        if not natural and not keys:
+            return False
+        for relation in _from_relations(join.find_ancestor(exp.Select)):
+            entries = self._relation(relation)
+            if _UNKNOWN in entries or any(held and (natural or name in keys) for name, held in entries):
+                return True
+            if relation is join.this:
+                break
+        return False
 
 
 class _TokenTrace(_OutputTrace):
