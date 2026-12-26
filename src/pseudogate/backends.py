@@ -35,6 +35,7 @@ logger = logging.getLogger("pseudogate")
 # Postgres's SQLSTATE for a statement stopped by statement_timeout, which the Postgres
 # endpoint also answers for a query stopped at query_timeout on DuckDB or BigQuery.
 QUERY_CANCELED = "57014"
+_POSTGRES_REJECTED_STARTUP_OPTION = re.compile(r"\bFATAL:[ \t]+unsupported startup parameter(?: in options)?:")
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,10 @@ class DatabaseError(Exception):
         self.sqlstate = sqlstate  # Postgres's error code, or a QueryTimeout's; the Postgres endpoint passes it on
         self.type_error = type_error
         self.missing_column = missing_column
+
+
+class PostgresLimitsError(DatabaseError):
+    """Startup refused rather than drop caller options or serve with unverified limits."""
 
 
 class QueryTimeout(DatabaseError):
@@ -531,28 +536,86 @@ class PostgresBackend:
             raise _missing_driver("postgres", "Postgres") from None
         self._psycopg = psycopg
         self.timeout = timeout
-        options = conninfo_to_dict(dsn).get("options") or ""
+        custom_options = conninfo_to_dict(dsn).get("options") or ""
+        self._has_custom_options = bool(custom_options.strip())
+        self._retry_conninfo = make_conninfo(dsn, options=custom_options)
         # DateStyle fixes the text form a date is hashed from, so a date gets the same
         # token here as on DuckDB and BigQuery whatever the server's default.
         # jit is off because Postgres does not act on statement_timeout while it loads LLVM and
         # compiles a costly query: on a CI runner whose disk had not read LLVM yet, a join sent
         # with a 1 s limit was stopped only after 5.4 s, holding the connection all that time.
-        options += (
-            f" -c default_transaction_read_only=on -c statement_timeout={_milliseconds(timeout)}"
+        options = (
+            f"{custom_options} -c default_transaction_read_only=on -c statement_timeout={_milliseconds(timeout)}"
             " -c DateStyle=ISO -c jit=off"
         )
         self._conninfo = make_conninfo(dsn, options=options.strip())
         self._password = password
-        self._conn = self._connect()
+        self._conn, self.pooler = self._connect()
         self._lock = threading.Lock()
         self._hint_conn = None  # opened for schema hints and closed once they are read
         self._hint_lock = threading.Lock()
 
     def _connect(self):
         extra = {} if self._password is None else {"password": self._password}
-        conn = self._psycopg.connect(self._conninfo, autocommit=False, **extra)
-        conn.read_only = True
-        return conn
+        retried = False
+        try:
+            conn = self._psycopg.connect(self._conninfo, autocommit=False, **extra)
+        except self._psycopg.OperationalError as error:
+            if not _POSTGRES_REJECTED_STARTUP_OPTION.search(str(error)):
+                raise
+            try:
+                conn = self._psycopg.connect(self._retry_conninfo, autocommit=False, **extra)
+            except self._psycopg.OperationalError as retry_error:
+                if self._has_custom_options and _POSTGRES_REJECTED_STARTUP_OPTION.search(str(retry_error)):
+                    raise PostgresLimitsError(
+                        "Postgres pooler refused startup options from the connection address. "
+                        "Use a direct Postgres address or configure the pooler to support those options."
+                    ) from None
+                raise
+            retried = True
+        try:
+            pooled = retried or conn.info.parameter_status("pgbouncer.version") is not None
+            if pooled:
+                conn.prepare_threshold = None
+            conn.read_only = True
+            with self._transaction_cursor(conn, self.timeout) as cursor:
+                self._verify_limits(cursor)
+            conn.rollback()
+        except BaseException as error:
+            conn.close()
+            if isinstance(error, self._psycopg.Error) and "transaction blocks not allowed in statement pooling mode" in str(error):
+                raise PostgresLimitsError(
+                    "Postgres pooler does not allow transactions in statement mode. Set pool_mode = transaction."
+                ) from None
+            raise
+        return conn, pooled
+
+    def _verify_limits(self, cursor) -> None:
+        read_only, timeout_ms = cursor.execute(
+            "SELECT pg_catalog.current_setting('transaction_read_only'), setting::integer "
+            "FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'"
+        ).fetchone()
+        if read_only != "on":
+            setting = "transaction_read_only"
+        elif timeout_ms != _milliseconds(self.timeout):
+            setting = "statement_timeout"
+        else:
+            return
+        raise PostgresLimitsError(
+            f"Postgres did not keep {setting}. If you use a pooler, check that pool_mode = transaction "
+            "keeps BEGIN READ ONLY and transaction-local settings on the same server."
+        )
+
+    def _transaction_cursor(self, conn, seconds: float, *, raw: bool = False):
+        # Psycopg starts BEGIN READ ONLY before this statement. Transaction pooling can
+        # assign a different server next time, so no limit can depend on the last transaction.
+        conn.execute(
+            "SELECT pg_catalog.set_config('statement_timeout', %s, true), "
+            "pg_catalog.set_config('jit', 'off', true), pg_catalog.set_config('DateStyle', 'ISO', true)",
+            [str(_milliseconds(seconds))],
+            prepare=False,
+        )
+        return self._psycopg.RawCursor(conn) if raw else conn.cursor()
 
     def _open(self):
         """The connection, opened again when the server closed it.
@@ -562,7 +625,7 @@ class PostgresBackend:
         long-running serve-http needs no restart.
         """
         if self._conn.closed:
-            self._conn = self._connect()
+            self._conn, self.pooler = self._connect()
         return self._conn
 
     def refuse_powerful_role(self) -> None:
@@ -574,7 +637,7 @@ class PostgresBackend:
         """
         with self._lock:
             try:
-                with self._open().cursor() as cursor:
+                with self._transaction_cursor(self._open(), self.timeout) as cursor:
                     cursor.execute(
                         """
                         SELECT current_user, r.rolname, r.rolsuper
@@ -596,7 +659,7 @@ class PostgresBackend:
     def load_catalog(self, schemas: list[str]) -> Catalog:
         with self._lock:
             try:
-                with self._open().cursor() as cursor:
+                with self._transaction_cursor(self._open(), self.timeout) as cursor:
                     cursor.execute("SELECT current_database(), current_schemas(false)")
                     database, search_path = cursor.fetchone()
                     wanted = schemas or list(search_path)
@@ -644,7 +707,7 @@ class PostgresBackend:
         schemas = sorted({t.schema for t in catalog.tables})
         with self._lock:
             try:
-                with self._conn.cursor() as cursor:
+                with self._transaction_cursor(self._open(), self.timeout) as cursor:
                     cursor.execute(
                         """
                         SELECT n.nspname, c.relname, a.attname, rn.nspname, rc.relname, ra.attname
@@ -672,7 +735,7 @@ class PostgresBackend:
             try:
                 # RawCursor sends the SQL with $1 placeholders as is and the pads, and a keyword
                 # search's digests, as bind parameters, so the SQL text never carries them.
-                with self._psycopg.RawCursor(self._open()) as cursor:
+                with self._transaction_cursor(self._open(), self.timeout, raw=True) as cursor:
                     cursor.execute(query.sql, params)
                     columns = [d.name for d in cursor.description]
                     types = [d.type_code for d in cursor.description]
@@ -727,7 +790,7 @@ class PostgresBackend:
         with self._lock:
             started = time.monotonic()
             try:
-                with self._open().cursor() as cursor:
+                with self._transaction_cursor(self._open(), self.timeout) as cursor:
                     percent = self._sample_percent(cursor, table, rows) if (spread or newest) and not keyed else None
                     if percent is not None:
                         cursor.execute(
@@ -790,10 +853,8 @@ class PostgresBackend:
         with self._hint_lock:
             try:
                 if self._hint_conn is None or self._hint_conn.closed:
-                    self._hint_conn = self._connect()
-                with self._hint_conn.cursor() as cursor:
-                    # SET LOCAL lasts until the rollback below, so the limit is this query's alone.
-                    cursor.execute(f"SET LOCAL statement_timeout = {_milliseconds(min(HINT_SECONDS, self.timeout))}")
+                    self._hint_conn, _ = self._connect()
+                with self._transaction_cursor(self._hint_conn, min(HINT_SECONDS, self.timeout)) as cursor:
                     cursor.execute(sql)
                     return cursor.fetchmany(rows)
             except self._psycopg.Error as error:
