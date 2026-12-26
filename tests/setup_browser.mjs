@@ -107,13 +107,16 @@ try {
             width: Number(document.getElementById('lineage-graph').getAttribute('width')),
             contactsX: x('ai_customer_contacts'), directoryX: x('customer_directory'),
             paths: document.getElementById('lineage-paths').innerText,
+            dependencies: document.getElementById('lineage-dependencies').innerText,
             findings: [...document.querySelectorAll('#lineage-findings li')].map(item => item.textContent),
             unknown: document.getElementById('lineage-unfollowed').innerText};
           select.value = [...select.options].find(item => item.textContent === 'customers.full_name (PERSON)').value;
           select.dispatchEvent(new Event('change'));
-          const directory = [...document.querySelectorAll('#lineage-graph g.graph-node')].find(node => node.querySelector('.node-name').textContent === 'customer_directory');
+          const updated = [...document.querySelectorAll('#lineage-graph g.graph-node')];
+          const directory = updated.find(node => node.querySelector('.node-name').textContent === 'customer_directory');
           before.partial = directory.querySelector('.node-state').textContent;
           before.partialClass = directory.getAttribute('class');
+          before.otherLeak = updated.find(node => node.querySelector('.node-name').textContent === 'ai_customer_contacts').querySelector('.node-state').textContent;
           fold.click();
           resolve({...before, expandedLabel: fold.textContent,
             expandedCount: document.querySelectorAll('#lineage-graph rect').length});
@@ -124,14 +127,15 @@ try {
     })`, awaitPromise: true, returnByValue: true});
     const observed = result.result.value;
     assert.equal(observed.error, undefined);
-    assert.equal(observed.label, "Show 191 other models");
-    assert.equal(observed.expandedLabel, "Hide 191 other models");
-    assert.equal(observed.count, 9);
+    assert.equal(observed.label, "Show 187 other models");
+    assert.equal(observed.expandedLabel, "Hide 187 other models");
+    assert.equal(observed.count, 13);
     assert.equal(observed.conditionEdge, false, "a condition-only dependency was highlighted");
-    assert.equal(observed.selectedEdges, 4);
-    assert.ok(observed.width <= 1010, `folded graph was ${observed.width}px wide`);
+    assert.equal(observed.selectedEdges, 11);
+    assert.ok(observed.width <= 1260, `folded graph was ${observed.width}px wide`);
     assert.ok(observed.directoryX > observed.contactsX, "AI dependency ran backwards");
     assert.equal(observed.partial, "leak · not followed");
+    assert.equal(observed.otherLeak, "masked · safe · other leak");
     assert.ok(observed.partialClass.includes('leak') && observed.partialClass.includes('unknown'));
     assert.equal(observed.expandedCount, 200);
     assert.ok(observed.paths.includes("ai_customer_contacts.emails: counted · safe"));
@@ -139,10 +143,14 @@ try {
     assert.ok(observed.paths.includes("ai_customer_spend.customer_key: hashed or masked · safe"));
     assert.ok(observed.paths.includes("customers.email → stg_customers → ai_customer_contacts"));
     assert.ok(observed.paths.includes("customers.email → stg_customers → ai_customer_spend"));
-    assert.deepEqual(observed.findings, [
-      "ai_customer_contacts.sample_email: leak · models/ai/ai_customer_contacts.sql:5",
-      "customer_directory.display_name: leak · models/customer_directory.sql:2",
-    ]);
+    const finalPaths = observed.paths.split("\n").filter(line => line.startsWith("cross_final.email:"));
+    assert.equal(finalPaths.length, 1, "model edges invented crossover routes");
+    assert.ok(finalPaths[0].includes("customers.email → stg_customers → cross_merge → cross_left → cross_final"));
+    assert.ok(observed.dependencies.includes("cross_merge → cross_right"));
+    assert.ok(observed.dependencies.includes("cross_left → cross_final"));
+    assert.ok(observed.findings.includes("ai_customer_contacts.sample_email: leak · models/ai/ai_customer_contacts.sql:5"));
+    assert.ok(observed.findings.includes("customer_directory.display_name: leak · models/customer_directory.sql:2"));
+    assert.equal(observed.findings.length, 3);
     assert.ok(observed.unknown.includes("warehouse_model_000: python models cannot be followed"));
     const {root} = await call("DOM.getDocument");
     const {nodeId} = await call("DOM.querySelector", {nodeId: root.nodeId, selector: "#manifest-file"});

@@ -19,6 +19,7 @@ from starlette.responses import JSONResponse, Response
 
 from . import connection, keystore
 from .check import Report
+from .catalog import ascii_lower
 from .labels import dbt_docs
 
 LOOPBACK = "127.0.0.1"
@@ -98,7 +99,7 @@ def lineage_payload(manifest: dict, labels: list, safe: Callable[[str], str]) ->
     from . import flow
 
     labels = labels + dbt_docs(manifest).labels
-    result = flow.check(manifest, labels)
+    result = flow.check(manifest, labels, _trace=True)
     data = flow.graph(result.lineage)
     known = {node.unique_id for node in result.lineage.nodes}
     incomplete = {item["node"] for item in data["not_followed"]}
@@ -112,27 +113,25 @@ def lineage_payload(manifest: dict, labels: list, safe: Callable[[str], str]) ->
         if unknown_inputs or unknown_parent:
             incomplete.add(node.unique_id)
             data["incomplete"].append({"node": node.unique_id, "reason": "some inputs could not be followed"})
-    used = set()
+    next_id = 0
 
     def opaque():
-        while True:
-            value = secrets.token_hex(16)
-            if value not in used and safe(value) == value:
-                used.add(value)
-                return value
+        nonlocal next_id
+        next_id += 1
+        return f"id-{next_id}"
 
     ids = {node.unique_id: opaque() for node in result.lineage.nodes}
     origins = {}
     outputs = {}
 
     def output_key(node_id, name):
-        key = (node_id, name.lower())
+        key = (node_id, ascii_lower(name))
         if key not in outputs:
             outputs[key] = opaque()
         return outputs[key]
 
     def origin_key(origin):
-        key = (origin.ids[0], origin.column.lower())
+        key = (origin.ids[0], ascii_lower(origin.column))
         if key not in origins:
             origins[key] = opaque()
         return origins[key]
@@ -159,7 +158,8 @@ def lineage_payload(manifest: dict, labels: list, safe: Callable[[str], str]) ->
         return {"column": safe(name), "output_key": output_key(node_id, name),
                 "from": {"node": ids[origin.ids[0]], "key": origin_key(origin),
                                                "column": safe(origin.column), "kind": safe(origin.kind)},
-                "path": [ids[item] for item in origin.ids],
+                "path": [ids[item] for item in origin.ids] if origin.proven else [],
+                "proven": origin.proven,
                 "edges": [[ids[a], ids[b]] for a, b in sorted(origin.edges)],
                 "masked": origin.masked, "leak": not counted and result.lineage.is_leak(node_id, origin)}
 

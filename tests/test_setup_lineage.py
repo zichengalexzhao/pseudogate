@@ -13,8 +13,9 @@ from starlette.testclient import TestClient
 
 from test_setup import browser_opener, command, read_line
 
-from pseudogate import setup
+from pseudogate import flow, setup
 from pseudogate.cli import parse_flow_args, run_flow
+from pseudogate.labels import dbt_docs
 
 SHOP = Path(__file__).parent / "fixtures" / "flow" / "manifest.json"
 SOURCE = "source.shop_demo.shop.customers"
@@ -92,6 +93,20 @@ def test_count_does_not_make_a_mixed_raw_output_safe():
     assert any(c["column"] == "sample_email" and c["leak"] for c in next(n for n in data["nodes"] if n["id"] == contacts)["personal_columns"])
 
 
+def test_terminal_flow_does_not_collect_setup_count_or_edge_provenance():
+    manifest = shop()
+    manifest["nodes"][CONTACTS]["compiled_code"] = (
+        'select count(c.email) as emails from "shop"."main"."stg_customers" c'
+    )
+    labels = dbt_docs(manifest).labels
+    terminal = flow.follow(manifest, labels)
+    browser = flow.follow(manifest, labels, _trace=True)
+    assert terminal.counted is None
+    assert all(not origin.edges for columns in terminal.carried.values() for _, origin in columns)
+    assert browser.counted[CONTACTS]
+    assert any(origin.edges for columns in browser.carried.values() for _, origin in columns)
+
+
 def test_case_condition_does_not_add_a_personal_value_route():
     manifest = shop()
     alternate = copy.deepcopy(manifest["nodes"][STAGING])
@@ -109,6 +124,53 @@ def test_case_condition_does_not_add_a_personal_value_route():
     column = next(c for c in node["personal_columns"] if c["column"] == "sample_email" and c["from"]["column"] == "email")
     assert [node_id(data, "stg_customers"), node["id"]] in column["edges"]
     assert [node_id(data, "stg_customers_alt"), node["id"]] not in column["edges"]
+
+
+@pytest.mark.parametrize("operator", ["except", "intersect"])
+def test_set_operations_trace_only_value_operands_without_changing_flow_findings(operator):
+    manifest = shop()
+    alternate = copy.deepcopy(manifest["nodes"][STAGING])
+    alt_id = "model.shop_demo.stg_customers_alt"
+    alternate.update(unique_id=alt_id, name="stg_customers_alt", alias="stg_customers_alt")
+    manifest["nodes"][alt_id] = alternate
+    contacts = manifest["nodes"][CONTACTS]
+    contacts["depends_on"]["nodes"].append(alt_id)
+    contacts["compiled_code"] = (
+        'select a.email as sample_email from "shop"."main"."stg_customers" a '
+        f'{operator} select b.email from "shop"."main"."stg_customers_alt" b'
+    )
+    data = setup.lineage_payload(manifest, [], str)
+    node = next(n for n in data["nodes"] if n["name"] == "ai_customer_contacts")
+    column = next(c for c in node["personal_columns"] if c["column"] == "sample_email")
+    assert [node_id(data, "stg_customers"), node["id"]] in column["edges"]
+    assert [node_id(data, "stg_customers_alt"), node["id"]] not in column["edges"]
+    assert column["proven"]
+    contacts["compiled_code"] = contacts["compiled_code"].replace("a.email as sample_email", "a.city as sample_email")
+    data = setup.lineage_payload(manifest, [], str)
+    node = next(n for n in data["nodes"] if n["name"] == "ai_customer_contacts")
+    column = next(c for c in node["personal_columns"] if c["column"] == "sample_email")
+    assert not column["proven"] and not column["path"] and not column["edges"]
+    assert any(f["node"] == node["id"] and f["column"] == "sample_email" for f in data["findings"])
+
+
+def test_postgres_unicode_column_identities_use_ascii_equivalence():
+    manifest = shop()
+    manifest["metadata"]["adapter_type"] = "postgres"
+    columns = manifest["sources"][SOURCE]["columns"]
+    for name in ("Émail", "émail"):
+        columns[name] = {"name": name, "meta": {"pii": "EMAIL"}}
+    manifest["nodes"][STAGING]["compiled_code"] = 'select "Émail", "émail" from "shop"."main"."customers"'
+    manifest["nodes"][CONTACTS]["compiled_code"] = (
+        'select min(c."Émail") as "Émail", sha256(min(c."émail")) as "émail" '
+        'from "shop"."main"."stg_customers" c'
+    )
+    data = setup.lineage_payload(manifest, [], str)
+    node = next(n for n in data["nodes"] if n["name"] == "ai_customer_contacts")
+    entries = {c["column"]: c for c in node["personal_columns"]}
+    assert set(entries) == {"Émail", "émail"}
+    assert entries["Émail"]["from"]["key"] != entries["émail"]["from"]["key"]
+    assert entries["Émail"]["output_key"] != entries["émail"]["output_key"]
+    assert entries["Émail"]["leak"] and entries["émail"]["masked"] and not entries["émail"]["leak"]
 
 
 def test_duplicate_model_names_do_not_share_a_finding():
@@ -137,6 +199,17 @@ def test_redaction_keeps_schema_and_opaque_joins_distinct():
     assert all(edge["from"] in ids and edge["to"] in ids for edge in data["edges"])
     assert all(f["node"] in ids for f in data["findings"])
     assert any(node["is_model"] for node in data["nodes"])
+
+
+def test_payload_ids_do_not_depend_on_redaction_text():
+    def safe(text):
+        return "[redacted]" if text.startswith("id-") else text
+
+    plain = setup.lineage_payload(shop(), [], str)
+    redacted = setup.lineage_payload(shop(), [], safe)
+    assert [node["id"] for node in plain["nodes"]] == [node["id"] for node in redacted["nodes"]]
+    assert plain["edges"] == redacted["edges"]
+    assert redacted["findings"] == plain["findings"]
 
 
 def test_lineage_upload_requires_the_tab_and_exact_origin_and_returns_only_metadata():
@@ -252,14 +325,32 @@ def test_browser_folds_a_200_node_shop_and_shows_proven_paths(tmp_path):
     contacts = manifest["nodes"][CONTACTS]
     contacts["depends_on"]["nodes"].append(alternate["unique_id"])
     contacts["compiled_code"] = (
-        'select count(c.email) as emails, case when max(b.email) is not null then min(c.email) end as sample_email '
+        'select count(c.email) as emails, case when max(b.email) is not null then min(c.email) end as sample_email, '
+        'sha256(min(c.full_name)) as hash_name '
         'from "shop"."main"."stg_customers" c join "shop"."main"."stg_customers_alt" b on c.id = b.id'
     )
     directory = manifest["nodes"]["model.shop_demo.customer_directory"]
     directory["depends_on"]["nodes"].append(CONTACTS)
     directory["compiled_code"] = directory["compiled_code"].replace("city\n", "city, missing as mystery\n")
+    crossover = [
+        ("cross_merge", [STAGING, alternate["unique_id"]],
+         'select a.email as left_value, b.email as right_value from "shop"."main"."stg_customers" a '
+         'join "shop"."main"."stg_customers_alt" b on a.id = b.id'),
+        ("cross_left", ["model.shop_demo.cross_merge"],
+         'select left_value as email from "shop"."main"."cross_merge"'),
+        ("cross_right", ["model.shop_demo.cross_merge"],
+         'select right_value as email from "shop"."main"."cross_merge"'),
+        ("cross_final", ["model.shop_demo.cross_left", "model.shop_demo.cross_right"],
+         'select email from "shop"."main"."cross_left" union all select email from "shop"."main"."cross_right"'),
+    ]
+    for name, parents, sql in crossover:
+        model = copy.deepcopy(manifest["nodes"][STAGING])
+        model.update(unique_id=f"model.shop_demo.{name}", name=name, alias=name,
+                     depends_on={"nodes": parents, "macros": []}, columns={}, tags=["ai"] if name == "cross_final" else [],
+                     config={**model["config"], "tags": []}, compiled_code=sql, raw_code=sql)
+        manifest["nodes"][model["unique_id"]] = model
     original = manifest["nodes"]["model.shop_demo.stg_orders"]
-    for index in range(191):
+    for index in range(187):
         model = copy.deepcopy(original)
         name = f"warehouse_model_{index:03}"
         previous = f"warehouse_model_{index - 1:03}"
@@ -267,7 +358,7 @@ def test_browser_folds_a_200_node_shop_and_shows_proven_paths(tmp_path):
         parents = [] if index <= 1 else [f"model.shop_demo.{previous}"]
         model.update(unique_id=f"model.shop_demo.{name}", name=name, alias=name,
                      compiled_code=sql, raw_code=sql,
-                     depends_on={"nodes": parents, "macros": []}, columns={}, tags=[],
+                     depends_on={"nodes": parents, "macros": []}, columns={}, tags=["ai"] if index else [],
                      language="python" if index == 0 else "sql")
         model["config"]["tags"] = []
         manifest["nodes"][model["unique_id"]] = model
@@ -277,6 +368,7 @@ def test_browser_folds_a_200_node_shop_and_shows_proven_paths(tmp_path):
     selected["nodes"][CONTACTS]["compiled_code"] = None
     for model in selected["nodes"].values():
         model["tags"] = ["ai"]
+    selected["sources"]["source.shop_demo.shop.orders"]["columns"]["id"]["meta"]["pii"] = "PII"
     selected_path = tmp_path / "selected.json"
     selected_path.write_text(json.dumps(selected))
     os.mkfifo(tmp_path / "browser-outcome")
