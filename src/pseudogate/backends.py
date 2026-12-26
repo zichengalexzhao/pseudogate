@@ -757,15 +757,33 @@ class PostgresBackend:
         with self._lock:
             started = time.monotonic()
             try:
+                conn = self._open()
                 # RawCursor sends the SQL with $1 placeholders as is and the pads, and a keyword
                 # search's digests, as bind parameters, so the SQL text never carries them.
-                with self._transaction_cursor(self._open(), self.timeout, raw=True) as cursor:
+                with self._transaction_cursor(conn, self.timeout, raw=True) as cursor:
                     sql = query.sql
-                    additions = group_additions(sql, query.tables, lambda *key: confirm_group_key(cursor, *key))
+                    probed = False
+
+                    def confirm(table: Table, keys: list[str], dependent: str) -> str | None:
+                        nonlocal probed
+                        probed = True
+                        errors = self._psycopg.errors
+                        try:
+                            # A proof error must not abort the original query's transaction.
+                            with conn.transaction():
+                                self._set_query_budget(conn, started)
+                                return confirm_group_key(cursor, table, keys, dependent)
+                        except (errors.GroupingError, errors.UndefinedTable, errors.UndefinedColumn,
+                                errors.InsufficientPrivilege):
+                            return None
+
+                    additions = group_additions(sql, query.tables, confirm)
                     if additions:
                         sql = with_group_additions(sql, additions)
                         logged = query.log_sql or query.sql
                         query.log_sql = sql if logged == query.sql else with_group_additions(logged, additions)
+                    if probed:
+                        self._set_query_budget(conn, started)
                     cursor.execute(sql, params)
                     columns = [d.name for d in cursor.description]
                     types = [d.type_code for d in cursor.description]
@@ -860,6 +878,13 @@ class PostgresBackend:
                 raise DatabaseError(str(error).strip()) from None
             finally:
                 self._end_transaction()
+
+    def _set_query_budget(self, conn, started: float) -> None:
+        remaining = self.timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            raise QueryTimeout(self.timeout)
+        conn.execute("SELECT pg_catalog.set_config('statement_timeout', %s, true)",
+                     [str(_milliseconds(remaining))], prepare=False)
 
     def _timed_out(self, error, started: float) -> bool:
         # An administrator's cancel gives 57014 too, so only a statement that ran the whole

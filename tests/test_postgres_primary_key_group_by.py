@@ -29,8 +29,11 @@ def catalog():
     'SELECT p.id, p."First Stocked", SUM(m.quantity) AS units '
     'FROM pk_group_repro.products AS p '
     'JOIN pk_group_repro.stock_moves AS m ON m.product_id = p.id',
-], ids=["single-table", "joined-aggregate"])
-@pytest.mark.parametrize("group_by", ["p.id", 'p.id, p."First Stocked"'],
+    'SELECT p.id, "First Stocked", SUM(m.quantity) AS units '
+    'FROM pk_group_repro.products AS p '
+    'JOIN pk_group_repro.stock_moves AS m ON m.product_id = p.id',
+], ids=["single-table", "joined-aggregate", "unqualified-output"])
+@pytest.mark.parametrize("group_by", ["p.id", 'p.id, "First Stocked"'],
                          ids=["primary-key-only", "explicit-grouping-control"])
 def test_postgres_groups_columns_served_through_projection(catalog, selection, group_by):
     query = f"{selection} GROUP BY {group_by}"
@@ -40,7 +43,7 @@ def test_postgres_groups_columns_served_through_projection(catalog, selection, g
 
     def confirm(table, keys, dependent):
         checks.append((table.name, keys, dependent))
-        return True
+        return "r"
 
     additions = group_additions(rewritten.sql, rewritten.tables, confirm)
     if group_by == "p.id":
@@ -54,10 +57,12 @@ def test_postgres_groups_columns_served_through_projection(catalog, selection, g
     assert isinstance(products, exp.Subquery)
     assert products.alias == "p"
     assert outer.expressions == direct.expressions
+    assert bool(products.this.args["from_"].this.args.get("only")) == (group_by == "p.id")
 
     # Postgres cannot use a base-table primary key to validate grouping at the derived-table level.
     grouped = {(column.table, column.name) for column in outer.args["group"].expressions
                if isinstance(column, exp.Column)}
+    grouped = {(owner or "p", name) for owner, name in grouped}
     assert {("p", "id"), ("p", "First Stocked")} <= grouped, sql
 
 
@@ -67,17 +72,19 @@ def test_unqualified_complete_composite_key(catalog, group_by):
     query = f'''SELECT id, "Batch", "First Stocked"
                 FROM pk_group_repro.products AS "Stock" GROUP BY {group_by}'''
     rewritten = rewrite(query, catalog, max_rows=100)
-    additions = group_additions(rewritten.sql, rewritten.tables, lambda *_: True)
-    [column] = additions
+    additions = group_additions(rewritten.sql, rewritten.tables, lambda *_: "p")
+    outer = sqlglot.parse_one(with_group_additions(rewritten.sql, additions), read="postgres")
+    *_, column = outer.args["group"].expressions
     assert (column.table, column.name) == ("Stock", "First Stocked")
     assert column.args["table"].quoted
+    assert not outer.args["from_"].this.this.args["from_"].this.args.get("only")
 
 
 @pytest.mark.parametrize("query, key_change", [
     ('SELECT id, "First Stocked" FROM pk_group_repro.products GROUP BY id', 'composite'),
     ('SELECT id, "First Stocked" FROM pk_group_repro.products GROUP BY id', 'token'),
     ('SELECT product_id, quantity FROM pk_group_repro.stock_moves GROUP BY product_id', None),
-    ('SELECT id, "First Stocked" FROM pk_group_repro.products GROUP BY GROUPING SETS ((id), ())', None),
+    ('SELECT id, "First Stocked" FROM pk_group_repro.products GROUP BY id, GROUPING SETS (())', None),
     ('SELECT p.id, p."First Stocked" FROM (SELECT id, "First Stocked" FROM pk_group_repro.products) p GROUP BY p.id', None),
 ], ids=["partial-key", "transformed-key", "foreign-key", "grouping-sets", "user-subquery"])
 def test_unproven_dependency_does_not_expand(catalog, query, key_change):
@@ -93,7 +100,27 @@ def test_unproven_dependency_does_not_expand(catalog, query, key_change):
     assert not group_additions(rewritten.sql, rewritten.tables, confirm)
 
 
+def test_ambiguous_join_output_does_not_expand(catalog):
+    catalog.tables[1].columns.append(Column("First Stocked", "DATE"))
+    query = ('SELECT p.id, "First Stocked" FROM pk_group_repro.products AS p '
+             'JOIN pk_group_repro.stock_moves AS m ON m.product_id = p.id GROUP BY p.id')
+    rewritten = rewrite(query, catalog, max_rows=100)
+
+    def confirm(*_):
+        pytest.fail("An ambiguous name does not identify a dependent column")
+
+    assert not group_additions(rewritten.sql, rewritten.tables, confirm)
+
+
 def test_database_can_decline_the_expansion(catalog):
     query = 'SELECT id, "First Stocked" FROM pk_group_repro.products GROUP BY id'
     rewritten = rewrite(query, catalog, max_rows=100)
-    assert not group_additions(rewritten.sql, rewritten.tables, lambda *_: False)
+    checks = []
+
+    def decline(table, keys, dependent):
+        checks.append((table.name, keys, dependent))
+        return None
+
+    additions = group_additions(rewritten.sql, rewritten.tables, decline)
+    assert checks == [("products", ["id"], "First Stocked")]
+    assert with_group_additions(rewritten.sql, additions) == rewritten.sql

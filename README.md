@@ -2611,7 +2611,8 @@ those are installed, and skip those checks when not. Optional suites:
   load the demo clinic into a `clinic` schema there and drop it when they end. The answer
   bench's public-run tests load a made-up pottery club into an `answer_bench_bird` schema
   there, read by a role `pseudogate_answer_bench_bird` with a password made for the run, and
-  drop both when they end. The catalog
+  drop both when they end. The primary-key grouping tests create and drop a
+  `pk_group_repro` schema for a made-up stockroom. The catalog
   reload tests create and drop the tables `refunds`, `gift_cards`, `gift_card_uses` and
   `gift_wraps` in the default schema and `charts`, `chart_visits`, `chart_scans` and
   `chart_requests` in `clinic`, add, rename and drop columns of `orders` and
