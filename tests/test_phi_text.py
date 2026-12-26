@@ -13,7 +13,9 @@ rule's test fails with that rule off. A value found in an output column the quer
 typed pieces or from letters cut out of a public column and joined, shows [personal data]
 instead of a fake.
 
-The model is not loaded here: stub finders stand in for it, and the rules run themselves.
+From the content protection plan's safe delivery part: a result shows a year and a stable
+stand-in, not a full date or keyed token. Without the extra or when the finder raises on the
+second note, neither row is delivered. Stub finders exercise delivery, not model accuracy.
 """
 
 from __future__ import annotations
@@ -21,9 +23,12 @@ from __future__ import annotations
 import base64
 import datetime
 import json
+import logging
 import pickle
 import random
+import re
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import duckdb
@@ -34,7 +39,7 @@ from bench.phi.traces import packb, packed_message
 from pseudogate import phitext
 from pseudogate.backends import Result
 from pseudogate.catalog import Column
-from pseudogate.cli import build_gateway, parse_args
+from pseudogate.cli import _close, build_gateway, parse_args
 from pseudogate.demo import CLINIC_CONFIG, build_demo_duckdb
 from pseudogate.fakes import Fakes
 from pseudogate.gateway import PERSONAL_MARK, GatewayError
@@ -1140,16 +1145,99 @@ def test_a_field_read_beside_a_table_named_like_the_column_is_refused(intake_tab
     assert refused.value.reason == "phi-text"
 
 
-def test_without_the_extra_text_is_withheld_and_the_reply_names_the_install(notes_db, tmp_path, monkeypatch):
-    gateway = _phi_gateway(*notes_db, None, tmp_path / "none.yaml", monkeypatch, extra=False)
-    try:
+PHI_RESULT_SQL = "SELECT body FROM notes ORDER BY seq"
+PHI_FIRST_NOTE = "Walks with a cane."
+PHI_SECOND_CONTEXT = "Uses a hearing aid."
+PHI_VISIT_DATE = "2025-11-03"
+PHI_RECORD_ID = "CLN-48213"
+
+
+@pytest.fixture
+def open_phi_result(tmp_path, monkeypatch):
+    db = tmp_path / "clinic_notes.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE notes (seq INTEGER, body VARCHAR)")
+        con.execute("INSERT INTO notes VALUES (1, ?), (2, ?)", [
+            PHI_FIRST_NOTE, f"Follow-up on {PHI_VISIT_DATE} for MRN {PHI_RECORD_ID}. {PHI_SECOND_CONTEXT}",
+        ])
+    audit = tmp_path / "audit.jsonl"
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(f'detect: "off"\nvalue_hints: false\npublic: [notes.seq]\naudit_log: {json.dumps(str(audit))}\n')
+    monkeypatch.setattr("pseudogate.cli.Fakes", lambda key: Fakes(key, random.Random(1)))
+
+    @contextmanager
+    def open_gateway(finder, *, extra=True):
+        gateway = _phi_gateway(db, config, finder, tmp_path / "detected.yaml", monkeypatch, extra=extra)
+        gateway.phi.today = lambda: datetime.date(2026, 12, 26)
+        try:
+            yield gateway
+        finally:
+            _close(gateway, drain_workers=True)
+
+    return open_gateway, audit
+
+
+def test_phi_result_keeps_the_year_and_reuses_an_id_stand_in(open_phi_result):
+    open_gateway, _ = open_phi_result
+    with open_gateway(Marks()) as gateway:
+        first = gateway.run_query(PHI_RESULT_SQL)
+        again = gateway.run_query(PHI_RESULT_SQL)
+
+    assert table_rows(again) == table_rows(first)
+    [[ordinary], [note]] = table_rows(first)
+    assert ordinary == PHI_FIRST_NOTE
+    assert re.fullmatch(r"Follow-up on 2025 for MRN [A-Z][0-9]{8}\. Uses a hearing aid\.", note), note
+    assert PHI_VISIT_DATE not in first + again and PHI_RECORD_ID not in first + again
+    assert "ID_" not in first + again
+
+
+def test_without_the_extra_text_is_withheld_and_the_reply_names_the_install(open_phi_result):
+    open_gateway, _ = open_phi_result
+    with open_gateway(None, extra=False) as gateway:
         listed = gateway.describe_table("notes")
         with pytest.raises(GatewayError) as refused:
-            gateway.run_query("SELECT body FROM notes")
-    finally:
-        gateway.backend.close()
+            gateway.run_query(PHI_RESULT_SQL)
+
+    reply = str(refused.value)
+    assert refused.value.reason == "phi-hidden-column"
     assert "pip install 'pseudogate[phi]'" in listed
-    assert "pip install 'pseudogate[phi]'" in str(refused.value)
+    assert "pip install 'pseudogate[phi]'" in reply
+    assert not table_rows(reply)
+    assert all(value not in listed + reply for value in (PHI_FIRST_NOTE, PHI_SECOND_CONTEXT, PHI_RECORD_ID))
+
+
+def test_phi_finder_exception_withholds_both_rows(open_phi_result, caplog):
+    class FailingFinder:
+        def find_batch(self, texts):
+            for text in texts:
+                if PHI_RECORD_ID in text:
+                    raise ValueError(f"Could not read clinic note: {text}")
+            return [[] for _ in texts]
+
+    open_gateway, audit = open_phi_result
+    with caplog.at_level(logging.INFO):
+        with open_gateway(Marks()) as gateway:
+            control = gateway.run_query(PHI_RESULT_SQL)
+        [[ordinary], [protected]] = table_rows(control)
+        assert ordinary == PHI_FIRST_NOTE and PHI_SECOND_CONTEXT in protected
+        assert PHI_RECORD_ID not in control
+
+        with open_gateway(FailingFinder()) as gateway:
+            with pytest.raises(GatewayError) as withheld:
+                gateway.run_query(PHI_RESULT_SQL)
+        reply = str(withheld.value)
+        assert reply == (
+            "The result was withheld because pseudogate could not clean the free text in it. "
+            "Select fewer text columns, or ask the person running pseudogate to check it."
+        )
+        assert not table_rows(reply)
+        assert PHI_FIRST_NOTE not in reply and PHI_SECOND_CONTEXT not in reply
+        assert "free-text cleaning failed error=ValueError" in caplog.text
+
+    audit_text = audit.read_text(encoding="utf-8")
+    assert PHI_RECORD_ID not in reply + caplog.text + audit_text
+    entries = [json.loads(line) for line in audit_text.splitlines()]
+    assert [(entry["outcome"], entry["rows"]) for entry in entries] == [("ok", 2), ("withheld", None)]
 
 
 # --- the README ----------------------------------------------------------------------------
