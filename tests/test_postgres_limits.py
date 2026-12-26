@@ -1,0 +1,166 @@
+"""Intent: VEIL-364's pool-limits part keeps Postgres read-only and bounded per transaction.
+
+Use the optional Postgres suite's demo shop. Set PSEUDOGATE_TEST_PGBOUNCER_PORT to
+also run against a transaction-mode pooler on the scratch server's host.
+"""
+
+from __future__ import annotations
+
+import os
+
+import psycopg
+import pytest
+from conftest import POSTGRES_DSN, READER_ROLE, TEST_KEY, TOP_CUSTOMER
+from psycopg.conninfo import make_conninfo
+
+from pseudogate.backends import PostgresBackend, PostgresLimitsError, QueryTimeout
+from pseudogate.catalog import Table
+from pseudogate.cli import parse_args, run_check
+from pseudogate.demo import DEMO_CONFIG
+from pseudogate.rewrite import Rewritten
+from pseudogate.tokens import TokenKey
+
+
+@pytest.fixture(params=[False, True], ids=["direct", "pooler"])
+def postgres_path(request, postgres_demo):
+    if request.param:
+        port = os.environ.get("PSEUDOGATE_TEST_PGBOUNCER_PORT")
+        if not port:
+            pytest.skip("set PSEUDOGATE_TEST_PGBOUNCER_PORT for the scratch transaction pooler")
+        return make_conninfo(postgres_demo, port=port), True
+    return postgres_demo, False
+
+
+@pytest.fixture
+def shop_read_settings(postgres_demo):
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as admin:
+        admin.execute("""
+            CREATE VIEW public.shop_read_settings AS
+            SELECT id, pg_catalog.current_setting('transaction_read_only') AS read_only,
+                   pg_catalog.current_setting('statement_timeout') AS timeout,
+                   pg_catalog.current_setting('jit') AS jit,
+                   birth_date::text AS iso_date
+            FROM public.customers WHERE id = 7
+        """)
+        try:
+            admin.execute(f"GRANT SELECT ON public.shop_read_settings TO {READER_ROLE}")
+            yield Table("public", "shop_read_settings", [])
+        finally:
+            admin.execute("DROP VIEW public.shop_read_settings")
+
+
+def test_every_postgres_read_sets_its_own_transaction_limits(postgres_path, shop_read_settings):
+    dsn, pooled = postgres_path
+    backend = PostgresBackend(dsn, timeout=10)
+    try:
+        if not pooled:
+            # Model a server session whose startup defaults did not survive. These settings
+            # are changed on the actual connection, not in the rows the assertions read.
+            with backend._conn.transaction():
+                backend._conn.execute("SET statement_timeout = 0; SET jit = on; SET DateStyle = 'SQL, DMY'")
+        key = TokenKey(TEST_KEY.encode())
+        fields = "read_only", "timeout", "jit", "iso_date"
+        sql = "SELECT read_only, timeout, jit, iso_date FROM public.shop_read_settings"
+        expected = ("on", "10s", "off", TOP_CUSTOMER["birth_date"])
+        assert backend.execute(Rewritten(sql, [], False), key, 1).rows == [expected]
+        assert backend.hint_rows(sql, 1) == [("on", "5s", "off", TOP_CUSTOMER["birth_date"])]
+        assert backend.sample(shop_read_settings, list(fields), 1) == [expected]
+        assert backend.execute(Rewritten("SHOW statement_timeout", [], False), key, 1).rows == [("10s",)]
+    finally:
+        backend.close()
+
+
+def test_a_postgres_timeout_cancels_the_query_and_the_next_read_works(postgres_path):
+    dsn, _ = postgres_path
+    key = TokenKey(TEST_KEY.encode())
+    backend = PostgresBackend(dsn, timeout=0.2)
+    try:
+        with pytest.raises(QueryTimeout) as stopped:
+            backend.execute(Rewritten("SELECT pg_sleep(2)", [], False), key, 1)
+        assert stopped.value.sqlstate == "57014"
+        query = Rewritten("SELECT id FROM public.customers WHERE id = 7", [], False)
+        assert backend.execute(query, key, 1).rows == [(TOP_CUSTOMER["id"],)]
+    finally:
+        backend.close()
+
+
+def test_check_reports_pooler_detection_and_transaction_limits(postgres_path, tmp_path):
+    dsn, pooled = postgres_path
+    report = _check(dsn, tmp_path)
+    assert report.ready
+    lines = [line for line in report.lines if line.item == "pooler"]
+    assert len(lines) == 1
+    assert lines[0].data == {"detected": pooled}
+    assert "read-only and statement timeout are set per transaction" in lines[0].text
+
+
+def test_preparation_is_disabled_on_a_pooler_and_kept_on_direct_postgres(postgres_path):
+    dsn, pooled = postgres_path
+    backend = PostgresBackend(dsn)
+    try:
+        if pooled:
+            assert backend._conn.prepare_threshold is None
+        else:
+            assert backend._conn.prepare_threshold is not None
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("setting", ["transaction_read_only", "statement_timeout"])
+def test_check_refuses_when_postgres_does_not_keep_a_transaction_limit(postgres_demo, tmp_path, monkeypatch, setting):
+    setup = PostgresBackend._transaction_cursor
+
+    def without_one_limit(self, conn, seconds, **kwargs):
+        if setting == "transaction_read_only":
+            conn.read_only = False
+        cursor = setup(self, conn, seconds, **kwargs)
+        if setting == "statement_timeout":
+            cursor.execute("SET LOCAL statement_timeout = 0")
+        return cursor
+
+    monkeypatch.setattr(PostgresBackend, "_transaction_cursor", without_one_limit)
+    report = _check(postgres_demo, tmp_path)
+    assert not report.ready
+    problems = [line.text for line in report.lines if line.status == "problem" and line.item == "database"]
+    assert len(problems) == 1
+    assert f"Postgres did not keep {setting}" in problems[0]
+    assert "pool_mode = transaction" in problems[0]
+
+
+def test_a_reopened_postgres_connection_must_verify_its_limits_again(postgres_demo, monkeypatch):
+    backend = PostgresBackend(postgres_demo)
+    setup = PostgresBackend._transaction_cursor
+
+    def without_timeout(self, conn, seconds, **kwargs):
+        cursor = setup(self, conn, seconds, **kwargs)
+        cursor.execute("SET LOCAL statement_timeout = 0")
+        return cursor
+
+    try:
+        backend._conn.close()
+        monkeypatch.setattr(PostgresBackend, "_transaction_cursor", without_timeout)
+        key = TokenKey(TEST_KEY.encode())
+        query = Rewritten("SELECT id FROM public.customers WHERE id = 7", [], False)
+        with pytest.raises(PostgresLimitsError, match="statement_timeout"):
+            backend.execute(query, key, 1)
+    finally:
+        backend.close()
+
+
+def test_an_unrelated_postgres_startup_error_is_not_retried(postgres_demo, monkeypatch):
+    connect = psycopg.connect
+    attempts = []
+
+    def record_attempt(conninfo, **kwargs):
+        attempts.append(conninfo)
+        return connect(conninfo, **kwargs)
+
+    monkeypatch.setattr(psycopg, "connect", record_attempt)
+    with pytest.raises(psycopg.OperationalError, match='database "missing_demo_shop" does not exist'):
+        PostgresBackend(make_conninfo(postgres_demo, dbname="missing_demo_shop"))
+    assert len(attempts) == 1
+
+
+def _check(dsn, folder):
+    args = parse_args(["--postgres", dsn, "--config", str(DEMO_CONFIG)], check=True)
+    return run_check(args, {"PSEUDOGATE_TOKEN_KEY": TEST_KEY}, folder, folder)

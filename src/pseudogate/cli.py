@@ -21,7 +21,7 @@ from sqlglot.errors import SqlglotError
 
 from . import __version__, connection, credentials, keystore, parts, phi
 from .audit import AuditLog
-from .backends import UnsafeRoleError
+from .backends import PostgresLimitsError, UnsafeRoleError
 from .check import HOW, Report, tables_text
 from .config import (
     DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, ConfigReadError, ConfigSyntaxError, Settings, load_settings, positive_int, query_seconds,
@@ -431,6 +431,8 @@ def startup_failure(error: BaseException, source: Source, args: argparse.Namespa
         message = connection.unreadable(name, error)
     elif isinstance(error, (UnsafeRoleError, TLSConfigError, ListenError, ConfigReadError, ConfigSyntaxError, DetectionError, ValidationError, AuditOpenError)):
         message = error.diagnostic()
+    elif isinstance(error, PostgresLimitsError):
+        message = str(error)
     elif isinstance(error, connection.InvalidStoredKey):
         message = (
             f"the token-key saved for connection {name} is shorter than 16 bytes; save another with "
@@ -536,7 +538,11 @@ def run_check(
         report.password_in_settings = _check_password_presence(source, environ)
         try:
             settings, backend, catalog = _prepare(args, environ=environ, demo_folder=demo_folder)
-            if source.kind == "mysql":
+            if source.kind == "postgres":
+                pooler = "pooler detected" if backend.pooler else "no pooler detected"
+                report.add("ok", "pooler", f"Postgres {pooler}; read-only and statement timeout are set per transaction.",
+                           detected=backend.pooler)
+            elif source.kind == "mysql":
                 # A mysql:// URL reaches MariaDB too, so the source line names what answered.
                 report.lines[0].text = describe(source, environ, backend.product)
         except Exception as error:
@@ -547,7 +553,7 @@ def run_check(
                 report.add("problem", "extras", message, missing=error.extra)
             elif isinstance(error, keystore.StoreError):
                 report.add("problem", "secrets", message, fix=_store_read_fix(error))
-            elif isinstance(error, RuntimeError) or explain(error, source, environ) is not None:
+            elif isinstance(error, (PostgresLimitsError, RuntimeError)) or explain(error, source, environ) is not None:
                 report.add("problem", "database", message)
             else:
                 report.add("problem", "config", message)
