@@ -1217,7 +1217,9 @@ def _refuse_text_set_operations(tree: exp.Expression, query_kinds: Callable[[exp
                 "phi-text",
                 f"A UNION, INTERSECT or EXCEPT that returns {rules.kind} that {rules.who} cleans runs only as "
                 "UNION ALL at the top of the query: comparing or grouping its rows would compare the raw text "
-                "with the other parts.",
+                "with the other parts. Send each input SELECT as a separate query, including any WITH clauses it needs. "
+                "Apply the set operation locally to the complete cleaned results. "
+                "Matches can differ from matches on stored values.",
             )
 
 
