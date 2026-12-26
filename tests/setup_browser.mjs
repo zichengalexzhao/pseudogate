@@ -5,7 +5,7 @@ import {spawn} from "node:child_process";
 import {closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 
-const {browser, scratch, address, expect, withhold = [], screenshots, lifetime} = JSON.parse(readFileSync(0, "utf8"));
+const {browser, scratch, address, expect, withhold = [], screenshots, lifetime, lineage} = JSON.parse(readFileSync(0, "utf8"));
 const profile = mkdtempSync(join(scratch, "setup-browser-"));
 const origin = new URL(address).origin;
 const child = spawn(browser, [
@@ -85,6 +85,59 @@ try {
   await call("Page.navigate", {url: address});
   await pageLoad;
   await view();
+  if (lineage) {
+    const result = await call("Runtime.evaluate", {expression: `new Promise(resolve => {
+      const check = () => {
+        const content = document.getElementById('lineage-content');
+        if (!content.hidden) {
+          const select = document.getElementById('lineage-column');
+          const option = [...select.options].find(item => item.textContent === 'customers.email (EMAIL)');
+          if (!option) { resolve({error: 'personal column missing'}); return; }
+          select.value = option.value;
+          select.dispatchEvent(new Event('change'));
+          const fold = document.getElementById('lineage-fold');
+          const before = {label: fold.textContent, count: document.querySelectorAll('#lineage-graph rect').length,
+            selectedEdges: document.querySelectorAll('#lineage-graph .edge.selected').length,
+            paths: document.getElementById('lineage-paths').innerText,
+            findings: [...document.querySelectorAll('#lineage-findings li')].map(item => item.textContent),
+            unknown: document.getElementById('lineage-unfollowed').innerText};
+          fold.click();
+          resolve({...before, expandedLabel: fold.textContent,
+            expandedCount: document.querySelectorAll('#lineage-graph rect').length});
+        } else if (performance.now() > 6000) resolve({error: 'lineage did not load'});
+        else requestAnimationFrame(check);
+      };
+      check();
+    })`, awaitPromise: true, returnByValue: true});
+    const observed = result.result.value;
+    assert.equal(observed.error, undefined);
+    assert.equal(observed.label, "Show 192 other models");
+    assert.equal(observed.expandedLabel, "Hide 192 other models");
+    assert.equal(observed.count, 8);
+    assert.equal(observed.selectedEdges, 3);
+    assert.equal(observed.expandedCount, 200);
+    assert.ok(observed.paths.includes("ai_customer_contacts.emails: counted · safe"));
+    assert.ok(observed.paths.includes("ai_customer_contacts.sample_email: leak"));
+    assert.ok(observed.paths.includes("ai_customer_spend.customer_key: hashed or masked · safe"));
+    assert.deepEqual(observed.findings, [
+      "ai_customer_contacts.sample_email: leak · models/ai/ai_customer_contacts.sql:5",
+      "customer_directory.display_name: leak · models/customer_directory.sql:2",
+    ]);
+    assert.ok(observed.unknown.includes("warehouse_model_000: python models cannot be followed"));
+    const {root} = await call("DOM.getDocument");
+    const {nodeId} = await call("DOM.querySelector", {nodeId: root.nodeId, selector: "#manifest-file"});
+    await call("DOM.setFileInputFiles", {nodeId, files: [lineage]});
+    const selected = await call("Runtime.evaluate", {expression: `new Promise(resolve => {
+      const check = () => {
+        const text = document.getElementById('lineage-unfollowed').innerText;
+        if (text.includes('ai_customer_contacts: no compiled SQL')) resolve(text);
+        else if (performance.now() > 8000) resolve(text);
+        else requestAnimationFrame(check);
+      };
+      check();
+    })`, awaitPromise: true, returnByValue: true});
+    assert.ok(selected.result.value.includes("ai_customer_contacts: no compiled SQL"));
+  }
   const {cookies} = await call("Network.getCookies", {urls: [origin]});
   assert.equal(cookies.length, 1);
   assert.ok(cookies[0].httpOnly && cookies[0].sameSite === "Strict");

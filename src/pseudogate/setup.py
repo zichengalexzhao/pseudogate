@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -18,12 +19,14 @@ from starlette.responses import JSONResponse, Response
 
 from . import connection, keystore
 from .check import Report
+from .labels import dbt_docs
 
 LOOPBACK = "127.0.0.1"
 IDLE_SECONDS = 15 * 60
 SAFE_METHODS = ("GET", "HEAD")
 TAB_HEADER = "x-pseudogate-tab"
 TAB_FORMAT = re.compile(r"[a-f0-9]{64}")
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
@@ -91,8 +94,45 @@ def _presence(value: bool | None) -> str:
     return "Set" if value else "Not set"
 
 
+def lineage_payload(manifest: dict, labels: list, safe: Callable[[str], str]) -> dict:
+    from . import flow
+
+    labels = labels + dbt_docs(manifest).labels
+    result = flow.check(manifest, labels)
+    data = flow.graph(result.lineage)
+    data["counted_columns"] = flow.counted_paths(manifest, labels)
+    known = {node.unique_id for node in result.lineage.nodes}
+    incomplete = {item["node"] for item in data["not_followed"]}
+    data["incomplete"] = []
+    for node in result.lineage.nodes:
+        if node.unique_id in incomplete:
+            continue
+        columns = data["columns"][node.unique_id]
+        unknown_inputs = not columns or any(column["from"] is None for column in columns)
+        unknown_parent = any(parent not in known or parent in incomplete for parent in node.depends_on)
+        if unknown_inputs or unknown_parent:
+            incomplete.add(node.unique_id)
+            data["incomplete"].append({"node": node.unique_id, "reason": "some inputs could not be followed"})
+    data["findings"] = [
+        {"table": f.table, "column": f.column, "source": f.origin.ids[0],
+         "source_column": f.origin.column, "file": f.file, "line": f.line}
+        for f in result.findings
+    ]
+
+    def redact(value):
+        if isinstance(value, str):
+            return safe(value)
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        if isinstance(value, dict):
+            return {safe(key): redact(item) for key, item in value.items()}
+        return value
+
+    return redact(data)
+
+
 class SetupPage:
-    def __init__(self, port: int, status: dict):
+    def __init__(self, port: int, status: dict, *, labels=None, safe=lambda text: text, manifest=None):
         self.hosts = {f"{name}:{port}" for name in (LOOPBACK, "localhost")}
         self.launch_token: str | None = secrets.token_urlsafe(32)
         self.session = secrets.token_urlsafe(32)
@@ -100,6 +140,9 @@ class SetupPage:
         # Cookies are shared across ports. The tab proof stays with the exact origin in sessionStorage.
         self.cookie = f"pseudogate_setup_{secrets.token_hex(8)}"
         self.status = status
+        self.labels = labels or []
+        self.safe = safe
+        self.manifest = manifest
         self.last_request = time.monotonic()
         self.assets = {
             path: (files("pseudogate").joinpath("setup_page", name).read_bytes(), media_type)
@@ -110,11 +153,14 @@ class SetupPage:
         return time.monotonic() - self.last_request >= IDLE_SECONDS
 
     async def __call__(self, scope, receive, send) -> None:
-        response = self.respond(Request(scope, receive))
+        request = Request(scope, receive)
+        response = self.respond(request)
+        if response is None:
+            response = await self.read_lineage(request)
         response.headers.update(HEADERS)
         await response(scope, receive, send)
 
-    def respond(self, request: Request) -> Response:
+    def respond(self, request: Request) -> Response | None:
         hosts = request.headers.getlist("host")
         if len(hosts) != 1 or hosts[0].lower() not in self.hosts:
             return Response(status_code=403)
@@ -126,17 +172,39 @@ class SetupPage:
                 return Response(status_code=403)
             if method == "POST" and path == "/session":
                 return self.exchange(request)
+            if method == "POST" and path == "/lineage":
+                if not self.authenticated(request):
+                    return Response(status_code=401)
+                self.last_request = time.monotonic()
+                return None
             return Response(status_code=405)
         if self.authenticated(request):
             self.last_request = time.monotonic()
             if path == "/status":
                 return JSONResponse(self.status)
-        elif path == "/status":
+            if path == "/lineage":
+                return JSONResponse(self.manifest)
+        elif path in ("/status", "/lineage"):
             return Response(status_code=401)
         if path in self.assets:
             body, media_type = self.assets[path]
             return Response(body, media_type=media_type)
         return Response(status_code=404)
+
+    async def read_lineage(self, request: Request) -> Response:
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > MAX_MANIFEST_BYTES:
+                return JSONResponse({"error": "Manifest is too large."}, status_code=413)
+        try:
+            manifest = json.loads(body)
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("nodes"), dict):
+                raise ValueError
+            data = lineage_payload(manifest, self.labels, self.safe)
+        except Exception:
+            return JSONResponse({"error": "Could not read this manifest. Run dbt compile and choose manifest.json."}, status_code=400)
+        return JSONResponse(data)
 
     def authenticated(self, request: Request) -> bool:
         cookie = request.cookies.get(self.cookie, "")
@@ -228,12 +296,12 @@ def _browser_failed() -> None:
     print("Could not open a browser. Run setup in a terminal to see its address.", file=sys.stderr)
 
 
-def serve_setup(status: dict, *, no_browser: bool) -> None:
+def serve_setup(status: dict, *, no_browser: bool, labels=None, safe=lambda text: text, manifest=None) -> None:
     # Keep the OS-assigned socket open through startup, rather than re-binding a freed port.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((LOOPBACK, 0))
         port = listener.getsockname()[1]
-        server = SetupServer(SetupPage(port, status), port, no_browser=no_browser)
+        server = SetupServer(SetupPage(port, status, labels=labels, safe=safe, manifest=manifest), port, no_browser=no_browser)
         try:
             server.run(sockets=[listener])
         except KeyboardInterrupt:

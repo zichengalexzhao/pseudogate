@@ -67,6 +67,7 @@ class Origin:
     path: tuple[str, ...]  # table names from the labeled column to where it is now
     ids: tuple[str, ...]  # the same tables' dbt unique ids
     masked: bool = False  # a hash or masking function stands between the label and here
+    counted: bool = False
 
 
 Taint = dict[tuple[str, str], Origin]  # (unique id, lower-case column) of the label -> origin
@@ -226,8 +227,9 @@ def _physical_tables(tree: exp.Expr, dialect: str | None):
 
 class _Analysis:
     def __init__(self, nodes: dict[str, Node], labels: list[Label], masking: frozenset[str], dialect: str | None,
-                 relation_paths: dict[str, RelationPath] | None = None):
+                 relation_paths: dict[str, RelationPath] | None = None, *, follow_counts: bool = False):
         self.nodes = nodes
+        self.follow_counts = follow_counts
         self.labels = labels
         self.masking = masking
         self.dialect = dialect
@@ -457,6 +459,9 @@ class _ModelAnalysis:
         if isinstance(node, exp.Column):
             return {} if isinstance(node.this, exp.Star) else self._column_taint(node, scope)
         if self._clears(node):
+            if self.analysis.follow_counts and isinstance(node, (exp.Count, exp.ApproxDistinct)):
+                return {key: replace(origin, masked=True, counted=True) for key, origin in
+                        _merge(*(self._taint(child, scope) for child in node.iter_expressions())).items()}
             return {}
         if self._masks(node):
             return _masked(_merge(*(self._taint(child, scope) for child in node.iter_expressions())))
@@ -531,6 +536,25 @@ def _personal_columns(lineage: Lineage, unique_id: str) -> list[dict]:
         }
         for name, origin in lineage.carried[unique_id]
     ]
+
+
+def counted_paths(manifest: dict, labels: list[Label], *,
+                  masking_functions: frozenset[str] = frozenset()) -> dict[str, list[dict]]:
+    """Keep explicit COUNT paths separately from the check's value-carrying lineage."""
+    nodes = _nodes(manifest)
+    analysis = _Analysis(nodes, labels, DEFAULT_MASKING_FUNCTIONS | {f.lower() for f in masking_functions},
+                         _dialect(manifest), follow_counts=True)
+    order = _order(nodes)
+    analysis.run(order)
+    return {
+        node.unique_id: [
+            {"column": name, "from": {"node": origin.ids[0], "column": origin.column, "kind": origin.kind},
+             "path": list(origin.ids)}
+            for name, taint in analysis.outputs[node.unique_id].values()
+            for origin in taint.values() if origin.counted
+        ]
+        for node in order
+    }
 
 
 def graph(lineage: Lineage) -> dict:

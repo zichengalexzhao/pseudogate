@@ -40,6 +40,25 @@
         <ul id="findings" class="findings"></ul>
         <p id="no-findings" class="muted" hidden>None reported.</p>
       </section>
+      <section class="panel" aria-labelledby="lineage-heading">
+        <h2 id="lineage-heading">Lineage</h2>
+        <p>Follow labelled personal columns through dbt models. A safe count does not return the original value, but a small group may still identify someone.</p>
+        <label for="manifest-file">Choose a dbt manifest</label>
+        <input id="manifest-file" type="file" accept=".json,application/json">
+        <p id="lineage-message" role="status">Run <code>dbt compile</code>, then choose its manifest.json.</p>
+        <div id="lineage-content" hidden>
+          <label for="lineage-column">Personal column</label>
+          <select id="lineage-column"></select>
+          <button id="lineage-fold" type="button" hidden></button>
+          <div class="graph-scroll"><svg id="lineage-graph" role="img" aria-label="dbt model dependencies and selected personal column paths"></svg></div>
+          <h3>Selected paths</h3>
+          <ul id="lineage-paths"></ul>
+          <h3>Flow findings</h3>
+          <ul id="lineage-findings"></ul>
+          <h3>Not followed</h3>
+          <ul id="lineage-unfollowed"></ul>
+        </div>
+      </section>
       <footer>Only names, counts and diagnostic guidance are shown. No database values or secrets appear here.</footer>
     </div>
   </main>
