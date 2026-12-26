@@ -226,3 +226,54 @@ def test_names_only_prepared_paging_is_text_but_the_cleaned_document_keeps_its_t
     finally:
         served.server.close()
         _close(gateway)
+
+
+@pytest.mark.parametrize("projection, cleaned", [("delivery_details", {0}), ("* EXCEPT (delivery_details)", set())])
+def test_names_only_preserves_bigquery_load_time_filter(projection, cleaned):
+    from sqlglot import exp, parse_one
+    from test_bigquery import load_time_backend
+
+    from pseudogate.catalog import Column
+    from pseudogate.detect import detect_columns
+    from pseudogate.rewrite import rewrite
+
+    catalog = load_time_backend().load_catalog([])
+    loads = next(table for table in catalog.tables if table.name == "loads")
+    loads.columns.append(Column("delivery_details", "JSON"))
+    detect_columns(catalog.tables, [], "names", False)
+    query = rewrite(f"SELECT {projection} FROM loads WHERE _PARTITIONDATE = '2026-01-02'", catalog, max_rows=10)
+    sent = parse_one(query.sql, read="bigquery")
+    predicate = sent.args["where"].this
+    partition = sent.args["from_"].this.this.expressions[-1]
+    assert isinstance(predicate, exp.EQ) and predicate.left.name == partition.alias == "pseudogate_partitiondate"
+    assert partition.this.name == "_PARTITIONDATE"
+    assert query.json_key_columns == cleaned
+
+
+@pytest.mark.parametrize("order_document", ["duckdb"], indirect=True)
+def test_names_only_can_exclude_a_document_from_a_star(tmp_path, order_document):
+    args, _ = order_document
+    [reply] = names_session(tmp_path, args, "SELECT * EXCLUDE (details, rate) FROM shipments")
+    assert not reply.is_error, text_of(reply)
+    [[email, sealed, note]] = table_rows(text_of(reply))
+    assert email == expected_token("EMAIL", TOP_CUSTOMER["email"])
+    assert sealed.startswith("METADATA_") and note == '{"first_name":"Meg"}'
+
+
+@pytest.mark.parametrize("order_document", ["postgres"], indirect=True)
+def test_names_only_leaves_unprotected_postgres_json_arrays_as_stored(tmp_path, order_document, monkeypatch):
+    import psycopg
+    from psycopg.types.json import Json, Jsonb
+
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as con:
+        con.execute("ALTER TABLE shipments ADD COLUMN arrival_windows JSON[], ADD COLUMN box_labels JSONB[]")
+        con.execute("UPDATE shipments SET arrival_windows = %s, box_labels = %s",
+                    ([Json({"day": "Friday"}), None], [Jsonb({"color": "blue"})]))
+    gateway = _open_names(tmp_path, order_document, monkeypatch)
+    try:
+        [(windows, labels, document)] = gateway.query(
+            "SELECT arrival_windows, box_labels, details FROM shipments", "run_query").rows
+    finally:
+        _close(gateway)
+    assert windows == [{"day": "Friday"}, None] and labels == [{"color": "blue"}]
+    assert json.loads(document)["shipment"]["recipients"][0]["first_name"] == expected_token("PERSON", "Kenji")

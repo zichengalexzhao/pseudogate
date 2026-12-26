@@ -2047,7 +2047,7 @@ class _NativeJsonTrace(_OutputTrace):
         visible = [(self._key(exp.to_identifier(c.name, quoted=True)), _native_json(c)) for c in table.columns if not c.hidden]
         if not visible:
             visible.append(("pseudogate_no_columns", False))
-        return visible + [(pseudo_column_alias(n), False) for n in table.pseudo_columns if ascii_lower(n) in self._pseudo]
+        return visible + [(self._key(n), False) for n in table.pseudo_columns if ascii_lower(n) in self._pseudo]
 
     def _merge_set(self, left: list, right: list) -> list:
         if _UNKNOWN in left or _UNKNOWN in right or len(left) != len(right):
@@ -2202,6 +2202,8 @@ class _NativeJsonTrace(_OutputTrace):
                     if protected:
                         raise Refused("free-text", "JSON that pseudogate cleans cannot be sorted. Sort by another column.")
         for column in tree.find_all(exp.Column):
+            if isinstance(column.parent, exp.Star) and column.arg_key == "except_":
+                continue
             if not _is_star(column) and id(column) not in set_order_keys and self._column(column):
                 phi_rules.check_json_reference(column, pieces)
         return pieces, projected

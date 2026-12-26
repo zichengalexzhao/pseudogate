@@ -6,7 +6,6 @@ Each driver is an optional extra and is imported only when its backend is used.
 from __future__ import annotations
 
 import concurrent.futures
-import json
 import logging
 import math
 import os
@@ -676,21 +675,21 @@ class PostgresBackend:
                 # RawCursor sends the SQL with $1 placeholders as is and the pads, and a keyword
                 # search's digests, as bind parameters, so the SQL text never carries them.
                 with self._psycopg.RawCursor(self._open()) as cursor:
-                    if query.json_key_columns:
-                        # Keep the digits at protected JSON positions; the default loader makes floats.
-                        from psycopg.types.string import TextLoader
-
-                        cursor.adapters.register_loader("json", TextLoader)
-                        cursor.adapters.register_loader("jsonb", TextLoader)
                     cursor.execute(query.sql, params)
                     columns = [d.name for d in cursor.description]
                     types = [d.type_code for d in cursor.description]
-                    rows = cursor.fetchmany(max_rows + 1)
                     if query.json_key_columns:
-                        ordinary_json = {i for i, oid in enumerate(types) if oid in (114, 3802)} - query.json_key_columns
-                        if ordinary_json:
-                            rows = [tuple(json.loads(v) if i in ordinary_json and v is not None else v
-                                          for i, v in enumerate(row)) for row in rows]
+                        from psycopg.adapt import Transformer
+                        from psycopg.pq import Format
+
+                        # Keep the exact digits only at protected positions, not in every JSON loader (including arrays).
+                        reader = Transformer(cursor)
+                        reader.set_pgresult(cursor.pgresult, set_loaders=False)
+                        text = cursor.adapters.types["text"].oid
+                        reader.set_loader_types([text if i in query.json_key_columns else t for i, t in enumerate(types)], Format.TEXT)
+                        rows = reader.load_rows(0, min(max_rows + 1, cursor.pgresult.ntuples), tuple)
+                    else:
+                        rows = cursor.fetchmany(max_rows + 1)
             except self._psycopg.Error as error:
                 if self._timed_out(error, started):
                     raise QueryTimeout(self.timeout) from None
