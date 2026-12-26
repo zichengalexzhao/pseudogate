@@ -1164,6 +1164,7 @@ def open_phi_result(tmp_path, monkeypatch):
     config = tmp_path / "pseudogate.yaml"
     config.write_text(f'detect: "off"\nvalue_hints: false\npublic: [notes.seq]\naudit_log: {json.dumps(str(audit))}\n')
     monkeypatch.setattr("pseudogate.cli.Fakes", lambda key: Fakes(key, random.Random(1)))
+    monkeypatch.chdir(tmp_path)
 
     @contextmanager
     def open_gateway(finder, *, extra=True):
@@ -1231,11 +1232,13 @@ def test_phi_finder_exception_withholds_both_rows(open_phi_result, caplog):
             "Select fewer text columns, or ask the person running pseudogate to check it."
         )
         assert not table_rows(reply)
-        assert PHI_FIRST_NOTE not in reply and PHI_SECOND_CONTEXT not in reply
         assert "free-text cleaning failed error=ValueError" in caplog.text
 
     audit_text = audit.read_text(encoding="utf-8")
-    assert PHI_RECORD_ID not in reply + caplog.text + audit_text
+    markers = (PHI_RECORD_ID, PHI_FIRST_NOTE, PHI_SECOND_CONTEXT)
+    assert not [marker for marker in markers if marker in reply], "reply quoted a clinic note"
+    assert not [marker for marker in markers if marker in caplog.text], "runtime log quoted a clinic note"
+    assert not [marker for marker in markers if marker in audit_text], "audit log quoted a clinic note"
     entries = [json.loads(line) for line in audit_text.splitlines()]
     assert [(entry["outcome"], entry["rows"]) for entry in entries] == [("ok", 2), ("withheld", None)]
 

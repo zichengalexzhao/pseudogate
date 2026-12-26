@@ -171,15 +171,19 @@ SHIPMENT_CANARY = "Maris Thistlewick"
 
 
 class ShipmentAnalyzer:
-    def __init__(self, *, fail: bool = False):
+    def __init__(self, *target_notes: str, fail: bool = False):
+        self.target_notes = target_notes
         self.fail = fail
+        self.seen: list[str] = []
 
     def analyze(self, *, text, **_):
-        start = text.find(SHIPMENT_CANARY)
-        if start < 0:
+        self.seen.append(text)
+        # A container with the same canary is not an analyzer hit; only the decoded note is.
+        if text not in self.target_notes:
             return []
         if self.fail:
             raise ValueError(f"Could not analyze the delivery note: {text}")
+        start = text.index(SHIPMENT_CANARY)
         return [SimpleNamespace(entity_type="PERSON", start=start, end=start + len(SHIPMENT_CANARY))]
 
 
@@ -196,11 +200,12 @@ def open_shipment_gateway(tmp_path, monkeypatch):
     config = tmp_path / "pseudogate.yaml"
     config.write_text("detect: names\nclean_free_text: true\nvalue_hints: false\n", encoding="utf-8")
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    monkeypatch.chdir(tmp_path)
 
     @contextmanager
-    def open_gateway(db, *, fail=False, audit=None):
+    def open_gateway(db, analyzer, *, audit=None):
         # Each query variant gets a fresh cleaner so a cached span cannot bypass the failure seam.
-        monkeypatch.setattr("pseudogate.cli.Detector", lambda: Detector(ShipmentAnalyzer(fail=fail)))
+        monkeypatch.setattr("pseudogate.cli.Detector", lambda: Detector(analyzer))
         args = ["--duckdb", str(db), "--config", str(config)]
         if audit is not None:
             args += ["--audit-log", str(audit)]
@@ -215,12 +220,14 @@ def open_shipment_gateway(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("boundary", ["gateway", "mcp"])
 def test_late_nested_detector_error_withholds_the_whole_reply(boundary, tmp_path, open_shipment_gateway, caplog):
-    first = {"note": "Parcel left with the neighbour."}
+    first_note = "Parcel left with the neighbour."
+    first = {"note": first_note}
+    target_note = f"Collect for {SHIPMENT_CANARY}."
 
-    def pickup(name):
-        return {"parcels": [{"events": [{"payload": ["Please hold the parcel", f"Collect for {name}."]}]}]}
+    def pickup(note):
+        return {"parcels": [{"events": [{"payload": ["Please hold the parcel", note]}]}]}
 
-    db = shipment_documents(tmp_path, json.dumps(first), json.dumps(pickup(SHIPMENT_CANARY)))
+    db = shipment_documents(tmp_path, json.dumps(first), json.dumps(pickup(target_note)))
     sql = "SELECT details FROM shipments ORDER BY parcel_no"
     audit = tmp_path / "audit.jsonl"
     safe = (
@@ -233,7 +240,7 @@ def test_late_nested_detector_error_withholds_the_whole_reply(boundary, tmp_path
             return await client.call_tool("run_query", {"sql": sql})
 
     with caplog.at_level(logging.INFO):
-        with open_shipment_gateway(db, audit=audit) as gateway:
+        with open_shipment_gateway(db, ShipmentAnalyzer(target_note), audit=audit) as gateway:
             if boundary == "mcp":
                 control = anyio.run(call, gateway)
                 assert not control.is_error
@@ -241,12 +248,12 @@ def test_late_nested_detector_error_withholds_the_whole_reply(boundary, tmp_path
                 reply = text_of(control)
             else:
                 reply = gateway.run_query(sql)
-        assert [json.loads(cell) for (cell,) in table_rows(reply)] == [
-            first, pickup(expected_token("PERSON", SHIPMENT_CANARY)),
-        ]
+        protected_note = target_note.replace(SHIPMENT_CANARY, expected_token("PERSON", SHIPMENT_CANARY))
+        assert [json.loads(cell) for (cell,) in table_rows(reply)] == [first, pickup(protected_note)]
         assert SHIPMENT_CANARY not in reply
 
-        with open_shipment_gateway(db, fail=True, audit=audit) as gateway:
+        broken = ShipmentAnalyzer(target_note, fail=True)
+        with open_shipment_gateway(db, broken, audit=audit) as gateway:
             if boundary == "mcp":
                 failure = anyio.run(call, gateway)
                 assert failure.is_error
@@ -257,7 +264,8 @@ def test_late_nested_detector_error_withholds_the_whole_reply(boundary, tmp_path
                     gateway.run_query(sql)
                 reply = wire = str(withheld.value)
         assert reply.removeprefix("Error executing tool run_query: ") == safe
-        assert first["note"] not in wire and "Please hold the parcel" not in wire
+        assert [text for text in broken.seen if text in (first_note, target_note)] == [first_note, target_note]
+        assert first_note not in wire and "Please hold the parcel" not in wire
         assert SHIPMENT_CANARY not in wire
         assert "free-text cleaning failed error=DetectionError" in caplog.text
         assert SHIPMENT_CANARY not in caplog.text
@@ -272,13 +280,11 @@ def test_late_nested_detector_error_withholds_the_whole_reply(boundary, tmp_path
 
 def test_protected_native_json_is_clean_before_clipping_and_paging(tmp_path, open_shipment_gateway):
     history = "Parcel scanned at the depot. " * 7
-    document = json.dumps({"events": [
-        f"{SHIPMENT_CANARY} requested an update.",
-        f"{history}Hold for {SHIPMENT_CANARY}.",
-    ]})
+    notes = [f"{SHIPMENT_CANARY} requested an update.", f"{history}Hold for {SHIPMENT_CANARY}."]
+    document = json.dumps({"events": notes})
     db = shipment_documents(tmp_path, document)
     cleaned = document.replace(SHIPMENT_CANARY, expected_token("PERSON", SHIPMENT_CANARY))
-    with open_shipment_gateway(db) as gateway:
+    with open_shipment_gateway(db, ShipmentAnalyzer(*notes)) as gateway:
         whole = gateway.run_query("SELECT details FROM shipments")
         page = gateway.run_query("SELECT substr(details, 198, 200) AS page FROM shipments")
 
@@ -295,7 +301,7 @@ def test_protected_native_json_keeps_distinct_cell_notices_in_pages(tmp_path, op
     history = event * (MAX_CELL_CHARS // len(event) + 1)
     over_cap = json.dumps({"history": f"Hold for {SHIPMENT_CANARY}. {history}"})
     db = shipment_documents(tmp_path, readable, unreadable, over_cap)
-    with open_shipment_gateway(db) as gateway:
+    with open_shipment_gateway(db, ShipmentAnalyzer()) as gateway:
         whole = gateway.run_query("SELECT details FROM shipments ORDER BY parcel_no")
         pages = gateway.run_query("SELECT substr(details, 2, 8) AS page FROM shipments ORDER BY parcel_no")
 
