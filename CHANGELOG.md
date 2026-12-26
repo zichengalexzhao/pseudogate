@@ -34,6 +34,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Fixed
 
+- Fresh value scans pick repeatable spread samples on DuckDB, Postgres, MySQL and MariaDB, so unchanged data no longer gets different labels and query refusals just because the sampled rows changed between starts.
 - Explicit `detect: names` now applies name rules inside stored `JSON` and `JSONB`, keeping document structure, exact numbers, and whole-column labels. Read cleaned documents whole or page them with outermost `substr`; SQL cannot extract fields before cleaning. This does not mark text columns that hold serialized JSON.
 
 ## [0.4.0] - 2026-12-25
