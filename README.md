@@ -2001,6 +2001,23 @@ it cannot read, such as an unknown option, still stops it with a usage message.
 `serve-http`, `serve-pg` and `suggest` print the line and exit with 2, since a person runs
 them and reads it.
 
+## Setup in your browser
+
+Run `pseudogate setup --demo` in your terminal to open a read-only Status page for the
+made-up shop. For your own database, use the same source and configuration options as
+[`pseudogate check`](#checking-a-setup), including `--connection NAME` for secrets saved in
+the [system store](#secret-store). Status shows the database, served tables, counts of
+columns by protection, credential presence, and warnings and problems with guidance.
+It shows no database values or secrets, and it does not edit settings, move secrets,
+or add an agent. It checks once at startup; rerun the command after changing settings.
+
+The page listens only on `127.0.0.1`, on a port picked by the operating system. The
+initial address is a one-time link for your browser; do not share it. The page removes
+its token from the address bar and keeps the session in a browser cookie. With
+`--no-browser`, open the initial address printed in your terminal yourself. Redirected
+output never contains that address. Press Ctrl-C in the terminal to stop, or let the
+page close its listener after 15 minutes without a session request.
+
 ## Seeing the value behind a token
 
 An agent's answer names people by token. `pseudogate reveal` shows you, the person who
@@ -2541,6 +2558,10 @@ loopback ports; `python tests/scratch_idp.py --port 9000` runs that provider alo
 Postgres endpoint tests also run `psql` and make a TLS certificate with `openssl` when
 those are installed, and skip those checks when not. Optional suites:
 
+- Setup browser: set `PSEUDOGATE_TEST_SETUP_BROWSER` to the path to a Chromium executable
+  and have Node.js on `PATH`. The journey starts the local page in a disposable browser
+  profile and checks the one-time link and session after reload. The default tests do not
+  need a browser.
 - Postgres: set `PSEUDOGATE_TEST_POSTGRES_DSN` to a throwaway database and a superuser
   of its server. The tests drop and recreate the demo tables and a
   `pseudogate_unserved` schema there, change its

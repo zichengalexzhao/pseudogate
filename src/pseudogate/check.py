@@ -35,6 +35,10 @@ class Line:
 @dataclass
 class Report:
     lines: list[Line] = field(default_factory=list)
+    # The browser needs presence even when check's text and JSON have no line for a missing item.
+    saved_secrets: dict[str, bool | None] = field(default_factory=dict)
+    password_in_settings: bool | None = None
+    phi_unchanged: int = 0
 
     def add(self, status: str, item: str, text: str, **data) -> None:
         assert status in STATUSES

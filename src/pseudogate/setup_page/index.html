@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>pseudogate setup</title>
+  <link rel="stylesheet" href="/setup.css">
+  <script defer src="/setup.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="mark" aria-hidden="true">p_</span><b>pseudogate</b><span>setup</span></div>
+    <span class="local">This computer only · <code>127.0.0.1</code></span>
+  </header>
+  <main>
+    <h1>Status</h1>
+    <p class="intro">See what your agent can read before you connect it. This page makes no changes.</p>
+    <noscript><p>Enable JavaScript and reopen the address from <code>pseudogate setup</code> to see the report.</p></noscript>
+    <p id="message" role="status"></p>
+    <div id="report" hidden>
+      <section class="panel" aria-labelledby="database-heading">
+        <div class="section-heading">
+          <h2 id="database-heading">Database</h2>
+          <span id="readiness" class="badge"></span>
+        </div>
+        <p id="database" class="database"></p>
+        <dl id="counts" class="counts"></dl>
+        <p id="unavailable" class="muted" hidden>Table and column information is not available.</p>
+        <h3 id="table-heading">Tables served</h3>
+        <ul id="tables" class="tables" aria-labelledby="table-heading"></ul>
+      </section>
+      <section class="panel" aria-labelledby="secret-heading">
+        <h2 id="secret-heading">Secrets</h2>
+        <dl id="secrets" class="secrets"></dl>
+        <p class="muted">Password status checks the connection address, environment and named system store entry, not driver defaults.</p>
+      </section>
+      <section class="panel" aria-labelledby="findings-heading">
+        <h2 id="findings-heading">Warnings and problems</h2>
+        <ul id="findings" class="findings"></ul>
+        <p id="no-findings" class="muted" hidden>None reported.</p>
+      </section>
+      <footer>Only names, counts and diagnostic guidance are shown. No database values or secrets appear here.</footer>
+    </div>
+  </main>
+</body>
+</html>

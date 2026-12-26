@@ -188,7 +188,7 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
             description="MCP server that gives AI agents read-only SQL access with personal data "
             "returned as stable tokens computed in the database. "
             f"Without a database option it reads {SOURCE_ENV}: {SOURCE_FORMS}. "
-            "Run `pseudogate check --help` to check a setup, "
+            "Run `pseudogate setup --help` for the local status page, `pseudogate check --help` to check in the terminal, "
             "`pseudogate install --help` to write a user-level client entry, "
             "`pseudogate serve-http --help` to serve it over HTTP with sign-in, "
             "`pseudogate serve-pg --help` to serve the same queries to Postgres clients, "
@@ -203,6 +203,16 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
     if check:
         parser.add_argument("--json", action="store_true", help="print the lines as JSON")
     parser.add_argument("--version", action="version", version=f"pseudogate {__version__}")
+    return parser.parse_args(argv)
+
+
+def parse_setup_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="pseudogate setup",
+        description="Open a read-only status page in your browser, on this computer only.",
+    )
+    _add_gateway_options(parser)
+    parser.add_argument("--no-browser", action="store_true", help="do not open the browser automatically")
     return parser.parse_args(argv)
 
 
@@ -490,7 +500,9 @@ def run_check_env(args: argparse.Namespace) -> tuple[str, int]:
     return credentials.report(found, folder.resolve(), source), int(bool(found))
 
 
-def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Report:
+def run_check(
+    args: argparse.Namespace, environ, folder: Path, home: Path, *, demo_folder: Path | None = None,
+) -> Report:
     """What the server would do with these options and this environment, as report lines.
 
     It runs the server's own startup steps, so a failure here is the one the server would
@@ -518,8 +530,10 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
 
     settings = backend = catalog = None
     if source is not None:
+        if variable := connection.PASSWORD_ENV.get(source.kind):
+            report.password_in_settings = bool(environ.get(variable)) or connection.address_password(source.kind, source.target)
         try:
-            settings, backend, catalog = _prepare(args, environ=environ)
+            settings, backend, catalog = _prepare(args, environ=environ, demo_folder=demo_folder)
             if source.kind == "mysql":
                 # A mysql:// URL reaches MariaDB too, so the source line names what answered.
                 report.lines[0].text = describe(source, environ, backend.product)
@@ -706,10 +720,12 @@ def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catal
     for table in catalog.tables:
         for column in table.columns:
             name = f"{table.display_name}.{column.name}"
-            if column.change == phi.PUBLIC:
+            if column.change == phi.VALUE:
+                report.phi_unchanged += 1
+            elif column.change == phi.PUBLIC:
                 report.add("warn", "phi", f"{name} is listed under public:, so its values reach the agent unchanged; "
                            "make sure it holds no PHI", column=name, change=column.change)
-            elif column.change != phi.VALUE:
+            else:
                 how = column.labelled or column.detected
                 by = f", {HOW.get(how, how)}" if column.change == phi.FAKE and how else ""
                 # A record number is a guess from sampled values, which the owner may need to correct.
@@ -807,7 +823,8 @@ def _check_secrets(
             # The startup checks already report failures to read items the server actually needs.
             if not any(line.item == "secrets" and line.text == text for line in report.lines):
                 report.add("warn", "secrets", text, connection=safe_name)
-            saved = {}
+            saved = dict.fromkeys(keystore.ITEMS)
+        report.saved_secrets = saved
         for item, is_set in saved.items():
             if is_set:
                 text = f"{item} for connection {safe_name} is saved in {store}{_why_not_read(item, source, environ, phi_mode)}"
@@ -1772,6 +1789,30 @@ def main(argv: list[str] | None = None) -> None:
             logger.setLevel(level)
         print(report.json() if args.json else report.text())
         raise SystemExit(0 if report.ready else 1)
+    if argv and argv[0] == "setup":
+        from .setup import serve_setup, status_payload
+
+        args = parse_setup_args(argv[1:])
+        level = logger.level
+        logger.setLevel(logging.CRITICAL + 1)
+        try:
+            with tempfile.TemporaryDirectory(prefix="pseudogate-setup-") as folder:
+                report = run_check(args, os.environ, Path.cwd(), Path.home(), demo_folder=Path(folder))
+        except KeyboardInterrupt:
+            return
+        except Exception:
+            # A provider or driver may put credentials or sampled data in an exception.
+            report = Report()
+            report.add("problem", "check", "Startup could not be checked. Verify the database and settings, then run setup again.")
+        finally:
+            logger.setLevel(level)
+
+        def safe(text: str) -> str:
+            return redact_diagnostic(text, getattr(args, "source", None), os.environ,
+                                     getattr(args, "database_password", None), args.connection)
+
+        serve_setup(status_payload(report, safe), no_browser=args.no_browser)
+        return
     if argv and argv[0] == "suggest":
         args = parse_suggest_args(argv[1:])
         try:
