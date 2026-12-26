@@ -260,6 +260,7 @@ def test_approved_format_parity_nested_documents_and_typed_cells():
         actual = json.loads(result)
         assert json.loads(actual.pop("arguments")) == json.loads(expected["arguments"])
         assert actual == {k: v for k, v in expected.items() if k != "arguments"}
+        assert actual["records"][0]["safe"][2] is True
     from decimal import Decimal
     from pseudogate.backends import Result
 
@@ -271,6 +272,7 @@ def test_approved_format_parity_nested_documents_and_typed_cells():
     result = Result(["payload"], [(typed_case["source"],)], False, types=[typed_case["type"]])
     cleaned = cleaner.clean(result, content_policy=True)
     assert cleaned.rows == [(expected_typed,)]
+    assert cleaned.rows[0][0][0]["active"] is False
     assert (cleaned.columns, cleaned.types, cleaned.truncated) == (result.columns, result.types, False)
 
 
@@ -306,7 +308,8 @@ def test_approved_format_parity_scans_field_shaped_sensitive_keys():
 
 
 def test_approved_format_parity_preserves_exact_numbers_and_handles_invalid_inputs():
-    from pseudogate.freetext import Cleaner, JSON_WITHHELD, PatternDetector, WITHHELD
+    from decimal import Decimal
+    from pseudogate.freetext import CELL_WITHHELD, MAX_CELL_CHARS, WITHHELD, Cleaner, JSON_WITHHELD, PatternDetector
     from pseudogate.tokens import TokenKey
 
     cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
@@ -317,12 +320,17 @@ def test_approved_format_parity_preserves_exact_numbers_and_handles_invalid_inpu
         assert '9007199254740993' in result
         assert '1.234567890123456789' in result
         assert '1e+300' in result
-        assert json.loads(result)["safe"][3:] == [True, None]
-        assert json.loads(result)["email"] == token
+        decoded = json.loads(result, parse_float=Decimal)
+        assert type(decoded["safe"][0]) is int and decoded["safe"][0] == 9007199254740993
+        assert type(decoded["safe"][1]) is Decimal and decoded["safe"][1] == Decimal("1.234567890123456789")
+        assert type(decoded["safe"][2]) is Decimal and decoded["safe"][2] == Decimal("1e+300")
+        assert decoded["safe"][3] is True and decoded["safe"][4] is None
+        assert decoded["email"] == token
     malformed = '{"contact": "ada@example.test"'
     assert cleaner.clean_value(malformed, content_policy=True) == malformed.replace("ada@example.test", token)
     assert cleaner.clean_value(malformed, json_keys=True, content_policy=True) == JSON_WITHHELD
-    assert cleaner.clean_value({"unsafe": b"ada@example.test"}, content_policy=True) == WITHHELD
+    assert cleaner.clean_value({"unsafe": b"ada@example.test"}, content_policy=True) == CELL_WITHHELD
+    assert cleaner.clean_value("a" * (MAX_CELL_CHARS + 1), content_policy=True) == WITHHELD
 
 
 def test_approved_format_parity_known_key_policy_does_not_change_default():
@@ -366,17 +374,50 @@ def test_approved_format_parity_backend_values_match_a_labeled_column(tmp_path):
         assert parsed["detail"] == reference
         assert json.loads(parsed["nested"]) == {"value": reference}
     assert typed == [{"message": reference, "active": False}]
+    assert typed[0]["active"] is False
     assert (cleaned.columns, cleaned.types, cleaned.truncated) == (result.columns, result.types, result.truncated)
 
 
 def test_approved_format_parity_withholds_unencodable_broad_output():
-    from pseudogate.freetext import Cleaner, JSON_WITHHELD, PatternDetector, WITHHELD
+    from pseudogate.freetext import CELL_WITHHELD, Cleaner, JSON_WITHHELD, PatternDetector
     from pseudogate.tokens import TokenKey
 
     cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
     document = '{"message":"\\ud800", "safe": 1.234567890123456789}'
-    assert cleaner.clean_value(document, content_policy=True) == WITHHELD
+    assert cleaner.clean_value(document, content_policy=True) == CELL_WITHHELD
     assert cleaner.clean_value(document, json_keys=True, content_policy=True) == JSON_WITHHELD
-    assert cleaner.clean_value([{"message": "\ud800"}], content_policy=True) == WITHHELD
-    assert cleaner.clean_value({"\ud800": "safe"}, content_policy=True) == WITHHELD
+    assert cleaner.clean_value([{"message": "\ud800"}], content_policy=True) == CELL_WITHHELD
+    assert cleaner.clean_value({"\ud800": "safe"}, content_policy=True) == CELL_WITHHELD
     assert json.loads(cleaner.clean_value('{"message":"café"}', content_policy=True)) == {"message": "café"}
+
+
+def test_approved_format_parity_keeps_typed_tuple_descendants_and_serialized_known_values():
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    token = expected_token("EMAIL", "ada@example.test")
+    typed = {"address": [{"parts": ("ada@example.test",)}]}
+    assert cleaner.clean_value(typed, content_policy=True) == {"address": [{"parts": (token,)}]}
+    nested = '{ "contact": "ada@example.test", "safe": true }'
+    for native in (False, True):
+        result = cleaner.clean_value(json.dumps({"address": nested}), json_keys=native, content_policy=True)
+        inner = json.loads(json.loads(result)["address"])
+        assert inner == {"contact": token, "safe": True}
+        assert inner["safe"] is True
+    names_only = json.loads(cleaner.clean_value(json.dumps({"address": nested}), json_keys=True))
+    assert names_only["address"] == expected_token("ADDRESS", nested)
+    cleaned = cleaner.clean_value({"address": nested}, content_policy=True)
+    assert json.loads(cleaned["address"]) == {"contact": token, "safe": True}
+
+
+def test_approved_format_parity_keeps_inspected_safe_json_spelling():
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    inner = ' { "ok" : true, "amount" : 1.0000 } '
+    text = json.dumps({"message": inner}, separators=(",", ":"))
+    assert cleaner.clean_value(text, content_policy=True) == text
+    assert json.loads(cleaner.clean_value(text, json_keys=True, content_policy=True))["message"] == inner
+    assert cleaner.clean_value({"message": inner}, content_policy=True)["message"] == inner
