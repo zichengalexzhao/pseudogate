@@ -68,9 +68,10 @@ It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
 whatever language the agent or the client is written in, and with `pseudogate serve-pg`
 it also speaks the Postgres protocol, so psql, psycopg and other Postgres clients can too.
 
-It works with DuckDB, Postgres, MySQL, MariaDB and BigQuery, and it is read-only. Emails, phone
-numbers, addresses, card numbers, IP addresses and secrets inside free-text cells, such as
-conversation logs, can be tokenized too, and names with the presidio extra (see Free text).
+It works with DuckDB, Postgres, MySQL, MariaDB and BigQuery, and it is read-only. Text selected
+for cleaning can hold tokenized emails, phone numbers, addresses, card numbers, IP addresses,
+secrets, and birth dates and IDs with explicit cues. Names in text need the presidio extra
+(see [Free text](#free-text)).
 
 Every way to connect, each with an install form and the one setting that names the database:
 
@@ -945,12 +946,13 @@ Likewise, `member ID AB-123456` gets an `ID_...` token, but `order ID AB-123456`
 These cues apply when the text reaches the cleaner; they do not mark a column for cleaning on their own.
 
 Without the presidio extra, as with a plain `uvx pseudogate`, everything in the table but
-names is found by fixed patterns, and a name inside text comes back as stored. Cleaning then
-runs on a column that value detection marks, which takes an email address or a phone number
-among its sampled values; `--clean-free-text`, which cleans every text column, still needs the
-extra. The phone pattern finds a number written with a country code (`+44 20 7946 0958`), a
-North American number with separators (`(202) 555-0142`, `202.555.0143`, `1-800-555-0199`)
-and a national number after a leading 0 (`020 7946 0959`). Ten digits with no separator, such
+names is found by fixed patterns, and a name inside text comes back as stored. Startup value
+detection can mark a column for cleaning when it samples an email address, phone number, street
+address or secret inside text. `--clean-free-text` is separate: it cleans returned text whether
+or not the scan marked the column, and still needs the extra. The phone pattern finds a number
+written with a country code (`+44 20 7946 0958`), a North American number with separators
+(`(202) 555-0142`, `202.555.0143`, `1-800-555-0199`) and a national number after a leading 0
+(`020 7946 0959`). Ten digits with no separator, such
 as `2025550106`, are not found, and neither are dates such as `05.12.2024`, clock times or
 three-part versions. A number written the way a phone number is written, such as an order
 number `0123-456-789`, is taken for one.

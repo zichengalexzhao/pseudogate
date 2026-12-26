@@ -303,28 +303,25 @@ _MONTH = (
     r"|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
 )
 # Only horizontal space separates a cue and value: a later message or line is not its answer.
-_AFTER_CUE = r"(?:[ \t]+(?:is|was)\b)?(?:[ \t]*+[:=#][ \t]*+|[ \t]++)[\"'`]?"
-_CONTEXT_END = r"(?![\w@/-]|[.:+]\w)"
-_BIRTH_DATE = re.compile(
-    rf"\b(?:DOB|birth[ \t]*date|date[ \t]+of[ \t]+birth|born(?:[ \t]+on)?)\b{_AFTER_CUE}"
-    r"(?P<v>[0-9]{4}-[0-9]{2}-[0-9]{2}"
+_AFTER_CUE = r"(?:[ \t]+(?:is|was)\b)?(?:[ \t]*+[:=#][ \t]*+|[ \t]++)(?:[#(][ \t]*+)?[\"'`]?"
+_BIRTH_CUE = r"(?:DOB|birth[ \t]*date|date[ \t]+of[ \t]+birth|born(?:[ \t]+on)?)\b"
+_BIRTH_DATE = (
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
     r"|[0-9]{1,2}(?P<sep>[-/.])[0-9]{1,2}(?P=sep)[0-9]{4}"
     rf"|{_MONTH}\.?[ \t]+[0-9]{{1,2}}(?:st|nd|rd|th)?,?[ \t]+[0-9]{{4}}"
-    rf"|[0-9]{{1,2}}(?:st|nd|rd|th)?[ \t]+{_MONTH}\.?[ \t]+[0-9]{{4}}){_CONTEXT_END}",
-    re.IGNORECASE,
+    rf"|[0-9]{{1,2}}(?:st|nd|rd|th)?[ \t]+{_MONTH}\.?[ \t]+[0-9]{{4}}"
 )
 _ID_LABEL = r"[ \t]+(?:ID|number|no\.?)(?!\w)"
-_PERSONAL_ID = re.compile(
-    rf"\b(?:member{_ID_LABEL}|medical[ \t]+record{_ID_LABEL}|MRN\b"
-    rf"|insurance(?:[ \t]+policy)?{_ID_LABEL}){_AFTER_CUE}"
-    # A bounded code with at least one digit keeps prose such as “member ID pending” out.
-    r"(?P<v>(?a:(?=[A-Z0-9-]{5,24}(?![A-Z0-9-]))(?=[A-Z0-9-]*[0-9])[A-Z0-9]+(?:-[A-Z0-9]+)*))"
-    rf"{_CONTEXT_END}",
+_ID_CUE = rf"(?:member{_ID_LABEL}|medical[ \t]+record{_ID_LABEL}|MRN\b|insurance(?:[ \t]+policy)?{_ID_LABEL})"
+# A bounded code with at least one digit keeps prose such as “member ID pending” out.
+_ID_VALUE = r"(?a:(?=[A-Z0-9-]{5,24}(?![A-Z0-9-]))(?=[A-Z0-9-]*[0-9])[A-Z0-9]+(?:-[A-Z0-9]+)*)"
+# Use one scan so the full cue-and-value ranges are ordered and never overlap.
+_CONTEXTUAL = re.compile(
+    rf"\b(?:{_BIRTH_CUE}{_AFTER_CUE}(?P<DATE>{_BIRTH_DATE})|{_ID_CUE}{_AFTER_CUE}(?P<ID>{_ID_VALUE}))"
+    r"(?![\w@/-]|[.:+]\w)",
     re.IGNORECASE,
 )
-# The result cleaner uses these cues once it reaches a cell. Startup sampling is a separate step.
-_CLEANING_PATTERNS = (*_PATTERNS, ("DATE", _BIRTH_DATE), ("ID", _PERSONAL_ID))
-CLEANING_KINDS = frozenset(CLEANING_ENTITY_KINDS.values()) | frozenset(kind for kind, _ in _CLEANING_PATTERNS)
+CLEANING_KINDS = frozenset(CLEANING_ENTITY_KINDS.values()) | frozenset(kind for kind, _ in _PATTERNS) | {"DATE", "ID"}
 
 # A JSON object key that looks like a field name, such as role, content or tool_calls, is kept as it
 # is. Any other key, such as a person's name used as a key, is cleaned like a value.
@@ -375,14 +372,17 @@ def outside_tokens(spans, text: str) -> list:
     a span of its own, without the spaces and punctuation between them. A part with fewer than
     two letters or digits, such as the s of "PERSON_0123456789abcdef's", is no value.
     """
-    tokens = [m.span() for m in TOKEN_IN_TEXT.finditer(text)]
-    ends = [end for _, end in tokens]
+    return _outside_ranges(spans, text, [m.span() for m in TOKEN_IN_TEXT.finditer(text)])
+
+
+def _outside_ranges(spans, text: str, ranges: list[tuple[int, int]]) -> list:
+    ends = [end for _, end in ranges]
     out = []
     for span in spans:
         edges = [span.start]
         i = bisect.bisect_right(ends, span.start)
-        while i < len(tokens) and tokens[i][0] < span.end:
-            edges += [max(tokens[i][0], span.start), min(tokens[i][1], span.end)]
+        while i < len(ranges) and ranges[i][0] < span.end:
+            edges += [max(ranges[i][0], span.start), min(ranges[i][1], span.end)]
             i += 1
         if len(edges) == 1:
             out.append(span)
@@ -788,13 +788,23 @@ class Cleaner:
 
     def _find(self, text: str) -> tuple[Span, ...]:
         found: list[Span] = []
-        for kind, pattern in _CLEANING_PATTERNS:
+        for kind, pattern in _PATTERNS:
             for match in pattern.finditer(text):
                 start, end = match.span("v") if "v" in pattern.groupindex else match.span()
                 found.append(Span(start, end, kind))
         for start, end in chunks(text):
             for span in self.detector.spans(text[start:end], CLEANING_ENTITY_KINDS):
                 found.append(Span(start + span.start, start + span.end, span.kind))
+        cues = list(_CONTEXTUAL.finditer(text))
+        if cues:
+            # A wide hit can sweep up a cue, as when an address recognizer treats an MRN as a ZIP.
+            # Keep secrets whole even when a cue looks like part of one.
+            found = [span for span in found if span.kind == "SECRET"] + _outside_ranges(
+                (span for span in found if span.kind != "SECRET"), text, [m.span() for m in cues]
+            )
+            for match in cues:
+                kind = "DATE" if match["DATE"] is not None else "ID"
+                found.append(Span(*match.span(kind), kind))
         return _merge(found, text)
 
     def _replace(self, text: str, spans: tuple[Span, ...], names: _Names, mark: str | None = None) -> str:

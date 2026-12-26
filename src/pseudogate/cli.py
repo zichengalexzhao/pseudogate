@@ -144,8 +144,8 @@ def _add_gateway_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--clean-free-text",
         action="store_true",
-        help="replace names, emails, phone numbers, addresses, card numbers, IP addresses and secrets "
-        "inside text cells, JSON text included, with tokens (needs the presidio extra)",
+        help="tokenize personal data and secrets in returned text, including JSON; recognizes birth dates and IDs "
+        "with explicit cues (needs the presidio extra; separate from startup value detection)",
     )
     parser.add_argument(
         "--phi",

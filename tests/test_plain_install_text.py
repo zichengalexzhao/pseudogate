@@ -35,6 +35,15 @@ def test_the_demo_note_returns_tokens_for_the_phone_and_the_email(presidio_missi
     ]
 
 
+def test_clean_free_text_help_distinguishes_returned_text_from_sampling(capsys):
+    with pytest.raises(SystemExit) as finished:
+        parse_args(["--help"])
+    assert finished.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "in returned text, including JSON; recognizes birth dates and IDs with explicit cues" in help_text
+    assert "separate from startup value detection" in help_text
+
+
 def test_check_no_longer_reports_the_note_as_stored(presidio_missing, capsys, monkeypatch):
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
     with pytest.raises(SystemExit) as finished:

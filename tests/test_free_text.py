@@ -178,13 +178,14 @@ def test_overlapping_spans_keep_the_first_and_longest():
     assert [(s.kind, text[s.start : s.end]) for s in spans] == [("EMAIL", "Kenji Bauer@example.com")]
 
 
-# Approved content-based protection plan, part 1: pair the same value in personal and ordinary text.
 CONTEXTUAL_SPAN_CASES = [
     ("DATE", "04/16/1986", "My DOB is {}.", "The order shipped on {}."),
+    ("DATE", "04/16/1986", "DOB: ({}).", "Shipped on ({})."),
     ("DATE", "1986-04-16", "Birth date: {}.", "The shipment date is {}."),
     ("DATE", "April 16, 1986", "I was born on {}.", "The shop opened on {}."),
     ("DATE", "16 Apr 1986", "Date of birth: '{}'.", "The shop opened on '{}'."),
     ("ID", "AB-123456", "My member ID is {}.", "Order ID {} shipped."),
+    ("ID", "AB-123456", "Member ID: #{}.", "Order ID: #{}."),
     ("ID", "0048123095", "Medical record number: {}.", "Inventory number: {}."),
     ("ID", "MR-482039", "MRN #{}.", "Order ID {} shipped."),
     ("ID", "PLN-1842-9035", "Insurance policy number: {}.", "Inventory number: {}."),
@@ -211,7 +212,7 @@ def test_contextual_spans_require_an_adjacent_whole_value(no_spans):
     cleaner = Cleaner(TokenKey(TEST_KEY.encode()), no_spans)
     text = (
         "04/16/1986, AB-123456. DOB checked; shipment date: 04/16/1986. "
-        "DOB:\n04/16/1986. Member ID pending. Insurance ID AB-123456@example.com. "
+        "DOB: (\n04/16/1986). Member ID: #\nAB-123456. Member ID pending. Insurance ID AB-123456@example.com. "
         "MRN: MR-482039/review. DOB: 1986-04-16/archive."
     )
     assert cleaner.clean_text(text) == text
@@ -233,17 +234,32 @@ def test_contextual_spans_keep_the_whole_date_over_a_nested_name_guess():
     assert cleaner.clean_text(text) == f"Born on {date}. Insurance ID: {email}."
 
 
+def test_contextual_spans_keep_independent_address_and_medical_record_tokens(no_spans):
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), no_spans)
+    address, record = "12 Maple Street", "12345"
+    assert cleaner.clean_text(f"{address}, MRN {record}") == (
+        f"{expected_token('ADDRESS', address)}, MRN {expected_token('ID', record)}"
+    )
+
+
+def test_contextual_spans_do_not_split_an_existing_secret(no_spans):
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), no_spans)
+    block = "-----BEGIN PRIVATE KEY-----\nDOB: 04/16/1986\n-----END PRIVATE KEY-----"
+    assert cleaner.clean_text(f"Pasted block: {block}") == f"Pasted block: {expected_token('SECRET', block)}"
+
+
 def test_contextual_spans_match_explicitly_labeled_columns(no_spans, tmp_path, monkeypatch):
     path = tmp_path / "intake.duckdb"
+    combined = "My DOB is {}. My member ID is {}. I have lupus."
+    date, member = "04/16/1986", "AB-123456"
+    inputs = [
+        (seq, personal.format(value), value if kind == "DATE" else None, value if kind == "ID" else None)
+        for seq, (kind, value, personal, _) in enumerate(CONTEXTUAL_SPAN_CASES)
+    ]
+    inputs.append((len(inputs), combined.format(date, member), date, member))
     with duckdb.connect(str(path)) as con:
         con.execute("CREATE TABLE intake (seq INTEGER, body VARCHAR, birth_value VARCHAR, reference_value VARCHAR)")
-        con.executemany(
-            "INSERT INTO intake VALUES (?, ?, ?, ?)",
-            [
-                (seq, personal.format(value), value if kind == "DATE" else None, value if kind == "ID" else None)
-                for seq, (kind, value, personal, _) in enumerate(CONTEXTUAL_SPAN_CASES)
-            ],
-        )
+        con.executemany("INSERT INTO intake VALUES (?, ?, ?, ?)", inputs)
     config = tmp_path / "pseudogate.yaml"
     config.write_text(
         "detect: off\nvalue_hints: false\npersonal:\n  intake.birth_value: DATE\n  intake.reference_value: ID\n",
@@ -259,6 +275,8 @@ def test_contextual_spans_match_explicitly_labeled_columns(no_spans, tmp_path, m
     for kind, value, personal, _ in CONTEXTUAL_SPAN_CASES:
         token = expected_token(kind, value)
         expected.append((personal.format(token), token if kind == "DATE" else None, token if kind == "ID" else None))
+    date_token, member_token = expected_token("DATE", date), expected_token("ID", member)
+    expected.append((combined.format(date_token, member_token), date_token, member_token))
     assert rows == expected
 
 
