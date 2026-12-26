@@ -260,23 +260,46 @@ def test_approved_format_parity_nested_documents_and_typed_cells():
         actual = json.loads(result)
         assert json.loads(actual.pop("arguments")) == json.loads(expected["arguments"])
         assert actual == {k: v for k, v in expected.items() if k != "arguments"}
-    with duckdb.connect() as con:
-        typed = con.execute("SELECT [{'message': 'ada@example.test', 'count': 7::BIGINT, 'active': false, 'extra': NULL::VARCHAR}]").fetchone()[0]
-    assert cleaner.clean_value(typed, content_policy=True) == [{"message": token, "count": 7, "active": False, "extra": None}]
+    from pseudogate.backends import Result
+
+    typed_case = cases["typed"]
+    expected_typed = typed_case["expected"]
+    expected_typed[0]["message"] = token
+    result = Result(["payload"], [(typed_case["source"],)], False, types=[typed_case["type"]])
+    cleaned = cleaner.clean(result, content_policy=True)
+    assert cleaned.rows == [(expected_typed,)]
+    assert (cleaned.columns, cleaned.types, cleaned.truncated) == (result.columns, result.types, False)
 
 
 def test_approved_format_parity_dynamic_key_collision_and_known_key():
     from pseudogate.freetext import Cleaner, PatternDetector
     from pseudogate.tokens import TokenKey
 
+    from pathlib import Path
+
     cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
     token = expected_token("EMAIL", "ada@example.test")
-    source = {"ada@example.test": "first", token: "second", "email": "ada@example.test"}
-    expected = [(token, "first"), (f"{token} (2)", "second"), ("email", token)]
+    case = json.loads((Path(__file__).parent / "fixtures/format_parity/cases.json").read_text())["collision"]
+    source = {k.replace(case["replacement"], token): v for k, v in case["source"].items()}
+    expected = [(k.replace(case["replacement"], token), v) for k, v in case["expected_pairs"]]
     for native in (False, True):
         result = cleaner.clean_value(json.dumps(source), json_keys=native, content_policy=True)
         assert list(json.loads(result).items()) == expected
     assert cleaner.clean_value("Email: ada@example.test", content_policy=True) == f"Email: {token}"
+
+
+def test_approved_format_parity_scans_field_shaped_sensitive_keys():
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    secret = "sk_test_1234567890abcdef"
+    token = expected_token("SECRET", secret)
+    source = json.dumps({secret: "first", token: "second"})
+    for native in (False, True):
+        result = cleaner.clean_value(source, json_keys=native, content_policy=True)
+        assert list(json.loads(result).items()) == [(token, "first"), (f"{token} (2)", "second")]
+    assert secret in cleaner.clean_value(source, json_keys=True)
 
 
 def test_approved_format_parity_preserves_exact_numbers_and_handles_invalid_inputs():
@@ -309,3 +332,35 @@ def test_approved_format_parity_known_key_policy_does_not_change_default():
     assert json.loads(cleaner.clean_value(source, content_policy=True)) == {"national_id": token}
     assert json.loads(cleaner.clean_value(source, json_keys=True, content_policy=True)) == {"national_id": token}
     assert json.loads(cleaner.clean_value(source)) == {"national_id": "ABC-8726"}
+
+
+def test_approved_format_parity_backend_values_match_a_labeled_column(tmp_path):
+    from sqlglot import exp
+    from pseudogate.backends import DuckDBBackend
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.rewrite import Rewritten
+    from pseudogate.tokens import TokenKey, token_sql
+
+    path = tmp_path / "parity.duckdb"
+    document = '{"detail":"ada@example.test","nested":"{\\"value\\":\\"ada@example.test\\"}"}'
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE docs (email VARCHAR, text_doc VARCHAR, native_doc JSON, typed STRUCT(message VARCHAR, active BOOLEAN)[])")
+        con.execute("INSERT INTO docs VALUES (?, ?, ?::JSON, [{'message': ?, 'active': false}])", [
+            "ada@example.test", document, document, "ada@example.test"
+        ])
+    key = TokenKey(TEST_KEY.encode())
+    labeled = token_sql(exp.column("email"), "EMAIL", "duckdb").sql(dialect="duckdb")
+    backend = DuckDBBackend(str(path))
+    try:
+        result = backend.execute(Rewritten(sql=f"SELECT {labeled} AS email, text_doc, native_doc, typed FROM docs", tables=[], uses_key=True), key, 10)
+    finally:
+        backend.close()
+    cleaned = Cleaner(key, PatternDetector()).clean(result, only=frozenset({1, 2, 3}), json_keys_at=frozenset({2}), content_policy=True)
+    reference, text, native, typed = cleaned.rows[0]
+    assert reference == expected_token("EMAIL", "ada@example.test")
+    for document in (text, native):
+        parsed = json.loads(document)
+        assert parsed["detail"] == reference
+        assert json.loads(parsed["nested"]) == {"value": reference}
+    assert typed == [{"message": reference, "active": False}]
+    assert (cleaned.columns, cleaned.types, cleaned.truncated) == (result.columns, result.types, result.truncated)
