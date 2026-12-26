@@ -43,8 +43,8 @@ def test_check_no_longer_reports_the_note_as_stored(presidio_missing, capsys, mo
     assert finished.value.code == 0
     assert [line for line in out if "main.support_notes.note" in line] == [
         "ok      text: main.support_notes.note: email addresses, phone numbers, card numbers, IP addresses, street "
-        "addresses and secrets inside the text become tokens, detected by its values; names inside it come back as "
-        "stored, as they are found only with the presidio extra"
+        "addresses, secrets, and birth dates and IDs with explicit cues inside the text become tokens, detected by "
+        "its values; names inside it come back as stored, as they are found only with the presidio extra"
     ]
     assert out[-1] == "ready: an MCP client can start pseudogate with these settings"
 

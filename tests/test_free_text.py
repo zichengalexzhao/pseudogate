@@ -35,6 +35,7 @@ from __future__ import annotations
 import sys
 from types import SimpleNamespace
 
+import duckdb
 import pytest
 from conftest import TEST_KEY, TOP_CUSTOMER, expected_token, open_gateway, table_rows
 
@@ -175,6 +176,90 @@ def test_overlapping_spans_keep_the_first_and_longest():
     )
     spans = Detector(analyzer).find(text)
     assert [(s.kind, text[s.start : s.end]) for s in spans] == [("EMAIL", "Kenji Bauer@example.com")]
+
+
+# Approved content-based protection plan, part 1: pair the same value in personal and ordinary text.
+CONTEXTUAL_SPAN_CASES = [
+    ("DATE", "04/16/1986", "My DOB is {}.", "The order shipped on {}."),
+    ("DATE", "1986-04-16", "Birth date: {}.", "The shipment date is {}."),
+    ("DATE", "April 16, 1986", "I was born on {}.", "The shop opened on {}."),
+    ("DATE", "16 Apr 1986", "Date of birth: '{}'.", "The shop opened on '{}'."),
+    ("ID", "AB-123456", "My member ID is {}.", "Order ID {} shipped."),
+    ("ID", "0048123095", "Medical record number: {}.", "Inventory number: {}."),
+    ("ID", "MR-482039", "MRN #{}.", "Order ID {} shipped."),
+    ("ID", "PLN-1842-9035", "Insurance policy number: {}.", "Inventory number: {}."),
+]
+
+
+@pytest.fixture
+def no_spans():
+    return Detector(SimpleNamespace(analyze=lambda **_: []))
+
+
+@pytest.mark.parametrize(("kind", "value", "personal", "ordinary"), CONTEXTUAL_SPAN_CASES)
+def test_contextual_spans_replace_only_the_personal_use(no_spans, kind, value, personal, ordinary):
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), no_spans)
+    personal_raw, benign = personal.format(value), ordinary.format(value)
+    personal_clean = personal.format(expected_token(kind, value))
+    assert cleaner.clean_text(personal_raw) == personal_clean
+    assert cleaner.clean_text(benign) == benign
+    assert cleaner.clean_text(f"{personal_raw} {benign}") == f"{personal_clean} {benign}"
+    assert cleaner.clean_text(f"{benign} {personal_raw}") == f"{benign} {personal_clean}"
+
+
+def test_contextual_spans_require_an_adjacent_whole_value(no_spans):
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), no_spans)
+    text = (
+        "04/16/1986, AB-123456. DOB checked; shipment date: 04/16/1986. "
+        "DOB:\n04/16/1986. Member ID pending. Insurance ID AB-123456@example.com. "
+        "MRN: MR-482039/review. DOB: 1986-04-16/archive."
+    )
+    assert cleaner.clean_text(text) == text
+
+
+def test_contextual_spans_keep_the_whole_date_over_a_nested_name_guess():
+    text = "Born on April 16, 1986. Insurance ID: april16@example.com."
+    month_start = text.index("April")
+    email_start = text.index("april16")
+    analyzer = SimpleNamespace(
+        analyze=lambda **_: [
+            SimpleNamespace(entity_type="PERSON", start=month_start, end=month_start + len("April")),
+            SimpleNamespace(entity_type="EMAIL_ADDRESS", start=email_start, end=len(text) - 1),
+        ]
+    )
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), Detector(analyzer))
+    date = expected_token("DATE", "April 16, 1986")
+    email = expected_token("EMAIL", "april16@example.com")
+    assert cleaner.clean_text(text) == f"Born on {date}. Insurance ID: {email}."
+
+
+def test_contextual_spans_match_explicitly_labeled_columns(no_spans, tmp_path, monkeypatch):
+    path = tmp_path / "intake.duckdb"
+    with duckdb.connect(str(path)) as con:
+        con.execute("CREATE TABLE intake (seq INTEGER, body VARCHAR, birth_value VARCHAR, reference_value VARCHAR)")
+        con.executemany(
+            "INSERT INTO intake VALUES (?, ?, ?, ?)",
+            [
+                (seq, personal.format(value), value if kind == "DATE" else None, value if kind == "ID" else None)
+                for seq, (kind, value, personal, _) in enumerate(CONTEXTUAL_SPAN_CASES)
+            ],
+        )
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(
+        "detect: off\nvalue_hints: false\npersonal:\n  intake.birth_value: DATE\n  intake.reference_value: ID\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: no_spans)
+    gateway = open_gateway("duckdb", str(path), "--config", str(config), "--clean-free-text", monkeypatch=monkeypatch)
+    try:
+        rows = gateway.query("SELECT body, birth_value, reference_value FROM intake ORDER BY seq", "test").rows
+    finally:
+        gateway.backend.close()
+    expected = []
+    for kind, value, personal, _ in CONTEXTUAL_SPAN_CASES:
+        token = expected_token(kind, value)
+        expected.append((personal.format(token), token if kind == "DATE" else None, token if kind == "ID" else None))
+    assert rows == expected
 
 
 def test_a_detector_error_says_only_its_class():

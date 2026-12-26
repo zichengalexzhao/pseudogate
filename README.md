@@ -934,10 +934,15 @@ what it finds with a token:
 | US-style street addresses, with the city, state and ZIP code written after them; PO boxes | `ADDRESS_...` |
 | Card numbers that pass the card checksum, and the four digits after "card ending" or "last four" | `CARD_...` |
 | IPv4 and IPv6 addresses | `IP_...` |
+| Numeric or written dates after a birth cue such as `DOB` or `born on` | `DATE_...` |
+| Codes after an explicit member, medical record or insurance ID cue | `ID_...` |
 | API keys with a known prefix (OpenAI, Anthropic, Langfuse, AWS, GitHub, Stripe, Google, Slack, Hugging Face), JSON web tokens, bearer tokens, private key blocks, the password in `user:password@host`, and values after `password=`, `api_key:` and the like | `SECRET_...` |
 
-A name, email or phone token is the token that value gets in a labeled column, so
-`PERSON_a01d006d94631ace` in a note is the same person as in `customers.full_name`.
+A name, email, phone, birth date or ID token is the token the same value gets in a
+column labeled with that kind. Birth dates and IDs keep their spelling when tokenized:
+`DOB: 04/16/1986` gets a `DATE_...` token, but `shipped on 04/16/1986` does not.
+Likewise, `member ID AB-123456` gets an `ID_...` token, but `order ID AB-123456` does not.
+These cues apply when the text reaches the cleaner; they do not mark a column for cleaning on their own.
 
 Without the presidio extra, as with a plain `uvx pseudogate`, everything in the table but
 names is found by fixed patterns, and a name inside text comes back as stored. Cleaning then

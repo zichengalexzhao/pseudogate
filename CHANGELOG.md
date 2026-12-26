@@ -35,6 +35,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Fixed
 
+- Cleaned free text now tokenizes values after explicit birth-date, member ID, medical record and insurance ID cues. The cues leave an identical shipment date or ordinary order ID unchanged.
 - Explicit `detect: names` now applies name rules inside stored `JSON` and `JSONB`, keeping document structure, exact numbers, and whole-column labels. Read cleaned documents whole or page them with outermost `substr`; SQL cannot extract fields before cleaning. This does not mark text columns that hold serialized JSON.
 
 ## [0.4.0] - 2026-12-25

@@ -1,11 +1,10 @@
 """Find personal data in free text and replace it with tokens.
 
 The gateway uses it to give each name, email address and phone number the token the same
-value gets in a labeled column, and to tokenize street addresses, card numbers, IP addresses
-and secrets as well. ``pseudogate suggest`` and value detection use its name, email and phone
-finder. Presidio runs in this process on rows already read, so no text goes to a service.
-Without the presidio extra, PatternDetector finds email addresses, phone numbers, card
-numbers and IP addresses by fixed patterns instead, and no names.
+value gets in a labeled column. It also tokenizes street addresses, card numbers, IP addresses,
+secrets, and birth dates and IDs with explicit cues. ``pseudogate suggest`` and value detection
+use its name, email and phone finder. Presidio runs on rows already read, so no text goes to a
+service. Without the presidio extra, the cleaner uses only fixed patterns and finds no names.
 """
 
 from __future__ import annotations
@@ -47,8 +46,10 @@ MAX_CELL_CHARS = 200_000
 WITHHELD = "[withheld: text too long to clean]"
 # Texts whose spans are kept, by hash, so text repeated across rows, such as a system prompt, is read once.
 CACHE_ENTRIES = 4096
-# What cleaning replaces without the presidio extra: PatternDetector's kinds and the _PATTERNS below.
-PATTERN_FINDS = "email addresses, phone numbers, card numbers, IP addresses, street addresses and secrets"
+PATTERN_FINDS = (
+    "email addresses, phone numbers, card numbers, IP addresses, street addresses, secrets, "
+    "and birth dates and IDs with explicit cues"
+)
 # What the agent and the owner are told when PatternDetector cleans text.
 NAMES_NEED_PRESIDIO = (
     "Names inside text are found only with the presidio extra, which this server runs without. A name not "
@@ -297,7 +298,33 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
         ),
     ),
 ]
-CLEANING_KINDS = frozenset(CLEANING_ENTITY_KINDS.values()) | frozenset(kind for kind, _ in _PATTERNS)
+_MONTH = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?"
+    r"|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+# Only horizontal space separates a cue and value: a later message or line is not its answer.
+_AFTER_CUE = r"(?:[ \t]+(?:is|was)\b)?(?:[ \t]*+[:=#][ \t]*+|[ \t]++)[\"'`]?"
+_CONTEXT_END = r"(?![\w@/-]|[.:+]\w)"
+_BIRTH_DATE = re.compile(
+    rf"\b(?:DOB|birth[ \t]*date|date[ \t]+of[ \t]+birth|born(?:[ \t]+on)?)\b{_AFTER_CUE}"
+    r"(?P<v>[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"|[0-9]{1,2}(?P<sep>[-/.])[0-9]{1,2}(?P=sep)[0-9]{4}"
+    rf"|{_MONTH}\.?[ \t]+[0-9]{{1,2}}(?:st|nd|rd|th)?,?[ \t]+[0-9]{{4}}"
+    rf"|[0-9]{{1,2}}(?:st|nd|rd|th)?[ \t]+{_MONTH}\.?[ \t]+[0-9]{{4}}){_CONTEXT_END}",
+    re.IGNORECASE,
+)
+_ID_LABEL = r"[ \t]+(?:ID|number|no\.?)(?!\w)"
+_PERSONAL_ID = re.compile(
+    rf"\b(?:member{_ID_LABEL}|medical[ \t]+record{_ID_LABEL}|MRN\b"
+    rf"|insurance(?:[ \t]+policy)?{_ID_LABEL}){_AFTER_CUE}"
+    # A bounded code with at least one digit keeps prose such as “member ID pending” out.
+    r"(?P<v>(?a:(?=[A-Z0-9-]{5,24}(?![A-Z0-9-]))(?=[A-Z0-9-]*[0-9])[A-Z0-9]+(?:-[A-Z0-9]+)*))"
+    rf"{_CONTEXT_END}",
+    re.IGNORECASE,
+)
+# The result cleaner uses these cues once it reaches a cell. Startup sampling is a separate step.
+_CLEANING_PATTERNS = (*_PATTERNS, ("DATE", _BIRTH_DATE), ("ID", _PERSONAL_ID))
+CLEANING_KINDS = frozenset(CLEANING_ENTITY_KINDS.values()) | frozenset(kind for kind, _ in _CLEANING_PATTERNS)
 
 # A JSON object key that looks like a field name, such as role, content or tool_calls, is kept as it
 # is. Any other key, such as a person's name used as a key, is cleaned like a value.
@@ -761,7 +788,7 @@ class Cleaner:
 
     def _find(self, text: str) -> tuple[Span, ...]:
         found: list[Span] = []
-        for kind, pattern in _PATTERNS:
+        for kind, pattern in _CLEANING_PATTERNS:
             for match in pattern.finditer(text):
                 start, end = match.span("v") if "v" in pattern.groupindex else match.span()
                 found.append(Span(start, end, kind))
