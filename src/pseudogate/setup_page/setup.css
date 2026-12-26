@@ -108,3 +108,23 @@ h3 { font-size: 0.95rem; }
 .findings p { margin-top: 0.2rem; }
 .muted, footer { font-size: 0.875rem; margin-top: 0.3rem; }
 footer { padding: 0.15rem 0 0; }
+#lineage-heading + p { margin: 0.3rem 0 0.8rem; color: var(--muted); }
+#manifest-file, #lineage-column, #lineage-fold:not([hidden]) { display: block; max-width: 100%; margin: 0.3rem 0 0.8rem; font: inherit; }
+#lineage-message:not(:empty) { margin: 0.6rem 0; }
+#lineage-content h3 { margin-top: 1rem; }
+#lineage-content ul { margin: 0.35rem 0; padding-left: 1.3rem; }
+.graph-scroll { max-width: 100%; max-height: 38rem; overflow: auto; border: 1px solid var(--edge); border-radius: 0.5rem; }
+#lineage-graph { display: block; max-width: none; font: 13px system-ui, sans-serif; }
+.edge { stroke: var(--edge); stroke-width: 2; }
+.edge.selected { stroke: var(--fg); stroke-width: 3; }
+.arrow.normal { fill: var(--edge); }
+.arrow.selected { fill: var(--fg); }
+.graph-node rect { fill: var(--bg); stroke: var(--edge); }
+.graph-node.leak rect { stroke: var(--problem); stroke-width: 2; }
+.graph-node.unknown rect { stroke: var(--warn); stroke-dasharray: 4 3; }
+.node-name { fill: var(--fg); font-weight: 600; }
+.node-state { fill: var(--muted); font-size: 12px; }
+.graph-node.leak .node-state { fill: var(--problem); }
+.graph-node.unknown .node-state { fill: var(--warn); }
+.graph-node.leak.unknown rect { stroke: var(--problem); }
+.graph-node.leak.unknown .node-state { fill: var(--problem); }

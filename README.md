@@ -2012,6 +2012,18 @@ columns by protection, credential presence, and warnings and problems with guida
 It shows no database values or secrets, and it does not edit settings, move secrets,
 or add an agent. It checks once at startup; rerun the command after changing settings.
 
+The Lineage section shows dbt dependencies and the paths of labelled personal columns.
+Set `dbt_manifest` in the configuration, pass `--dbt-manifest`, or choose a manifest on
+the page after running `dbt compile`. Pick a personal column to highlight its traced
+paths. AI-facing outputs show leaks with the same file and line as `pseudogate flow`,
+or show a hash or a count as safe when the analysis follows that path. A safe count
+does not return the original value, but a small group may still identify someone. Models
+that cannot be followed are listed separately; absence of a finding does not establish that
+those paths are safe. Models with no traced personal columns and no unknown inputs are
+folded behind a count. The page reads the selected manifest in memory and does not save
+it. Manifests are limited
+to 16 MiB.
+
 The page listens only on `127.0.0.1`, on a port picked by the operating system. The
 initial address is a one-time link for your browser; do not share it. The page removes
 its token from the address bar. Reload the tab that setup opened; it holds proof for

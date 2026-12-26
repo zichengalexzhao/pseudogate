@@ -5,7 +5,7 @@ import {spawn} from "node:child_process";
 import {closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 
-const {browser, scratch, address, expect, withhold = [], screenshots, lifetime} = JSON.parse(readFileSync(0, "utf8"));
+const {browser, scratch, address, expect, withhold = [], screenshots, lifetime, lineage} = JSON.parse(readFileSync(0, "utf8"));
 const profile = mkdtempSync(join(scratch, "setup-browser-"));
 const origin = new URL(address).origin;
 const child = spawn(browser, [
@@ -85,6 +85,124 @@ try {
   await call("Page.navigate", {url: address});
   await pageLoad;
   await view();
+  if (lineage) {
+    const result = await call("Runtime.evaluate", {expression: `new Promise(resolve => {
+      const check = () => {
+        const content = document.getElementById('lineage-content');
+        if (!content.hidden) {
+          const select = document.getElementById('lineage-column');
+          const warningNode = () => [...document.querySelectorAll('#lineage-graph g.graph-node')].find(node =>
+            node.querySelector('.node-name').textContent === 'cross_warning');
+          const states = node => [...node.querySelectorAll('.state-label')].map(item => item.textContent).join(' | ');
+          const defaultWarning = states(warningNode());
+          const defaultWarningClass = warningNode().getAttribute('class');
+          const option = [...select.options].find(item => item.textContent === 'customers.email (EMAIL)');
+          if (!option) { resolve({error: 'personal column missing'}); return; }
+          select.value = option.value;
+          select.dispatchEvent(new Event('change'));
+          const fold = document.getElementById('lineage-fold');
+          const nodes = [...document.querySelectorAll('#lineage-graph g.graph-node')];
+          const named = name => nodes.find(node => node.querySelector('.node-name').textContent === name);
+          const x = name => Number(named(name).querySelector('rect').getAttribute('x'));
+          const conditionEdge = [...document.querySelectorAll('#lineage-graph .edge')].find(edge =>
+            edge.dataset.from === named('stg_customers_alt').dataset.node && edge.dataset.to === named('ai_customer_contacts').dataset.node);
+          const before = {label: fold.textContent, count: nodes.length, defaultWarning, defaultWarningClass,
+            conditionEdge: conditionEdge && conditionEdge.classList.contains('selected'),
+            selectedEdges: [...document.querySelectorAll('#lineage-graph .edge.selected')].map(edge => {
+              const name = id => nodes.find(node => node.dataset.node === id).querySelector('.node-name').textContent;
+              return name(edge.dataset.from) + ' → ' + name(edge.dataset.to);
+            }).sort(),
+            width: Number(document.getElementById('lineage-graph').getAttribute('width')),
+            contactsX: x('ai_customer_contacts'), directoryX: x('customer_directory'),
+            warningState: states(named('cross_warning')), mixedState: states(named('cross_mixed')),
+            mixedCountState: states(named('cross_mixed_count')),
+            labelWidths: [...document.querySelectorAll('#lineage-graph .state-label, #lineage-graph .node-name, #lineage-graph .node-column')].map(item => item.getComputedTextLength()),
+            wideNameTitle: [...document.querySelectorAll('#lineage-graph g.graph-node title')].map(item => item.textContent).find(text => text.startsWith('WWWWWWWWWWWWWWWWWWWWWWWW:')),
+            wideColumnTitle: named('cross_mixed').querySelector('title').textContent,
+            paths: document.getElementById('lineage-paths').innerText,
+            dependencies: document.getElementById('lineage-dependencies').innerText,
+            findings: [...document.querySelectorAll('#lineage-findings li')].map(item => item.textContent),
+            unknown: document.getElementById('lineage-unfollowed').innerText};
+          select.value = [...select.options].find(item => item.textContent === 'customers.full_name (PERSON)').value;
+          select.dispatchEvent(new Event('change'));
+          const updated = [...document.querySelectorAll('#lineage-graph g.graph-node')];
+          const directory = updated.find(node => node.querySelector('.node-name').textContent === 'customer_directory');
+          before.partial = states(directory);
+          before.partialClass = directory.getAttribute('class');
+          before.otherLeak = states(updated.find(node => node.querySelector('.node-name').textContent === 'ai_customer_contacts'));
+          before.otherWarning = states(warningNode());
+          fold.click();
+          resolve({...before, expandedLabel: fold.textContent,
+            expandedCount: document.querySelectorAll('#lineage-graph rect').length});
+        } else if (performance.now() > 6000) resolve({error: 'lineage did not load'});
+        else requestAnimationFrame(check);
+      };
+      check();
+    })`, awaitPromise: true, returnByValue: true});
+    const observed = result.result.value;
+    assert.equal(observed.error, undefined);
+    assert.equal(observed.label, "Show 184 other models");
+    assert.equal(observed.expandedLabel, "Hide 184 other models");
+    assert.equal(observed.count, 16);
+    assert.equal(observed.conditionEdge, false, "a condition-only dependency was highlighted");
+    assert.deepEqual(observed.selectedEdges, [
+      "cross_left → cross_final", "cross_merge → cross_left", "cross_merge → cross_right", "cross_right → cross_final",
+      "customers → stg_customers", "customers → stg_customers_alt", "stg_customers → ai_customer_contacts",
+      "stg_customers → ai_customer_spend", "stg_customers → cross_merge", "stg_customers → cross_mixed", "stg_customers → cross_mixed_count", "stg_customers → cross_warning", "stg_customers_alt → cross_merge",
+    ]);
+    assert.ok(observed.width <= 1260, `folded graph was ${observed.width}px wide`);
+    assert.ok(observed.directoryX > observed.contactsX, "AI dependency ran backwards");
+    assert.equal(observed.partial, "leak · not followed");
+    assert.equal(observed.warningState, "masked warning");
+    assert.equal(observed.mixedState, "masked warning · leak | masked safe | flow warning");
+    assert.equal(observed.mixedCountState, "leak · not followed");
+    assert.ok(observed.labelWidths.every(width => width <= 190), `a graph label exceeded its node: ${observed.labelWidths}`);
+    assert.ok(observed.wideNameTitle.startsWith("WWWWWWWWWWWWWWWWWWWWWWWW:"));
+    assert.ok(observed.wideColumnTitle.includes("wwwwwwwwwwwwwwwwwwwwwwww"));
+    assert.equal(observed.defaultWarning, "flow warning");
+    assert.equal(observed.otherWarning, "flow warning");
+    assert.ok(observed.defaultWarningClass.includes('unknown') && !observed.defaultWarningClass.includes('leak'));
+    assert.equal(observed.otherLeak, "masked safe | other leak");
+    assert.ok(observed.partialClass.includes('leak') && observed.partialClass.includes('unknown'));
+    assert.equal(observed.expandedCount, 200);
+    assert.ok(observed.paths.includes("ai_customer_contacts.emails: counted · safe"));
+    assert.ok(observed.paths.includes("ai_customer_contacts.sample_email: leak"));
+    assert.ok(observed.paths.includes("ai_customer_spend.customer_key: hashed or masked · safe"));
+    assert.ok(observed.paths.includes("customers.email → stg_customers → ai_customer_contacts"));
+    assert.ok(observed.paths.includes("customers.email → stg_customers → ai_customer_spend"));
+    assert.ok(observed.paths.includes("cross_warning.email: hashed or masked · traced · flow warning"));
+    assert.ok(observed.paths.includes("customers.email → stg_customers → cross_warning"));
+    const finalPaths = observed.paths.split("\n").filter(line => line.startsWith("cross_final.email:"));
+    assert.equal(finalPaths.length, 1, "model edges invented crossover routes");
+    assert.ok(finalPaths[0].includes("customers.email → stg_customers → cross_merge → cross_left → cross_final"));
+    assert.ok(observed.dependencies.includes("cross_merge → cross_right"));
+    assert.ok(observed.dependencies.includes("cross_left → cross_final"));
+    assert.ok(observed.findings.includes("ai_customer_contacts.sample_email: leak · models/ai/ai_customer_contacts.sql:5"));
+    assert.ok(observed.findings.includes("customer_directory.display_name: leak · models/customer_directory.sql:2"));
+    assert.equal(observed.findings.length, 8);
+    assert.ok(observed.findings.includes("cross_warning.email: flow warning · raw path not followed · models/staging/stg_customers.sql:1"));
+    assert.ok(observed.unknown.includes("WWWWWWWWWWWWWWWWWWWWWWWW: python models cannot be followed"));
+    assert.ok(observed.paths.includes("cross_mixed_count.mixed_email: leak"));
+    assert.ok(!observed.paths.includes("cross_mixed_count.mixed_email: counted"));
+    assert.ok(observed.paths.includes("cross_mixed_count.untraced_count: not followed"));
+    const {root} = await call("DOM.getDocument");
+    const {nodeId} = await call("DOM.querySelector", {nodeId: root.nodeId, selector: "#manifest-file"});
+    await call("DOM.setFileInputFiles", {nodeId, files: [lineage]});
+    const selected = await call("Runtime.evaluate", {expression: `new Promise(resolve => {
+      const check = () => {
+        const text = document.getElementById('lineage-unfollowed').innerText;
+        if (text.includes('ai_customer_contacts: no compiled SQL')) resolve(text);
+        else if (performance.now() > 8000) resolve(text);
+        else requestAnimationFrame(check);
+      };
+      check();
+    })`, awaitPromise: true, returnByValue: true});
+    assert.ok(selected.result.value.includes("ai_customer_contacts: no compiled SQL"));
+    const foldVisibility = await call("Runtime.evaluate", {expression: `({hidden: document.getElementById('lineage-fold').hidden,
+      display: getComputedStyle(document.getElementById('lineage-fold')).display})`, returnByValue: true});
+    assert.equal(foldVisibility.result.value.hidden, true);
+    assert.equal(foldVisibility.result.value.display, "none");
+  }
   const {cookies} = await call("Network.getCookies", {urls: [origin]});
   assert.equal(cookies.length, 1);
   assert.ok(cookies[0].httpOnly && cookies[0].sameSite === "Strict");

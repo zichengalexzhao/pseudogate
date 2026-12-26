@@ -67,9 +67,14 @@ class Origin:
     path: tuple[str, ...]  # table names from the labeled column to where it is now
     ids: tuple[str, ...]  # the same tables' dbt unique ids
     masked: bool = False  # a hash or masking function stands between the label and here
+    counted: bool = False
+    edges: frozenset[tuple[str, str]] = frozenset()
+    ends: frozenset[str] = frozenset()
+    proven: bool = True
+    path_masked: bool = False
 
 
-Taint = dict[tuple[str, str], Origin]  # (unique id, lower-case column) of the label -> origin
+Taint = dict[tuple[str, str, bool], Origin]  # label identity and whether the value was counted
 
 
 @dataclass(frozen=True)
@@ -80,6 +85,7 @@ class Finding:
     why_ai_facing: str
     file: str
     line: int
+    node_id: str = ""
 
     @property
     def key(self) -> tuple[str, str, str, str]:
@@ -113,6 +119,7 @@ class Lineage:
     carried: dict[str, list[tuple[str, Origin]]]  # unique id -> (its column, the label that column carries)
     not_followed: list[tuple[Node, str]]  # (node, reason)
     dialect: str | None = None
+    counted: dict[str, list[tuple[str, Origin]]] | None = None
 
     def is_leak(self, unique_id: str, origin: Origin) -> bool:
         return unique_id in self.ai and not origin.masked
@@ -226,8 +233,9 @@ def _physical_tables(tree: exp.Expr, dialect: str | None):
 
 class _Analysis:
     def __init__(self, nodes: dict[str, Node], labels: list[Label], masking: frozenset[str], dialect: str | None,
-                 relation_paths: dict[str, RelationPath] | None = None):
+                 relation_paths: dict[str, RelationPath] | None = None, *, trace: bool = False):
         self.nodes = nodes
+        self.trace = trace
         self.labels = labels
         self.masking = masking
         self.dialect = dialect
@@ -260,10 +268,10 @@ class _Analysis:
                 computed.setdefault(self.column_key(column), (column, {}))
             outputs: dict[str, tuple[str, Taint]] = {}
             for key, (name, taint) in computed.items():
-                taint = {k: _through(o, node) for k, o in taint.items()}
+                taint = {k: _through(o, node, trace=self.trace) for k, o in taint.items()}
                 label = self.own_label(node, name)
                 if label:
-                    taint.setdefault((node.unique_id, self.column_key(label.column)), label)
+                    taint.setdefault((node.unique_id, self.column_key(label.column), False), label)
                 outputs[key] = (name, taint)
             self.outputs[node.unique_id] = outputs
 
@@ -296,10 +304,15 @@ def _unreadable(error: SqlglotError) -> str:
     return "could not read its SQL"
 
 
-def _through(origin: Origin, node: Node) -> Origin:
+def _through(origin: Origin, node: Node, *, trace: bool) -> Origin:
     if origin.ids[-1] == node.unique_id:
         return origin
-    return replace(origin, path=origin.path + (node.name,), ids=origin.ids + (node.unique_id,))
+    if not trace or not origin.proven:
+        return replace(origin, path=origin.path + (node.name,), ids=origin.ids + (node.unique_id,))
+    ends = origin.ends or frozenset({origin.ids[-1]})
+    edges = origin.edges | {(parent, node.unique_id) for parent in ends if parent != node.unique_id}
+    return replace(origin, path=origin.path + (node.name,), ids=origin.ids + (node.unique_id,),
+                   edges=frozenset(edges), ends=frozenset({node.unique_id}))
 
 
 def _merge(*taints: Taint) -> Taint:
@@ -307,13 +320,38 @@ def _merge(*taints: Taint) -> Taint:
     merged: Taint = {}
     for taint in taints:
         for key, origin in taint.items():
-            if key not in merged or (merged[key].masked and not origin.masked):
+            if key not in merged:
                 merged[key] = origin
+            else:
+                previous = merged[key]
+                chosen = origin if previous.masked and not origin.masked else previous
+                proven = [item for item in (previous, origin) if item.proven]
+                if proven and (previous.edges or origin.edges or previous.ends or origin.ends or
+                               not previous.proven or not origin.proven):
+                    route = next((item for item in proven if not item.path_masked), proven[0])
+                    merged[key] = replace(chosen, path=route.path, ids=route.ids, proven=True,
+                                          path_masked=route.path_masked,
+                                          edges=frozenset().union(*(item.edges for item in proven)),
+                                          ends=frozenset().union(*(item.ends or frozenset({item.ids[-1]}) for item in proven)))
+                else:
+                    merged[key] = chosen
     return merged
 
 
+def _value_provenance(merged: Taint, values: Taint) -> Taint:
+    result = {}
+    for key, origin in merged.items():
+        source = values.get(key)
+        if source is not None and source.proven:
+            result[key] = replace(origin, path=source.path, ids=source.ids, edges=source.edges, ends=source.ends,
+                                  proven=True, path_masked=source.path_masked)
+        else:
+            result[key] = replace(origin, edges=frozenset(), ends=frozenset(), proven=False)
+    return result
+
+
 def _masked(taint: Taint) -> Taint:
-    return {key: replace(origin, masked=True) for key, origin in taint.items()}
+    return {key: replace(origin, masked=True, path_masked=True) for key, origin in taint.items()}
 
 
 class _ModelAnalysis:
@@ -395,6 +433,9 @@ class _ModelAnalysis:
                     (name, _merge(taint, *(arm[i][1] for arm in arms[1:] if i < len(arm))))
                     for i, (name, taint) in enumerate(first)
                 ]
+                if self.analysis.trace and not isinstance(scope.expression, exp.Union):
+                    result = [(name, _value_provenance(taint, first[i][1]))
+                              for i, (name, taint) in enumerate(result)]
         else:
             result = []
             for projection in scope.expression.expressions:
@@ -457,6 +498,10 @@ class _ModelAnalysis:
         if isinstance(node, exp.Column):
             return {} if isinstance(node.this, exp.Star) else self._column_taint(node, scope)
         if self._clears(node):
+            if self.analysis.trace and isinstance(node, (exp.Count, exp.ApproxDistinct)):
+                inputs = _merge(*(self._taint(child, scope) for child in node.iter_expressions()))
+                return _merge(*({(key[0], key[1], True): replace(origin, masked=True, path_masked=True, counted=True)}
+                                for key, origin in inputs.items()))
             return {}
         if self._masks(node):
             return _masked(_merge(*(self._taint(child, scope) for child in node.iter_expressions())))
@@ -479,26 +524,24 @@ def follow(
     *,
     ai_tags: tuple[str, ...] = DEFAULT_AI_TAGS,
     masking_functions: frozenset[str] = frozenset(),
+    _trace: bool = False,
 ) -> Lineage:
     """Every node and the personal columns it carries, masked or not."""
-    return _follow(manifest, _nodes(manifest), labels, ai_tags, masking_functions)
+    return _follow(manifest, _nodes(manifest), labels, ai_tags, masking_functions, trace=_trace)
 
 
 def _follow(manifest: dict, nodes: dict[str, Node], labels: list[Label], ai_tags: tuple[str, ...],
-            masking_functions: frozenset[str], *, relation_paths: dict[str, RelationPath] | None = None) -> Lineage:
+            masking_functions: frozenset[str], *, relation_paths: dict[str, RelationPath] | None = None,
+            trace: bool = False) -> Lineage:
     analysis = _Analysis(nodes, labels, DEFAULT_MASKING_FUNCTIONS | {f.lower() for f in masking_functions},
-                         _dialect(manifest), relation_paths)
+                         _dialect(manifest), relation_paths, trace=trace)
     order = _order(nodes)
     analysis.run(order)
-    carried = {
-        node.unique_id: [
-            (name, origin)
-            for name, taint in analysis.outputs[node.unique_id].values()
-            for origin in taint.values()
-        ]
-        for node in order
-    }
-    return Lineage(order, _ai_facing(manifest, nodes, set(ai_tags)), carried, analysis.not_followed, analysis.dialect)
+    carried = {node.unique_id: [(name, origin) for name, taint in analysis.outputs[node.unique_id].values()
+                                for origin in taint.values() if not trace or not origin.counted] for node in order}
+    counted = ({node.unique_id: [(name, origin) for name, taint in analysis.outputs[node.unique_id].values()
+                                 for origin in taint.values() if origin.counted] for node in order} if trace else None)
+    return Lineage(order, _ai_facing(manifest, nodes, set(ai_tags)), carried, analysis.not_followed, analysis.dialect, counted)
 
 
 def check(
@@ -507,11 +550,12 @@ def check(
     *,
     ai_tags: tuple[str, ...] = DEFAULT_AI_TAGS,
     masking_functions: frozenset[str] = frozenset(),
+    _trace: bool = False,
 ) -> Result:
     """Every personal column that reaches an AI-facing table without being masked."""
-    lineage = follow(manifest, labels, ai_tags=ai_tags, masking_functions=masking_functions)
+    lineage = follow(manifest, labels, ai_tags=ai_tags, masking_functions=masking_functions, _trace=_trace)
     findings = [
-        Finding(node.name, name, origin, lineage.ai[node.unique_id], node.file, _line(node, name))
+        Finding(node.name, name, origin, lineage.ai[node.unique_id], node.file, _line(node, name), node.unique_id)
         for node in lineage.nodes
         for name, origin in lineage.carried[node.unique_id]
         if lineage.is_leak(node.unique_id, origin)

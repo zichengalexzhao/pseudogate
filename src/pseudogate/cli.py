@@ -1872,7 +1872,7 @@ def main(argv: list[str] | None = None) -> None:
         print(report.json() if args.json else report.text())
         raise SystemExit(0 if report.ready else 1)
     if argv and argv[0] == "setup":
-        from .setup import serve_setup, status_payload
+        from .setup import MAX_MANIFEST_BYTES, lineage_payload, serve_setup, status_payload
 
         args = parse_setup_args(argv[1:])
         level = logger.level
@@ -1893,7 +1893,31 @@ def main(argv: list[str] | None = None) -> None:
             return redact_diagnostic(text, getattr(args, "source", None), os.environ,
                                      getattr(args, "database_password", None), args.connection)
 
-        serve_setup(status_payload(report, safe), no_browser=args.no_browser)
+        settings = _readable_settings(args)
+        labels_error = settings is None
+        try:
+            labels = labels_from_config(settings.personal) if settings else []
+        except ValueError:
+            labels = []
+            labels_error = True
+        manifest_path = args.dbt_manifest or (settings.dbt_manifest if settings else None)
+        lineage = {"error": "Could not load lineage labels. Check the configuration and run setup again."} if labels_error else None
+        if manifest_path and not labels_error:
+            try:
+                import json
+
+                with Path(manifest_path).open("rb") as stream:
+                    content = stream.read(MAX_MANIFEST_BYTES + 1)
+                if len(content) > MAX_MANIFEST_BYTES:
+                    raise ValueError
+                manifest = json.loads(content)
+                if not isinstance(manifest, dict) or not isinstance(manifest.get("nodes"), dict):
+                    raise ValueError
+                lineage = lineage_payload(manifest, labels, safe)
+            except Exception:
+                lineage = {"error": "Could not read the configured manifest. Run dbt compile or choose manifest.json."}
+        serve_setup(status_payload(report, safe), no_browser=args.no_browser, labels=labels, safe=safe,
+                    manifest=lineage, labels_error=labels_error)
         return
     if argv and argv[0] == "suggest":
         args = parse_suggest_args(argv[1:])
