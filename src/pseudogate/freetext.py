@@ -703,13 +703,24 @@ class Cleaner:
     def clean_text(self, text: str, mark: str | None = None) -> str:
         return self.clean_value(text, mark)
 
-    def clean_value(self, value, mark: str | None = None, *, json_keys: bool = False):
+    def clean_value(self, value, mark: str | None = None, *, json_keys: bool = False, content_policy: bool = False):
         """A cell with its text, nested text and JSON cleaned; a cell over MAX_CELL_CHARS is withheld whole.
 
         The cell is read twice: first to find every full name in it, then to replace, so a lone
         first or last name anywhere in the cell takes the token of its full name. With ``mark``,
         each value found becomes the mark instead of its token.
         """
+        def supported(item):
+            if item is None or isinstance(item, (str, bool, int, float, _JsonNumber)):
+                return True
+            if isinstance(item, (list, tuple)):
+                return all(supported(v) for v in item)
+            if isinstance(item, dict):
+                return all(isinstance(k, str) and supported(v) for k, v in item.items())
+            return False
+
+        if content_policy and not json_keys and not supported(value):
+            return WITHHELD
         if _text_size(value) > MAX_CELL_CHARS:
             return json.dumps(WITHHELD) if json_keys else WITHHELD
         if json_keys:
@@ -757,17 +768,21 @@ class Cleaner:
             kind = kind_for_name(key) if isinstance(key, str) else None
             return named_value(value, kind) if kind and not isinstance(value, dict) else WALK_ON
 
-        if not json_keys:
+        if not json_keys and not content_policy:
             walk(value, collect)
             return walk(value, replace)
         try:
-            _Walk(collect, None, False, None, True).parsed(value)
-            replacement = _Walk(replace, keyed, False, None, True)
+            collector = _Walk(collect, None, content_policy, None, True)
+            replacement = _Walk(replace, keyed, content_policy, None, True)
+            if not json_keys:
+                collector.cell(value)
+                return replacement.cell(value)
+            collector.parsed(value)
             cleaned = _dump_native_json(replacement.parsed(value))
             cleaned.encode("utf-8")  # A database may store an unpaired surrogate in a JSON escape.
             return cleaned
         except (UnicodeError, RecursionError):
-            return JSON_WITHHELD
+            return JSON_WITHHELD if json_keys else WITHHELD
 
     def clean(
         self,
@@ -777,6 +792,7 @@ class Cleaner:
         mark: str | None = None,
         mark_at: frozenset[int] | None = frozenset(),
         json_keys_at: frozenset[int] = frozenset(),
+        content_policy: bool = False,
     ) -> Result:
         """Clean every column, or only the columns at the positions in ``only``. At the positions
         in ``mark_at``, each value found becomes ``mark``. At the positions in ``json_keys_at``,
@@ -784,7 +800,8 @@ class Cleaner:
         rows = [
             tuple(
                 self.clean_value(
-                    v, mark if mark_at is None or i in mark_at else None, json_keys=i in json_keys_at
+                    v, mark if mark_at is None or i in mark_at else None, json_keys=i in json_keys_at,
+                    content_policy=content_policy,
                 ) if only is None or i in only else v
                 for i, v in enumerate(row)
             )

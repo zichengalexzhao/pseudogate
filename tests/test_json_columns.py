@@ -241,3 +241,71 @@ def test_phi_mode_samples_no_json_column(clinic_duckdb, monkeypatch):
     scanned = read_saved(DETECTED_FILE[0]).scanned["main.patients"]
     assert "notes" in scanned and "intake" not in scanned
     assert refusal.value.reason == "phi-text"
+
+
+def test_approved_format_parity_nested_documents_and_typed_cells():
+    from pathlib import Path
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cases = json.loads((Path(__file__).parent / "fixtures/format_parity/cases.json").read_text())
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    token = expected_token("EMAIL", "ada@example.test")
+    source = cases["nested"]["source"]
+    expected = cases["nested"]["expected"]
+    expected["records"][0]["message"] = f"Email: {token}"
+    expected["arguments"] = json.dumps({"contact": token, "items": [False, 42]}, separators=(",", ":"))
+    for native in (False, True):
+        result = cleaner.clean_value(json.dumps(source), json_keys=native, content_policy=True)
+        actual = json.loads(result)
+        assert json.loads(actual.pop("arguments")) == json.loads(expected["arguments"])
+        assert actual == {k: v for k, v in expected.items() if k != "arguments"}
+    with duckdb.connect() as con:
+        typed = con.execute("SELECT [{'message': 'ada@example.test', 'count': 7::BIGINT, 'active': false, 'extra': NULL::VARCHAR}]").fetchone()[0]
+    assert cleaner.clean_value(typed, content_policy=True) == [{"message": token, "count": 7, "active": False, "extra": None}]
+
+
+def test_approved_format_parity_dynamic_key_collision_and_known_key():
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    token = expected_token("EMAIL", "ada@example.test")
+    source = {"ada@example.test": "first", token: "second", "email": "ada@example.test"}
+    expected = [(token, "first"), (f"{token} (2)", "second"), ("email", token)]
+    for native in (False, True):
+        result = cleaner.clean_value(json.dumps(source), json_keys=native, content_policy=True)
+        assert list(json.loads(result).items()) == expected
+    assert cleaner.clean_value("Email: ada@example.test", content_policy=True) == f"Email: {token}"
+
+
+def test_approved_format_parity_preserves_exact_numbers_and_handles_invalid_inputs():
+    from pseudogate.freetext import Cleaner, JSON_WITHHELD, PatternDetector, WITHHELD
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    token = expected_token("EMAIL", "ada@example.test")
+    source = '{"safe": [9007199254740993, 1.234567890123456789, 1e+300, true, null], "email": "ada@example.test"}'
+    for native in (False, True):
+        result = cleaner.clean_value(source, json_keys=native, content_policy=True)
+        assert '9007199254740993' in result
+        assert '1.234567890123456789' in result
+        assert '1e+300' in result
+        assert json.loads(result)["safe"][3:] == [True, None]
+        assert json.loads(result)["email"] == token
+    malformed = '{"contact": "ada@example.test"'
+    assert cleaner.clean_value(malformed, content_policy=True) == malformed.replace("ada@example.test", token)
+    assert cleaner.clean_value(malformed, json_keys=True, content_policy=True) == JSON_WITHHELD
+    assert cleaner.clean_value({"unsafe": b"ada@example.test"}, content_policy=True) == WITHHELD
+
+
+def test_approved_format_parity_known_key_policy_does_not_change_default():
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    source = '{"national_id": "ABC-8726"}'
+    token = expected_token("ID", "ABC-8726")
+    assert json.loads(cleaner.clean_value(source, content_policy=True)) == {"national_id": token}
+    assert json.loads(cleaner.clean_value(source, json_keys=True, content_policy=True)) == {"national_id": token}
+    assert json.loads(cleaner.clean_value(source)) == {"national_id": "ABC-8726"}
