@@ -360,10 +360,50 @@ def test_person_v1_reads_current_rows_with_the_real_connection_limits(shop):
                       "truncated": result.truncated, "connection_settings": settings.rows[0], "customers_left": count}))
 
 
-def test_person_v1_times_out_on_the_duckdb_query(shop):
+def test_person_v1_times_out_on_the_duckdb_query(shop, monkeypatch):
     shop.write_text(shop.read_text() + "query_timeout: 0.02\n")
-    with pytest.raises(editor_person.PersonError) as error:
-        editor_person.read_duckdb("SELECT sum(sin(i + customer_id)) FROM orders CROSS JOIN range(100000) AS n(i)")
+    entered, interrupted, cancelled = Event(), Event(), Event()
+    open_duckdb = editor_person._open_duckdb
+
+    class Connection:
+        def __init__(self, path):
+            self.connection = open_duckdb(path)
+            self.connection.create_function("wait_for_interrupt", self.wait, ["BIGINT"], "BIGINT", side_effects=True)
+
+        def wait(self, value):
+            entered.set()
+            if not interrupted.wait(5):
+                raise RuntimeError("Deadline did not interrupt the running query")
+            return value
+
+        def interrupt(self):
+            try:
+                assert entered.wait(5), "Query did not start"
+                self.connection.interrupt()
+            finally:
+                interrupted.set()
+
+        def execute(self, sql):
+            try:
+                return self.connection.execute(sql)
+            except duckdb.InterruptException:
+                cancelled.set()
+                raise
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.connection.close()
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(editor_person, "_open_duckdb", Connection)
+        with pytest.raises(editor_person.PersonError) as error:
+            editor_person.read_duckdb("SELECT sum(wait_for_interrupt(i)) FROM range(10000) AS n(i)")
+    assert entered.is_set() and interrupted.is_set() and cancelled.is_set()
     assert error.value.code == "timeout"
     assert editor_person.read_duckdb("SELECT 1").rows == ((1,),)
     print(f"Over-budget person read: {error.value.code}; subsequent read succeeded.")
