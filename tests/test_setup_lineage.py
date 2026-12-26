@@ -383,20 +383,24 @@ def test_browser_folds_a_200_node_shop_and_shows_proven_paths(tmp_path):
          'select sha256(a.email) as email from "shop"."main"."stg_customers" a '
          'except select b.email from "shop"."main"."stg_customers_alt" b'),
         ("cross_mixed", [STAGING, alternate["unique_id"]],
-         'select sha256(a.email) as email, a.email as raw_email, sha256(a.email) as safe_email, a.city as untraced_email '
+         'select sha256(a.email) as email, a.email as raw_email, sha256(a.email) as WWWWWWWWWWWWWWWWWWWWWWWW, a.city as untraced_email '
          'from "shop"."main"."stg_customers" a except '
          'select b.email, b.email, sha256(b.email), b.email from "shop"."main"."stg_customers_alt" b'),
+        ("cross_mixed_count", [STAGING, alternate["unique_id"]],
+         'select coalesce(min(a.email), cast(count(a.email) as varchar)) as mixed_email, count(a.city) as untraced_count '
+         'from "shop"."main"."stg_customers" a except '
+         'select min(b.email), count(b.email) from "shop"."main"."stg_customers_alt" b'),
     ]
     for name, parents, sql in crossover:
         model = copy.deepcopy(manifest["nodes"][STAGING])
         model.update(unique_id=f"model.shop_demo.{name}", name=name, alias=name,
-                     depends_on={"nodes": parents, "macros": []}, columns={}, tags=["ai"] if name in {"cross_final", "cross_warning", "cross_mixed"} else [],
+                     depends_on={"nodes": parents, "macros": []}, columns={}, tags=["ai"] if name in {"cross_final", "cross_warning", "cross_mixed", "cross_mixed_count"} else [],
                      config={**model["config"], "tags": []}, compiled_code=sql, raw_code=sql)
         manifest["nodes"][model["unique_id"]] = model
     original = manifest["nodes"]["model.shop_demo.stg_orders"]
-    for index in range(185):
+    for index in range(184):
         model = copy.deepcopy(original)
-        name = f"warehouse_model_{index:03}"
+        name = "WWWWWWWWWWWWWWWWWWWWWWWW" if index == 0 else f"warehouse_model_{index:03}"
         previous = f"warehouse_model_{index - 1:03}"
         sql = "select 1 as order_count" if index <= 1 else f'select order_count from "shop"."main"."{previous}"'
         parents = [] if index <= 1 else [f"model.shop_demo.{previous}"]

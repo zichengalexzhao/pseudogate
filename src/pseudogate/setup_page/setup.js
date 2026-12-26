@@ -75,6 +75,20 @@ function tracedLeak(column) {
   return column.proven && !column.masked;
 }
 
+function fitLabel(label, text) {
+  label.textContent = text;
+  if (label.getComputedTextLength() <= 190) return;
+  const characters = Array.from(text);
+  let low = 0, high = characters.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    label.textContent = `${characters.slice(0, middle).join("")}…`;
+    if (label.getComputedTextLength() <= 190) low = middle;
+    else high = middle - 1;
+  }
+  label.textContent = `${characters.slice(0, low).join("")}…`;
+}
+
 function findingIsLeak(data, finding) {
   const node = data.nodes.find((item) => item.id === finding.node);
   return node?.personal_columns.some((column) => column.output_key === finding.output_key &&
@@ -221,10 +235,15 @@ function drawLineage() {
     const states = new Set();
     for (const column of carried) {
       if (column.leak) states.add(tracedLeak(column) ? "leak" : column.proven && column.masked ? "masked warning" : "flow warning");
-      else if (column.proven && column.masked) states.add(node.ai_facing && !notFollowed.has(node.id) ? "masked safe" : "masked");
-      else if (column.proven) states.add("traced");
+      else if (!column.proven) states.add("not followed");
+      else if (column.masked) states.add(node.ai_facing && !notFollowed.has(node.id) ? "masked safe" : "masked");
+      else states.add("traced");
     }
-    if (counted.some((column) => column.proven)) states.add(node.ai_facing && !notFollowed.has(node.id) ? "counted safe" : "counted");
+    for (const column of counted) {
+      if (carried.some((item) => item.output_key === column.output_key)) continue;
+      if (!column.proven || notFollowed.has(node.id)) states.add("not followed");
+      else states.add(node.ai_facing ? "counted safe" : "counted");
+    }
     if (leak && !selectedLeak) states.add(hasSelection ? "other leak" : "leak");
     if (warning && !selectedWarning) states.add(hasSelection ? "other warning" : "flow warning");
     if (notFollowed.has(node.id)) states.add("not followed");
@@ -242,12 +261,17 @@ function drawLineage() {
       height: 58 + (lines.length - 1) * 16 + (columnNames ? 16 : 0), rx: 6}));
     const title = svgElement("title", {}, `${node.name}: ${[...states].join(" · ")}${columnNames ? ` · ${columnNames}` : ""}`);
     group.append(title);
-    const name = node.name.length > 26 ? `${node.name.slice(0, 25)}…` : node.name;
-    group.append(svgElement("text", {x: pos.x + 10, y: pos.y + 25, class: "node-name"}, name));
+    const nameLabel = svgElement("text", {x: pos.x + 10, y: pos.y + 25, class: "node-name"});
+    group.append(nameLabel);
     lines.forEach((line, index) => group.append(svgElement("text", {x: pos.x + 10, y: pos.y + 47 + index * 16, class: "node-state state-label"}, line)));
-    if (columnNames) group.append(svgElement("text", {x: pos.x + 10, y: pos.y + 47 + lines.length * 16, class: "node-state"},
-      columnNames.length > 26 ? `${columnNames.slice(0, 25)}…` : columnNames));
+    let columnLabel;
+    if (columnNames) {
+      columnLabel = svgElement("text", {x: pos.x + 10, y: pos.y + 47 + lines.length * 16, class: "node-state node-column"});
+      group.append(columnLabel);
+    }
     graph.append(group);
+    fitLabel(nameLabel, node.name);
+    if (columnLabel) fitLabel(columnLabel, columnNames);
   }
 }
 

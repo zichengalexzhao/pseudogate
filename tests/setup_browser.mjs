@@ -115,7 +115,10 @@ try {
             width: Number(document.getElementById('lineage-graph').getAttribute('width')),
             contactsX: x('ai_customer_contacts'), directoryX: x('customer_directory'),
             warningState: states(named('cross_warning')), mixedState: states(named('cross_mixed')),
-            stateWidths: [...document.querySelectorAll('#lineage-graph .state-label')].map(item => item.getComputedTextLength()),
+            mixedCountState: states(named('cross_mixed_count')),
+            labelWidths: [...document.querySelectorAll('#lineage-graph .state-label, #lineage-graph .node-name, #lineage-graph .node-column')].map(item => item.getComputedTextLength()),
+            wideNameTitle: [...document.querySelectorAll('#lineage-graph g.graph-node title')].map(item => item.textContent).find(text => text.startsWith('WWWWWWWWWWWWWWWWWWWWWWWW:')),
+            wideColumnTitle: named('cross_mixed').querySelector('title').textContent,
             paths: document.getElementById('lineage-paths').innerText,
             dependencies: document.getElementById('lineage-dependencies').innerText,
             findings: [...document.querySelectorAll('#lineage-findings li')].map(item => item.textContent),
@@ -138,21 +141,24 @@ try {
     })`, awaitPromise: true, returnByValue: true});
     const observed = result.result.value;
     assert.equal(observed.error, undefined);
-    assert.equal(observed.label, "Show 185 other models");
-    assert.equal(observed.expandedLabel, "Hide 185 other models");
-    assert.equal(observed.count, 15);
+    assert.equal(observed.label, "Show 184 other models");
+    assert.equal(observed.expandedLabel, "Hide 184 other models");
+    assert.equal(observed.count, 16);
     assert.equal(observed.conditionEdge, false, "a condition-only dependency was highlighted");
     assert.deepEqual(observed.selectedEdges, [
       "cross_left → cross_final", "cross_merge → cross_left", "cross_merge → cross_right", "cross_right → cross_final",
       "customers → stg_customers", "customers → stg_customers_alt", "stg_customers → ai_customer_contacts",
-      "stg_customers → ai_customer_spend", "stg_customers → cross_merge", "stg_customers → cross_mixed", "stg_customers → cross_warning", "stg_customers_alt → cross_merge",
+      "stg_customers → ai_customer_spend", "stg_customers → cross_merge", "stg_customers → cross_mixed", "stg_customers → cross_mixed_count", "stg_customers → cross_warning", "stg_customers_alt → cross_merge",
     ]);
     assert.ok(observed.width <= 1260, `folded graph was ${observed.width}px wide`);
     assert.ok(observed.directoryX > observed.contactsX, "AI dependency ran backwards");
     assert.equal(observed.partial, "leak · not followed");
     assert.equal(observed.warningState, "masked warning");
     assert.equal(observed.mixedState, "masked warning · leak | masked safe | flow warning");
-    assert.ok(observed.stateWidths.every(width => width <= 190), `a graph state exceeded its node: ${observed.stateWidths}`);
+    assert.equal(observed.mixedCountState, "leak · not followed");
+    assert.ok(observed.labelWidths.every(width => width <= 190), `a graph label exceeded its node: ${observed.labelWidths}`);
+    assert.ok(observed.wideNameTitle.startsWith("WWWWWWWWWWWWWWWWWWWWWWWW:"));
+    assert.ok(observed.wideColumnTitle.includes("WWWWWWWWWWWWWWWWWWWWWWWW"));
     assert.equal(observed.defaultWarning, "flow warning");
     assert.equal(observed.otherWarning, "flow warning");
     assert.ok(observed.defaultWarningClass.includes('unknown') && !observed.defaultWarningClass.includes('leak'));
@@ -173,9 +179,12 @@ try {
     assert.ok(observed.dependencies.includes("cross_left → cross_final"));
     assert.ok(observed.findings.includes("ai_customer_contacts.sample_email: leak · models/ai/ai_customer_contacts.sql:5"));
     assert.ok(observed.findings.includes("customer_directory.display_name: leak · models/customer_directory.sql:2"));
-    assert.equal(observed.findings.length, 7);
+    assert.equal(observed.findings.length, 8);
     assert.ok(observed.findings.includes("cross_warning.email: flow warning · raw path not followed · models/staging/stg_customers.sql:1"));
-    assert.ok(observed.unknown.includes("warehouse_model_000: python models cannot be followed"));
+    assert.ok(observed.unknown.includes("WWWWWWWWWWWWWWWWWWWWWWWW: python models cannot be followed"));
+    assert.ok(observed.paths.includes("cross_mixed_count.mixed_email: leak"));
+    assert.ok(!observed.paths.includes("cross_mixed_count.mixed_email: counted"));
+    assert.ok(observed.paths.includes("cross_mixed_count.untraced_count: not followed"));
     const {root} = await call("DOM.getDocument");
     const {nodeId} = await call("DOM.querySelector", {nodeId: root.nodeId, selector: "#manifest-file"});
     await call("DOM.setFileInputFiles", {nodeId, files: [lineage]});
