@@ -9,59 +9,65 @@ import pytest
 from pseudogate import editor_person
 
 
+@pytest.fixture
+def person_read_setup(tmp_path, monkeypatch):
+    def setup(configured_rows, configured_seconds, available=6, fired=False):
+        path = tmp_path / "shop.duckdb"
+        path.touch()
+        reads, deadlines, fetches = [], [], []
+
+        def settings(config):
+            reads.append(config)
+            return SimpleNamespace(kind="duckdb", target=str(path)), SimpleNamespace(
+                max_rows=configured_rows, query_timeout=configured_seconds
+            )
+
+        class Connection:
+            def extract_statements(self, sql):
+                return [SimpleNamespace(type=duckdb.StatementType.SELECT)]
+
+            def execute(self, sql):
+                self.description = [("order_id",)]
+                return self
+
+            def fetchmany(self, count):
+                fetches.append(count)
+                return [(1,), (2,), (3,), (4,), (5,), (6,)][:min(count, available)]
+
+        @contextmanager
+        def open_connection(path):
+            yield Connection()
+
+        class Deadline:
+            def __init__(self, connection, seconds):
+                deadlines.append(seconds)
+                self.fired = fired
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr(editor_person, "_settings", settings)
+        monkeypatch.setattr(editor_person, "_configured_key", lambda: None)
+        monkeypatch.setattr(editor_person, "_open_duckdb", open_connection)
+        monkeypatch.setattr(editor_person, "_Deadline", Deadline)
+        return reads, deadlines, fetches
+
+    return setup
+
+
 @pytest.mark.parametrize("available", [2, 6])
 @pytest.mark.parametrize(
     ("configured_rows", "configured_seconds", "caller_rows", "caller_seconds", "expected_rows", "expected_seconds"),
     [(5, 10, 2, 3, 2, 3), (2, 3, 5, 10, 2, 3), (2, 3, None, None, 2, 3)],
 )
 def test_caller_and_configured_limits_both_apply(
-    tmp_path, monkeypatch, configured_rows, configured_seconds, caller_rows, caller_seconds,
+    person_read_setup, configured_rows, configured_seconds, caller_rows, caller_seconds,
     expected_rows, expected_seconds, available,
 ):
-    path = tmp_path / "shop.duckdb"
-    path.touch()
-    reads = []
-    deadlines = []
-    fetches = []
-
-    def settings(config):
-        reads.append(config)
-        return SimpleNamespace(kind="duckdb", target=str(path)), SimpleNamespace(
-            max_rows=configured_rows, query_timeout=configured_seconds
-        )
-
-    class Connection:
-        def extract_statements(self, sql):
-            return [SimpleNamespace(type=duckdb.StatementType.SELECT)]
-
-        def execute(self, sql):
-            self.description = [("order_id",)]
-            return self
-
-        def fetchmany(self, count):
-            fetches.append(count)
-            return [(1,), (2,), (3,), (4,), (5,), (6,)][:min(count, available)]
-
-    @contextmanager
-    def open_connection(path):
-        yield Connection()
-
-    class Deadline:
-        fired = False
-
-        def __init__(self, connection, seconds):
-            deadlines.append(seconds)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    monkeypatch.setattr(editor_person, "_settings", settings)
-    monkeypatch.setattr(editor_person, "_configured_key", lambda: None)
-    monkeypatch.setattr(editor_person, "_open_duckdb", open_connection)
-    monkeypatch.setattr(editor_person, "_Deadline", Deadline)
+    reads, deadlines, fetches = person_read_setup(configured_rows, configured_seconds, available)
     result = editor_person.read_duckdb(
         "SELECT order_id FROM orders", config="shop.yaml", max_rows=caller_rows,
         query_timeout=caller_seconds,
@@ -88,12 +94,19 @@ def test_invalid_caller_budget_is_refused_before_settings_read(monkeypatch, kwar
     assert error.value.code == "configuration"
 
 
-def test_oversized_config_timeout_is_a_safe_refusal(tmp_path):
+def test_oversized_config_timeout_is_a_safe_refusal(tmp_path, monkeypatch):
+    monkeypatch.delenv("PSEUDOGATE_SOURCE", raising=False)
+
+    def unexpected_key():
+        pytest.fail("Invalid configuration must not access the configured key")
+
+    monkeypatch.setattr(editor_person, "_configured_key", unexpected_key)
     config = tmp_path / "shop.yaml"
     config.write_text(f"query_timeout: {10 ** 400}\n")
     with pytest.raises(editor_person.PersonError) as error:
         editor_person.read_duckdb("SELECT 1", config=config)
     assert error.value.code == "configuration"
+    assert str(error.value) == "The editor's pseudogate settings could not be read."
 
 
 @pytest.mark.parametrize(
@@ -103,44 +116,8 @@ def test_oversized_config_timeout_is_a_safe_refusal(tmp_path):
      (5, "The person read ran past the configured time limit."),
      (None, "The person read ran past the configured time limit.")],
 )
-def test_timeout_identifies_the_limit_that_wins(tmp_path, monkeypatch, caller, message):
-    path = tmp_path / "shop.duckdb"
-    path.touch()
-    monkeypatch.setattr(editor_person, "_settings", lambda config: (
-        SimpleNamespace(kind="duckdb", target=str(path)),
-        SimpleNamespace(max_rows=2, query_timeout=3),
-    ))
-    monkeypatch.setattr(editor_person, "_configured_key", lambda: None)
-
-    class Connection:
-        def extract_statements(self, sql):
-            return [SimpleNamespace(type=duckdb.StatementType.SELECT)]
-
-        def execute(self, sql):
-            self.description = [("order_id",)]
-            return self
-
-        def fetchmany(self, count):
-            return []
-
-    @contextmanager
-    def open_connection(path):
-        yield Connection()
-
-    class ExpiredDeadline:
-        fired = True
-
-        def __init__(self, connection, seconds):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    monkeypatch.setattr(editor_person, "_open_duckdb", open_connection)
-    monkeypatch.setattr(editor_person, "_Deadline", ExpiredDeadline)
+def test_timeout_identifies_the_limit_that_wins(person_read_setup, caller, message):
+    person_read_setup(2, 3, fired=True)
     with pytest.raises(editor_person.PersonError) as error:
         editor_person.read_duckdb("SELECT order_id FROM orders", query_timeout=caller)
     assert error.value.code == "timeout"
