@@ -68,9 +68,10 @@ It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
 whatever language the agent or the client is written in, and with `pseudogate serve-pg`
 it also speaks the Postgres protocol, so psql, psycopg and other Postgres clients can too.
 
-It works with DuckDB, Postgres, MySQL, MariaDB and BigQuery, and it is read-only. Emails, phone
-numbers, addresses, card numbers, IP addresses and secrets inside free-text cells, such as
-conversation logs, can be tokenized too, and names with the presidio extra (see Free text).
+It works with DuckDB, Postgres, MySQL, MariaDB and BigQuery, and it is read-only. Text selected
+for cleaning can hold tokenized emails, phone numbers, addresses, card numbers, IP addresses,
+secrets, and birth dates and IDs with explicit cues. Names in text need the presidio extra
+(see [Free text](#free-text)).
 
 Every way to connect, each with an install form and the one setting that names the database:
 
@@ -934,18 +935,25 @@ what it finds with a token:
 | US-style street addresses, with the city, state and ZIP code written after them; PO boxes | `ADDRESS_...` |
 | Card numbers that pass the card checksum, and the four digits after "card ending" or "last four" | `CARD_...` |
 | IPv4 and IPv6 addresses | `IP_...` |
+| Numeric or written dates after a birth cue such as `DOB` or `born on` | `DATE_...` |
+| Codes after an explicit member, medical record or insurance ID cue | `ID_...` |
 | API keys with a known prefix (OpenAI, Anthropic, Langfuse, AWS, GitHub, Stripe, Google, Slack, Hugging Face), JSON web tokens, bearer tokens, private key blocks, the password in `user:password@host`, and values after `password=`, `api_key:` and the like | `SECRET_...` |
 
-A name, email or phone token is the token that value gets in a labeled column, so
-`PERSON_a01d006d94631ace` in a note is the same person as in `customers.full_name`.
+A name, email, phone, birth date or ID token is the token the same value gets in a
+column labeled with that kind. Birth dates and IDs keep their spelling when tokenized:
+`DOB: 04/16/1986` gets a `DATE_...` token, but `shipped on 04/16/1986` does not.
+Likewise, `member ID AB-123456` gets an `ID_...` token, but `order ID AB-123456` does not.
+A label can wrap between words, but the value must start on the label’s last line.
+These cues apply when the text reaches the cleaner; they do not mark a column for cleaning on their own.
 
 Without the presidio extra, as with a plain `uvx pseudogate`, everything in the table but
-names is found by fixed patterns, and a name inside text comes back as stored. Cleaning then
-runs on a column that value detection marks, which takes an email address or a phone number
-among its sampled values; `--clean-free-text`, which cleans every text column, still needs the
-extra. The phone pattern finds a number written with a country code (`+44 20 7946 0958`), a
-North American number with separators (`(202) 555-0142`, `202.555.0143`, `1-800-555-0199`)
-and a national number after a leading 0 (`020 7946 0959`). Ten digits with no separator, such
+names is found by fixed patterns, and a name inside text comes back as stored. Startup value
+detection can mark a column for cleaning when it samples an email address, phone number, street
+address or secret inside text. `--clean-free-text` is separate: it cleans returned text whether
+or not the scan marked the column, and still needs the extra. The phone pattern finds a number
+written with a country code (`+44 20 7946 0958`), a North American number with separators
+(`(202) 555-0142`, `202.555.0143`, `1-800-555-0199`) and a national number after a leading 0
+(`020 7946 0959`). Ten digits with no separator, such
 as `2025550106`, are not found, and neither are dates such as `05.12.2024`, clock times or
 three-part versions. A number written the way a phone number is written, such as an order
 number `0123-456-789`, is taken for one.
@@ -995,9 +1003,10 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   found there by a hash of the text, not the text.
 - A cell with more than 200,000 characters of text in all is replaced by a note saying
   it was too long to clean. If cleaning fails, the whole result is withheld.
-- A note token equals the labeled column's only when that column is labeled `PERSON`,
-  `EMAIL` or `PHONE`. A column labeled with another kind (including `PII` from dbt
-  `pii: true` or an unmapped BigQuery policy tag) gives tokens that never match.
+- A note token matches a labeled column's token for the same token kind and exact
+  spelling, including `DATE` and `ID`. Dates and IDs are not normalized across spellings.
+  A column labeled with a different kind, such as `PII` from dbt `pii: true` or an
+  unmapped BigQuery policy tag, gives a different token.
 - SQL can only select, group, count and test for `NULL` a column marked for cleaning by
   value detection or by the native JSON key rules. Outermost `substr` reads a piece of the cleaned
   cell. A column marked searchable also takes a keyword search as below. With free-text cleaning

@@ -1,11 +1,10 @@
 """Find personal data in free text and replace it with tokens.
 
 The gateway uses it to give each name, email address and phone number the token the same
-value gets in a labeled column, and to tokenize street addresses, card numbers, IP addresses
-and secrets as well. ``pseudogate suggest`` and value detection use its name, email and phone
-finder. Presidio runs in this process on rows already read, so no text goes to a service.
-Without the presidio extra, PatternDetector finds email addresses, phone numbers, card
-numbers and IP addresses by fixed patterns instead, and no names.
+value gets in a labeled column. It also tokenizes street addresses, card numbers, IP addresses,
+secrets, and birth dates and IDs with explicit cues. ``pseudogate suggest`` and value detection
+use its name, email and phone finder. Presidio runs on rows already read, so no text goes to a
+service. Without the presidio extra, the cleaner uses only fixed patterns and finds no names.
 """
 
 from __future__ import annotations
@@ -18,6 +17,7 @@ import json
 import re
 import threading
 from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from .backends import Result
@@ -47,8 +47,10 @@ MAX_CELL_CHARS = 200_000
 WITHHELD = "[withheld: text too long to clean]"
 # Texts whose spans are kept, by hash, so text repeated across rows, such as a system prompt, is read once.
 CACHE_ENTRIES = 4096
-# What cleaning replaces without the presidio extra: PatternDetector's kinds and the _PATTERNS below.
-PATTERN_FINDS = "email addresses, phone numbers, card numbers, IP addresses, street addresses and secrets"
+PATTERN_FINDS = (
+    "email addresses, phone numbers, card numbers, IP addresses, street addresses, secrets, "
+    "and birth dates and IDs with explicit cues"
+)
 # What the agent and the owner are told when PatternDetector cleans text.
 NAMES_NEED_PRESIDIO = (
     "Names inside text are found only with the presidio extra, which this server runs without. A name not "
@@ -297,7 +299,51 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
         ),
     ),
 ]
-CLEANING_KINDS = frozenset(CLEANING_ENTITY_KINDS.values()) | frozenset(kind for kind, _ in _PATTERNS)
+_MONTH = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?"
+    r"|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+# Allow a soft wrap inside a label, but not a paragraph break or a value on the next line.
+_HSPACE = r"[^\S\r\n\v\f\x1c-\x1e\x85\u2028\u2029]"
+_LABEL_SPACE = rf"(?:{_HSPACE}*+\r?\n{_HSPACE}*+|{_HSPACE}++)"
+_AFTER_CUE = rf"(?:{_HSPACE}+(?:is|was)\b)?(?:{_HSPACE}*+[:=#]{_HSPACE}*+|{_HSPACE}++)(?:[#(]{_HSPACE}*+)?[\"'`]?"
+_BIRTH_CUE = rf"(?:DOB|birth(?:{_LABEL_SPACE})?date|date{_LABEL_SPACE}of{_LABEL_SPACE}birth|born(?:{_HSPACE}+on)?)\b"
+_BIRTH_DATE = (
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"|[0-9]{1,2}(?P<sep>[-/.])[0-9]{1,2}(?P=sep)[0-9]{4}"
+    rf"|{_MONTH}\.?[ \t]+[0-9]{{1,2}}(?:st|nd|rd|th)?,?[ \t]+[0-9]{{4}}"
+    rf"|[0-9]{{1,2}}(?:st|nd|rd|th)?[ \t]+{_MONTH}\.?[ \t]+[0-9]{{4}}"
+)
+_ID_LABEL = rf"{_LABEL_SPACE}(?:ID|number|no\.?)(?!\w)"
+_ID_CUE = rf"(?:member{_ID_LABEL}|medical{_LABEL_SPACE}record{_ID_LABEL}|MRN\b|insurance(?:{_LABEL_SPACE}policy)?{_ID_LABEL})"
+# A bounded code with at least one digit keeps prose such as “member ID pending” out.
+_ID_VALUE = r"(?a:(?=[A-Z0-9-]{5,24}(?![A-Z0-9-]))(?=[A-Z0-9-]*[0-9])[A-Z0-9]+(?:-[A-Z0-9]+)*)"
+# Use one scan so the full cue-and-value ranges are ordered and never overlap.
+_CONTEXTUAL = re.compile(
+    rf"\b(?:{_BIRTH_CUE}{_AFTER_CUE}(?P<DATE>{_BIRTH_DATE})|{_ID_CUE}{_AFTER_CUE}(?P<ID>{_ID_VALUE}))"
+    r"(?![\w@/-]|[.:+]\w)",
+    re.IGNORECASE,
+)
+CLEANING_KINDS = frozenset(CLEANING_ENTITY_KINDS.values()) | frozenset(kind for kind, _ in _PATTERNS) | {"DATE", "ID"}
+
+
+def contextual_spans(text: str, *, emails: Iterable[Span] = ()) -> list[tuple[tuple[int, int], Span]]:
+    """Return each cue-and-value range and its value span, excluding cues inside recognized emails."""
+    matches = list(_CONTEXTUAL.finditer(text))
+    if not matches:
+        return []
+    addresses = sorted(((span.start, span.end) for span in emails), reverse=True)
+    email_end = 0
+    found = []
+    for match in matches:
+        while addresses and addresses[-1][0] <= match.start():
+            _, end = addresses.pop()
+            email_end = max(email_end, end)
+        if match.end() > email_end:
+            kind = "DATE" if match["DATE"] is not None else "ID"
+            found.append((match.span(), Span(*match.span(kind), kind)))
+    return found
+
 
 # A JSON object key that looks like a field name, such as role, content or tool_calls, is kept as it
 # is. Any other key, such as a person's name used as a key, is cleaned like a value.
@@ -348,14 +394,17 @@ def outside_tokens(spans, text: str) -> list:
     a span of its own, without the spaces and punctuation between them. A part with fewer than
     two letters or digits, such as the s of "PERSON_0123456789abcdef's", is no value.
     """
-    tokens = [m.span() for m in TOKEN_IN_TEXT.finditer(text)]
-    ends = [end for _, end in tokens]
+    return _outside_ranges(spans, text, [m.span() for m in TOKEN_IN_TEXT.finditer(text)])
+
+
+def _outside_ranges(spans, text: str, ranges: list[tuple[int, int]]) -> list:
+    ends = [end for _, end in ranges]
     out = []
     for span in spans:
         edges = [span.start]
         i = bisect.bisect_right(ends, span.start)
-        while i < len(tokens) and tokens[i][0] < span.end:
-            edges += [max(tokens[i][0], span.start), min(tokens[i][1], span.end)]
+        while i < len(ranges) and ranges[i][0] < span.end:
+            edges += [max(ranges[i][0], span.start), min(ranges[i][1], span.end)]
             i += 1
         if len(edges) == 1:
             out.append(span)
@@ -768,6 +817,14 @@ class Cleaner:
         for start, end in chunks(text):
             for span in self.detector.spans(text[start:end], CLEANING_ENTITY_KINDS):
                 found.append(Span(start + span.start, start + span.end, span.kind))
+        contextual = contextual_spans(text, emails=(span for span in found if span.kind == "EMAIL"))
+        if contextual:
+            # A wide hit can sweep up a cue, as when an address recognizer treats an MRN as a ZIP.
+            # Keep secrets whole even when a cue looks like part of one.
+            found = [span for span in found if span.kind == "SECRET"] + _outside_ranges(
+                (span for span in found if span.kind != "SECRET"), text, [cue for cue, _ in contextual]
+            )
+            found.extend(span for _, span in contextual)
         return _merge(found, text)
 
     def _replace(self, text: str, spans: tuple[Span, ...], names: _Names, mark: str | None = None) -> str:

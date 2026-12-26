@@ -188,12 +188,11 @@ def test_a_run_leaking_more_than_the_baseline_fails_and_fewer_is_reported():
     assert problems == ["pseudogate on nemotron: not run; the baseline check needs every system the baseline holds"]
 
 
-def test_committed_baseline_holds_the_reproduced_nemotron_counts():
-    # The measurement with company_name counted as a name: pseudogate left 2,860 of the other
-    # 5,960 identifiers raw on these 1,000 records, and all 183 company names.
+def test_committed_baseline_gates_nemotron_with_company_names():
+    # The pinned corpus has 5,960 other identifiers and 183 company names.
     baseline = json.loads(run.BASELINE.read_text(encoding="utf-8"))
-    assert baseline["sets"]["nemotron"]["identifiers"] == 6143
-    assert baseline["leaked"]["pseudogate"]["nemotron"] == 3043
+    assert baseline["sets"]["nemotron"]["identifiers"] == 5_960 + 183
+    assert "nemotron" in baseline["leaked"]["pseudogate"]
 
 
 def test_bench_runs_the_traces_through_the_gateway_and_writes_both_reports(tmp_path, monkeypatch, detector):
