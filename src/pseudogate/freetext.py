@@ -510,9 +510,27 @@ def _not_json(_constant: str):
     raise ValueError("not a JSON number")
 
 
-def _load_native_json(text: str):
+class _DuplicateJson(Exception):
+    pass
+
+
+def _load_native_json(text: str, *, reject_duplicates: bool = False):
     # Let the decoder validate each number's spelling, then keep that spelling rather than a float.
-    return json.loads(text, parse_int=_JsonNumber, parse_float=_JsonNumber, parse_constant=_not_json)
+    duplicate = False
+
+    def pairs(items):
+        nonlocal duplicate
+        result = dict(items)
+        duplicate |= len(result) != len(items)
+        return result
+
+    value = json.loads(
+        text, parse_int=_JsonNumber, parse_float=_JsonNumber, parse_constant=_not_json,
+        object_pairs_hook=pairs if reject_duplicates else None,
+    )
+    if duplicate:
+        raise _DuplicateJson
+    return value
 
 
 def _dump_native_json(value) -> str:
@@ -529,13 +547,13 @@ JSON_WITHHELD = json.dumps("[withheld: could not clean the native JSON document]
 CELL_WITHHELD = "[withheld: unsupported or unreadable cell]"
 
 
-def _json_container(text: str, *, exact: bool = False):
+def _json_container(text: str, *, exact: bool = False, reject_duplicates: bool = False):
     """The object or array a text holds as JSON, or None."""
     stripped = text.lstrip()
     if not stripped.startswith(("{", "[")):
         return None
     try:
-        parsed = _load_native_json(text) if exact else json.loads(text)
+        parsed = _load_native_json(text, reject_duplicates=reject_duplicates) if exact else json.loads(text)
     except ValueError:
         return None
     return parsed if isinstance(parsed, (dict, list)) else None
@@ -653,7 +671,7 @@ class _Walk:
         return value
 
     def text(self, text: str) -> str:
-        parsed = _json_container(text, exact=self.normalize_json)
+        parsed = _json_container(text, exact=self.normalize_json, reject_duplicates=self.preserve_json)
         if parsed is None:
             return self.clean(text, False)
         cleaned = self.parsed(parsed)
@@ -742,6 +760,8 @@ class Cleaner:
             if _text_size(value) > MAX_CELL_CHARS:
                 return json.dumps(WITHHELD) if json_keys else WITHHELD
         except RecursionError:
+            if not content_policy:
+                raise
             return JSON_WITHHELD if json_keys else CELL_WITHHELD
         if json_keys:
             if value is None:  # SQL NULL, distinct from a native JSON null
@@ -753,8 +773,8 @@ class Cleaner:
                         return json.dumps(WITHHELD)
                 if not isinstance(value, str):
                     return JSON_WITHHELD
-                value = _load_native_json(value)
-            except (ValueError, RecursionError):
+                value = _load_native_json(value, reject_duplicates=content_policy)
+            except (ValueError, RecursionError, _DuplicateJson):
                 return JSON_WITHHELD
         names = _Names()
         found: dict[str, tuple[Span, ...]] = {}
@@ -779,8 +799,15 @@ class Cleaner:
                 return walk_value(value)
             if value is None or isinstance(value, bool):
                 return value
-            if content_policy and isinstance(value, str) and _json_container(value, exact=True) is not None:
-                return walk_value(value)
+            if content_policy and isinstance(value, str):
+                parsed = _json_container(value, exact=True, reject_duplicates=True)
+                if isinstance(parsed, list):
+                    cleaned = named_value(parsed, kind, replacement.parsed)
+                    rendered = _dump_native_json(cleaned)
+                    rendered.encode("utf-8")
+                    return value if cleaned == parsed else rendered
+                if parsed is not None:
+                    return walk_value(value)
             text = value.literal if isinstance(value, _JsonNumber) else str(value)
             if not text.strip() or TOKEN_PATTERN.fullmatch(text):
                 return value
@@ -805,7 +832,7 @@ class Cleaner:
             cleaned = _dump_native_json(replacement.parsed(value))
             cleaned.encode("utf-8")  # A database may store an unpaired surrogate in a JSON escape.
             return cleaned
-        except (UnicodeError, RecursionError):
+        except (UnicodeError, RecursionError, _DuplicateJson):
             return JSON_WITHHELD if json_keys else CELL_WITHHELD
 
     def clean(

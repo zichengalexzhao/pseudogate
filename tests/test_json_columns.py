@@ -421,3 +421,50 @@ def test_approved_format_parity_keeps_inspected_safe_json_spelling():
     assert cleaner.clean_value(text, content_policy=True) == text
     assert json.loads(cleaner.clean_value(text, json_keys=True, content_policy=True))["message"] == inner
     assert cleaner.clean_value({"message": inner}, content_policy=True)["message"] == inner
+
+
+def test_approved_format_parity_withholds_duplicate_json_members():
+    from pseudogate.freetext import CELL_WITHHELD, Cleaner, JSON_WITHHELD, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    duplicate = '{"item":"ada@example.test", "item":"safe"}'
+    assert cleaner.clean_value(duplicate, content_policy=True) == CELL_WITHHELD
+    assert cleaner.clean_value(duplicate, json_keys=True, content_policy=True) == JSON_WITHHELD
+    assert cleaner.clean_value(json.dumps({"inner": duplicate}), content_policy=True) == CELL_WITHHELD
+    assert cleaner.clean_value({"inner": duplicate}, content_policy=True) == CELL_WITHHELD
+    malformed = duplicate + ' trailing'
+    assert cleaner.clean_value(malformed, content_policy=True) == malformed.replace(
+        'ada@example.test', expected_token('EMAIL', 'ada@example.test')
+    )
+
+
+def test_approved_format_parity_applies_known_key_rules_to_serialized_arrays():
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    token = expected_token("ADDRESS", "North Hall")
+    inner = '["North Hall", null, true]'
+    for native in (False, True):
+        result = cleaner.clean_value(json.dumps({"address": inner}), json_keys=native, content_policy=True)
+        values = json.loads(json.loads(result)["address"])
+        assert values == [token, None, True]
+        assert values[2] is True
+    typed = cleaner.clean_value({"address": inner}, content_policy=True)
+    assert json.loads(typed["address"]) == [token, None, True]
+    direct = cleaner.clean_value({"address": ["North Hall", None, True]}, content_policy=True)
+    assert direct["address"] == [token, None, True]
+
+
+def test_approved_format_parity_preserves_legacy_recursion_failure():
+    from pseudogate.freetext import CELL_WITHHELD, Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    nested = []
+    for _ in range(1200):
+        nested = [nested]
+    assert cleaner.clean_value(nested, content_policy=True) == CELL_WITHHELD
+    with pytest.raises(RecursionError):
+        cleaner.clean_value(nested)
