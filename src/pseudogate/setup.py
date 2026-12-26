@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -10,24 +11,26 @@ import sys
 import time
 from collections.abc import Callable
 from importlib.resources import files
-from threading import Thread
 
 import uvicorn
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from . import keystore, phi
+from . import connection, keystore
 from .check import Report
 
 LOOPBACK = "127.0.0.1"
 IDLE_SECONDS = 15 * 60
 SAFE_METHODS = ("GET", "HEAD")
+TAB_HEADER = "x-pseudogate-tab"
+TAB_FORMAT = re.compile(r"[a-f0-9]{64}")
 HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
         "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
         "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     ),
+    "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
@@ -49,41 +52,25 @@ def status_payload(report: Report, safe: Callable[[str], str]) -> dict:
     """Project explicitly named metadata from check, not check's CLI renderings or raw line data."""
     database = None
     tables = None
-    counts = dict(token=0, hidden=0, raw=report.phi_unchanged, text=0, stand_in=0, reduced=0)
+    uses_password = False
+    counts = {name: report.column_counts[name] for name in ("token", "hidden", "raw", "text", "stand_in", "reduced")}
     token_key = "Unknown"
     findings = []
     for line in report.lines:
         if line.item == "source" and line.status == "ok":
             database = safe(line.text)
+            uses_password = line.data["backend"] in connection.PASSWORD_ENV
         elif line.item == "tables" and "tables" in line.data:
-            tables = [safe(name) for name in line.data["tables"]]
-        elif line.item in ("token", "hidden", "raw", "text") and "column" in line.data:
-            counts[line.item] += 1
-        elif line.item == "phi" and (change := line.data.get("change")):
-            if change in phi.HIDDEN:
-                counts["hidden"] += 1
-            elif change == phi.PUBLIC:
-                counts["raw"] += 1
-            elif change == phi.CLEAN:
-                counts["text"] += 1
-            elif change == phi.FAKE:
-                counts["stand_in"] += 1
-            else:
-                counts["reduced"] += 1
+            tables = [safe(name) for name in line.data["tables"] if name not in report.closed_tables]
         elif line.item == "key" and "set" in line.data:
             token_key = "Set, but invalid" if line.status == "problem" else _presence(line.data["set"])
         if line.status in ("warn", "problem"):
-            fix = {
-                "credentials": "Keep the database and its credentials outside the agent’s reach. See Credential check in the README.",
-                "detected": "Check the detected-column file or point --detected-file to a readable file.",
-            }.get(line.item)
-            if line.item == "tables" and "table" in line.data:
-                fix = "Check that pseudogate’s database role can read this table, then run setup again."
-            findings.append({"level": line.status, "item": line.item, "text": safe(line.text), "fix": fix})
+            findings.append({"level": line.status, "item": line.item, "text": safe(line.text),
+                             "fix": safe(line.fix) if line.fix is not None else None})
     password = "Not applicable"
-    if report.password_in_settings is not None:
-        saved = report.saved_secrets.get(keystore.DATABASE_PASSWORD, False)
-        password = _presence(True if report.password_in_settings else saved)
+    if uses_password:
+        choices = (report.password_in_settings, report.saved_secrets.get(keystore.DATABASE_PASSWORD, False))
+        password = _presence(True if any(choices) else None if None in choices else False)
     return {
         "ready": report.ready,
         "database": database,
@@ -109,7 +96,8 @@ class SetupPage:
         self.hosts = {f"{name}:{port}" for name in (LOOPBACK, "localhost")}
         self.launch_token: str | None = secrets.token_urlsafe(32)
         self.session = secrets.token_urlsafe(32)
-        # Cookies are shared across ports. A per-instance name avoids replacing another setup session.
+        self.tab: str | None = None
+        # Cookies are shared across ports. The tab proof stays with the exact origin in sessionStorage.
         self.cookie = f"pseudogate_setup_{secrets.token_hex(8)}"
         self.status = status
         self.last_request = time.monotonic()
@@ -139,9 +127,7 @@ class SetupPage:
             if method == "POST" and path == "/session":
                 return self.exchange(request)
             return Response(status_code=405)
-        cookie = request.cookies.get(self.cookie, "")
-        # The generated cookie is ASCII; untrusted headers need not be.
-        if cookie.isascii() and secrets.compare_digest(cookie, self.session):
+        if self.authenticated(request):
             self.last_request = time.monotonic()
             if path == "/status":
                 return JSONResponse(self.status)
@@ -152,13 +138,24 @@ class SetupPage:
             return Response(body, media_type=media_type)
         return Response(status_code=404)
 
+    def authenticated(self, request: Request) -> bool:
+        cookie = request.cookies.get(self.cookie, "")
+        proof = request.headers.getlist(TAB_HEADER)
+        return bool(self.tab is not None and len(proof) == 1 and proof[0].isascii()
+                    and secrets.compare_digest(proof[0], self.tab)
+                    and cookie.isascii() and secrets.compare_digest(cookie, self.session))
+
     def exchange(self, request: Request) -> Response:
         tokens = request.headers.getlist("x-pseudogate-launch")
+        proof = request.headers.getlist(TAB_HEADER)
+        if len(proof) != 1 or TAB_FORMAT.fullmatch(proof[0]) is None:
+            return Response(status_code=401)
         if (self.launch_token is None or len(tokens) != 1 or not tokens[0].isascii()
                 or not secrets.compare_digest(tokens[0], self.launch_token)):
             return Response(status_code=401)
         # No await between checking and consuming the token, so two requests cannot redeem it.
         self.launch_token = None
+        self.tab = proof[0]
         self.last_request = time.monotonic()
         response = Response(status_code=204)
         response.set_cookie(self.cookie, self.session, httponly=True, samesite="strict", path="/")
@@ -174,6 +171,7 @@ class SetupServer(uvicorn.Server):
         self.page = page
         self.port = port
         self.no_browser = no_browser
+        self.browser: subprocess.Popen[str] | None = None
 
     async def startup(self, sockets=None) -> None:
         await super().startup(sockets=sockets)
@@ -184,25 +182,49 @@ class SetupServer(uvicorn.Server):
         if sys.stdout.isatty():
             print(address, flush=True)
         if not self.no_browser:
-            Thread(target=_open_browser, args=(address,), daemon=True).start()
+            self.browser = _start_browser(address)
 
     async def on_tick(self, counter: int) -> bool:
+        if self.browser is not None and (code := self.browser.poll()) is not None:
+            if code:
+                _browser_failed()
+            self.browser = None
         return self.page.idle() or await super().on_tick(counter)
 
+    def stop_browser_helper(self) -> None:
+        if self.browser is None or self.browser.poll() is not None:
+            return
+        # The browser belongs to the person. Stop only the Python helper waiting for the opener.
+        self.browser.terminate()
+        try:
+            self.browser.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.browser.kill()
+            self.browser.wait()
 
-def _open_browser(address: str) -> None:
+
+def _start_browser(address: str) -> subprocess.Popen[str] | None:
     # The default browser helper can spawn other programs. Don't give them database settings
     # or let a custom BROWSER command echo the one-time address into redirected output.
     try:
-        result = subprocess.run(
+        helper = subprocess.Popen(
             [sys.executable, "-I", "-c", "import sys, webbrowser; sys.exit(not webbrowser.open(sys.stdin.read()))"],
-            input=address, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.PIPE, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             env={name: value for name, value in os.environ.items() if name.upper() in BROWSER_ENV},
+            start_new_session=os.name == "posix",
         )
-        if result.returncode == 0:
-            return
     except OSError:
+        _browser_failed()
+        return None
+    try:
+        with helper.stdin as stream:
+            stream.write(address)
+    except BrokenPipeError:
         pass
+    return helper
+
+
+def _browser_failed() -> None:
     print("Could not open a browser. Run setup in a terminal to see its address.", file=sys.stderr)
 
 
@@ -211,7 +233,10 @@ def serve_setup(status: dict, *, no_browser: bool) -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((LOOPBACK, 0))
         port = listener.getsockname()[1]
+        server = SetupServer(SetupPage(port, status), port, no_browser=no_browser)
         try:
-            SetupServer(SetupPage(port, status), port, no_browser=no_browser).run(sockets=[listener])
+            server.run(sockets=[listener])
         except KeyboardInterrupt:
             pass
+        finally:
+            server.stop_browser_helper()

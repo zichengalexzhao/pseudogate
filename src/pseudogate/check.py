@@ -9,6 +9,7 @@ database, a password or the token key.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 
 STATUSES = ("ok", "warn", "problem")
@@ -30,6 +31,7 @@ class Line:
     item: str  # source, database, tables, detected, token, hidden, raw, text, phi, key, secrets, logging, extras, audit, credentials or config
     text: str
     data: dict = field(default_factory=dict)
+    fix: str | None = None
 
 
 @dataclass
@@ -38,11 +40,12 @@ class Report:
     # The browser needs presence even when check's text and JSON have no line for a missing item.
     saved_secrets: dict[str, bool | None] = field(default_factory=dict)
     password_in_settings: bool | None = None
-    phi_unchanged: int = 0
+    closed_tables: frozenset[str] = frozenset()
+    column_counts: Counter[str] = field(default_factory=Counter)
 
-    def add(self, status: str, item: str, text: str, **data) -> None:
+    def add(self, status: str, item: str, text: str, *, fix: str | None = None, **data) -> None:
         assert status in STATUSES
-        self.lines.append(Line(status, item, text, data))
+        self.lines.append(Line(status, item, text, data, fix))
 
     @property
     def problems(self) -> int:

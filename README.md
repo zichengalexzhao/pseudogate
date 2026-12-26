@@ -1876,6 +1876,7 @@ pseudogate serve-http <same options> --issuer URL --public-url URL
 pseudogate serve-pg <same options> [--host ADDRESS] [--port N]
         [--tls-cert FILE --tls-key FILE]
 pseudogate check <same options as the server> [--json]
+pseudogate setup <same options as the server> [--no-browser]
 pseudogate reveal TOKEN [TOKEN ...] <same options as the server>
 pseudogate token KIND [VALUE ...] <same options as the server>
 pseudogate install --client claude-code|codex|gemini
@@ -2013,10 +2014,12 @@ or add an agent. It checks once at startup; rerun the command after changing set
 
 The page listens only on `127.0.0.1`, on a port picked by the operating system. The
 initial address is a one-time link for your browser; do not share it. The page removes
-its token from the address bar and keeps the session in a browser cookie. With
-`--no-browser`, open the initial address printed in your terminal yourself. Redirected
-output never contains that address. Press Ctrl-C in the terminal to stop, or let the
-page close its listener after 15 minutes without a session request.
+its token from the address bar. Only the original tab can reload the report: it holds
+proof for this address and port, and the browser cookie alone cannot reopen it. Run
+setup again to open a fresh tab. With `--no-browser`, open the initial address printed
+in your terminal yourself. Redirected output never contains that address. Press Ctrl-C
+in the terminal to stop, or let the listener close after 15 minutes without a session
+request.
 
 ## Seeing the value behind a token
 
@@ -2162,7 +2165,7 @@ removed database-password for connection shop from the macOS Keychain
 
 Give the server the connection's name with `--connection NAME`, or in `PSEUDOGATE_CONNECTION`,
 and it reads that connection's token key and database password from the store. `check`,
-`reveal`, `token`, `suggest`, `serve-pg` and `serve-http` take the same option.
+`setup`, `reveal`, `token`, `suggest`, `serve-pg` and `serve-http` take the same option.
 
 ```json
 "args": ["pseudogate", "--postgres", "postgresql://reader@db.example.com/shop", "--connection", "shop"]

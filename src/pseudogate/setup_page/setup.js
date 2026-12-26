@@ -2,6 +2,7 @@
 
 const byId = (id) => document.getElementById(id);
 const message = byId("message");
+const tabProofKey = "pseudogate.setup.tab";
 const countLabels = {
   token: "Become tokens",
   hidden: "Hidden",
@@ -58,15 +59,22 @@ async function load() {
   if (location.hash) history.replaceState(null, "", "/");
   message.textContent = "Loading status…";
   try {
+    let proof = sessionStorage.getItem(tabProofKey);
     if (token) {
-      const exchange = await fetch("/session", {method: "POST", headers: {"X-Pseudogate-Launch": token}});
+      const bytes = crypto.getRandomValues(new Uint8Array(32));
+      proof = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+      const exchange = await fetch("/session", {
+        method: "POST", headers: {"X-Pseudogate-Launch": token, "X-Pseudogate-Tab": proof},
+      });
       if (!exchange.ok) throw new Error();
+      sessionStorage.setItem(tabProofKey, proof);
     }
-    const response = await fetch("/status");
+    if (!proof) throw new Error();
+    const response = await fetch("/status", {headers: {"X-Pseudogate-Tab": proof}});
     if (!response.ok) throw new Error();
     show(await response.json());
   } catch {
-    message.textContent = "This setup session is unavailable. Run pseudogate setup again and open its new address.";
+    message.textContent = "This tab has no setup session. Reload the original tab, or run pseudogate setup again.";
   }
 }
 

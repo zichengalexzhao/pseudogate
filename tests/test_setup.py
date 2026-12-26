@@ -25,11 +25,14 @@ from starlette.testclient import TestClient
 from memory_keyring import MemoryKeyring
 from terminal import environment
 
-from pseudogate import keystore, setup
-from pseudogate.cli import parse_setup_args, run_check
+from pseudogate import keystore, phitext, setup
+from pseudogate.cli import PatternDetector, parse_setup_args, run_check
+from pseudogate.source import redact_diagnostic
+from pseudogate.valuescan import ValueScan
 from pseudogate.demo import DEMO_CONFIG, build_demo_duckdb
 
 ORIGIN = "http://127.0.0.1:45231"
+TAB = "2b" * 32
 SAVED_KEY = "made-up-setup-store-key-4f9c"
 SAVED_PASSWORD = "made-up-setup-store-password-Qz8"
 
@@ -41,17 +44,21 @@ def session():
 
 
 def exchange(client, token, *, origin=ORIGIN):
-    return client.post("/session", headers={"origin": origin, "x-pseudogate-launch": token})
+    response = client.post("/session", headers={"origin": origin, "x-pseudogate-launch": token, "x-pseudogate-tab": TAB})
+    if response.status_code == 204:
+        client.headers["x-pseudogate-tab"] = TAB
+    return response
 
 
-def test_status_needs_the_session_cookie(session):
+def test_status_needs_the_cookie_and_exact_origin_tab_proof(session):
     page, client = session
     token = page.launch_token
     assert setup.SetupPage(45231, {}).launch_token != token
     guest = TestClient(page, base_url=ORIGIN)
     assert guest.get("/").status_code == 200
     assert guest.get("/status", params={"token": token}).status_code == 401
-    assert client.post("/session", headers={"origin": ORIGIN}).status_code == 401
+    assert client.post("/session", headers={"origin": ORIGIN, "x-pseudogate-tab": TAB}).status_code == 401
+    assert client.post("/session", headers={"origin": ORIGIN, "x-pseudogate-launch": token}).status_code == 401
     assert exchange(client, "other-launch-token").status_code == 401
     assert exchange(client, "falsch-ü".encode("latin-1")).status_code == 401
     response = exchange(client, token)
@@ -61,7 +68,10 @@ def test_status_needs_the_session_cookie(session):
     assert token not in response.headers["set-cookie"]
     assert client.get("/status").json() == {"tables": ["customers", "orders"]}
     assert exchange(guest, token).status_code == 401
+    assert guest.get("/status", headers={"x-pseudogate-tab": TAB}).status_code == 401
+    guest.cookies.update(client.cookies)
     assert guest.get("/status").status_code == 401
+    assert guest.get("/status", headers={"x-pseudogate-tab": "c1" * 32}).status_code == 401
 
 
 def test_host_must_be_loopback_at_the_listening_port(session):
@@ -82,7 +92,8 @@ def test_writes_require_the_exact_origin_and_no_settings_can_be_written(session)
     assert client.post("/session", headers={"x-pseudogate-launch": token}).status_code == 403
     for origin in ("null", "https://shop.example", "http://localhost:45231", "http://127.0.0.1:45232"):
         assert exchange(client, token, origin=origin).status_code == 403
-    duplicate = [("origin", ORIGIN), ("origin", "https://shop.example"), ("x-pseudogate-launch", token)]
+    duplicate = [("origin", ORIGIN), ("origin", "https://shop.example"), ("x-pseudogate-launch", token),
+                 ("x-pseudogate-tab", TAB)]
     assert client.post("/session", headers=duplicate).status_code == 403
     assert exchange(client, token).status_code == 204
     assert client.post("/status", headers={"origin": "https://shop.example"}).status_code == 403
@@ -164,6 +175,64 @@ def test_report_shows_demo_schema_and_only_secret_presence(tmp_path, monkeypatch
         assert withheld not in response.text
 
 
+def test_closed_table_counts_and_retry_step_come_from_the_scan(tmp_path, monkeypatch):
+    demo = build_demo_duckdb(tmp_path / "shop.duckdb")
+    sample = ValueScan._check_text
+
+    def check_table(self, table, columns, newest=False):
+        if table.name == "support_notes":
+            raise ValueError("unclassified failure during note sampling")
+        return sample(self, table, columns, newest)
+
+    monkeypatch.setattr(ValueScan, "_check_text", check_table)
+    args = parse_setup_args(["--duckdb", str(demo), "--config", str(DEMO_CONFIG)])
+    report = run_check(args, {}, tmp_path, tmp_path)
+    status = setup.status_payload(report, str)
+    assert status["tables"] == ["main.customers", "main.newsletter_signups", "main.orders"]
+    assert status["counts"] == {"token": 5, "hidden": 0, "raw": 10, "text": 0, "stand_in": 0, "reduced": 0}
+    warning, = (row for row in status["findings"] if row["item"] == "tables")
+    assert "server closes it" in warning["text"] and warning["fix"].endswith("rerun with --rescan.")
+
+
+def test_global_free_text_cleaning_is_counted_without_changing_check_lines(tmp_path, monkeypatch):
+    demo = build_demo_duckdb(tmp_path / "shop.duckdb")
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(DEMO_CONFIG.read_text().replace("dbt_manifest: manifest.json\n", "detect: names\n"))
+    monkeypatch.setattr("pseudogate.cli.Detector", PatternDetector)
+    args = parse_setup_args(["--duckdb", str(demo), "--config", str(config), "--clean-free-text"])
+    report = run_check(args, {}, tmp_path, tmp_path)
+    status = setup.status_payload(report, str)
+    assert status["counts"] == {"token": 5, "hidden": 0, "raw": 9, "text": 4, "stand_in": 0, "reduced": 0}
+    assert "main.customers.city comes back as stored" in report.text()
+
+
+def test_clinic_warnings_offer_a_step_specific_to_each_privacy_risk(tmp_path, monkeypatch):
+    monkeypatch.setattr(phitext, "available", lambda: False)
+    demo_folder = tmp_path / "demo"
+    demo_folder.mkdir()
+    report = run_check(parse_setup_args(["--demo", "clinic"]), {}, tmp_path, tmp_path, demo_folder=demo_folder)
+    status = setup.status_payload(report, str)
+    assert status["counts"] == {"token": 0, "hidden": 11, "raw": 6, "text": 0, "stand_in": 35, "reduced": 10}
+    fixes = {row["fix"] for row in status["findings"] if row["item"] == "phi" and row["fix"]}
+    assert fixes == {
+        "If this measure should not identify an individual, serve a rounded or aggregated version instead.",
+        "Keep small groups out of the schema the agent can read, or serve an aggregated view instead.",
+        "Remove the column from public: if it should not identify an individual.",
+    }
+
+
+def test_postgres_password_is_present_even_when_the_driver_is_missing(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    dsn = f"postgresql://reader:{SAVED_PASSWORD}@shop.example/shop"
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text("detect: names\n")
+    args = parse_setup_args(["--postgres", dsn, "--config", str(config)])
+    report = run_check(args, {}, tmp_path, tmp_path)
+    status = setup.status_payload(report, lambda text: redact_diagnostic(text, args.source, {}))
+    assert status["secrets"]["Database password"] == "Set"
+    assert status["ready"] is False and SAVED_PASSWORD not in json.dumps(status)
+
+
 def test_report_shows_problem_and_fix_if_no_database_is_configured(tmp_path):
     config = tmp_path / "pseudogate.yaml"
     config.write_text("detect: names\n")
@@ -192,13 +261,16 @@ def audit(event, args):
             raise RuntimeError('setup did not request an OS-assigned IPv4 loopback socket')
         print(json.dumps(args[1]), file=sys.stderr, flush=True)
 
-class ObservedThread(setup.Thread):
-    def start(self):
-        Path('browser-dispatched').touch()
-        super().start()
+start_browser = setup._start_browser
+
+def observed_start(address):
+    child = start_browser(address)
+    if child is not None:
+        Path('opener-helper').write_text(str(child.pid))
+    return child
 
 sys.addaudithook(audit)
-setup.Thread = ObservedThread
+setup._start_browser = observed_start
 if 'SETUP_TEST_IDLE' in os.environ:
     setup.IDLE_SECONDS = float(os.environ['SETUP_TEST_IDLE'])
 main(sys.argv[1:])
@@ -206,15 +278,17 @@ main(sys.argv[1:])
 
 
 @contextmanager
-def command(folder, *args, terminal=False, idle=None):
+def command(folder, *args, terminal=False, idle=None, browser_opener=None):
     master, slave = pty.openpty() if terminal else (None, None)
     config = folder / "pseudogate.yaml"
     config.write_text("detect: names\n")
     opener = folder / "probe-browser"
-    opener.write_text('printf "%s" "$1" > opened-address\n'
+    opener.write_text(browser_opener or ('printf "%s" "$1" > opened-address\n'
                       'printf "%s" "$1"\n'
                       'if [ "${PSEUDOGATE_TOKEN_KEY+x}" ]; then touch key-in-browser-environment; fi\n'
-                      'exit 0\n')
+                      'if [ -p opener-ready ]; then\n'
+                      '  printf "ready" > opener-ready; read -r _ < opener-release; printf "exited" > opener-ready\n'
+                      'fi\nexit 0\n'))
     env = environment(HOME=str(folder), PSEUDOGATE_TOKEN_KEY=SAVED_KEY, SETUP_TEST_IDLE=idle,
                       BROWSER=f"/bin/sh {shlex.quote(str(opener))} %s")
     proc = subprocess.Popen([sys.executable, "-c", CHILD, "setup", "--config", str(config), *args], cwd=folder, env=env,
@@ -231,8 +305,8 @@ def command(folder, *args, terminal=False, idle=None):
         proc.communicate(timeout=10)
 
 
-def read_line(fd) -> str:
-    assert select.select([fd], [], [], 10)[0], "setup did not announce its listener"
+def read_line(fd, timeout=10) -> str:
+    assert select.select([fd], [], [], timeout)[0], "setup did not announce the expected event"
     return os.read(fd, 4096).decode().strip()
 
 
@@ -256,23 +330,67 @@ def test_terminal_link_on_os_selected_ipv4_loopback_port_and_ctrl_c(tmp_path):
         _, stderr = proc.communicate(timeout=10)
         assert proc.returncode == 0
         assert json.loads(stderr) == ["127.0.0.1", 0]
-        assert not (tmp_path / "browser-dispatched").exists()
+        assert not (tmp_path / "opener-helper").exists()
         with pytest.raises(ConnectionRefusedError):
             response_at(url)
 
 
+def browser_opener(folder, settings):
+    options = folder / "browser-options.json"
+    options.write_text(json.dumps(settings))
+    script = Path(__file__).with_name("setup_browser.mjs")
+    input_json = "import json,sys; print(json.dumps(dict(json.load(open(sys.argv[1])),address=sys.stdin.read())))"
+    return (f'printf "%s" "$1" | {shlex.quote(sys.executable)} -I -c {shlex.quote(input_json)} {shlex.quote(str(options))}'
+            f' | node {shlex.quote(str(script))} > browser-proof.txt 2>&1\n'
+            'printf "%s" "$?" > browser-outcome\nexit 0\n')
+
+
+def test_setup_reaps_the_browser_helper_without_stopping_its_opener(tmp_path):
+    for pipe in ("opener-ready", "opener-release"):
+        os.mkfifo(tmp_path / pipe)
+    ready = os.open(tmp_path / "opener-ready", os.O_RDWR)
+    release = os.open(tmp_path / "opener-release", os.O_RDWR)
+    try:
+        with command(tmp_path, terminal=True) as (proc, terminal):
+            read_line(terminal)
+            assert read_line(ready) == "ready"
+            helper = int((tmp_path / "opener-helper").read_text())
+            proc.send_signal(signal.SIGINT)
+            proc.communicate(timeout=10)
+            assert proc.returncode == 0
+            with pytest.raises(ProcessLookupError):
+                os.kill(helper, 0)
+    finally:
+        try:
+            if (tmp_path / "opened-address").exists():
+                os.write(release, b"leave browser running\n")
+                assert read_line(ready) == "exited"
+        finally:
+            os.close(release)
+            os.close(ready)
+
+
 @pytest.mark.skipif(not os.environ.get("PSEUDOGATE_TEST_SETUP_BROWSER"), reason="a Chromium executable is required")
-def test_browser_replaces_launch_address_and_reloads_from_the_cookie(tmp_path):
-    with command(tmp_path, "--no-browser", terminal=True) as (proc, terminal):
-        address = read_line(terminal)
-        browser = subprocess.run(
-            ["node", str(Path(__file__).with_name("setup_browser.mjs"))], text=True, capture_output=True, timeout=60,
-            input=json.dumps({"browser": os.environ["PSEUDOGATE_TEST_SETUP_BROWSER"], "scratch": str(tmp_path),
-                              "address": address, "expect": ["No database selected", "no database is set"]}),
-        )
-        assert browser.returncode == 0, browser.stderr
-        proc.send_signal(signal.SIGINT)
-        proc.communicate(timeout=10)
+def test_browser_replaces_launch_address_and_reloads_the_original_tab(tmp_path):
+    database = build_demo_duckdb(tmp_path / "shop.duckdb")
+    with duckdb.connect(str(database)) as db:
+        db.execute('CREATE TABLE "warehouse <b>west</b>" (inventory_count INTEGER)')
+        db.execute(f'CREATE TABLE "checkout_{SAVED_KEY}" (inventory_count INTEGER)')
+    os.mkfifo(tmp_path / "browser-outcome")
+    outcome = os.open(tmp_path / "browser-outcome", os.O_RDWR)
+    try:
+        opener = browser_opener(tmp_path, {"browser": os.environ["PSEUDOGATE_TEST_SETUP_BROWSER"], "scratch": str(tmp_path),
+                                           "expect": ["main.warehouse <b>west</b>", "main.checkout_[hidden]",
+                                                      "Keep the database and its credentials outside the agent’s reach"],
+                                           "withhold": [SAVED_KEY, "ana.farah@example.com"]})
+        with command(tmp_path, "--duckdb", str(database), terminal=True, browser_opener=opener) as (proc, terminal):
+            read_line(terminal)
+            result = read_line(outcome, timeout=60)
+            assert result == "0", (tmp_path / "browser-proof.txt").read_text()
+            proc.send_signal(signal.SIGINT)
+            proc.communicate(timeout=10)
+    finally:
+        os.close(outcome)
 
 
 def test_redirected_invocation_dispatches_browser_without_printing_and_stops_when_idle(tmp_path):

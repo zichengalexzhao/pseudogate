@@ -36,11 +36,11 @@ child.stdio[4].setEncoding("utf8").on("data", (chunk) => {
   while ((end = pending.indexOf("\0")) !== -1) {
     const payload = JSON.parse(pending.slice(0, end));
     pending = pending.slice(end + 1);
-    const key = payload.id ?? payload.method;
+    const key = payload.id ?? `${payload.sessionId}:${payload.method}`;
     const map = payload.id ? replies : events;
     map.get(key)?.(payload);
     map.delete(key);
-    if (key === "Network.requestWillBeSent") requests.push(payload.params.request.url);
+    if (payload.method === "Network.requestWillBeSent") requests.push(payload.params.request.url);
   }
 });
 child.on("error", () => {});
@@ -61,7 +61,7 @@ try {
   await call("Page.enable");
   await call("Network.enable");
   await call("Emulation.setDeviceMetricsOverride", {width: 900, height: 980, deviceScaleFactor: 1, mobile: false});
-  const loaded = () => wait(events, "Page.loadEventFired", "page load");
+  const loaded = (session = sessionId) => wait(events, `${session}:Page.loadEventFired`, "page load");
   async function view() {
     const {result} = await call("Runtime.evaluate", {expression: `new Promise(resolve => {
       const check = () => {
@@ -92,6 +92,20 @@ try {
   await call("Page.reload");
   await pageLoad;
   const text = await view();
+  const cookieOnly = await call("Runtime.evaluate", {expression: `fetch('/status').then(r => r.status)`, awaitPromise: true});
+  assert.equal(cookieOnly.result.value, 401, "the loopback cookie alone unlocked Status");
+
+  const secondTarget = await send("Target.createTarget", {url: "about:blank"});
+  const fresh = await send("Target.attachToTarget", {targetId: secondTarget.targetId, flatten: true});
+  const freshCall = (method, params) => send(method, params, fresh.sessionId);
+  await freshCall("Page.enable");
+  pageLoad = loaded(fresh.sessionId);
+  await freshCall("Page.navigate", {url: `${origin}/`});
+  await pageLoad;
+  const denied = await freshCall("Runtime.evaluate", {expression: `document.getElementById('report').hidden &&
+    document.getElementById('message').textContent.includes('This tab has no setup session')`});
+  assert.equal(denied.result.value, true, "a fresh tab inherited the original tab's session");
+  await send("Target.closeTarget", {targetId: secondTarget.targetId});
   assert.equal(requests.filter((url) => url === `${origin}/session`).length, 1);
   assert.ok(requests.every((url) => url.startsWith(`${origin}/`) && !url.includes("#") && !url.includes("?")));
 
@@ -104,7 +118,7 @@ try {
     });
     writeFileSync(output, Buffer.from(data, "base64"));
   }
-  console.log("Address cleaned; reload retained the HttpOnly SameSite=Strict session; one exchange; loopback requests only.");
+  console.log("Address cleaned; original tab reloads; the HttpOnly SameSite=Strict cookie alone and a fresh tab were refused; one exchange.");
   console.log(text);
 } finally {
   child.kill();
