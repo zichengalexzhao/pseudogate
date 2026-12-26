@@ -61,7 +61,13 @@ def person_read_setup(tmp_path, monkeypatch):
 @pytest.mark.parametrize("available", [2, 6])
 @pytest.mark.parametrize(
     ("configured_rows", "configured_seconds", "caller_rows", "caller_seconds", "expected_rows", "expected_seconds"),
-    [(5, 10, 2, 3, 2, 3), (2, 3, 5, 10, 2, 3), (2, 3, None, None, 2, 3)],
+    [
+        (5, 10, 2, 3, 2, 3),
+        (2, 3, 5, 10, 2, 3),
+        (2, 3, None, None, 2, 3),
+        pytest.param(5, 0.25, 2, 3, 2, 0.25, id="caller-rows-configured-time"),
+        pytest.param(2, 3, 5, 0.5, 2, 0.5, id="configured-rows-caller-time"),
+    ],
 )
 def test_caller_and_configured_limits_both_apply(
     person_read_setup, configured_rows, configured_seconds, caller_rows, caller_seconds,
@@ -82,6 +88,8 @@ def test_caller_and_configured_limits_both_apply(
 @pytest.mark.parametrize("kwargs", [
     {"max_rows": 0}, {"max_rows": True}, {"max_rows": 1.5},
     {"query_timeout": 0}, {"query_timeout": True}, {"query_timeout": float("nan")},
+    pytest.param({"query_timeout": float("inf")}, id="positive-infinity"),
+    pytest.param({"query_timeout": float("-inf")}, id="negative-infinity"),
     {"query_timeout": 10 ** 400},
 ])
 def test_invalid_caller_budget_is_refused_before_settings_read(monkeypatch, kwargs):
@@ -94,7 +102,11 @@ def test_invalid_caller_budget_is_refused_before_settings_read(monkeypatch, kwar
     assert error.value.code == "configuration"
 
 
-def test_oversized_config_timeout_is_a_safe_refusal(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("yaml", "caller_limits"), [
+    pytest.param(f"query_timeout: {10 ** 400}\n", {}, id="oversized-timeout"),
+    pytest.param("max_rows: true\n", {"max_rows": 4}, id="boolean-configured-rows"),
+])
+def test_invalid_config_budget_is_a_safe_refusal(tmp_path, monkeypatch, yaml, caller_limits):
     monkeypatch.delenv("PSEUDOGATE_SOURCE", raising=False)
 
     def unexpected_key():
@@ -102,9 +114,9 @@ def test_oversized_config_timeout_is_a_safe_refusal(tmp_path, monkeypatch):
 
     monkeypatch.setattr(editor_person, "_configured_key", unexpected_key)
     config = tmp_path / "shop.yaml"
-    config.write_text(f"query_timeout: {10 ** 400}\n")
+    config.write_text(yaml)
     with pytest.raises(editor_person.PersonError) as error:
-        editor_person.read_duckdb("SELECT 1", config=config)
+        editor_person.read_duckdb("SELECT 1", config=config, **caller_limits)
     assert error.value.code == "configuration"
     assert str(error.value) == "The editor's pseudogate settings could not be read."
 
