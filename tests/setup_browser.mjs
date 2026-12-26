@@ -103,7 +103,10 @@ try {
             edge.dataset.from === named('stg_customers_alt').dataset.node && edge.dataset.to === named('ai_customer_contacts').dataset.node);
           const before = {label: fold.textContent, count: nodes.length,
             conditionEdge: conditionEdge && conditionEdge.classList.contains('selected'),
-            selectedEdges: document.querySelectorAll('#lineage-graph .edge.selected').length,
+            selectedEdges: [...document.querySelectorAll('#lineage-graph .edge.selected')].map(edge => {
+              const name = id => nodes.find(node => node.dataset.node === id).querySelector('.node-name').textContent;
+              return name(edge.dataset.from) + ' → ' + name(edge.dataset.to);
+            }).sort(),
             width: Number(document.getElementById('lineage-graph').getAttribute('width')),
             contactsX: x('ai_customer_contacts'), directoryX: x('customer_directory'),
             paths: document.getElementById('lineage-paths').innerText,
@@ -131,7 +134,11 @@ try {
     assert.equal(observed.expandedLabel, "Hide 187 other models");
     assert.equal(observed.count, 13);
     assert.equal(observed.conditionEdge, false, "a condition-only dependency was highlighted");
-    assert.equal(observed.selectedEdges, 11);
+    assert.deepEqual(observed.selectedEdges, [
+      "cross_left → cross_final", "cross_merge → cross_left", "cross_merge → cross_right", "cross_right → cross_final",
+      "customers → stg_customers", "customers → stg_customers_alt", "stg_customers → ai_customer_contacts",
+      "stg_customers → ai_customer_spend", "stg_customers → cross_merge", "stg_customers_alt → cross_merge",
+    ]);
     assert.ok(observed.width <= 1260, `folded graph was ${observed.width}px wide`);
     assert.ok(observed.directoryX > observed.contactsX, "AI dependency ran backwards");
     assert.equal(observed.partial, "leak · not followed");
