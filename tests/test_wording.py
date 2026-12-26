@@ -243,7 +243,7 @@ def test_old_false_sentences_do_not_return():
     assert "A reply holds made-up values, not real ones." not in joined
     normal = folded["server instructions for Postgres"]
     assert "Tokens are pseudonyms, not anonymous data." in normal
-    assert "Unlabelled columns come back as stored unless strict is on or the name is a secret such as api_key, which is hidden." in normal
+    assert "Explicit detect: names also cleans native JSON and JSONB by key, not JSON serialized in a text column." in normal
     phi = folded["server instructions for Postgres in PHI mode"]
     assert "PHI mode returns stand-ins for identifiers it finds and can miss others." in phi
 

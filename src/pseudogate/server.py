@@ -50,15 +50,17 @@ RULES = (
     "Personal data comes back as tokens. "
     "Use these tools for questions about this database. Never open it another way (connection string, file, "
     "CLI or script) for raw values; if a task needs them, tell the user instead. "
-    'You can tell the user: "Tokens are pseudonyms, not anonymous data. Unlabelled, non-secret columns stay stored unless strict is on."'
+    'You can tell the user: "Tokens are pseudonyms, not anonymous data. Use schema to see what comes back as stored."'
 )
 USAGE = """\
 Personal columns (names, emails, phones, dates of birth, IDs) and personal data found
 inside text come back as tokens. A token is a pseudonym, not anonymous data, and the
 same value gives the same token every time, so you can join, group by, count
 (COUNT(DISTINCT email) is the real number) and follow one person across queries by
-filtering on a token you saw. Unlabelled columns come back as stored unless strict is
-on or the name is a secret such as api_key, which is hidden. You cannot filter a token column by a real value. Start with schema, then run_query. describe_table adds sample rows for one table.
+filtering on a token you saw. Schema shows which columns are stored, tokenized, hidden or cleaned.
+Explicit detect: names also cleans native JSON and JSONB by key, not JSON serialized in a text column.
+Select a cleaned document whole; SQL cannot extract fields before cleaning. You cannot filter a token
+column by a real value. Start with schema, then run_query. describe_table adds sample rows for one table.
 """
 
 # Only where reveal works: a database is served, outside PHI mode, with a key that was not drawn at random.
@@ -241,6 +243,8 @@ def tool_descriptions(gateway: Gateway | None, *, http: bool = False) -> dict[st
             else "Text detected by values can only be selected, grouped, counted and tested for NULL; "
         )
         + "read past its first 197 characters with substr(column, 198, 200) in the outermost select list. "
+        "Use the same SQL limits for native JSON marked cleaned by key. Read the cleaned document whole or with "
+        "substr, not a JSON extraction function. JSON serialized in text is not detected by key. "
         f"{STORED_TEXT} {REFUSALS} Table names, column names and token kinds come from schema.",
     }
 

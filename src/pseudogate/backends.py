@@ -676,7 +676,18 @@ class PostgresBackend:
                     cursor.execute(query.sql, params)
                     columns = [d.name for d in cursor.description]
                     types = [d.type_code for d in cursor.description]
-                    rows = cursor.fetchmany(max_rows + 1)
+                    if query.json_key_columns:
+                        from psycopg.adapt import Transformer
+                        from psycopg.pq import Format
+
+                        # Keep the exact digits only at protected positions, not in every JSON loader (including arrays).
+                        reader = Transformer(cursor)
+                        reader.set_pgresult(cursor.pgresult, set_loaders=False)
+                        text = cursor.adapters.types["text"].oid
+                        reader.set_loader_types([text if i in query.json_key_columns else t for i, t in enumerate(types)], Format.TEXT)
+                        rows = reader.load_rows(0, min(max_rows + 1, cursor.pgresult.ntuples), tuple)
+                    else:
+                        rows = cursor.fetchmany(max_rows + 1)
             except self._psycopg.Error as error:
                 if self._timed_out(error, started):
                     raise QueryTimeout(self.timeout) from None

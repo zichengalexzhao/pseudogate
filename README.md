@@ -59,11 +59,11 @@ pseudogate is a gateway between an AI agent and your database. The agent connect
 to pseudogate, never to the database, and pseudogate decides what reaches it: one
 read-only query at a time, with personal columns returned as stable tokens. The
 database computes each token with a keyed hash, so raw names, emails and phone
-numbers of columns tokenized in the database never leave it. Unlabelled columns
-come back as stored unless strict is on, which tokenizes unlabelled text columns, or
-unless their name is a secret such as `api_key`, which pseudogate hides.
-Value detection, free-text cleaning and PHI mode's cleaning of text read raw values
-inside this process. The agent can still join, group and count on the tokens.
+numbers of columns tokenized in the database never leave it. The schema shows whether
+an unlabelled column comes back as stored, is tokenized, is hidden or is cleaned in
+pseudogate. Value detection, free-text cleaning and PHI mode's cleaning of text read raw
+values inside this process, as does JSON-key cleaning under explicit `detect: names`.
+The agent can still join, group and count on the tokens.
 It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
 whatever language the agent or the client is written in, and with `pseudogate serve-pg`
 it also speaks the Postgres protocol, so psql, psycopg and other Postgres clients can too.
@@ -457,9 +457,9 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 763 tokens of tool definitions: 3,053 characters of tool names, parameter names and
+- About 811 tokens of tool definitions: 3,244 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
-- About 1627 characters of server instructions.
+- About 1739 characters of server instructions.
 
 A test recomputes these from the server and fails when this list drifts from them.
 
@@ -765,11 +765,12 @@ Columns of type boolean are skipped: `is_mobile` is a flag, not a phone number.
   their names and kinds, never a value.
 - A name is a guess. List a column under `public:` to leave it readable; a column
   that has an explicit label keeps that label even when `public:` lists it.
-- If no column at all is personal, pseudogate warns at startup that every value
+- If no column is tokenized or cleaned, pseudogate warns at startup that every value
   reaches the agent as it is.
-- `detect: off` turns the name rules off. `detect: names` uses the name rules only and
-  reads no values. Unset, `detect` adds the value checks below: with Presidio installed it
-  is `values`, and without it the values are checked by fixed patterns.
+- `detect: off` turns the name rules off. `detect: names` skips the startup value scan and
+  applies the name rules to columns and to keys inside native JSON results. Unset, `detect`
+  adds the value checks below: with Presidio installed it is `values`, and without it the
+  values are checked by fixed patterns.
 - `strict: true` goes further: every unlabelled column that can hold text (text, JSON,
   array, struct, map and user-defined types) becomes a `TEXT` token until you list it under `public:`. It is off by default.
   A secret-named column is hidden instead of tokenized.
@@ -789,6 +790,18 @@ words of a longer name such as `user_api_key`, are `password`, `password_hash`, 
 match, because `token` is not its last word. List the column under `public:` to serve it
 as stored. A column with an explicit label keeps that label. `detect: off` turns these rules off with the others.
 
+Outside PHI mode, explicit `detect: names` cleans unlabelled native `JSON` and `JSONB`
+columns unless listed under `public:`. It walks nested objects and arrays, replacing values
+under keys such as `first_name` and `email` with the tokens those values get in a column of
+that kind. Fixed patterns also find values such as email addresses under other keys. Other
+values can remain, including names under unrecognized keys. Select the column whole, or use
+`substr` in the outermost select list to read a piece after cleaning. SQL cannot extract a field
+before cleaning, and pseudogate withholds an unreadable document. A top-level `UNION ALL`
+may combine cleaned documents only at positions that hold cleaned JSON in every arm. An
+explicit whole-column label still yields one token. Storing JSON in a text column does not
+mark it for JSON-key protection. When
+selected on its own, it follows the usual column name rules and any enabled free-text cleaning.
+
 ## Detection by values
 
 Names miss a column called `contact` or `c1`, so pseudogate also reads values at startup,
@@ -797,7 +810,7 @@ with the rule `pseudogate suggest` uses, unless `detect` is `names` or `off`. Wh
 addresses and phone numbers, and `detect` defaults to `values`. Without them it finds email
 addresses and phone numbers by the fixed patterns listed under Free text, and no names;
 `detect: values` without them keeps pseudogate from serving the database, and it says what
-to install. To read no values, set `detect: names`.
+to install. To skip the startup value scan, set `detect: names`.
 
 For each table it samples 20 rows into memory, spread through the table. On DuckDB it uses
 `USING SAMPLE`. On Postgres it picks about 100 pages of a table with `TABLESAMPLE SYSTEM`
@@ -985,11 +998,11 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
 - A note token equals the labeled column's only when that column is labeled `PERSON`,
   `EMAIL` or `PHONE`. A column labeled with another kind (including `PII` from dbt
   `pii: true` or an unmapped BigQuery policy tag) gives tokens that never match.
-- SQL can only select, group, count and test for `NULL` a column that value detection
-  found (see Detection by values), and search it for a keyword as below. Any other text column is cleaned as the query returns
-  it: a query that changes its text first, such as `CAST(note AS BLOB)`, `hex(note)`,
-  `lower(note)` or splitting it into characters, gets names past cleaning. With
-  `detect: names` or `detect: off`, that is every text column. Database error messages
+- SQL can only select, group, count and test for `NULL` a column marked for cleaning by
+  value detection or by the native JSON key rules. Outermost `substr` reads a piece of the cleaned
+  cell. A column marked searchable also takes a keyword search as below. With free-text cleaning
+  enabled, ordinary text columns not marked for cleaning are cleaned as the query returns them.
+  SQL can still change their text first, including text that holds serialized JSON. Database error messages
   that quote a cell are cleaned too, with `[personal data]` in place of each value found
   rather than its token.
 - A keyword search such as `note ILIKE '%refund%'` is matched on the cleaned text outside PHI
@@ -2423,9 +2436,9 @@ says how it loads and compares.
   a personal rule (a guess that misses `contact` or `c1`), a column named like a secret
   (left out, not tokenized), plain text and JSON columns whose sampled values look like or
   hold names, emails or phones, or emails and phones alone without Presidio (a guess from 20
-  rows that can miss or hit wrongly, see Detection by values), every unlabelled column that can hold text when
-  `strict: true`, and the personal data and secrets that free-text cleaning finds in
-  text cells. A city, a postcode and a date
+  rows that can miss or hit wrongly, see Detection by values), native JSON keys and patterns
+  matched under `detect: names`, every unlabelled column that can hold text when `strict: true`,
+  and the personal data and secrets that free-text cleaning finds in text cells. A city, a postcode and a date
   together can still point to one person.
 - Tokens are pseudonyms, not anonymous data. Anyone with the key can compute the token of a value
   they already know. With free-text cleaning on, a value the query builds, typed in the

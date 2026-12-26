@@ -16,9 +16,9 @@ from .audit import AuditLog, Entry, token_kinds
 from .backends import QUERY_CANCELED, DatabaseError, MissingColumn, QueryTimeout, Result, human_bytes
 from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table, ascii_lower
 from .config import DEFAULT_MAX_ROWS, DEFAULT_SEARCH_ROWS
-from .detect import is_nested_type, is_text_type
+from .detect import JSON_KEYS, is_nested_type, is_text_type
 from .fakes import has_token
-from .freetext import CLEANING_KINDS, NAMES_NEED_PRESIDIO, finds_names
+from .freetext import CLEANING_KINDS, JSON_WITHHELD, NAMES_NEED_PRESIDIO, Cleaner, PatternDetector, finds_names
 from .freetext import MAX_CELL_CHARS as CLEANED_CELL_CHARS
 from .freetext import WITHHELD as TEXT_WITHHELD
 from .hints import shape as hint_shape
@@ -54,9 +54,10 @@ BUILT_MARK_NOTE = (
     "its own to get its tokens or stand-ins."
 )
 FREE_TEXT_USES = (
-    "Text and JSON columns marked detected by values are cleaned after the query runs; SQL can select, group, count "
+    "Text and JSON columns marked for cleaning are cleaned after the query runs; SQL can select, group, count "
     "and test them for NULL, and read a long cell in pieces with substr in the outermost select list, nothing else."
 )
+JSON_KEY_CLEANING = "JSON keys such as first_name and email select values to tokenize; other values may remain."
 SEARCH_USES = (
     "A column marked searchable also takes a keyword search, such as note ILIKE '%refund%', or LIKE, NOT ILIKE or "
     "NOT LIKE, in {places}, with 1 to 3 common English words or one whole "
@@ -133,6 +134,7 @@ class Gateway:
         self.allow_functions = frozenset(name.lower() for name in allow_functions)
         self.cleaner = cleaner  # cleans every result
         self.column_cleaner = column_cleaner  # cleans results that read a column found to hold personal text
+        self._json_cleaner = Cleaner(key, PatternDetector())
         self.scan = scan
         self.audit = audit
         self.phi = phi  # PHI mode: columns it classifies get a Safe Harbor-style change, identifiers it finds come back as stand-ins
@@ -154,7 +156,7 @@ class Gateway:
     def names_in_text(self) -> bool:
         """Whether cleaning finds names inside text: not when fixed patterns clean it, without the presidio extra."""
         cleaner = self.cleaner or self.column_cleaner
-        return cleaner is None or finds_names(cleaner)
+        return finds_names(cleaner) if cleaner is not None else not self._cleans_text(self.catalog)
 
     @property
     def search(self) -> SearchWords:
@@ -209,6 +211,7 @@ class Gateway:
             + (f" {FREE_TEXT_USES}" if self._cleans_text(catalog) else "")
             + (f" {SEARCH_USES.format(places=search_places)}" if self._searches(catalog) else "")
             + (f" {NAMES_NEED_PRESIDIO}" if self._cleans_text(catalog) and not self.names_in_text else "")
+            + (f" {JSON_KEY_CLEANING}" if any(c.detected == JSON_KEYS for t in catalog.tables for c in t.columns) else "")
             + (f" {part_rules.LIST_NOTE}" if any(t.parts for t in catalog.tables) else "")
         ]
         waiting = self.scan.waiting() if self.scan else frozenset()
@@ -221,10 +224,11 @@ class Gateway:
             hidden = [c.name for c in table.columns if c.hidden]
             if hidden:
                 line += "; hidden by the owner: " + ", ".join(hidden)
-            cleaned = [c.name for c in table.columns if c.clean_text]
+            cleaned = [c for c in table.columns if c.clean_text]
             if cleaned:
                 line += "; personal data inside text is replaced by tokens in: " + ", ".join(
-                    f"{name} (detected by values)" for name in cleaned
+                    f"{c.name} ({'cleaned by JSON key' if c.detected == JSON_KEYS else 'detected by values'})"
+                    for c in cleaned
                 )
             searchable = [c.name for c in table.columns if self.searchable(table, c)]
             if searchable:
@@ -247,6 +251,8 @@ class Gateway:
         lines = [_schema_line(table, self, waiting, self._note, self._hints(table, waiting)) for table in catalog.tables]
         if self._cleans_text(catalog) and not self.names_in_text:
             lines.append(f"tokens-inside: {NAMES_NEED_PRESIDIO}")
+        if not self.phi and any(c.detected == JSON_KEYS for t in catalog.tables for c in t.columns):
+            lines.append(f"tokens-inside: {JSON_KEY_CLEANING}")
         # An agent asked for an age reads schema and stops there, so a part not turned on is said
         # here, not only in the refusal a query on the token would get.
         off = [(t, c) for t in catalog.tables for c in t.columns if part_rules.unlisted(t, c)]
@@ -282,6 +288,7 @@ class Gateway:
                 shown = (
                     "hidden by the owner" if column.hidden
                     else f"token {column.kind}_..." if column.kind
+                    else "JSON, tokens by key and patterns" if column.detected == JSON_KEYS
                     else "text, personal data replaced" if column.clean_text and self.names_in_text
                     else "text, personal data replaced except names" if column.clean_text
                     else "value"
@@ -453,7 +460,7 @@ class Gateway:
                         searchable=self.searchable,
                     )
                 except Refused as refusal:
-                    if refusal.reason == "unknown-table" and on_demand.reloaded(catalog):
+                    if refusal.reason in ("unknown-table", "unknown-column") and on_demand.reloaded(catalog):
                         raise _ReadAgain from None
                     raise
                 unchecked = [table for table in query.tables if table.display_name in waiting]
@@ -467,8 +474,11 @@ class Gateway:
             self._refuse_held_searches(query)
             only = None  # clean every output column
             marked: frozenset[int] | None = frozenset()  # output positions that came through a cleaner; None is all
-            if cleaner is None and self.column_cleaner and query.text_columns != frozenset():
-                cleaner, only = self.column_cleaner, query.text_columns
+            if cleaner is None and query.text_columns != frozenset():
+                cleaner = self.column_cleaner
+                if cleaner is None and query.json_key_columns != frozenset():
+                    cleaner = self._json_cleaner
+                only = query.text_columns
             entry.query = query
             # Typed values are checked only where the rows will be cleaned. A value found in a
             # column the query builds, even from typed pieces or cut letters, and in a database
@@ -479,6 +489,12 @@ class Gateway:
                 query, read_bytes = self._match_searches(query, catalog, entry, max_rows)
                 entry.query = query
             result = self.backend.execute(query, self.key, max_rows)
+            if query.json_output_width is not None:
+                if len(result.columns) != query.json_output_width:
+                    entry.outcome = "withheld"
+                    raise GatewayError("The result was withheld because pseudogate could not locate the JSON to clean.")
+                if catalog.dialect == "bigquery" and result.types is not None:
+                    result = replace(result, types=["JSON" if i in query.json_key_columns else t for i, t in enumerate(result.types)])
             if read_bytes is not None and result.bytes_scanned is not None:
                 result = replace(result, bytes_scanned=result.bytes_scanned + read_bytes)
             built = _built_positions(query.built_outputs, result.columns)
@@ -499,9 +515,9 @@ class Gateway:
             elif cleaner:
                 entry.outcome = "withheld"  # until cleaning succeeds
                 marked = only
-                result = self._clean(result, cleaner, only, built, entry)
+                result = self._clean(result, cleaner, only, built, entry, json_keys_at=query.json_key_columns)
                 if query.text_pieces is not None:
-                    result = _cut_pieces(result, query.text_pieces, phi_rules.FREE_TEXT)
+                    result = _cut_pieces(result, query.text_pieces, phi_rules.FREE_TEXT, query.json_key_columns)
         except Refused as refusal:
             entry.outcome, entry.reason = "refused", refusal.reason
             logger.info("%s refused reason=%s", tool, refusal.reason)
@@ -808,11 +824,19 @@ class Gateway:
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
             return "(details withheld because pseudogate could not clean the free text in them)"
 
-    def _clean(self, result: Result, cleaner, only, built: frozenset[int] | None, entry: Entry) -> Result:
+    def _clean(
+        self, result: Result, cleaner, only, built: frozenset[int] | None, entry: Entry,
+        *, json_keys_at: frozenset[int] = frozenset(),
+    ) -> Result:
         """The result cleaned at the positions in ``only``, with PERSONAL_MARK for each value found
         at the positions in ``built``; None in either means every position."""
+        marks = {"mark": PERSONAL_MARK, "mark_at": built}
+        if json_keys_at:
+            marks["json_keys_at"] = json_keys_at
+            # The JSON trace only lets stored documents reach these positions, even through a star or CTE.
+            marks["mark_at"] = (frozenset(range(len(result.columns))) if built is None else built) - json_keys_at
         try:
-            cleaned = cleaner.clean(result, only, mark=PERSONAL_MARK, mark_at=built)
+            cleaned = cleaner.clean(result, only, **marks)
         except Exception as error:
             # Fail closed, and say only the error's class: its message may quote the text.
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
@@ -1110,7 +1134,10 @@ def _gained_mark(before: Result, after: Result, built: frozenset[int] | None) ->
     return False
 
 
-def _cut_pieces(result: Result, pieces: tuple[phi_rules.Piece | None, ...], rules: phi_rules.TextRules) -> Result:
+def _cut_pieces(
+    result: Result, pieces: tuple[phi_rules.Piece | None, ...], rules: phi_rules.TextRules,
+    json_keys_at: frozenset[int] = frozenset(),
+) -> Result:
     """Each piece of cleaned text cut from its whole cell, as substr(column, start, length) would."""
     if len(pieces) != len(result.columns) or any(
         piece is not None and ascii_lower(piece.name) != ascii_lower(column) for piece, column in zip(pieces, result.columns)
@@ -1120,12 +1147,19 @@ def _cut_pieces(result: Result, pieces: tuple[phi_rules.Piece | None, ...], rule
             f"{rules.who} could not line up each substr on text with a column of the reply; select each piece "
             "as its own column, without table functions that return several columns.",
         )
-    rows = [tuple(cell if piece is None else _piece(cell, piece) for cell, piece in zip(row, pieces)) for row in result.rows]
-    return replace(result, rows=rows)
+    rows = [tuple(cell if piece is None else _piece(cell, piece, native_json=i in json_keys_at)
+                  for i, (cell, piece) in enumerate(zip(row, pieces))) for row in result.rows]
+    types = result.types
+    if types is not None and json_keys_at:
+        # The document's database type does not describe its page. With no type, a Describe reports text.
+        types = [None if i in json_keys_at and pieces[i] is not None else kind for i, kind in enumerate(types)]
+    return replace(result, rows=rows, types=types)
 
 
-def _piece(cell, piece: phi_rules.Piece):
-    # A cell too long to clean keeps its notice whole rather than a cut of it.
+def _piece(cell, piece: phi_rules.Piece, *, native_json: bool):
+    # A native document's notice is a JSON string, but a page keeps it whole as plain text.
+    if native_json and cell in (JSON_WITHHELD, f'"{TEXT_WITHHELD}"'):
+        return cell[1:-1]
     if not isinstance(cell, str) or cell == TEXT_WITHHELD:
         return cell
     begin = piece.start - 1

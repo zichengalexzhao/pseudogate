@@ -70,8 +70,9 @@ Changes must keep these, or say why they change them in the pull request:
   model no database runs. SQL can only select, group, count and test them for `NULL` there,
   `substr` is cut from the cleaned text, and a word search such as `ILIKE '%refund%'` is matched
   in pseudogate's process on the cleaned text, so no filter, sort or function reads raw text.
-  Outside PHI mode, a text or JSON column that value detection finds to hold personal data
-  inside it is also read raw and cleaned in pseudogate's process, under the same SQL limits.
+  Outside PHI mode, a text or JSON column marked for cleaning is also read raw and cleaned
+  in pseudogate's process under the same SQL limits. Value detection marks these columns by
+  sample; explicit `detect: names` marks native JSON columns without sampling them.
   The only CLI command that returns a stored personal value is `pseudogate reveal`, which shows a person
   the value behind a token in their own terminal. It refuses unless its input and output are
   a terminal, which keeps an agent's shell tool from running it; it refuses in PHI mode and

@@ -7,7 +7,8 @@ only ever sees tokens, because the raw values are hidden below the subquery. A c
 gained after the catalog loaded, which no rule has checked, is not in the list, so the agent
 cannot read it by name, through ``*`` or in a whole row. The other checks here keep the agent
 away from paths around that subquery: other statements, table functions, functions that read
-data by name, and tables outside the catalog.
+data by name, and tables outside the catalog. Cleaned text and JSON are read raw inside this process;
+separate checks prevent the database from computing on them before cleaning.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from sqlglot.tokens import TokenType
 from . import parts as part_rules
 from . import phi as phi_rules
 from .catalog import Catalog, Column, Table, ascii_lower, normalize
+from .detect import JSON_KEYS
 from .refusal import Refused
 from .search import SearchWords
 from .tokens import TOKEN_HEX_DIGITS, TOKEN_PATTERN, TokenKey, key_params, token_sql
@@ -222,6 +224,9 @@ class Rewritten:
     # BigQuery: the bytes a dry run already made for this SQL said it scans, so the backend need
     # not make another. None when no dry run was made.
     scanned: int | None = None
+    # The subset of cleaned outputs that carry native JSON protected by key names.
+    json_key_columns: frozenset[int] = frozenset()
+    json_output_width: int | None = None
 
     def params(self, key: TokenKey) -> list | None:
         """The bind parameters for ``sql`` on DuckDB or Postgres, or None when it takes none."""
@@ -291,6 +296,8 @@ def rewrite(
     typed_tokens: list[Column] = []
     settled_outputs = None
     text_pieces = None
+    json_key_columns: frozenset[int] = frozenset()
+    json_output_width = None
     searches: list[phi_rules.Search] = []
     # Before PHI's own hidden-column check: a secret name is hidden in both modes, and the
     # database's missing-column error would not say the owner hid it.
@@ -304,12 +311,21 @@ def rewrite(
         token_column = _token_column_finder(sources)
         _refuse_typed_filters(tree, token_column, dialect, hint)
         _refuse_small_areas(tree, sources, named_parts)
-        # Before the trace: cutting a piece puts its whole column in the select list, which the
-        # trace then marks for cleaning.
-        pieces, searches = phi_rules.check_text(tree, sources, words, searchable, dialect=dialect)
+        trace = (_NativeJsonTrace(sources, dialect, pseudo, named_parts)
+                 if any(_native_json(c) for _, table in sources for c in table.columns) else None)
+        pieces, searches = phi_rules.check_text(
+            tree, sources, words, searchable, dialect=dialect, scoped=trace,
+            cleaned=lambda c: c.clean_text and not c.kind and c.detected != JSON_KEYS,
+        )
+        if trace is not None:
+            projected = trace.outputs(tree)
+            json_key_columns = frozenset(i for i, (_, protected) in enumerate(projected) if protected)
+            json_output_width = len(projected) if json_key_columns else None
         text_pieces = phi_rules.cut_pieces(tree, pieces)
         _refuse_token_math(tree, token_column, sources, dialect, pseudo, sql, hint)
         text_columns = _text_output_columns(tree, sources)
+        if text_columns is not None:
+            text_columns |= json_key_columns
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
     # After cut_pieces, which leaves a piece's whole column where its start and length were,
     # and before the token subqueries, whose own SQL holds literals the client did not type.
@@ -363,6 +379,8 @@ def rewrite(
         tables=unique,
         uses_key=uses_key,
         text_columns=text_columns,
+        json_key_columns=json_key_columns,
+        json_output_width=json_output_width,
         columns=columns,
         log_sql=log_sql,
         typed_tokens=typed_tokens,
@@ -635,7 +653,7 @@ def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) 
 
 
 def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> frozenset[int] | None:
-    """Which output columns may carry text from a column detected to hold personal data inside text.
+    """Which output columns may carry text detected by value that needs cleaning.
 
     Traced only for one plain SELECT whose output columns line up with its select list. The
     trace is by name: a select item is marked when it mentions such a column, a table (a
@@ -643,7 +661,12 @@ def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Ta
     Anything it cannot follow (stars, ``COLUMNS()``, ``#2`` positions, ``SELECT AS STRUCT``, subqueries, set operations, CTEs, column
     alias lists, table functions) gives None, which means every output column is cleaned.
     """
-    flagged = {ascii_lower(c.name) for _, table in sources for c in table.columns if c.clean_text}
+    flagged, holders = set(), set()
+    for node, table in sources:
+        for column in table.columns:
+            if column.clean_text and column.detected != JSON_KEYS:
+                flagged.add(ascii_lower(column.name))
+                holders.add(ascii_lower(node.alias_or_name))
     if not flagged:
         return frozenset()
     if not isinstance(tree, exp.Select) or len(list(tree.find_all(exp.Select))) != 1:
@@ -656,11 +679,6 @@ def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Ta
         return None
     if any(alias.args.get("columns") for alias in tree.find_all(exp.TableAlias)):
         return None
-    holders = {  # a table's names in this query, for whole-row reads
-        ascii_lower(node.alias_or_name)
-        for node, table in sources
-        if any(c.clean_text for c in table.columns)
-    }
     marked = flagged | holders
     found: set[int] = set()
     changed = True
@@ -1081,6 +1099,11 @@ def _token_subquery(
             projection.append(
                 exp.alias_(token_sql(ref, column.kind, dialect, column.type), column.name, quoted=True)
             )
+        elif dialect == "bigquery" and _native_json(column):
+            # The BigQuery SDK decodes JSON numbers as floats. Read its JSON serialization, preserving SQL NULL.
+            encoded = exp.If(this=exp.Is(this=ref.copy(), expression=exp.Null()), true=exp.Null(),
+                             false=exp.Anonymous(this="TO_JSON_STRING", expressions=[ref]))
+            projection.append(exp.alias_(encoded, column.name, quoted=True))
         elif column.sample_as_json and column.clean_text:
             # Use the sample's JSON representation so native scalars reach the same text cleaner.
             projection.append(exp.alias_(exp.Anonymous(this="to_json", expressions=[ref]), column.name, quoted=True))
@@ -1880,12 +1903,7 @@ class _OutputTrace:
         if isinstance(query, exp.SetOperation):
             if query.args.get("by_name"):
                 return [_UNKNOWN]
-            merged = []
-            for left, right in zip(self.outputs(query.this), self.outputs(query.expression)):
-                if left is _UNKNOWN or right is _UNKNOWN:
-                    return merged + [_UNKNOWN]
-                merged.append(left or right)
-            return merged
+            return self._merge_set(self.outputs(query.this), self.outputs(query.expression))
         if not isinstance(query, exp.Select) or query.args.get("kind"):  # BigQuery SELECT AS STRUCT
             return [_UNKNOWN]
         entries: list = []
@@ -1902,6 +1920,14 @@ class _OutputTrace:
             if _UNKNOWN in entries:
                 return entries[: entries.index(_UNKNOWN) + 1]
         return entries
+
+    def _merge_set(self, left: list, right: list) -> list:
+        merged = []
+        for a, b in zip(left, right):
+            if a is _UNKNOWN or b is _UNKNOWN:
+                return merged + [_UNKNOWN]
+            merged.append(a or b)
+        return merged
 
     def _item(self, node: exp.Expression):
         raise NotImplementedError
@@ -1977,6 +2003,160 @@ class _OutputTrace:
         if isinstance(node, exp.Values):
             return self._values(node)
         return [_UNKNOWN]
+
+
+def _native_json(column: Column) -> bool:
+    return column.detected == JSON_KEYS and column.clean_text and not column.kind and not column.hidden
+
+
+class _NativeJsonTrace(_OutputTrace):
+    """Track the origin of each whole document, before SQL can inspect it and after the query returns it.
+
+    An entry is (output name, protected). Names bind references within a SELECT; positions bind set
+    arms and the final reply. An unknown shape is refused, not cleaned as if every output were JSON.
+    """
+
+    def __init__(self, sources, dialect, pseudo, parts):
+        super().__init__(sources, dialect, pseudo)
+        self._parts = parts
+        self._shapes: dict[int, list] = {}
+
+    @staticmethod
+    def _unknown() -> None:
+        raise Refused(
+            "free-text", "pseudogate cannot follow the columns of this query on a table with JSON it cleans. "
+            "Name the columns and use explicit table aliases.",
+        )
+
+    def _key(self, name: exp.Identifier | str) -> str:
+        return normalize(name, self._dialect) if self._dialect == "postgres" else ascii_lower(
+            name.name if isinstance(name, exp.Identifier) else name
+        )
+
+    def outputs(self, query: exp.Expression) -> list[tuple[str, bool]]:
+        if id(query) not in self._shapes:
+            entries = super().outputs(query)
+            if _UNKNOWN in entries:
+                self._unknown()
+            self._shapes[id(query)] = entries
+        return self._shapes[id(query)]
+
+    def _catalog(self, table: Table) -> list:
+        visible = [(self._key(exp.to_identifier(c.name, quoted=True)), _native_json(c)) for c in table.columns if not c.hidden]
+        if not visible:
+            visible.append(("pseudogate_no_columns", False))
+        return visible + [(self._key(n), False) for n in table.pseudo_columns if ascii_lower(n) in self._pseudo]
+
+    def _merge_set(self, left: list, right: list) -> list:
+        if _UNKNOWN in left or _UNKNOWN in right or len(left) != len(right):
+            return [_UNKNOWN]
+        if any(a[1] != b[1] for a, b in zip(left, right)):
+            raise Refused(
+                "free-text", "Each output of a UNION ALL on JSON that pseudogate cleans must read cleaned JSON "
+                "in every arm, or in none. Select the protected documents in a separate query.",
+            )
+        return left
+
+    def _relation_name(self, relation: exp.Expression) -> str:
+        alias = relation.args.get("alias")
+        identifier = alias.this if alias else relation.this if isinstance(relation, exp.Table) else None
+        return self._key(identifier) if isinstance(identifier, exp.Identifier) else ""
+
+    def _star(self, select: exp.Select, column: exp.Expression) -> list:
+        star = column.this if isinstance(column, exp.Column) else column
+        if any(v for k, v in star.args.items() if k != "except_"):
+            return [_UNKNOWN]
+        if isinstance(column, exp.Column):
+            qualifier = self._key(column.args["table"])
+            matches = [r for r in _from_relations(select) if self._relation_name(r) == qualifier]
+            if len(matches) != 1 or column.db:
+                return [_UNKNOWN]
+            entries = self._relation(matches[0])
+        else:
+            entries = super()._star(select, exp.Star())
+        if _UNKNOWN in entries:
+            return [_UNKNOWN]
+        excluded = {self._key(c.this) for c in star.args.get("except_") or []}
+        return [entry for entry in entries if entry[0] not in excluded]
+
+    def _item(self, node: exp.Expression) -> tuple[str, bool]:
+        alias = node.parent.args.get("alias") if isinstance(node.parent, exp.Alias) else None
+        inner = phi_rules._unwrap(node)
+        if isinstance(inner, exp.Substring):
+            inner = phi_rules._unwrap(inner.this)
+        if isinstance(inner, exp.Column):
+            name = self._key(alias or inner.this) if isinstance(node, exp.Column) or alias else ""
+            return name, self.reads(inner)
+        if isinstance(inner, exp.Query):
+            entries = self.outputs(inner)
+            return self._key(alias) if alias else "", len(entries) == 1 and entries[0][1]
+        return self._key(alias) if alias else "", False
+
+    def _relations(self, select: exp.Select, name: str, qualifier: str, column: exp.Column) -> list[bool]:
+        found = []
+        row = False
+        for relation in _from_relations(select):
+            relation_name = self._relation_name(relation)
+            if qualifier and qualifier != relation_name:
+                continue
+            table = self._tables.get(id(relation))
+            if column.db and (table is None or relation.alias or self._key(column.args["db"]) != self._key(
+                exp.to_identifier(table.schema, quoted=True)
+            )):
+                self._unknown()
+            entries = self._relation(relation)
+            if _UNKNOWN in entries:
+                self._unknown()
+            if table is not None:
+                entries += [(self._key(c.part_name), False) for c in table.parts if ascii_lower(c.part_name) in self._parts]
+            elif any(protected for _, protected in entries):
+                headings = [heading for heading, _ in entries]
+                # An engine can invent or disambiguate derived column names. Never guess those bindings.
+                if len(set(headings)) != len(headings) or not all(headings):
+                    self._unknown()
+            found += [protected for heading, protected in entries if heading == name]
+            row |= not qualifier and relation_name == name and any(protected for _, protected in entries)
+        if not found and row:
+            raise Refused("free-text", "A whole row can hold JSON that pseudogate cleans. Name its columns instead.")
+        return found
+
+    def reads(self, column: exp.Column) -> bool:
+        name = self._key(column.this)
+        qualifier = self._key(column.args["table"]) if column.table else ""
+        order = column.find_ancestor(exp.Order, exp.Select)
+        if isinstance(order, exp.Order) and isinstance(order.parent, exp.SetOperation):
+            return any(held for heading, held in self.outputs(order.parent) if heading == name)
+        select = column.find_ancestor(exp.Select)
+        while select is not None:
+            own = self._relations(select, name, qualifier, column)
+            if not qualifier:
+                # DuckDB can read earlier select aliases in another select item, and multiple engines
+                # allow select aliases in clauses. A matching input does not make an alias there safe.
+                branch = column
+                while branch.parent is not select:
+                    branch = branch.parent
+                for item in select.expressions:
+                    if item is branch:
+                        break
+                    if isinstance(item, exp.Alias) and self._key(item.args["alias"]) == name:
+                        own.append(self._item(item.this)[1])
+            if own:
+                return any(own)
+            select = select.find_ancestor(exp.Select)
+        raise Refused("unknown-column", f"pseudogate could not bind {column.sql(dialect=self._dialect)} to a served column.")
+
+    def compares(self, join: exp.Join) -> bool:
+        keys = {self._key(key) for key in join.args.get("using") or []}
+        natural = join.method == "NATURAL"
+        if not natural and not keys:
+            return False
+        for relation in _from_relations(join.find_ancestor(exp.Select)):
+            entries = self._relation(relation)
+            if _UNKNOWN in entries or any(held and (natural or name in keys) for name, held in entries):
+                return True
+            if relation is join.this:
+                break
+        return False
 
 
 class _TokenTrace(_OutputTrace):
