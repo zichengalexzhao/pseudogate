@@ -28,6 +28,7 @@ from . import parts as part_rules
 from . import phi as phi_rules
 from .catalog import Catalog, Column, Table, ascii_lower, normalize
 from .detect import JSON_KEYS
+from .duckdb_parser import parse_duckdb
 from .refusal import Refused
 from .search import SearchWords
 from .tokens import TOKEN_HEX_DIGITS, TOKEN_PATTERN, TokenKey, key_params, token_sql
@@ -805,7 +806,8 @@ def _reads_settled(item: exp.Expression, relations: dict[str, Table | None], ali
 def _parse_one(sql: str, catalog: Catalog) -> exp.Expression:
     dialect = catalog.dialect
     try:
-        statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
+        parsed = parse_duckdb(sql) if dialect == "duckdb" else sqlglot.parse(sql, read=dialect)
+        statements = [s for s in parsed if s is not None]
     except ParseError as error:
         if dialect == "mysql" and _is_mysql_command(sql):
             raise Refused("read-only", READ_ONLY_MESSAGE) from None
