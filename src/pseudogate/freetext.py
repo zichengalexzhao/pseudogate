@@ -104,6 +104,9 @@ def finds_names(finder) -> bool:
     return getattr(finder, "finds_names", True)
 
 
+_LAP_TIME = re.compile(r"\b\d+:(?P<seconds>[0-5]\d\.\d{3})(?!\w|\.\d)")
+
+
 class Detector(_Finder):
     def __init__(self, analyzer=None):
         self._analyzer = analyzer or _load_analyzer()
@@ -116,7 +119,17 @@ class Detector(_Finder):
             )
         except Exception as error:
             raise DetectionError(error) from None
-        return [Span(r.start, r.end, entities[r.entity_type]) for r in found if r.entity_type in entities]
+        # The regional phone recognizer can read just the seconds and milliseconds of a lap time.
+        lap_seconds = (
+            {m.span("seconds") for m in _LAP_TIME.finditer(text)}
+            if ":" in text and any(r.entity_type == "PHONE_NUMBER" for r in found)
+            else set()
+        )
+        return [
+            Span(r.start, r.end, entities[r.entity_type])
+            for r in found
+            if r.entity_type in entities and (r.entity_type != "PHONE_NUMBER" or (r.start, r.end) not in lap_seconds)
+        ]
 
 
 # PatternDetector's patterns. Each is written to keep a match whole and stop at a sentence's
