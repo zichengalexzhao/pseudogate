@@ -2014,9 +2014,9 @@ or add an agent. It checks once at startup; rerun the command after changing set
 
 The page listens only on `127.0.0.1`, on a port picked by the operating system. The
 initial address is a one-time link for your browser; do not share it. The page removes
-its token from the address bar. Only the original tab can reload the report: it holds
-proof for this address and port, and the browser cookie alone cannot reopen it. Run
-setup again to open a fresh tab. With `--no-browser`, open the initial address printed
+its token from the address bar. Reload the tab that setup opened; it holds proof for
+this address and port. The cookie alone cannot open the report in an independently
+opened tab. Run setup again for a fresh session. With `--no-browser`, open the initial address printed
 in your terminal yourself. Redirected output never contains that address. Press Ctrl-C
 in the terminal to stop, or let the listener close after 15 minutes without a session
 request.

@@ -16,6 +16,9 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+
 from . import __version__, connection, credentials, keystore, parts, phi
 from .audit import AuditLog
 from .backends import UnsafeRoleError
@@ -24,7 +27,7 @@ from .config import (
     DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, ConfigReadError, ConfigSyntaxError, Settings, load_settings, positive_int, query_seconds,
 )
 from .diagnostics import ValidationError
-from .detect import JSON_KEYS, NO_PERSONAL_WARNING, detect_columns, holds_text, log_detected
+from .detect import JSON_KEYS, NO_PERSONAL_WARNING, detect_columns, log_detected
 from .extras import NLP_MODEL, MissingExtra, install_fix
 from .fakes import Fakes
 from .freetext import PATTERN_FINDS, Cleaner, DetectionError, Detector, PatternDetector, finds_names
@@ -609,6 +612,32 @@ def _check_password_presence(source: Source, environ) -> bool | None:
     return None if params is None else bool(params.get("password"))
 
 
+def _global_clean_state(type_name: str, dialect: str) -> str:
+    """How the result cleaner treats this declared type, without assuming a shape for mixed cells."""
+    def state(data_type: exp.DataType) -> str:
+        kind = data_type.this
+        if kind in exp.DataType.TEXT_TYPES or kind in (exp.DType.ENUM, exp.DType.JSON, exp.DType.JSONB):
+            return "text"
+        if kind in exp.DataType.NUMERIC_TYPES or kind in exp.DataType.TEMPORAL_TYPES or kind in (
+            exp.DType.BOOLEAN, exp.DType.BINARY, exp.DType.VARBINARY, exp.DType.UUID, exp.DType.INTERVAL,
+        ):
+            return "raw"
+        if kind in (exp.DType.ARRAY, exp.DType.STRUCT, exp.DType.MAP):
+            children = [part.kind if isinstance(part, exp.ColumnDef) else part for part in data_type.expressions]
+            if children and all(isinstance(child, exp.DataType) for child in children):
+                states = {state(child) for child in children}
+                if states == {"raw"}:
+                    return "raw"
+                if kind == exp.DType.ARRAY and states == {"text"}:
+                    return "text"
+        return "mixed"
+
+    try:
+        return state(exp.DataType.build(type_name, dialect=dialect))
+    except (SqlglotError, ValueError):
+        return "mixed"
+
+
 def _check_tables(report: Report, args, settings: Settings, backend, catalog: Catalog) -> None:
     names = [t.display_name for t in catalog.tables]
     report.add("ok" if names else "problem", "tables",
@@ -649,7 +678,7 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
                     report.add("ok", "text", f"{name}: personal data inside the text becomes tokens, {HOW['values']}",
                                column=name, how=how)
             else:
-                state = "text" if wanted and detector is not None and holds_text(column.type) else "raw"
+                state = _global_clean_state(column.type, catalog.dialect) if wanted and detector is not None else "raw"
                 report.add("ok", "raw", f"{name} comes back as stored", column=name)
             if table.display_name not in report.closed_tables:
                 report.column_counts[state] += 1
@@ -747,7 +776,9 @@ def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catal
         try:
             finder = phitext.load_finder()
         except RuntimeError as error:
-            report.add("problem", "extras", str(error), missing="phi")
+            report.add("problem", "extras", str(error), missing="phi",
+                       browser_text="The PHI text finder could not load.",
+                       fix="Check that the phi extra and its model are installed and that the model cache is readable. Then rerun setup.")
         else:
             if settings.detect not in ("off", "names"):
                 detector = phitext.AsDetector(finder)

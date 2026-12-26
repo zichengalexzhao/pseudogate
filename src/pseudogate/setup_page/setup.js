@@ -8,6 +8,7 @@ const countLabels = {
   hidden: "Hidden",
   raw: "Stay readable",
   text: "Cleaned text or JSON",
+  mixed: "Mixed or unknown",
   stand_in: "Made-up stand-ins",
   reduced: "Reduced values",
 };
@@ -26,14 +27,14 @@ function pair(list, label, value) {
 
 function show(report) {
   const readiness = byId("readiness");
-  readiness.textContent = report.ready ? "Ready" : "Needs attention";
+  readiness.textContent = report.ready ? "Ready" : report.tables?.length === 0 ? "No tables served" : "Needs attention";
   readiness.dataset.state = report.ready ? "ok" : "problem";
   byId("database").textContent = report.database ?? "No database selected";
   byId("unavailable").hidden = report.tables !== null;
   byId("table-heading").hidden = report.tables === null;
   if (report.counts) {
     for (const [key, label] of Object.entries(countLabels)) {
-      if ((key === "stand_in" || key === "reduced") && !report.counts[key]) continue;
+      if (["mixed", "stand_in", "reduced"].includes(key) && !report.counts[key]) continue;
       pair(byId("counts"), label, report.counts[key]);
     }
     for (const name of report.tables) byId("tables").append(element("li", name));

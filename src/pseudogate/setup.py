@@ -53,7 +53,7 @@ def status_payload(report: Report, safe: Callable[[str], str]) -> dict:
     database = None
     tables = None
     uses_password = False
-    counts = {name: report.column_counts[name] for name in ("token", "hidden", "raw", "text", "stand_in", "reduced")}
+    counts = {name: report.column_counts[name] for name in ("token", "hidden", "raw", "text", "mixed", "stand_in", "reduced")}
     token_key = "Unknown"
     findings = []
     for line in report.lines:
@@ -65,14 +65,14 @@ def status_payload(report: Report, safe: Callable[[str], str]) -> dict:
         elif line.item == "key" and "set" in line.data:
             token_key = "Set, but invalid" if line.status == "problem" else _presence(line.data["set"])
         if line.status in ("warn", "problem"):
-            findings.append({"level": line.status, "item": line.item, "text": safe(line.text),
+            findings.append({"level": line.status, "item": line.item, "text": safe(line.browser_text or line.text),
                              "fix": safe(line.fix) if line.fix is not None else None})
     password = "Not applicable"
     if uses_password:
         choices = (report.password_in_settings, report.saved_secrets.get(keystore.DATABASE_PASSWORD, False))
         password = _presence(True if any(choices) else None if None in choices else False)
     return {
-        "ready": report.ready,
+        "ready": report.ready and bool(tables),
         "database": database,
         "tables": tables,
         "counts": counts if tables is not None else None,

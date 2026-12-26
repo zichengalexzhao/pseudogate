@@ -168,7 +168,7 @@ def test_report_shows_demo_schema_and_only_secret_presence(tmp_path, monkeypatch
     assert sorted(status["tables"]) == [
         "main.customers", "main.newsletter_signups", "main.orders", "main.support_notes", "main.warehouse <west>",
     ]
-    assert status["counts"] == {"token": 5, "hidden": 1, "raw": 14, "text": 0, "stand_in": 0, "reduced": 0}
+    assert status["counts"] == {"token": 5, "hidden": 1, "raw": 14, "text": 0, "mixed": 0, "stand_in": 0, "reduced": 0}
     assert status["secrets"] == {"Token key": "Set", "Database password": "Not applicable",
                                  "Saved token-key": "Set", "Saved database-password": "Set"}
     for withheld in (SAVED_KEY, SAVED_PASSWORD, "ana.farah@example.com", "shop-demo-integration-key"):
@@ -189,20 +189,38 @@ def test_closed_table_counts_and_retry_step_come_from_the_scan(tmp_path, monkeyp
     report = run_check(args, {}, tmp_path, tmp_path)
     status = setup.status_payload(report, str)
     assert status["tables"] == ["main.customers", "main.newsletter_signups", "main.orders"]
-    assert status["counts"] == {"token": 5, "hidden": 0, "raw": 10, "text": 0, "stand_in": 0, "reduced": 0}
+    assert status["counts"] == {"token": 5, "hidden": 0, "raw": 10, "text": 0, "mixed": 0, "stand_in": 0, "reduced": 0}
     warning, = (row for row in status["findings"] if row["item"] == "tables")
     assert "server closes it" in warning["text"] and warning["fix"].endswith("rerun with --rescan.")
+
+
+def test_status_is_not_ready_if_the_scan_closes_its_only_table(tmp_path, monkeypatch):
+    demo = tmp_path / "support.duckdb"
+    with duckdb.connect(str(demo)) as db:
+        db.execute("CREATE TABLE support_notes (id INTEGER, note VARCHAR)")
+
+    def fail_scan(self, table, columns, newest=False):
+        raise ValueError("unclassified failure during note sampling")
+
+    monkeypatch.setattr(ValueScan, "_check_text", fail_scan)
+    report = run_check(parse_setup_args(["--duckdb", str(demo)]), {}, tmp_path / "agent", tmp_path)
+    assert report.ready
+    status = setup.status_payload(report, str)
+    assert status["tables"] == [] and status["ready"] is False
 
 
 def test_global_free_text_cleaning_is_counted_without_changing_check_lines(tmp_path, monkeypatch):
     demo = build_demo_duckdb(tmp_path / "shop.duckdb")
     config = tmp_path / "pseudogate.yaml"
     config.write_text(DEMO_CONFIG.read_text().replace("dbt_manifest: manifest.json\n", "detect: names\n"))
+    with duckdb.connect(str(demo)) as db:
+        db.execute("CREATE TABLE shipping_summary (quantity_buckets INTEGER[], tags VARCHAR[], "
+                   "fulfillment ENUM('packed', 'shipped'), details STRUCT(order_id INTEGER, note VARCHAR))")
     monkeypatch.setattr("pseudogate.cli.Detector", PatternDetector)
     args = parse_setup_args(["--duckdb", str(demo), "--config", str(config), "--clean-free-text"])
     report = run_check(args, {}, tmp_path, tmp_path)
     status = setup.status_payload(report, str)
-    assert status["counts"] == {"token": 5, "hidden": 0, "raw": 9, "text": 4, "stand_in": 0, "reduced": 0}
+    assert status["counts"] == {"token": 5, "hidden": 0, "raw": 10, "text": 6, "mixed": 1, "stand_in": 0, "reduced": 0}
     assert "main.customers.city comes back as stored" in report.text()
 
 
@@ -212,13 +230,29 @@ def test_clinic_warnings_offer_a_step_specific_to_each_privacy_risk(tmp_path, mo
     demo_folder.mkdir()
     report = run_check(parse_setup_args(["--demo", "clinic"]), {}, tmp_path, tmp_path, demo_folder=demo_folder)
     status = setup.status_payload(report, str)
-    assert status["counts"] == {"token": 0, "hidden": 11, "raw": 6, "text": 0, "stand_in": 35, "reduced": 10}
+    assert status["counts"] == {"token": 0, "hidden": 11, "raw": 6, "text": 0, "mixed": 0, "stand_in": 35, "reduced": 10}
     fixes = {row["fix"] for row in status["findings"] if row["item"] == "phi" and row["fix"]}
     assert fixes == {
         "If this measure should not identify an individual, serve a rounded or aggregated version instead.",
         "Keep small groups out of the schema the agent can read, or serve an aggregated view instead.",
         "Remove the column from public: if it should not identify an individual.",
     }
+
+
+def test_phi_model_error_has_browser_guidance_without_upstream_detail(tmp_path, monkeypatch):
+    detail = "model fetch refused a made-up authentication value"
+    monkeypatch.setattr(phitext, "available", lambda: True)
+
+    def model_error():
+        raise RuntimeError(detail)
+
+    monkeypatch.setattr(phitext, "load_finder", model_error)
+    report = run_check(parse_setup_args(["--demo", "clinic"]), {}, tmp_path, tmp_path, demo_folder=tmp_path)
+    assert detail in report.text()
+    status = setup.status_payload(report, str)
+    error, = (row for row in status["findings"] if row["item"] == "extras" and row["level"] == "problem")
+    assert error["text"] == "The PHI text finder could not load."
+    assert "model cache is readable" in error["fix"] and detail not in json.dumps(status)
 
 
 def test_postgres_password_is_present_even_when_the_driver_is_missing(tmp_path, monkeypatch):

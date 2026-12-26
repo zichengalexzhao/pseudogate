@@ -32,6 +32,7 @@ class Line:
     text: str
     data: dict = field(default_factory=dict)
     fix: str | None = None
+    browser_text: str | None = None
 
 
 @dataclass
@@ -43,9 +44,10 @@ class Report:
     closed_tables: frozenset[str] = frozenset()
     column_counts: Counter[str] = field(default_factory=Counter)
 
-    def add(self, status: str, item: str, text: str, *, fix: str | None = None, **data) -> None:
+    def add(self, status: str, item: str, text: str, *, fix: str | None = None,
+            browser_text: str | None = None, **data) -> None:
         assert status in STATUSES
-        self.lines.append(Line(status, item, text, data, fix))
+        self.lines.append(Line(status, item, text, data, fix, browser_text))
 
     @property
     def problems(self) -> int:

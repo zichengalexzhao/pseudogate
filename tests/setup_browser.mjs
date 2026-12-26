@@ -2,10 +2,10 @@
 // The launcher passes the address on stdin. The browser uses a disposable profile and a private pipe.
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
-import {mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
+import {closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 
-const {browser, scratch, address, expect, withhold = [], screenshots} = JSON.parse(readFileSync(0, "utf8"));
+const {browser, scratch, address, expect, withhold = [], screenshots, lifetime} = JSON.parse(readFileSync(0, "utf8"));
 const profile = mkdtempSync(join(scratch, "setup-browser-"));
 const origin = new URL(address).origin;
 const child = spawn(browser, [
@@ -120,6 +120,18 @@ try {
   }
   console.log("Address cleaned; original tab reloads; the HttpOnly SameSite=Strict cookie alone and a fresh tab were refused; one exchange.");
   console.log(text);
+  if (lifetime) {
+    writeFileSync(lifetime.ready, "ready");
+    const gate = openSync(lifetime.release, "r");
+    try {
+      assert.equal(readSync(gate, Buffer.alloc(1), 0, 1, null), 1);
+    } finally {
+      closeSync(gate);
+    }
+    const afterStop = await call("Runtime.evaluate", {expression: "document.body.innerText"});
+    assert.equal(afterStop.result.value, text);
+    console.log("The same browser tab still showed its report after setup and its helper stopped.");
+  }
 } finally {
   child.kill();
   await stopped;
