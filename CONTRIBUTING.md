@@ -62,7 +62,7 @@ projects.
 Changes must keep these, or say why they change them in the pull request:
 
 - The gateway stays read-only and serves one `SELECT` at a time.
-- A personal value comes back only as a token, computed in the database. In PHI mode the
+- Through the gateway, a personal value comes back only as a token, computed in the database. In PHI mode the
   database still computes each column's change (the keyed token, the year, the 3-digit ZIP),
   and an identifier's keyed token is then swapped in memory for a made-up stand-in that never
   leaves with its token. Text, JSON and binary columns are the one exception: PHI mode reads
@@ -72,13 +72,15 @@ Changes must keep these, or say why they change them in the pull request:
   in pseudogate's process on the cleaned text, so no filter, sort or function reads raw text.
   Outside PHI mode, a text or JSON column that value detection finds to hold personal data
   inside it is also read raw and cleaned in pseudogate's process, under the same SQL limits.
-  The one way a personal value comes back raw is `pseudogate reveal`, which shows a person
+  The only CLI command that returns a stored personal value is `pseudogate reveal`, which shows a person
   the value behind a token in their own terminal. It refuses unless its input and output are
   a terminal, which keeps an agent's shell tool from running it; it refuses in PHI mode and
   without a key, from `PSEUDOGATE_TOKEN_KEY` or saved for its `--connection`; the database finds the value by computing tokens with the
   pads as bind parameters; and its audit lines hold the token, never the value. The terminal
   check is no boundary against someone who holds the key and the database password, who can
-  read raw values anyway.
+  read raw values anyway. The separate trusted editor person API can read raw DuckDB rows
+  directly, outside the gateway's filtering and audit. It requires a configured key, refuses
+  in PHI mode, uses a bounded read-only connection and never belongs on the agent wire.
   Outside PHI mode, a column the owner lists under `parts:` also comes back as a part beside
   its token: its year, or its first 3 ZIP digits with `000` for an area of 20,000 people or
   fewer, computed in the database by PHI mode's SQL. No part exists unless the owner lists

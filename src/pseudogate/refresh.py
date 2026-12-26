@@ -94,6 +94,7 @@ class Refresh:
         self._lock = threading.Lock()  # one reload at a time
         self._last: float | None = None  # when the last reload began, by clock
         self._stopped = threading.Event()
+        self._thread: threading.Thread | None = None
         self._manifest: tuple[tuple[int, int], DbtDocs] | None = None  # the manifest as last read, by its file's stamp
 
     def start(self) -> None:
@@ -104,26 +105,42 @@ class Refresh:
             self.minutes,
             "" if self.minutes == 1 else "s",
         )
-        threading.Thread(target=self._every, name="pseudogate-catalog-reload", daemon=True).start()
+        with self._lock:
+            if self._stopped.is_set() or self._thread is not None:
+                return
+            thread = threading.Thread(target=self._every, name="pseudogate-catalog-reload", daemon=True)
+            thread.start()
+            self._thread = thread
 
     def stop(self) -> None:
         self._stopped.set()
+
+    def join(self) -> None:
+        # The lock drains an on-demand reload as well as a periodic one.
+        with self._lock:
+            thread = self._thread
+        if thread is not None:
+            thread.join()
 
     def reload(self) -> Changes:
         """Reload now and return what changed. What reading the catalog raises is raised, and the
         catalog stays as it was."""
         with self._lock:
-            return self._reload()
+            return Changes() if self._stopped.is_set() else self._reload()
 
     def on_demand(self) -> None:
         """Reload now, unless a reload began less than ON_DEMAND_SECONDS ago."""
         with self._lock:
+            if self._stopped.is_set():
+                return
             if self._last is None or self.clock() - self._last >= ON_DEMAND_SECONDS:
                 self._logged()
 
     def _every(self) -> None:
         while not self._stopped.wait(self.minutes * 60):
             with self._lock:
+                if self._stopped.is_set():
+                    return
                 self._logged()
 
     def _logged(self) -> None:

@@ -17,7 +17,9 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.tools import Tool
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import Tool as ToolSpec
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
@@ -395,7 +397,7 @@ def build_server(
     phi = gateway is not None and gateway.phi is not None
     random_key = gateway is not None and gateway.random_key
     serving = Serving(gateway, failure, retry)
-    server = MCPServer(
+    return MCPServer(
         name="pseudogate",
         instructions=instructions(
             gateway.catalog.dialect if gateway else None,
@@ -413,33 +415,45 @@ def build_server(
         log_level="WARNING",
         auth=auth,
         token_verifier=checker,
+        tools=_gateway_tools(serving, http=checker is not None),
     )
 
-    descriptions = tool_descriptions(gateway, http=checker is not None)
 
-    @server.tool(title=TITLES["schema"], annotations=_read_only("schema"), description=descriptions["schema"])
+def _gateway_tools(serving: Serving, *, http: bool = False) -> list[Tool]:
+    """One registration for MCP and editor metadata; the editor need not construct a server."""
+    descriptions = tool_descriptions(serving.gateway, http=http)
+
     def schema() -> str:
         return _call(serving, "schema")
 
-    @server.tool(
-        title=TITLES["list_tables"], annotations=_read_only("list_tables"), description=descriptions["list_tables"]
-    )
     def list_tables() -> str:
         return _call(serving, "list_tables")
 
-    @server.tool(
-        title=TITLES["describe_table"],
-        annotations=_read_only("describe_table"),
-        description=descriptions["describe_table"],
-    )
     def describe_table(table: TableName, ctx: Context) -> str:
         return _call(serving, "describe_table", table, _client_name(ctx), _caller())
 
-    @server.tool(title=TITLES["run_query"], annotations=_read_only("run_query"), description=descriptions["run_query"])
     def run_query(sql: SelectSql, ctx: Context) -> str:
         return _call(serving, "run_query", sql, _client_name(ctx), _caller())
 
-    return server
+    tools = []
+    for fn in (schema, list_tables, describe_table, run_query):
+        name = fn.__name__
+        tools.append(Tool.from_function(fn, title=TITLES[name], description=descriptions[name], annotations=_read_only(name)))
+    return tools
+
+
+def _editor_tool_specs(gateway: Gateway) -> list[dict]:
+    return [
+        ToolSpec(
+            name=tool.name,
+            title=tool.title,
+            description=tool.description,
+            input_schema=tool.parameters,
+            output_schema=tool.output_schema,
+            annotations=tool.annotations,
+        ).model_dump(mode="json", by_alias=True, exclude_none=True)
+        for tool in _gateway_tools(Serving(gateway, None))
+    ]
 
 
 def http_app(gateway: Gateway, checker: TokenChecker, host: str, *, demo: str | None = None):
