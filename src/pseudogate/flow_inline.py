@@ -16,7 +16,7 @@ _DIALECT = "duckdb"
 _MAX_EXPANSIONS = 128
 _SAFE = {exp.Select, exp.From, exp.Join, exp.Table, exp.TableAlias, exp.Identifier,
          exp.Column, exp.Alias, exp.Group, exp.Literal, exp.EQ, exp.Count, exp.Min,
-         exp.Sum, exp.SHA2, exp.Upper, exp.Star}
+         exp.Sum, exp.SHA2, exp.Upper, exp.Star, exp.Distinct}
 
 
 def _check(condition: bool) -> None:
@@ -68,7 +68,7 @@ def _sites(tree, bindings, items):
     for table in tree.find_all(exp.Table):
         end = table.this.meta.get("end")
         _check(end in actual and end not in sites and actual[end] in items)
-        expected = sqlglot.parse_one(relation_sql(items[actual[end]], _DIALECT), read=_DIALECT, into=exp.Table)
+        expected = sqlglot.parse_one(relation_sql(items[actual[end]], _DIALECT), read=_DIALECT, into=exp.Table, error_message_context=0)
         _check(_path(table) == _path(expected))
         sites[end] = table
     _check(set(sites) == set(bindings))
@@ -107,6 +107,10 @@ def _verify(tree, sites, bindings, sources, children):
         _check(not _active(group, {"expressions"}) and all(
             isinstance(item, exp.Literal) and item.is_int and 1 <= int(item.this) <= len(tree.expressions)
             for item in group.expressions))
+    for distinct in tree.find_all(exp.Distinct):
+        _check(isinstance(distinct.parent, exp.Count) and distinct.parent.this is distinct
+               and len(distinct.expressions) == 1 and isinstance(distinct.expressions[0], exp.Column)
+               and not _active(distinct, {"expressions"}))
     for star in tree.find_all(exp.Star):
         _check(isinstance(star.parent, exp.Count) and star.parent.this is star and not _active(star, set()))
     for column in tree.find_all(exp.Column):
@@ -134,7 +138,7 @@ def inline_model_sources(manifest: dict, model_id: str) -> str:
         items = {**(manifest.get("nodes") or {}), **sources}
         children, leaves, sizes = {}, {}, {}
         for key, (resolved, bindings) in graph.items():
-            tree = sqlglot.parse_one(resolved.sql, read=_DIALECT)
+            tree = sqlglot.parse_one(resolved.sql, read=_DIALECT, error_message_context=0)
             sites = _sites(tree, bindings, items)
             outputs = _verify(tree, sites, bindings, sources, children)
             expected_leaves = Counter()
@@ -157,7 +161,7 @@ def inline_model_sources(manifest: dict, model_id: str) -> str:
                 table.replace(exp.Subquery(this=children[dependency].copy(), alias=(
                     alias.copy() if alias else exp.TableAlias(this=table.this.copy()))))
             rendered = tree.sql(dialect=_DIALECT, unsupported_level=sqlglot.ErrorLevel.RAISE)
-            reparsed = sqlglot.parse_one(rendered, read=_DIALECT)
+            reparsed = sqlglot.parse_one(rendered, read=_DIALECT, error_message_context=0)
             _check(reparsed == tree and _outputs(reparsed) == outputs)
             _check(tuple(_scopes(reparsed)[-1].selected_sources) == aliases)
             _check(tuple(column.sql(dialect=_DIALECT) for column in reparsed.find_all(exp.Column)

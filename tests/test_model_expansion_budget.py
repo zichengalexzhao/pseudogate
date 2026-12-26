@@ -8,7 +8,7 @@ from pseudogate.flow import FlowError
 from pseudogate.flow_inline import inline_model_sources
 
 
-def shared_graph(repeat_root):
+def shared_graph(extra_refs):
     def model(name, sql):
         return {"resource_type": "model", "package_name": "shop", "name": name,
                 "relation_name": f'"main"."{name}"', "raw_code": sql}
@@ -22,8 +22,8 @@ def shared_graph(repeat_root):
                   f"join {{{{ ref('{child}') }}}} b on a.id=b.id")
         child = name
     root = f"select a.id from {{{{ ref('{child}') }}}} a"
-    if repeat_root:
-        root += " join {{ ref('leaf') }} b on a.id=b.id join {{ ref('leaf') }} c on a.id=c.id"
+    for alias in ("b", "c")[:extra_refs]:
+        root += f" join {{{{ ref('leaf') }}}} {alias} on a.id={alias}.id"
     nodes["model.shop.root"] = model("root", root)
     return {"metadata": {"project_name": "shop", "adapter_type": "duckdb"},
             "nodes": nodes,
@@ -33,22 +33,24 @@ def shared_graph(repeat_root):
                 "columns": {"id": {"name": "id"}}}}}
 
 
-def test_shared_dependencies_just_below_budget_expand_to_all_leaves():
-    tree = sqlglot.parse_one(inline_model_sources(shared_graph(False), "model.shop.root"), read="duckdb")
-    assert len(list(tree.find_all(exp.Subquery))) == 127
-    assert len(list(tree.find_all(exp.Table))) == 64
+@pytest.mark.parametrize(("extra_refs", "expansions", "leaves"), [(0, 127, 64), (1, 128, 65)])
+def test_shared_dependencies_through_budget_expand_to_all_leaves(extra_refs, expansions, leaves):
+    tree = sqlglot.parse_one(inline_model_sources(shared_graph(extra_refs), "model.shop.root"), read="duckdb")
+    assert len(list(tree.find_all(exp.Subquery))) == expansions
+    assert len(list(tree.find_all(exp.Table))) == leaves
 
 
 def test_shared_dependencies_over_budget_refuse_before_parent_substitution(monkeypatch):
-    replacements = []
-    original = exp.Table.replace
+    parent_replacements = []
+    replace = exp.Table.replace
 
-    def record_replace(table, expression):
-        replacements.append(table.alias_or_name)
-        return original(table, expression)
+    def record_parent(table, replacement):
+        select = table.find_ancestor(exp.Select)
+        if select and any(join.this.alias == "c" for join in select.args.get("joins", [])):
+            parent_replacements.append(table.alias)
+        return replace(table, replacement)
 
-    monkeypatch.setattr(exp.Table, "replace", record_replace)
-    with pytest.raises(FlowError) as error:
-        inline_model_sources(shared_graph(True), "model.shop.root")
-    assert str(error.value) == "The model uses unsupported or inconsistent SQL for source expansion."
-    assert replacements == ["a", "b"] * 6
+    monkeypatch.setattr(exp.Table, "replace", record_parent)
+    with pytest.raises(FlowError, match="unsupported or inconsistent"):
+        inline_model_sources(shared_graph(2), "model.shop.root")
+    assert not parent_replacements

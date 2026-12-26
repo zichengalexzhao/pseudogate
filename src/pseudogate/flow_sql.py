@@ -7,7 +7,8 @@ from dataclasses import dataclass
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import SqlglotError
+from sqlglot.errors import OptimizeError, SqlglotError
+from sqlglot.optimizer.scope import traverse_scope
 
 from .flow import FlowError, _dialect, _physical_tables
 from .labels import table_name
@@ -76,6 +77,19 @@ def _resolve_model_sql(manifest: dict, sql: str, model_id: str | None) -> tuple[
     return ResolvedSQL("".join((*parts, sql[cursor:])), tuple(dependencies)), occurrences
 
 
+def _validate_manifest(manifest: dict) -> None:
+    if not isinstance(manifest, dict):
+        raise FlowError("The dbt manifest is not valid for model resolution.")
+    for field in ("metadata", "nodes", "sources"):
+        value = manifest.get(field)
+        if value is not None and not isinstance(value, dict):
+            raise FlowError("The dbt manifest is not valid for model resolution.")
+        if field != "metadata" and value is not None and any(
+            not isinstance(key, str) or not isinstance(item, dict) for key, item in value.items()
+        ):
+            raise FlowError("The dbt manifest is not valid for model resolution.")
+
+
 def resolve_bound_model_sql(
     manifest: dict, sql: str, *, model_id: str | None = None
 ) -> tuple[ResolvedSQL, dict[int, str]]:
@@ -84,24 +98,33 @@ def resolve_bound_model_sql(
     Refuse SQL unless every physical relation is an exact static dbt call and every
     call occupies a physical relation position. This function opens no database.
     """
-    resolved, occurrences = _resolve_model_sql(manifest, sql, model_id)
-    dialect = _dialect(manifest)
+    _validate_manifest(manifest)
     try:
-        statements = [statement for statement in sqlglot.parse(resolved.sql, read=dialect) if statement is not None]
+        resolved, occurrences = _resolve_model_sql(manifest, sql, model_id)
+        dialect = _dialect(manifest)
+        statements = [statement for statement in sqlglot.parse(resolved.sql, read=dialect, error_message_context=0)
+                      if statement is not None]
         if len(statements) != 1 or not isinstance(statements[0], exp.Query):
             raise FlowError("The model must be a single query with bound dbt relations.")
         if any(not isinstance(table.this, exp.Identifier) for table in statements[0].find_all(exp.Table)):
             raise FlowError("A model relation is not bound to a dbt ref() or source() call.")
+        if any(scope.udtfs for scope in traverse_scope(statements[0])):
+            raise FlowError("A model relation is not bound to a dbt ref() or source() call.")
+        items = {**(manifest.get("nodes") or {}), **(manifest.get("sources") or {})}
         bound: dict[int, str] = {}
         for table in _physical_tables(statements[0], dialect):
             end = table.this.meta.get("end")
             if type(end) is not int or end not in occurrences or end in bound:
                 raise FlowError("A model relation is not bound to a dbt ref() or source() call.")
+            relation = relation_sql(items[occurrences[end]], dialect).strip()
+            start = end + 1 - len(relation)
+            if not table.parts or table.parts[0].meta.get("start") != start or resolved.sql[start:end + 1] != relation:
+                raise FlowError("A model relation is not bound to a dbt ref() or source() call.")
             bound[end] = occurrences[end]
         if bound != occurrences:
             raise FlowError("A dbt ref() or source() call is not a physical table relation.")
         return resolved, bound
-    except (SqlglotError, RecursionError):
+    except (SqlglotError, OptimizeError, RecursionError, AttributeError, KeyError, TypeError, ValueError):
         raise FlowError("The model SQL could not be read for dbt relation binding.") from None
 
 
@@ -148,6 +171,7 @@ def resolve_model_dependencies(manifest: dict, model_id: str) -> dict[str, tuple
     Each returned binding belongs to the corresponding unmodified resolved SQL.
     Sources terminate traversal; other non-model dependencies are refused.
     """
+    _validate_manifest(manifest)
     nodes = manifest.get("nodes") or {}
     sources = manifest.get("sources") or {}
     resolved_models: dict[str, tuple[ResolvedSQL, dict[int, str]]] = {}

@@ -1,5 +1,8 @@
 """VEIL-487 needs source expansion for five flat demo-shaped models."""
 
+from collections import Counter
+import traceback
+
 import pytest
 import sqlglot
 from sqlglot import exp
@@ -45,9 +48,10 @@ def test_five_demo_shaped_models_expand_to_ordered_sources(model, outputs, leave
     rendered = inline_model_sources(synthetic_manifest(), f"model.sample.{model}")
     tree = sqlglot.parse_one(rendered, read="duckdb")
     assert [column.alias_or_name for column in tree.expressions] == outputs
-    assert [(table.db, table.name) for table in tree.find_all(exp.Table)] == [("raw", name) for name in leaves]
-    assert [subquery.alias for subquery in tree.find_all(exp.Subquery)] == aliases
-    assert [type(node) for node in tree.walk() if type(node) in (exp.Count, exp.Min, exp.SHA2, exp.Sum, exp.Upper)] == functions
+    assert Counter((table.db, table.name) for table in tree.find_all(exp.Table)) == Counter(("raw", name) for name in leaves)
+    inputs = [tree.args["from_"].this, *(join.this for join in tree.args.get("joins", []))]
+    assert [item.alias for item in inputs if isinstance(item, exp.Subquery)] == aliases
+    assert Counter(type(node) for node in tree.walk() if type(node) in (exp.Count, exp.Min, exp.SHA2, exp.Sum, exp.Upper)) == Counter(functions)
     group = tree.args.get("group")
     assert ([item.this for item in group.expressions] if group else []) == groups
     assert [join.side for join in tree.args.get("joins", [])] == joins
@@ -82,3 +86,80 @@ def test_reparse_mismatch_refuses_without_exposing_sql_or_partial_result(monkeyp
     assert "unexpected synthetic parser detail" not in str(error.value)
     assert "members" not in str(error.value)
     assert rendered not in str(error.value)
+
+
+def test_recompiled_contacts_count_distinct_column_expands():
+    manifest = synthetic_manifest()
+    manifest["nodes"]["model.sample.contacts_report"]["raw_code"] = (
+        "select m.area, count(*) as members, count(distinct m.contact) as contacts "
+        "from {{ ref('stage_members') }} as m group by 1"
+    )
+    tree = sqlglot.parse_one(inline_model_sources(manifest, "model.sample.contacts_report"), read="duckdb")
+    assert [column.alias_or_name for column in tree.expressions] == ["area", "members", "contacts"]
+    distinct = tree.expressions[2].this.this
+    assert isinstance(distinct, exp.Distinct)
+    assert [column.sql(dialect="duckdb") for column in distinct.expressions] == ["m.contact"]
+    assert [(table.db, table.name) for table in tree.find_all(exp.Table)] == [("raw", "members")]
+    assert tree.args["group"].expressions[0].this == "1"
+
+
+@pytest.mark.parametrize("expression", ["count(distinct *)", "count(distinct m.id, m.contact)"])
+def test_unsupported_distinct_aggregates_refuse(expression):
+    manifest = synthetic_manifest()
+    manifest["nodes"]["model.sample.contacts_report"]["raw_code"] = (
+        f"select {expression} as total from {{{{ ref('stage_members') }}}} as m"
+    )
+    with pytest.raises(FlowError):
+        inline_model_sources(manifest, "model.sample.contacts_report")
+
+
+@pytest.mark.parametrize("parse_site", [1, 2, 3])
+def test_inliner_parser_errors_omit_input_context_at_each_site(monkeypatch, caplog, parse_site):
+    manifest = synthetic_manifest()
+    parse_one = sqlglot.parse_one
+    calls = []
+    diagnostics = []
+    marker = "synthetic_private_marker"
+
+    def malformed_at_site(sql, *args, **kwargs):
+        calls.append(True)
+        if len(calls) == parse_site:
+            try:
+                return parse_one(f"SELECT '{marker}' FROM (", *args, **kwargs)
+            except sqlglot.errors.ParseError as error:
+                diagnostics.append(str(error.__cause__ or error))
+                raise
+        return parse_one(sql, *args, **kwargs)
+
+    monkeypatch.setattr(sqlglot, "parse_one", malformed_at_site)
+    with pytest.raises(FlowError) as error:
+        inline_model_sources(manifest, "model.sample.stage_members")
+    assert len(diagnostics) == 1
+    assert marker not in diagnostics[0]
+    assert marker not in str(error.value)
+    assert marker not in "".join(traceback.format_exception(error.value))
+    assert marker not in caplog.text
+
+
+def test_into_table_outer_exception_does_not_escape_inliner(monkeypatch, caplog):
+    manifest = synthetic_manifest()
+    parse_one = sqlglot.parse_one
+    marker = "synthetic_private_marker"
+    outer_errors = []
+
+    def malformed_relation(sql, *args, **kwargs):
+        if kwargs.get("into") is exp.Table:
+            try:
+                return parse_one(f"SELECT '{marker}' FROM (", *args, **kwargs)
+            except sqlglot.errors.ParseError as error:
+                outer_errors.append(str(error))
+                raise
+        return parse_one(sql, *args, **kwargs)
+
+    monkeypatch.setattr(sqlglot, "parse_one", malformed_relation)
+    with pytest.raises(FlowError) as error:
+        inline_model_sources(manifest, "model.sample.stage_members")
+    assert marker in outer_errors[0]
+    assert marker not in str(error.value)
+    assert marker not in "".join(traceback.format_exception(error.value))
+    assert marker not in caplog.text

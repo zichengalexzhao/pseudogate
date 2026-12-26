@@ -29,8 +29,10 @@ def test_same_spelling_uses_fresh_occurrence_ids_and_preserves_output_order():
     output = inline_model_sources(fixture(), "model.shop.root")
     tree = sqlglot.parse_one(output, read="duckdb")
     assert [item.alias_or_name for item in tree.expressions] == ["customer_id", "order_id"]
-    assert [t.name for t in tree.find_all(exp.Table)] == ["left_item", "right_item"]
-    assert [s.alias for s in tree.find_all(exp.Subquery)] == ["a", "b"]
+    left = tree.args["from_"].this
+    right = tree.args["joins"][0].this
+    assert (left.alias, left.this.find(exp.Table).name) == ("a", "left_item")
+    assert (right.alias, right.this.find(exp.Table).name) == ("b", "right_item")
 
 
 def test_repeated_model_has_independent_children_and_preserves_quoted_implicit_alias():
@@ -41,9 +43,11 @@ def test_repeated_model_has_independent_children_and_preserves_quoted_implicit_a
     assert tree.args["from_"].this.alias == "shared"
     data["nodes"]["model.shop.root"]["raw_code"] = "select a.id from {{ ref('first') }} a join {{ ref('first') }} b on a.id = b.id"
     tree = sqlglot.parse_one(inline_model_sources(data, "model.shop.root"), read="duckdb")
-    children = list(tree.find_all(exp.Subquery))
-    assert [s.this.find(exp.Table).name for s in children] == ["left_item", "left_item"]
-    assert children[0].this is not children[1].this
+    left = tree.args["from_"].this
+    right = tree.args["joins"][0].this
+    assert (left.alias, left.this.find(exp.Table).name) == ("a", "left_item")
+    assert (right.alias, right.this.find(exp.Table).name) == ("b", "left_item")
+    assert len(list(tree.find_all(exp.Table))) == 2
 
 
 @pytest.mark.parametrize("sql", [
