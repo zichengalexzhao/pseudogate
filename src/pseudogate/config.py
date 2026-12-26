@@ -200,8 +200,8 @@ def query_seconds(value, name: str) -> float:
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
-        or not math.isfinite(value)
         or not 0 < value <= MAX_QUERY_TIMEOUT
+        or not math.isfinite(value)
     ):
         raise ValidationError(f"{name} must be a number of seconds above 0 and at most {MAX_QUERY_TIMEOUT}",
                               safe=f"query_timeout must be a number of seconds above 0 and at most {MAX_QUERY_TIMEOUT}" if name not in {"--query-timeout", "query_timeout"} else f"{name} must be a number of seconds above 0 and at most {MAX_QUERY_TIMEOUT}")

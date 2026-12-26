@@ -27,6 +27,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Changed
 
+- The trusted person API's `read_duckdb` accepts optional `max_rows` and `query_timeout` caller limits. Each read uses the stricter of the caller's limit and the configured limit; omitted limits use the configuration. Invalid limits raise `PersonError` with code `configuration`.
 - DuckDB 1.2 or newer is now required, up from 1.1. The files backend uses DuckDB's exact-path allow list for a read-only reader that binds each top-level CSV, TSV, Parquet, JSON, JSONL or NDJSON export to its own table, without copying the files. It verifies export contents when queried and refuses a changed file until restart. This adds read I/O; schema hints and warning counts use a separate locked connection so they do not hold up agent queries. The backend uses the same detection and tokens as the DuckDB backend and is not yet available through a command flag.
 - Startup, `suggest` and `check` no longer repeat unclassified database or provider error details, which can contain transformed credentials; they give fixed troubleshooting advice instead.
 
