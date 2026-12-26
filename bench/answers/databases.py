@@ -105,7 +105,9 @@ class _Postgres(Direct):
         import psycopg
         from psycopg.conninfo import make_conninfo
 
-        self._conn = psycopg.connect(make_conninfo(dsn, options=f"-c search_path={schema}"), autocommit=True)
+        # Match the gateway when a benchmark query casts a date to text.
+        options = f"-c search_path={schema} -c DateStyle=ISO"
+        self._conn = psycopg.connect(make_conninfo(dsn, options=options), autocommit=True)
 
     def run(self, sql: str) -> Answer:
         with self._conn.cursor() as cursor:
