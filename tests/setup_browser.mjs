@@ -107,9 +107,7 @@ try {
     return current.text;
   }
 
-  let pageLoad = loaded();
-  await call("Page.navigate", {url: address});
-  await pageLoad;
+  await Promise.all([loaded(), call("Page.navigate", {url: address})]);
   await view();
   if (lineage) {
     const result = await call("Runtime.evaluate", {expression: `new Promise(resolve => {
@@ -232,9 +230,7 @@ try {
   const {cookies} = await call("Network.getCookies", {urls: [origin]});
   assert.equal(cookies.length, 1);
   assert.ok(cookies[0].httpOnly && cookies[0].sameSite === "Strict");
-  pageLoad = loaded();
-  await call("Page.reload");
-  await pageLoad;
+  await Promise.all([loaded(), call("Page.reload")]);
   const text = await view();
   const cookieOnly = await call("Runtime.evaluate", {expression: `fetch('/status').then(r => r.status)`, awaitPromise: true});
   assert.equal(cookieOnly.result.value, 401, "the loopback cookie alone unlocked Status");
@@ -243,9 +239,7 @@ try {
   const fresh = await send("Target.attachToTarget", {targetId: secondTarget.targetId, flatten: true});
   const freshCall = (method, params) => send(method, params, fresh.sessionId);
   await freshCall("Page.enable");
-  pageLoad = loaded(fresh.sessionId);
-  await freshCall("Page.navigate", {url: `${origin}/`});
-  await pageLoad;
+  await Promise.all([loaded(fresh.sessionId), freshCall("Page.navigate", {url: `${origin}/`})]);
   const denied = await freshCall("Runtime.evaluate", {expression: `document.getElementById('report').hidden &&
     document.getElementById('message').textContent.includes('This tab has no setup session')`});
   assert.equal(denied.result.value, true, "a fresh tab inherited the original tab's session");

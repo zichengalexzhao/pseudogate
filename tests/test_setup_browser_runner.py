@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import subprocess
@@ -30,15 +31,29 @@ if mode == 'silent':
     signal.signal(signal.SIGTERM, graceful_shutdown)
 signal.signal(signal.SIGALRM, backstop)
 signal.alarm(14)
+os.open('browser-lifetime', os.O_WRONLY)
 Path('launch.json').write_text(json.dumps(dict(args=args, pid=os.getpid(), empty=not any(profile.iterdir()))))
-if mode == 'reject':
+
+with os.fdopen(3, 'rb') as pipe:
     request = bytearray()
-    while (byte := os.read(3, 1)) not in (b'', b'\\0'):
-        request.extend(byte)
-    reply = dict(id=json.loads(request)['id'], error=dict(code=-32000))
-    os.write(4, json.dumps(reply).encode() + b'\\0')
-while True:
-    signal.pause()
+    while (byte := pipe.read(1)):
+        if byte != b'\\0':
+            request.extend(byte)
+            continue
+        command = json.loads(request)
+        request.clear()
+        method = command['method']
+        reply = dict(id=command['id'])
+        if mode == 'reject':
+            reply['error'] = dict(code=-32000)
+        elif method == 'Page.navigate':
+            Path('navigation-stalled').touch()
+            while True:
+                signal.pause()
+        else:
+            reply['result'] = {'Target.createTarget': {'targetId': 'target'},
+                               'Target.attachToTarget': {'sessionId': 'session'}}.get(method, {})
+        os.write(4, json.dumps(reply).encode() + b'\\0')
 """
 
 
@@ -48,8 +63,17 @@ def run_browser_stand_in(tmp_path, mode, error):
     browser.chmod(0o700)
     runner = Path(__file__).with_name("setup_browser.mjs")
     settings = dict(browser=str(browser), scratch=str(tmp_path), address="http://127.0.0.1:9/", expect=[])
-    result = subprocess.run([NODE, str(runner)], cwd=tmp_path, input=json.dumps(settings),
-                            text=True, capture_output=True, timeout=18)
+    lifetime = tmp_path / "browser-lifetime"
+    os.mkfifo(lifetime)
+    reader = os.open(lifetime, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        result = subprocess.run([NODE, str(runner)], cwd=tmp_path, input=json.dumps(settings),
+                                text=True, capture_output=True, timeout=18)
+        assert (tmp_path / "launch.json").exists(), result.stderr
+        # Keep even a deliberately broken runner's child inside the test lifetime.
+        assert select.select([reader], [], [], 7)[0] and os.read(reader, 1) == b""
+    finally:
+        os.close(reader)
     assert result.returncode != 0 and error in result.stderr, result.stderr
     launch = json.loads((tmp_path / "launch.json").read_text())
     profiles = [Path(arg.split("=", 1)[1]) for arg in launch["args"] if arg.startswith("--user-data-dir=")]
@@ -68,6 +92,7 @@ def test_setup_browser_uses_a_private_pipe_and_the_mac_mock_keychain(tmp_path):
 
 
 def test_setup_browser_stops_a_silent_child_before_deleting_its_profile(tmp_path):
-    run_browser_stand_in(tmp_path, "silent", "Browser did not respond to Target.createTarget")
+    run_browser_stand_in(tmp_path, "silent", "Browser did not respond to page load")
+    assert (tmp_path / "navigation-stalled").exists()
     assert (tmp_path / "term-profile-present").read_text() == "True"
     assert not (tmp_path / "backstop").exists(), "the runner left the browser alive until its test backstop"
