@@ -267,12 +267,20 @@ function render(data, {graph, foldButton = document.createElement("button"),
     graph.append(group);
     fitLabel(nameLabel, node.name);
     if (columnLabel) fitLabel(columnLabel, columnNames);
-    if (onSelect && columnLabel?.textContent === columnNames) {
+    if (onSelect && columnLabel) {
+      let remaining = columnLabel.textContent;
       columnLabel.replaceChildren();
-      columns.forEach((column, index) => {
-        if (index) columnLabel.append(document.createTextNode(", "));
+      for (const [index, column] of columns.entries()) {
+        if (index && remaining.startsWith(", ")) {
+          columnLabel.append(document.createTextNode(", "));
+          remaining = remaining.slice(2);
+        }
+        const suffix = remaining.slice(column.length);
+        if (!remaining.startsWith(column) || (suffix && suffix !== "…" && !suffix.startsWith(", "))) break;
         columnLabel.append(svgElement("tspan", {"data-column": column}, column));
-      });
+        remaining = suffix;
+      }
+      if (remaining) columnLabel.append(document.createTextNode(remaining));
     }
     if (onSelect) group.addEventListener("click", (event) => onSelect({node: node.id,
       column: event.target.getAttribute("data-column") ??

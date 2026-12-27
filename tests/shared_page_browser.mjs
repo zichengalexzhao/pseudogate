@@ -55,6 +55,7 @@ try {
     try { const pending = PseudogateLocalSessionV1.request('http://localhost:' + location.port + '/graph'); pending.catch(() => {}); }
     catch { refused = true; }
     window.selection = null;
+    window.lineage = data;
     PseudogateLineageV1.render(data, {graph: document.getElementById('graph'),
       selected: {node: 'source.shop_demo.shop.customers', column: 'email'},
       onSelect: (selection) => { window.selection = selection; }});
@@ -83,6 +84,22 @@ try {
   await call("Input.dispatchMouseEvent", {type: "mouseReleased", ...table.result.value, button: "left", clickCount: 1});
   const selectedTable = await call("Runtime.evaluate", {expression: "window.selection", returnByValue: true});
   assert.deepEqual(selectedTable.result.value, {node: "source.shop_demo.shop.customers", column: null});
+  const overflow = await call("Runtime.evaluate", {returnByValue: true, expression: `(() => {
+    window.selection = null;
+    PseudogateLineageV1.render(window.lineage, {graph: document.getElementById('graph'),
+      selected: {node: 'source.shop_demo.shop.orders', column: 'customer_id'},
+      onSelect: (selection) => { window.selection = selection; }});
+    const row = document.querySelector('[data-node="model.shop_demo.stg_orders"] .node-column');
+    const column = row?.querySelector('[data-column="customer_id"]');
+    const rect = column?.getBoundingClientRect();
+    return {text: row?.textContent, x: rect?.x + rect?.width / 2, y: rect?.y + rect?.height / 2};
+  })()`});
+  assert.ok(overflow.result.value.text.endsWith("…"), "the later column should be clipped");
+  assert.ok(Number.isFinite(overflow.result.value.x), "the fully visible first column needs a click target");
+  await call("Input.dispatchMouseEvent", {type: "mousePressed", x: overflow.result.value.x, y: overflow.result.value.y, button: "left", clickCount: 1});
+  await call("Input.dispatchMouseEvent", {type: "mouseReleased", x: overflow.result.value.x, y: overflow.result.value.y, button: "left", clickCount: 1});
+  const selectedOverflow = await call("Runtime.evaluate", {expression: "window.selection", returnByValue: true});
+  assert.deepEqual(selectedOverflow.result.value, {node: "model.shop_demo.stg_orders", column: "customer_id"});
   console.log("Authenticated same-origin graph, cross-origin refusal before fetch, and pointer selection passed.");
 } finally {
   child.kill("SIGTERM");

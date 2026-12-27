@@ -20,6 +20,9 @@ RUNNER = Path(__file__).with_name("shared_page_browser.mjs")
 @pytest.mark.skipif(not os.environ.get("PSEUDOGATE_TEST_SETUP_BROWSER"), reason="a Chromium executable is required")
 def test_authenticated_session_origin_refusal_and_pointer_selection(tmp_path):
     manifest = flow_api.read_manifest(SHOP)
+    orders = manifest["nodes"]["model.shop_demo.stg_orders"]
+    orders["compiled_code"] = orders["compiled_code"].replace(
+        "customer_id,", "customer_id, customer_id as customer_identifier_with_a_long_descriptive_suffix,", 1)
     graph = flow_api.graph(flow_api.follow(manifest, flow_api.dbt_docs(manifest).labels))
 
     async def read_graph(request):
