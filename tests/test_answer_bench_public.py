@@ -131,16 +131,21 @@ def test_each_gold_query_is_put_in_an_answer_bench_class(source, tmp_path, detec
 @needs_postgres
 def test_the_dump_loads_into_its_own_schema_for_a_read_only_role_and_is_dropped_after(source):
     import psycopg
+    from psycopg import sql
 
     with public.postgres(POSTGRES, source.package) as place:
+        with psycopg.connect(POSTGRES, autocommit=True) as admin:
+            admin.execute(sql.SQL("ALTER ROLE {} SET DateStyle = 'SQL, DMY'").format(sql.Identifier(public.READER)))
         connection = place.direct()
         try:
             event = connection.run("SELECT seats, cone, flyer FROM event ORDER BY event_id").rows
             member = connection.run('SELECT email, "Join Date"::text, studio_key FROM member ORDER BY member_id').rows
         finally:
             connection.close()
-        with psycopg.connect(place.source[1]) as reader, pytest.raises(psycopg.errors.InsufficientPrivilege):
-            reader.execute(f"DELETE FROM {public.SCHEMA}.member")
+        with psycopg.connect(place.source[1]) as reader:
+            assert reader.execute("SHOW DateStyle").fetchone() == ("SQL, DMY",)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                reader.execute(f"DELETE FROM {public.SCHEMA}.member")
     assert [row[0] for row in event] == ["12", "8", "open", "10", "open", "14"]
     assert bytes(event[0][2]) == b"\x89PNG"
     assert member[1] == ("tamsin.okoro@example.org", "2023-01-08", 4)
