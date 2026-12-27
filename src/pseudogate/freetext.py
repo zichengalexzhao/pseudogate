@@ -346,8 +346,7 @@ def contextual_spans(text: str, *, emails: Iterable[Span] = ()) -> list[tuple[tu
     return found
 
 
-# A JSON object key that looks like a field name, such as role, content or tool_calls, is kept as it
-# is. Any other key, such as a person's name used as a key, is cleaned like a value.
+# Outside broad content policy, field-shaped JSON keys are kept; other keys are cleaned like values.
 _FIELD_NAME = re.compile(r"[@$]?[A-Za-z_][A-Za-z0-9_.:-]{0,63}")
 
 # Words of a person's name: letters, with apostrophes and hyphens inside (O'Neil, Weber-Ruiz).
@@ -547,16 +546,16 @@ JSON_WITHHELD = json.dumps("[withheld: could not clean the native JSON document]
 CELL_WITHHELD = "[withheld: unsupported or unreadable cell]"
 
 
-def _json_container(text: str, *, exact: bool = False, reject_duplicates: bool = False):
-    """The object or array a text holds as JSON, or None."""
+def _json_container(text: str, *, exact: bool = False, reject_duplicates: bool = False, quoted: bool = False):
+    """The object, array or allowed quoted string a text holds as JSON, or None."""
     stripped = text.lstrip()
-    if not stripped.startswith(("{", "[")):
+    if not stripped.startswith(("{", "[", '"') if quoted else ("{", "[")):
         return None
     try:
         parsed = _load_native_json(text, reject_duplicates=reject_duplicates) if exact else json.loads(text)
     except ValueError:
         return None
-    return parsed if isinstance(parsed, (dict, list)) else None
+    return parsed if isinstance(parsed, (dict, list)) or (quoted and isinstance(parsed, str)) else None
 
 
 def _is_secret_field(key) -> bool:
@@ -671,7 +670,7 @@ class _Walk:
         return value
 
     def text(self, text: str) -> str:
-        parsed = _json_container(text, exact=self.normalize_json, reject_duplicates=self.preserve_json)
+        parsed = _json_container(text, exact=self.normalize_json, reject_duplicates=self.preserve_json, quoted=self.preserve_json)
         if parsed is None:
             return self.clean(text, False)
         return self.finish_json(text, parsed, self.parsed(parsed))
@@ -694,7 +693,8 @@ class _Walk:
             return _entries(
                 (
                     (
-                        k if (not self.every_key and _FIELD_NAME.fullmatch(k)) or self.kept(k) else self.clean(k, False),
+                        k if (not self.every_key and _FIELD_NAME.fullmatch(k)) or self.kept(k)
+                        else self.text(k) if self.preserve_json else self.clean(k, False),
                         self.field(k, v, self.parsed),
                     )
                     for k, v in value.items()
@@ -803,8 +803,8 @@ class Cleaner:
             if value is None or isinstance(value, bool):
                 return value
             if content_policy and isinstance(value, str):
-                parsed = _json_container(value, exact=True, reject_duplicates=True)
-                if isinstance(parsed, list):
+                parsed = _json_container(value, exact=True, reject_duplicates=True, quoted=True)
+                if isinstance(parsed, (list, str)):
                     cleaned = named_value(parsed, kind, replacement.parsed)
                     return replacement.finish_json(value, parsed, cleaned)
                 if parsed is not None:

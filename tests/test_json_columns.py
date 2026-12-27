@@ -558,3 +558,43 @@ def test_approved_format_parity_counts_nested_cell_text_at_limit(offset):
         assert result == WITHHELD
     else:
         assert result == {"payload": [text[:-len(tail)] + "[masked]"]}
+
+
+def test_approved_format_parity_decodes_quoted_json_leaves():
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    wrapped = '"ada\\u0040example.test"'
+    token = expected_token("EMAIL", "ada@example.test")
+    for native in (False, True):
+        result = cleaner.clean_value(json.dumps({"message": wrapped}), json_keys=native, content_policy=True)
+        assert json.loads(json.loads(result)["message"]) == token
+    assert json.loads(cleaner.clean_value({"message": wrapped}, content_policy=True)["message"]) == token
+    address = '"North Hall"'
+    result = cleaner.clean_value({"address": address}, content_policy=True)
+    assert json.loads(result["address"]) == expected_token("ADDRESS", "North Hall")
+    for native in (False, True):
+        result = cleaner.clean_value(json.dumps({"address": address}), json_keys=native, content_policy=True)
+        assert json.loads(json.loads(result)["address"]) == expected_token("ADDRESS", "North Hall")
+    double_wrapped = json.dumps(wrapped)
+    cleaned = cleaner.clean_value({"message": double_wrapped}, content_policy=True)["message"]
+    assert json.loads(json.loads(cleaned)) == token
+    malformed = '"ada\\u0040example.test'
+    assert cleaner.clean_value(malformed, content_policy=True) == malformed
+    assert cleaner.clean_value(wrapped) == wrapped
+
+
+def test_approved_format_parity_inspects_serialized_composite_keys():
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    raw_key = '{"ref":"ada\\u0040example.test"}'
+    token = expected_token("EMAIL", "ada@example.test")
+    protected_key = json.dumps({"ref": token})
+    source = {raw_key: "first", protected_key: "second"}
+    for native in (False, True):
+        result = cleaner.clean_value(json.dumps(source), json_keys=native, content_policy=True)
+        assert list(json.loads(result).items()) == [(protected_key, "first"), (protected_key + " (2)", "second")]
+    assert list(cleaner.clean_value(source, content_policy=True).items()) == [(protected_key, "first"), (protected_key + " (2)", "second")]
