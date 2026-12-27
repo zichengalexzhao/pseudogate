@@ -87,10 +87,13 @@ not SQL spelling or an address. Preserve dots, quotes and case as data, comparin
 component without splitting, folding or joining on dots. Use Gateway's own quoting when
 building SQL, and do not expose an identifier that fails vetting.
 
-`detection` describes column detection; `text_cleaning` describes a detector and its
-scope separately. `off` has scope `none`; `patterns` and `model` cover only
-`marked_columns`, not every returned cell or provider prompt. The owner floor must be
-checked against both. PHI mode has a session token key; it cannot report `configured_key`.
+`detection` describes column detection; `text_cleaning` reports the effective detector
+and its scope separately. `off` has scope `none`. With a detector, `marked_columns`
+means only columns marked for cleaning. `all_returned_text` means every returned text
+cell, as with effective `clean_free_text: true`. Neither covers provider prompts or
+promises to find every value. Check the detector and scope against the owner floor;
+marked-column cleaning does not satisfy a requirement for all returned text. PHI mode
+has a session token key; it cannot report `configured_key`.
 
 `session_id` is null if no session was opened. When a stale request is refused, keep the
 original ID only if it can be matched to its original trusted action, never a new
@@ -121,7 +124,8 @@ the database performed no metadata I/O. Catalog receipts have no query ID or SQL
 display. A `query` receipt belongs to an admitted session and query ID. A `failed` event
 that never reached admission has no query ID or receipt. `failed.receipt: null` means
 there is no safe receipt available; it does not assert that nothing ran. For a
-pre-execution refusal, executed SQL is not applicable. For a late protection failure,
+pre-execution refusal, executed SQL is not applicable. A `read_only` failure happened
+before execution, so any receipt must be `refused`. For a late protection failure,
 withhold the reply even if a query ran. Without a delivered protected reply, row count
 and truncation are not applicable. An `ok` receipt cannot belong to a failed event.
 `cancelled` is reserved for a confirmed cancellation, not a timeout.

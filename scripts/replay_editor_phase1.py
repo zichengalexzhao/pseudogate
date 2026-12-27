@@ -71,21 +71,32 @@ def check_replay(schema, replay):
             raise ValueError("The replay crosses session boundaries within a turn.")
 
 
+def same_json(expected, imported):
+    # Python equality alone conflates JSON booleans, integers and floats.
+    if type(expected) is not type(imported):
+        return False
+    if isinstance(expected, dict):
+        return expected.keys() == imported.keys() and all(same_json(expected[key], imported[key]) for key in expected)
+    if isinstance(expected, list):
+        return len(expected) == len(imported) and all(same_json(a, b) for a, b in zip(expected, imported, strict=True))
+    return expected == imported
+
+
 def verify_export(schema, expected, exported):
     imported = decode(exported)
     check_replay(schema, imported)
-    if encode(expected) != encode(imported):
+    if not same_json(expected, imported):
         raise ValueError("The replay export changed values or types.")
     return imported
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("export", type=Path, help="Path to a new replay export (or an existing export with --check)")
     parser.add_argument("--check", action="store_true", help="Check an independently produced replay export")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         schema, replay, fixture_hash = load_fixture(args.fixture, args.manifest)
         check_replay(schema, replay)

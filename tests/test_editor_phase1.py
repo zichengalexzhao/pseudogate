@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from jsonschema import ValidationError
 
+from scripts import replay_editor_phase1
 from scripts.replay_editor_phase1 import check_replay, decode, encode, load_fixture, verify_export
 
 FIXTURES = Path(__file__).with_name("fixtures")
@@ -75,7 +76,7 @@ def test_editor_phase1_replay_preserves_typed_receipts_and_links(phase1, tmp_pat
     "invented-zero", "free-form-error", "startup-query-receipt", "successful-failed-receipt",
     "startup-session", "failed-catalog-query-id", "failed-query-ids", "timeout-as-cancelled",
     "catalog-delivered-count", "failed-delivered-truncation", "phi-configured-key", "scope-without-cleaning",
-    "dotted-table-string",
+    "dotted-table-string", "catalog-sql-display", "read-only-executed", "read-only-error",
 ])
 def test_editor_phase1_schema_rejects_incompatible_records(phase1, control):
     # The approved receipt and protection contract must not claim observations it did not make.
@@ -121,8 +122,16 @@ def test_editor_phase1_schema_rejects_incompatible_records(phase1, control):
     elif control == "scope-without-cleaning":
         protection = next(event for event in replay["events"] if event["kind"] == "session_opened")["protection"]
         protection["text_cleaning"]["scope"] = "marked_columns"
-    else:
+    elif control == "dotted-table-string":
         catalog["tables"][0]["table"] = "public.customers"
+    elif control == "catalog-sql-display":
+        catalog["receipt"]["requested_sql"] = read["receipt"]["requested_sql"]
+    else:
+        refusal = next(event for event in replay["events"] if event.get("failure", {}).get("code") == "read_only")
+        if control == "read-only-executed":
+            refusal["receipt"]["executed_sql"] = {"state": "available", "value": ["SELECT email FROM public.customers"]}
+        else:
+            refusal["receipt"]["outcome"] = "error"
     with pytest.raises(ValidationError):
         check_replay(schema, replay)
 
@@ -135,13 +144,32 @@ def test_editor_phase1_import_checks_exact_pinned_bytes(tmp_path):
         load_fixture(candidate, FIXTURES / "editor-phase1-wheel.example.json")
 
 
-def test_editor_phase1_import_rejects_an_export_that_changes_a_valid_observation(phase1):
+def test_editor_phase1_preserves_the_existing_text_cleaning_scopes(phase1):
     schema, replay, _digest = phase1
-    imported = decode(encode(replay))
-    read = next(event for event in imported["events"] if event["kind"] == "protected_read")
-    read["receipt"]["truncated"]["value"] = True
-    with pytest.raises(ValueError, match="changed values or types"):
-        verify_export(schema, replay, encode(imported))
+    protection = next(event["protection"] for event in replay["events"] if event["kind"] == "session_opened")
+    for scope in ("marked_columns", "all_returned_text"):
+        protection["text_cleaning"] = {"detector": "model", "scope": scope}
+        imported = verify_export(schema, replay, encode(replay))
+        opened = next(event for event in imported["events"] if event["kind"] == "session_opened")
+        assert opened["protection"]["text_cleaning"] == {"detector": "model", "scope": scope}
+
+
+@pytest.mark.parametrize(("field", "replacement"), [("truncated", True), ("row_count", 1.0)])
+def test_editor_phase1_import_rejects_a_writer_that_loses_a_valid_observation(phase1, tmp_path, monkeypatch,
+                                                                           field, replacement):
+    def lossy_writer(replay):
+        altered = decode(encode(replay))
+        read = next(event for event in altered["events"] if event["kind"] == "protected_read")
+        read["receipt"][field]["value"] = replacement
+        return encode(altered)
+
+    monkeypatch.setattr(replay_editor_phase1, "encode", lossy_writer)
+    export = tmp_path / "replay.json"
+    with pytest.raises(SystemExit) as error:
+        replay_editor_phase1.main([str(FIXTURES / "editor-phase1-postgres.json"),
+                                   str(FIXTURES / "editor-phase1-wheel.example.json"), str(export)])
+    assert error.value.code == 1
+    check_replay(phase1[0], decode(export.read_bytes()))
 
 
 def test_editor_phase1_import_preserves_distinct_quoted_postgres_names(phase1):

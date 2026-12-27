@@ -45,6 +45,12 @@
       "additionalProperties": false,
       "properties": {"table": {"$ref": "#/$defs/table"}, "column": {"type": "string", "minLength": 1}}
     },
+    "not_applicable": {
+      "type": "object",
+      "required": ["state", "reason"],
+      "additionalProperties": false,
+      "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
+    },
     "unavailable": {
       "type": "object",
       "required": ["state", "reason"],
@@ -182,7 +188,7 @@
                   "type": "object",
                   "required": ["detector", "scope"],
                   "additionalProperties": false,
-                  "properties": {"detector": {"enum": ["patterns", "model"]}, "scope": {"const": "marked_columns"}}
+                  "properties": {"detector": {"enum": ["patterns", "model"]}, "scope": {"enum": ["marked_columns", "all_returned_text"]}}
                 }
               ]
             },
@@ -246,39 +252,7 @@
           }
         },
         "receipt": {
-          "allOf": [
-            {"$ref": "#/$defs/receipt"},
-            {
-              "properties": {
-                "kind": {"const": "metadata"},
-                "outcome": {"const": "ok"},
-                "row_count": {
-                  "type": "object",
-                  "required": ["state", "reason"],
-                  "additionalProperties": false,
-                  "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
-                },
-                "truncated": {
-                  "type": "object",
-                  "required": ["state", "reason"],
-                  "additionalProperties": false,
-                  "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
-                },
-                "requested_sql": {
-                  "type": "object",
-                  "required": ["state", "reason"],
-                  "additionalProperties": false,
-                  "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
-                },
-                "executed_sql": {
-                  "type": "object",
-                  "required": ["state", "reason"],
-                  "additionalProperties": false,
-                  "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
-                }
-              }
-            }
-          ]
+          "allOf": [{"$ref": "#/$defs/receipt"}, {"properties": {"kind": {"const": "metadata"}, "outcome": {"const": "ok"}}}]
         }
       }
     },
@@ -317,7 +291,17 @@
         "operation": {"enum": ["negotiate", "open", "close", "catalog", "read"]},
         "link": {"$ref": "#/$defs/link"},
         "failure": {"$ref": "#/$defs/failure"},
-        "receipt": {"oneOf": [{"$ref": "#/$defs/receipt"}, {"type": "null"}]}
+        "receipt": {
+          "oneOf": [
+            {
+              "allOf": [
+                {"$ref": "#/$defs/receipt"},
+                {"properties": {"outcome": {"enum": ["refused", "error", "cancelled", "withheld"]}}}
+              ]
+            },
+            {"type": "null"}
+          ]
+        }
       },
       "allOf": [
         {
@@ -354,41 +338,7 @@
                 "if": {"properties": {"receipt": {"type": "object"}}},
                 "then": {
                   "properties": {
-                    "receipt": {
-                      "allOf": [
-                        {"$ref": "#/$defs/receipt"},
-                        {
-                          "properties": {
-                            "kind": {"const": "metadata"},
-                            "outcome": {"enum": ["refused", "error", "cancelled", "withheld"]},
-                            "row_count": {
-                              "type": "object",
-                              "required": ["state", "reason"],
-                              "additionalProperties": false,
-                              "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
-                            },
-                            "truncated": {
-                              "type": "object",
-                              "required": ["state", "reason"],
-                              "additionalProperties": false,
-                              "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
-                            },
-                            "requested_sql": {
-                              "type": "object",
-                              "required": ["state", "reason"],
-                              "additionalProperties": false,
-                              "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
-                            },
-                            "executed_sql": {
-                              "type": "object",
-                              "required": ["state", "reason"],
-                              "additionalProperties": false,
-                              "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
-                            }
-                          }
-                        }
-                      ]
-                    },
+                    "receipt": {"properties": {"kind": {"const": "metadata"}}},
                     "link": {
                       "allOf": [
                         {"$ref": "#/$defs/link"},
@@ -409,29 +359,7 @@
                 "if": {"properties": {"receipt": {"type": "object"}}},
                 "then": {
                   "properties": {
-                    "receipt": {
-                      "allOf": [
-                        {"$ref": "#/$defs/receipt"},
-                        {
-                          "properties": {
-                            "kind": {"const": "query"},
-                            "outcome": {"enum": ["refused", "error", "cancelled", "withheld"]},
-                            "row_count": {
-                              "type": "object",
-                              "required": ["state", "reason"],
-                              "additionalProperties": false,
-                              "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
-                            },
-                            "truncated": {
-                              "type": "object",
-                              "required": ["state", "reason"],
-                              "additionalProperties": false,
-                              "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
-                            }
-                          }
-                        }
-                      ]
-                    },
+                    "receipt": {"properties": {"kind": {"const": "query"}}},
                     "link": {
                       "allOf": [
                         {"$ref": "#/$defs/link"},
@@ -467,7 +395,15 @@
           "then": {
             "if": {"properties": {"failure": {"properties": {"code": {"const": "cancelled"}}}}},
             "then": {"properties": {"receipt": {"properties": {"outcome": {"const": "cancelled"}}}}},
-            "else": {"properties": {"receipt": {"properties": {"outcome": {"enum": ["refused", "error", "withheld"]}}}}}
+            "else": {"properties": {"receipt": {"properties": {"outcome": {"not": {"const": "cancelled"}}}}}}
+          }
+        },
+        {
+          "if": {"properties": {"failure": {"properties": {"code": {"const": "read_only"}}}, "receipt": {"type": "object"}}},
+          "then": {
+            "properties": {
+              "receipt": {"properties": {"outcome": {"const": "refused"}, "executed_sql": {"$ref": "#/$defs/not_applicable"}}}
+            }
           }
         }
       ]
@@ -555,7 +491,19 @@
             }
           ]
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"kind": {"const": "metadata"}}},
+          "then": {
+            "properties": {"requested_sql": {"$ref": "#/$defs/not_applicable"}, "executed_sql": {"$ref": "#/$defs/not_applicable"}}
+          }
+        },
+        {
+          "if": {"not": {"properties": {"kind": {"const": "query"}, "outcome": {"const": "ok"}}}},
+          "then": {"properties": {"row_count": {"$ref": "#/$defs/not_applicable"}, "truncated": {"$ref": "#/$defs/not_applicable"}}}
+        }
+      ]
     }
   },
   "examples": [
