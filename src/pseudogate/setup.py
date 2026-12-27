@@ -42,7 +42,10 @@ HEADERS = {
 ASSETS = {
     "/": ("index.html", "text/html"),
     "/setup.css": ("setup.css", "text/css"),
+    "/lineage_renderer.css": ("lineage_renderer.css", "text/css"),
     "/setup.js": ("setup.js", "text/javascript"),
+    "/local_session.js": ("local_session.js", "text/javascript"),
+    "/lineage_renderer.js": ("lineage_renderer.js", "text/javascript"),
 }
 BROWSER_ENV = frozenset({
     "BROWSER", "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP",
@@ -169,12 +172,19 @@ def lineage_payload(manifest: dict, labels: list, safe: Callable[[str], str]) ->
         nodes.append({"id": ids[node.unique_id], "name": labels_by_id[node.unique_id],
                       "kind": safe(node.resource_type), "is_model": node.resource_type == "model", "file": safe(node.file),
                       "ai_facing": node.unique_id in result.lineage.ai,
+                      "why_ai_facing": safe(result.lineage.ai[node.unique_id]) if node.unique_id in result.lineage.ai else None,
                       "personal_columns": [column(name, origin, node.unique_id)
                                            for name, origin in result.lineage.carried[node.unique_id]]})
     counted = {ids[node.unique_id]: [column(name, origin, node.unique_id, counted=True)
                                     for name, origin in result.lineage.counted[node.unique_id]]
                for node in result.lineage.nodes}
-    return {"version": data["version"], "nodes": nodes,
+    columns = {
+        ids[node_id]: [{"column": safe(item["column"]), "from": None if item["from"] is None else [
+            {"node": ids[parent["node"]], "column": safe(parent["column"])} for parent in item["from"]
+        ]} for item in entries]
+        for node_id, entries in data["columns"].items()
+    }
+    return {"version": data["version"], "nodes": nodes, "columns": columns,
             "edges": [{"from": ids[e["from"]], "to": ids[e["to"]]} for e in data["edges"]],
             "not_followed": [{"node": ids[item["node"]], "reason": safe(item["reason"])}
                              for item in data["not_followed"]],
@@ -187,24 +197,22 @@ def lineage_payload(manifest: dict, labels: list, safe: Callable[[str], str]) ->
                           "file": safe(f.file), "line": f.line} for f in result.findings]}
 
 
-class SetupPage:
-    def __init__(self, port: int, status: dict, *, labels=None, safe=lambda text: text, manifest=None, labels_error=False):
+class LocalPage:
+    """A loopback session whose registered routes share the setup page's guards."""
+
+    def __init__(self, port: int, *, assets=None, routes=None):
         self.hosts = {f"{name}:{port}" for name in (LOOPBACK, "localhost")}
         self.launch_token: str | None = secrets.token_urlsafe(32)
         self.session = secrets.token_urlsafe(32)
         self.tab: str | None = None
         # Cookies are shared across ports. The tab proof stays with the exact origin in sessionStorage.
         self.cookie = f"pseudogate_setup_{secrets.token_hex(8)}"
-        self.status = status
-        self.labels = labels or []
-        self.labels_error = labels_error
-        self.safe = safe
-        self.manifest = manifest
         self.last_request = time.monotonic()
-        self.assets = {
-            path: (files("pseudogate").joinpath("setup_page", name).read_bytes(), media_type)
-            for path, (name, media_type) in ASSETS.items()
-        }
+        self.assets = dict(assets or {})
+        self.routes = dict(routes or {})
+        if any(method not in ("GET", "POST") or not path.startswith("/") or path == "/session"
+               or path in self.assets for method, path in self.routes):
+            raise ValueError("Invalid or reserved local page route.")
 
     def idle(self) -> bool:
         return time.monotonic() - self.last_request >= IDLE_SECONDS
@@ -213,7 +221,11 @@ class SetupPage:
         request = Request(scope, receive)
         response = self.respond(request)
         if response is None:
-            response = await self.read_lineage(request)
+            try:
+                method = "GET" if request.method == "HEAD" else request.method
+                response = await self.routes[(method, request.scope["path"])](request)
+            except Exception:
+                response = Response("The local page could not complete this request.", status_code=500)
         response.headers.update(HEADERS)
         await response(scope, receive, send)
 
@@ -229,41 +241,20 @@ class SetupPage:
                 return Response(status_code=403)
             if method == "POST" and path == "/session":
                 return self.exchange(request)
-            if method == "POST" and path == "/lineage":
-                if not self.authenticated(request):
-                    return Response(status_code=401)
-                self.last_request = time.monotonic()
-                return None
-            return Response(status_code=405)
+        route_method = "GET" if method == "HEAD" else method
+        if (route_method, path) in self.routes:
+            if not self.authenticated(request):
+                return Response(status_code=401)
+            self.last_request = time.monotonic()
+            return None
         if self.authenticated(request):
             self.last_request = time.monotonic()
-            if path == "/status":
-                return JSONResponse(self.status)
-            if path == "/lineage":
-                return JSONResponse(self.manifest)
-        elif path in ("/status", "/lineage"):
-            return Response(status_code=401)
-        if path in self.assets:
+        if method in SAFE_METHODS and path in self.assets:
             body, media_type = self.assets[path]
             return Response(body, media_type=media_type)
+        if method not in SAFE_METHODS:
+            return Response(status_code=405)
         return Response(status_code=404)
-
-    async def read_lineage(self, request: Request) -> Response:
-        if self.labels_error:
-            return JSONResponse({"error": "Could not load lineage labels. Check the configuration and run setup again."}, status_code=400)
-        body = bytearray()
-        async for chunk in request.stream():
-            body.extend(chunk)
-            if len(body) > MAX_MANIFEST_BYTES:
-                return JSONResponse({"error": "Manifest is too large."}, status_code=413)
-        try:
-            manifest = json.loads(body)
-            if not isinstance(manifest, dict) or not isinstance(manifest.get("nodes"), dict):
-                raise ValueError
-            data = lineage_payload(manifest, self.labels, self.safe)
-        except Exception:
-            return JSONResponse({"error": "Could not read this manifest. Run dbt compile and choose manifest.json."}, status_code=400)
-        return JSONResponse(data)
 
     def authenticated(self, request: Request) -> bool:
         cookie = request.cookies.get(self.cookie, "")
@@ -289,8 +280,47 @@ class SetupPage:
         return response
 
 
+class SetupPage(LocalPage):
+    def __init__(self, port: int, status: dict, *, labels=None, safe=lambda text: text, manifest=None, labels_error=False):
+        self.status = status
+        self.labels = labels or []
+        self.labels_error = labels_error
+        self.safe = safe
+        self.manifest = manifest
+        assets = {path: (files("pseudogate").joinpath("setup_page", name).read_bytes(), media_type)
+                  for path, (name, media_type) in ASSETS.items()}
+        super().__init__(port, assets=assets, routes={
+            ("GET", "/status"): self.read_status,
+            ("GET", "/lineage"): self.read_configured_lineage,
+            ("POST", "/lineage"): self.read_lineage,
+        })
+
+    async def read_status(self, request: Request) -> Response:
+        return JSONResponse(self.status)
+
+    async def read_configured_lineage(self, request: Request) -> Response:
+        return JSONResponse(self.manifest)
+
+    async def read_lineage(self, request: Request) -> Response:
+        if self.labels_error:
+            return JSONResponse({"error": "Could not load lineage labels. Check the configuration and run setup again."}, status_code=400)
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > MAX_MANIFEST_BYTES:
+                return JSONResponse({"error": "Manifest is too large."}, status_code=413)
+        try:
+            manifest = json.loads(body)
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("nodes"), dict):
+                raise ValueError
+            data = lineage_payload(manifest, self.labels, self.safe)
+        except Exception:
+            return JSONResponse({"error": "Could not read this manifest. Run dbt compile and choose manifest.json."}, status_code=400)
+        return JSONResponse(data)
+
+
 class SetupServer(uvicorn.Server):
-    def __init__(self, page: SetupPage, port: int, *, no_browser: bool):
+    def __init__(self, page: LocalPage, port: int, *, no_browser: bool):
         super().__init__(uvicorn.Config(
             page, host=LOOPBACK, port=port, interface="asgi3", lifespan="off", ws="none",
             proxy_headers=False, access_log=False, log_config=None, timeout_graceful_shutdown=1,
@@ -353,6 +383,22 @@ def _start_browser(address: str) -> subprocess.Popen[str] | None:
 
 def _browser_failed() -> None:
     print("Could not open a browser. Run setup in a terminal to see its address.", file=sys.stderr)
+
+
+def _serve_local(*, assets=None, routes=None, no_browser: bool = False) -> None:
+    """Serve trusted local routes from a terminal on an OS-assigned loopback port."""
+    if not (sys.stdin and sys.stdin.isatty() and sys.stdout and sys.stdout.isatty()):
+        raise RuntimeError("Start the local page from a terminal.")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind((LOOPBACK, 0))
+        port = listener.getsockname()[1]
+        server = SetupServer(LocalPage(port, assets=assets, routes=routes), port, no_browser=no_browser)
+        try:
+            server.run(sockets=[listener])
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.stop_browser_helper()
 
 
 def serve_setup(status: dict, *, no_browser: bool, labels=None, safe=lambda text: text, manifest=None, labels_error=False) -> None:

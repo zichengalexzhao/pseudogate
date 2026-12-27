@@ -1817,6 +1817,51 @@ sandbox: run the agent without access to the editor's files, environment, Python
 process or direct reader. The gateway itself still has no raw tool, and the
 terminal guards on `pseudogate reveal` and `pseudogate token` are unchanged.
 
+### Offline flow and local page contracts
+
+`pseudogate.flow_api` v1 exports `read_manifest`, `dbt_docs`, `labels_from_config`,
+`follow`, `graph`, `check`, `what_if`, the model resolvers and `inline_model_sources`.
+These operations do not open a database. `graph` returns the documented graph v1,
+including direct `columns` and `not_followed`; an unknown input is not a safety
+verdict. Resolver and expansion refusals raise `FlowError` without a partial result.
+Source expansion is deliberately limited to supported DuckDB model shapes.
+
+`pseudogate.local_page` v1 supplies the same loopback session and renderer used by
+setup. Before starting a page **or agent**, the editor must call both
+`flow_api.require_compatibility(1, required_flow_capabilities)` and
+`local_page.require_compatibility(1, required_page_capabilities)`. Missing versions
+or capabilities raise an error identifying the required v1 contract; stop rather
+than opening another database connection. The exact capability names are in each
+module's `CAPABILITIES`. `local_page.serve_local(version=1, capabilities=..., assets=...,
+routes=...)` checks the page contract again, requires a terminal, and chooses a
+loopback port. Its `assets` map is path to `(bytes, media_type)` and is available
+before a session; never put private data in an asset. Its `routes` map is `(method,
+path)` to an async Starlette request handler returning a response. Register editor
+data routes there, not on a second listener. Each route receives
+the same Host, mutation Origin, one-time launch, cookie, tab-proof, CSP, no-CORS
+and idle protections as setup. Only trusted editor code should register handlers; those
+handlers still own their data validation and authorization decisions.
+
+`shared_asset(name)` returns the packaged `local_session.js`, `lineage_renderer.js`
+and `lineage_renderer.css` assets. Serve them under their names and load the two
+scripts before the editor script. Check that both browser objects report `version`
+1 before starting the page; refuse a mismatch. Call `PseudogateLocalSessionV1.start()`
+once on load, then `PseudogateLocalSessionV1.request(path, options)` for protected routes;
+it refuses cross-origin requests. The session removes the launch fragment and
+keeps the tab proof in session storage, not the address.
+
+`PseudogateLineageV1.render(graph, {graph: svg, selected, showFolded})` accepts a
+flow graph v1, including `nodes`, `edges`, `columns` and `not_followed`. Pass
+`showFolded: true` to show all models. A selection is `{node: dbtUniqueId, column:
+columnName}`; omit `column` for a table. `select(graph, node, column)` returns
+`selected`, `node-not-found` or `column-not-found` in its `status` field, so a
+caller can resolve its own table and column controls without guessing names. The
+SVG uses `data-node`, `data-from` and `data-to` for those controls. The renderer
+only traces known static dependencies; a missing or not-followed path is not a
+runtime permission. Apply the shared stylesheet and supply `--bg`, `--fg`, `--edge`,
+`--muted`, `--problem` and `--warn` CSS variables for each theme. It does not
+attach editor actions or fetch data.
+
 When testing a candidate before release, pin the wheel to both its source commit
 and SHA-256. Check the API versions and required capabilities at startup, not the
 package version alone. A wheel without them is not a compatible editor dependency.
