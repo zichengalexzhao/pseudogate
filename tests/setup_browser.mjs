@@ -64,15 +64,27 @@ try {
   const loaded = (session = sessionId) => wait(events, `${session}:Page.loadEventFired`, "page load");
   async function view() {
     const {result} = await call("Runtime.evaluate", {expression: `new Promise(resolve => {
+      const report = document.getElementById('report');
+      const message = document.getElementById('message');
+      if (!report || !message) {
+        resolve({error: 'Setup Status elements are missing'});
+        return;
+      }
       const check = () => {
-        if (!document.getElementById('report')?.hidden || performance.now() > 2500) {
-          resolve({href: location.href, text: document.body.innerText, cookieVisible: !!document.cookie,
-                   clickableMarkup: !!document.querySelector('#tables li > *')});
-        } else requestAnimationFrame(check);
+        const denied = message.textContent.startsWith('This tab has no setup session');
+        if (report.hidden && !denied) return;
+        observer.disconnect();
+        if (denied) resolve({error: message.textContent});
+        else resolve({href: location.href, text: document.body.innerText, cookieVisible: !!document.cookie,
+                      clickableMarkup: !!document.querySelector('#tables li > *')});
       };
+      const observer = new MutationObserver(check);
+      observer.observe(report, {attributes: true, attributeFilter: ['hidden']});
+      observer.observe(message, {childList: true});
       check();
     })`, awaitPromise: true, returnByValue: true});
     const current = result.value;
+    assert.equal(current.error, undefined, current.error);
     assert.equal(current.href === `${origin}/`, true, "launch address stayed in the browser");
     assert.equal(current.cookieVisible, false, "a session cookie was visible to JavaScript");
     assert.equal(current.clickableMarkup, false, "table name created live markup");
