@@ -192,7 +192,8 @@ class Rewritten:
     # Output columns (by position) whose text may come from a column found to hold personal
     # data inside text; None when that cannot be traced, so every output column counts.
     text_columns: frozenset[int] | None = frozenset()
-    columns: list[tuple[Table, Column]] = field(default_factory=list)  # catalog columns the query reads
+    columns: list[tuple[Table, Column]] = field(default_factory=list)  # conservative legacy audit candidates
+    observed_columns: list[tuple[Table, Column]] | None = None
     # The SQL as the audit log keeps it. In PHI mode it names stand-ins where ``sql`` has the
     # keyed tokens they stand for, which must never leave the process.
     log_sql: str = ""
@@ -264,6 +265,7 @@ def rewrite(
     phi: phi_rules.Mode | None = None,
     search_words: SearchWords | None = None,
     searchable: Callable[[Table, Column], bool] = lambda table, column: False,
+    observe_access: bool = False,
 ) -> Rewritten:
     """``search_words`` is the term check a keyword search on cleaned text is held to, and
     ``searchable`` tells which cleaned text columns a search runs on."""
@@ -340,6 +342,9 @@ def rewrite(
     # and before the token subqueries, whose own SQL holds literals the client did not type.
     built_outputs = _built_outputs(tree, sources, dialect, pseudo, phi=phi is not None)
     columns = _read_columns(tree, sources)
+    observed_columns = (
+        _single_scope_columns(tree, sources) if observe_access and dialect == "postgres" and not allow_functions else None
+    )
     references = _references(sources)
 
     for column in tree.find_all(exp.Column):
@@ -400,6 +405,7 @@ def rewrite(
         json_key_columns=json_key_columns,
         json_output_width=json_output_width,
         columns=columns,
+        observed_columns=observed_columns,
         log_sql=log_sql,
         typed_tokens=typed_tokens,
         settled_outputs=settled_outputs,
@@ -628,6 +634,52 @@ def _in_join_condition(node: exp.Expression) -> bool:
             return True
         child = child.parent
     return False
+
+
+def _single_scope_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]] | None:
+    # A CTE may never run, and derived relations, joins and aliases can change what a name
+    # means. Leave those observations unknown rather than reporting legacy candidates.
+    if (not isinstance(tree, exp.Select) or len(sources) > 1
+        or any(tree.args.get(key) for key in ("with_", "joins", "group", "having", "laterals"))
+        or any(query is not tree for query in tree.find_all(exp.Query))):
+        return None
+    distinct = tree.args.get("distinct")
+    if (tree.args.get("order") or (distinct is not None and distinct.args.get("on"))) and any(
+        isinstance(item, exp.Alias) for item in tree.expressions
+    ):
+        return None
+    if not sources:
+        return [] if tree.args.get("from_") is None else None
+    node, table = sources[0]
+    source = tree.args.get("from_")
+    if source is None or source.this is not node or any(node.args.get(key) for key in ("laterals", "pivots")):
+        return None
+    alias = node.args.get("alias")
+    if alias is not None and alias.args.get("columns"):
+        return None
+    qualifier = normalize(alias.this if alias else node.this, "postgres")
+    named = {column.name for column in table.columns if not column.hidden}
+    picked = set()
+    for column in tree.find_all(exp.Column):
+        ref = column.args.get("table")
+        schema = column.args.get("db")
+        if (ref is not None and normalize(ref, "postgres") != qualifier
+            or schema is not None and normalize(schema, "postgres") != table.schema
+            or column.args.get("catalog")):
+            return None
+        if isinstance(column.this, exp.Star):
+            picked.update(named)
+        else:
+            name = normalize(column.this, "postgres")
+            if name not in named:
+                return None
+            picked.add(name)
+    for star in tree.find_all(exp.Star):
+        if star.parent is tree:
+            picked.update(named)
+        elif not isinstance(star.parent, (exp.Count, exp.Column)):
+            return None
+    return [(table, column) for column in table.columns if column.name in picked]
 
 
 def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]]:

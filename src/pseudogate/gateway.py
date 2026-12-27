@@ -287,13 +287,19 @@ class Gateway:
         return self._reply("\n".join(lines), shown)
 
     def describe_table(
-        self, table: str, client: str | None = None, user: dict | None = None, *, clean_table_notes: bool = False,
+        self, table: str | tuple[str, str], client: str | None = None, user: dict | None = None, *,
+        clean_table_notes: bool = False, entry: Entry | None = None,
     ) -> str:
+        def find(catalog: Catalog) -> Table | None:
+            if isinstance(table, tuple) or (entry is not None and entry.executions is not None):
+                return catalog.find_exact(table)
+            return catalog.find(table)
+
         catalog = self.catalog
-        found = catalog.find(table)
+        found = find(catalog)
         if found is None and _OnDemand(self).reloaded(catalog):
             catalog = self.catalog
-            found = catalog.find(table)
+            found = find(catalog)
         if found is None:
             logger.info("describe_table refused reason=unknown-table")
             raise GatewayError(
@@ -303,8 +309,10 @@ class Gateway:
         ref = catalog.table_ref(found).sql(dialect=catalog.dialect)
         # The sample rows come first: their query waits for the table's value check, and the
         # columns are described with what that check found.
-        entry = Entry("describe_table", f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}", client, user, phi=self.phi is not None)
-        result = self._run(entry.sql, entry.tool, entry=entry)
+        sql = f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}"
+        entry = entry or Entry("describe_table", sql, client, user, phi=self.phi is not None)
+        entry.sql = sql
+        result = self._run(sql, entry.tool, entry=entry)
         # The table as the sample query read it: a reload while it waited can have changed its columns.
         found = entry.query.tables[0] if entry.query is not None and entry.query.tables else found
         description = self._note(found.description) if clean_table_notes else found.description
@@ -397,10 +405,12 @@ class Gateway:
         logger.info("list_tables ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
-    def run_query(self, sql: str, client: str | None = None, user: dict | None = None) -> str:
+    def run_query(
+        self, sql: str, client: str | None = None, user: dict | None = None, *, entry: Entry | None = None,
+    ) -> str:
         """``client`` is the name the MCP client gave and ``user`` who signed in over HTTP, for the audit log."""
-        entry = Entry("run_query", sql, client, user, phi=self.phi is not None)
-        result = self._run(entry.sql, entry.tool, entry=entry)
+        entry = entry or Entry("run_query", sql, client, user, phi=self.phi is not None)
+        result = self._run(sql, entry.tool, entry=entry)
         lines = [STORED_TEXT_NOTE] if entry.stored_text else []
         shown: set[str] = set()
         lines.append(_table(result, shown))
@@ -493,6 +503,15 @@ class Gateway:
             except _ReadAgain:
                 continue
 
+    def _execute(self, entry: Entry, query: Rewritten, max_rows: int) -> Result:
+        executions = entry.executions
+        if executions is not None:
+            executions.append((query, False))
+        result = self.backend.execute(query, self.key, max_rows)
+        if executions is not None:
+            executions[-1] = (query, True)
+        return result
+
     def _query_once(self, entry: Entry, max_rows: int, on_demand: _OnDemand) -> Result:
         sql, tool = entry.sql, entry.tool
         cleaner = self.cleaner
@@ -514,6 +533,7 @@ class Gateway:
                         phi=self.phi,
                         search_words=self.search,
                         searchable=self.searchable,
+                        observe_access=entry.executions is not None,
                     )
                 except Refused as refusal:
                     if refusal.reason in ("unknown-table", "unknown-column") and on_demand.reloaded(catalog):
@@ -544,7 +564,7 @@ class Gateway:
             if query.searches:
                 query, read_bytes = self._match_searches(query, catalog, entry, max_rows)
                 entry.query = query
-            result = self.backend.execute(query, self.key, max_rows)
+            result = self._execute(entry, query, max_rows)
             if query.json_output_width is not None:
                 if len(result.columns) != query.json_output_width:
                     entry.outcome = "withheld"
@@ -630,14 +650,15 @@ class Gateway:
             raise failure from None
         if query.searches:
             result = replace(result, searched=tuple(dict.fromkeys(search.column.name for search in query.searches)))
-        logger.info(
-            "%s ok rows=%d cut=%s tables=%s ms=%d",
-            tool,
-            len(result.rows),
-            "yes" if result.truncated else "no",
-            ",".join(t.display_name for t in query.tables),
-            (time.monotonic() - entry.started) * 1000,
-        )
+        if entry.executions is None:
+            logger.info(
+                "%s ok rows=%d cut=%s tables=%s ms=%d",
+                tool,
+                len(result.rows),
+                "yes" if result.truncated else "no",
+                ",".join(t.display_name for t in query.tables),
+                (time.monotonic() - entry.started) * 1000,
+            )
         entry.stored_text = _holds_stored_text(result, marked)
         entry.outcome, entry.result = "ok", result
         return result
@@ -812,7 +833,7 @@ class Gateway:
         entry.search_sql.append(log_sql)
         first = Rewritten(sql=sql, tables=[search.table], uses_key=read.uses_key, log_sql=log_sql, scanned=scanned)
         try:
-            rows = self.backend.execute(first, self.key, self.search_rows + 1).rows
+            rows = self._execute(entry, first, self.search_rows + 1).rows
         except QueryTimeout as stopped:
             # The general advice, to filter or aggregate, changes nothing about this read.
             entry.outcome, entry.reason = "error", "timeout"

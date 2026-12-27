@@ -245,7 +245,7 @@ def _open_phase1(phase1, **changes):
     _schema, replay, _ = phase1
     opened = next(event for event in replay["events"] if event["kind"] == "session_opened")
     args = {"action_id": _action(), "required_protection": opened["protection"],
-            "required_capabilities": ("configured_session", "protection_state", "structured_failure")}
+            "required_capabilities": replay["required_capabilities"]}
     return editor.open_phase1(**(args | changes))
 
 
@@ -256,7 +256,8 @@ def _phase1_failure(phase1, failure, operation, code):
     expected = next((row["failure"] for row in replay["events"] if row.get("failure", {}).get("code") == code),
                     {"code": "gateway_error", "next_step": "check_gateway"})
     assert event["operation"] == operation and event["failure"] == expected
-    assert event["receipt"] is None
+    if event["link"]["session_id"] is None or code == "session_closed" or operation == "close":
+        assert event["receipt"] is None
     return event
 
 
@@ -274,20 +275,24 @@ def phase1_config(tmp_path, monkeypatch):
     return config
 
 
-def test_phase1_partial_runtime_is_not_advertised():
-    # The captain held compatibility announcement until the full profile is implemented.
+def test_phase1_profile_discovery_is_separate_from_legacy(phase1):
+    # The approved installed binding negotiates the complete profile without changing editor-v1.
+    _, replay, _ = phase1
     v1 = json.loads((FIXTURES / "editor-v1-studio.json").read_bytes())["gateway"]
     assert editor.CAPABILITIES == tuple(v1["capabilities"])
-    assert not hasattr(editor, "PHASE1_CAPABILITIES")
+    assert editor.PHASE1_PROFILE == replay["profile"]
+    assert editor.PHASE1_PROFILE_VERSION == replay["profile_version"]
+    assert editor.PHASE1_ENGINE == replay["engine"]
+    assert set(editor.PHASE1_CAPABILITIES) == set(replay["required_capabilities"])
 
 
 @pytest.mark.parametrize("changes", [
     {"profile": "studio-v1"}, {"profile_version": 2}, {"editor_api_version": 2}, {"engine": "duckdb"},
-    {"profile_version": True}, {"required_capabilities": ("activity_receipts",)},
-    {"required_capabilities": ("protected_read",)}, {"required_capabilities": ("protected_catalog",)},
+    {"profile_version": True}, {"required_capabilities": ("editor_initiated_cancel",)},
+    {"required_capabilities": ("flow_graph",)}, {"required_capabilities": ("local_page",)},
 ])
 def test_phase1_rejects_incompatible_profile_before_accessing_source(phase1, phase1_config, changes):
-    # The canonical profile requires negotiation before source access; receipts belong to a later slice.
+    # The pinned profile forbids substituting an engine, version or separate capability contract.
     with pytest.raises(editor.Phase1Failure) as failure, _open_phase1(phase1, **changes):
         pytest.fail("incompatible request opened a session")
     _phase1_failure(phase1, failure, "negotiate", "incompatible_profile")
@@ -371,7 +376,9 @@ def test_phase1_source_and_protection_refusal_are_safe_and_can_reopen(phase1, ph
             assert opened["source"] == expected["source"] and opened["protection"] == expected["protection"]
             Draft202012Validator({"$defs": schema["$defs"], "$ref": "#/$defs/session_opened"}).validate(opened)
             session_id = opened["link"]["session_id"]
-            assert "customers" in session.schema(action_id=_action())["text"]
+            assert {"schema": "public", "table": "customers"} in [
+                row["table"] for row in session.schema(action_id=_action())["tables"]
+            ]
             assert len(_connections(watch, app_name)) == 1
             close_id = _action()
             closed = session.close(action_id=close_id)
@@ -418,7 +425,7 @@ def test_phase1_connection_loss_revokes_admission_until_explicit_reopen(phase1, 
             _phase1_failure(phase1, refused, "open", "protection_unavailable")
         with _open_phase1(phase1) as fresh:
             assert fresh.opened["link"]["session_id"] != session_id
-            assert f"| {CUSTOMER_COUNT} |" in fresh.run_query(sql, action_id=_action())["text"]
+            assert f"| {CUSTOMER_COUNT} |" in fresh.run_query(sql, action_id=_action())["reply"]["text"]
             (new_pid, _, _), = _connections(watch, app_name)
             assert new_pid != pid
         _until(lambda: not _connections(watch, app_name), "reopened source kept a backend after close")
@@ -500,13 +507,13 @@ def test_phase1_reads_protected_rows_and_recovers_without_exposing_refused_input
             for marker in ("private_shop_literal", "not_a_table_private_shop"):
                 assert marker not in str(event) + str(failure.value) + caplog.text
         reply = session.run_query("SELECT id, email FROM customers ORDER BY id", action_id=_action())
-        assert "| 1 | EMAIL_" in reply["text"] and "Showing the first 1 rows" in reply["text"]
-        assert "ana.farah@example.com" not in reply["text"]
+        assert "| 1 | EMAIL_" in reply["reply"]["text"] and "Showing the first 1 rows" in reply["reply"]["text"]
+        assert "ana.farah@example.com" not in reply["reply"]["text"]
         transactions = 0
         count = session.run_query("SELECT COUNT(*) AS customers FROM customers", action_id=_action())
-        assert f"| {CUSTOMER_COUNT} |" in count["text"] and transactions == 1
+        assert f"| {CUSTOMER_COUNT} |" in count["reply"]["text"] and transactions == 1
         sample = session.describe_table("customers", action_id=_action())
-        assert "Sample rows" in sample["text"] and transactions == 2
+        assert "Sample rows" in sample["reply"]["text"] and transactions == 2
     print("read: parser diagnostics withheld, writes not dispatched, corrected reads protected and bounded")
 
 
@@ -587,7 +594,7 @@ def test_phase1_withholds_the_entire_reply_when_cleaning_fails(
                 session.run_query(sql, action_id=_action())
             event = _phase1_failure(phase1, failure, "read", "protection_unavailable")
             assert "private_shop_detector_detail" not in str(event) + str(failure.value) + caplog.text
-        text = session.run_query(sql, action_id=_action())["text"]
+        text = session.run_query(sql, action_id=_action())["reply"]["text"]
         if method == "clean_text":
             assert "| stock at noon |" in text
         else:
@@ -597,8 +604,8 @@ def test_phase1_withholds_the_entire_reply_when_cleaning_fails(
     print(f"withholding: the {method} failure returned no rows or diagnostic detail; explicit protected retry succeeded")
 
 
-def test_phase1_cleans_table_notes_in_both_metadata_replies(phase1, phase1_postgres, phase1_text_protection):
-    # The approved text policy covers table descriptions, not only data rows and column comments.
+def test_phase1_omits_catalog_notes_and_cleans_notes_in_protected_sample(phase1, phase1_postgres, phase1_text_protection):
+    # The approved catalog envelope has no notes. The sampled reply still applies the owner text policy.
     import psycopg
 
     email = "ana.farah@example.com"
@@ -606,8 +613,10 @@ def test_phase1_cleans_table_notes_in_both_metadata_replies(phase1, phase1_postg
         owner.execute(f"COMMENT ON TABLE customers IS 'Shop help: {email}'")
         try:
             with _open_phase1(phase1, required_protection=phase1_text_protection) as session:
-                for result in (session.schema(action_id=_action()), session.describe_table("customers", action_id=_action())):
-                    assert "Shop help: EMAIL_" in result["text"] and email not in result["text"]
+                catalog = session.schema(action_id=_action())
+                assert "Shop help:" not in json.dumps(catalog) and email not in json.dumps(catalog)
+                sample = session.describe_table("customers", action_id=_action())["reply"]["text"]
+                assert "Shop help: EMAIL_" in sample and email not in sample
         finally:
             owner.execute("COMMENT ON TABLE customers IS NULL")
 
@@ -645,7 +654,7 @@ def test_phase1_postgres_stop_waits_for_database_before_reporting_recovery(
             finally:
                 blocker.rollback()
             reply = session.run_query("SELECT COUNT(*) AS orders FROM orders", action_id=_action())
-            assert f"| {ORDER_COUNT} |" in reply["text"]
+            assert f"| {ORDER_COUNT} |" in reply["reply"]["text"]
             assert _connections(watch, app_name) == [(pid, "idle", True)]
         _until(lambda: not _connections(watch, app_name), "stopped session left a backend after close")
     print(f"{code}: observed lock wait, stopped while lock remained held, idle without a transaction, same backend retried, closed")
@@ -667,3 +676,299 @@ def test_phase1_does_not_call_an_unconfirmed_57014_cancellation(phase1, phase1_p
         finally:
             owner.execute("DROP FUNCTION public.shop_interruption()")
     print("unconfirmed 57014: a routine's lookalike error did not claim cancellation")
+
+
+def _audit_rows(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_phase1_runtime_events_match_pin_and_audit_is_row_free(phase1, phase1_postgres, tmp_path):
+    # STUD-62: the inspector joins an observed read, not a reconstructed reply or a timestamp.
+    audit = tmp_path / "receipts.jsonl"
+    turn = f"trn_{uuid4().hex}"
+    with _open_phase1(phase1, receipt_log=audit) as session:
+        catalog = session.schema(action_id=_action(), turn_id=turn)
+        read_action = _action()
+        read = session.run_query("SELECT email FROM customers ORDER BY id", action_id=read_action, turn_id=turn)
+        empty = session.run_query("SELECT email FROM customers WHERE id = -31", action_id=_action())
+        assert _audit_rows(audit)[1] == {"kind": "protected_read", "link": read["link"], "receipt": read["receipt"]}
+        closed = session.close(action_id=_action())
+        events = [session.opened, catalog, read, empty, closed]
+    schema, profile, _ = phase1
+    check_replay(schema, {**profile, "events": events})
+    assert all(event["link"]["session_id"] == session.opened["link"]["session_id"] for event in events)
+    assert catalog["link"]["query_id"] is None and catalog["link"]["turn_id"] == turn
+    customers = next(table for table in catalog["tables"] if table["table"]["table"] == "customers")
+    assert {"name": "email", "type": "character varying", "protection": "token"} in customers["columns"]
+    assert catalog["receipt"]["kind"] == "metadata"
+    assert catalog["receipt"]["executed_sql"] == {"state": "unavailable", "reason": "not_applicable"}
+    assert read["link"]["action_id"] == read_action and read["link"]["turn_id"] == turn
+    r = read["receipt"]
+    table = {"schema": "public", "table": "customers"}
+    assert r["accessed_tables"] == {"state": "available", "value": [table]}
+    assert r["accessed_columns"] == {"state": "available", "value": [
+        {"table": table, "column": name} for name in ("id", "email")
+    ]}
+    assert r["protections"] == {"state": "available", "value": [{"table": table, "column": "email", "method": "token"}]}
+    assert r["row_count"] == {"state": "available", "value": 1}
+    assert r["truncated"] == {"state": "available", "value": True}
+    assert type(r["elapsed_ms"]["value"]) is int and r["elapsed_ms"]["value"] >= 0
+    assert all(r[key] == {"state": "unavailable", "reason": "unsupported"} for key in ("bytes_scanned", "cost"))
+    token = expected_token("EMAIL", "ana.farah@example.com")
+    assert token in read["reply"]["text"]
+    assert empty["receipt"]["row_count"] == {"state": "available", "value": 0}
+    assert empty["receipt"]["truncated"] == {"state": "available", "value": False}
+    persisted = _audit_rows(audit)
+    assert len(persisted) == 3
+    assert all(set(row) == {"kind", "link", "receipt"} for row in persisted)
+    assert token not in audit.read_text() and "ana.farah@example.com" not in audit.read_text()
+    print(json.dumps({"events": events, "audit": persisted}, sort_keys=True))
+
+
+_CANARY = "CANARY_R7X42"
+
+
+@pytest.mark.parametrize(("sql", "code"), [
+    (f"SELECT '{_CANARY}'", None),
+    (f"SELECT 'it''s {_CANARY}'", None),
+    (rf"SELECT E'canary\\{_CANARY}'", None),
+    (f"SELECT $tag${_CANARY}$tag$", None),
+    (f"SELECT 1 -- {_CANARY}", None),
+    (f"SELECT 1 /* {_CANARY} */", None),
+    (f"SELECT '{_CANARY}", "invalid_sql"),
+    (f'SELECT "{_CANARY}"', "gateway_error"),
+], ids=["quoted", "escaped", "backslash", "dollar", "line-comment", "block-comment", "malformed", "identifier"])
+def test_phase1_corpus_requested_and_executed_sql(phase1, phase1_postgres, tmp_path, caplog, sql, code):
+    # VEIL-710: exercise both SQL fields on the real receipt path, including unexecutable inputs.
+    audit = tmp_path / "receipts.jsonl"
+    with _open_phase1(phase1, receipt_log=audit) as session, caplog.at_level("INFO"):
+        if code is None:
+            event = session.run_query(sql, action_id=_action())
+        else:
+            with pytest.raises(editor.Phase1Failure) as failure:
+                session.run_query(sql, action_id=_action())
+            event = _phase1_failure(phase1, failure, "read", code)
+            assert _CANARY not in str(failure.value) + json.dumps(event)
+            assert failure.value.__context__ is None
+    row, = _audit_rows(audit)
+    assert row["link"] == event["link"] and row["receipt"] == event["receipt"]
+    assert _CANARY not in audit.read_text() + caplog.text
+    receipt = row["receipt"]
+    if code is None:
+        assert receipt["requested_sql"]["value"].startswith("SQL shape: SELECT ")
+        statement, = receipt["executed_sql"]["value"]
+        assert statement.startswith("SQL shape: SELECT ")
+    else:
+        assert receipt["executed_sql"]["state"] == "unavailable"
+        assert receipt["row_count"] == {"state": "unavailable", "reason": "not_applicable"}
+
+
+def test_phase1_corpus_untrusted_action_and_refusal_are_not_persisted(phase1, phase1_postgres, tmp_path, caplog, monkeypatch):
+    # VEIL-710: identifier-like client data and refusal text were durable in legacy audit.
+    audit = tmp_path / "receipts.jsonl"
+    with _open_phase1(phase1, receipt_log=audit) as session, caplog.at_level("INFO"):
+        with pytest.raises(ValueError, match="opaque action") as invalid:
+            session.run_query("SELECT 1", action_id=_CANARY)
+        with pytest.raises(ValueError, match="opaque action") as invalid_turn:
+            session.run_query("SELECT 1", action_id=_action(), turn_id=_CANARY)
+        assert audit.read_bytes() == b""
+        dispatched = []
+        execute = PostgresBackend.execute
+
+        def observe(backend, query, *args, **kwargs):
+            dispatched.append(query)
+            return execute(backend, query, *args, **kwargs)
+
+        monkeypatch.setattr(PostgresBackend, "execute", observe)
+        with pytest.raises(editor.Phase1Failure) as refused:
+            session.run_query(f"VACUUM '{_CANARY}'", action_id=_action())
+        event = _phase1_failure(phase1, refused, "read", "read_only")
+        assert dispatched == []
+        assert refused.value.__context__ is None
+    row, = _audit_rows(audit)
+    assert row["link"] == event["link"] and row["failure"] == event["failure"]
+    assert row["receipt"]["outcome"] == "refused"
+    assert row["receipt"]["executed_sql"] == {"state": "unavailable", "reason": "not_applicable"}
+    assert row["receipt"]["accessed_tables"] == {"state": "available", "value": []}
+    assert _CANARY not in audit.read_text() + caplog.text + str(refused.value) + str(invalid.value) + str(invalid_turn.value)
+    print("Refused write: no backend dispatch, fixed error, redacted JSONL, and no echo of invalid IDs.")
+
+
+def test_phase1_overlap_preserves_each_action_and_query_receipt(phase1, phase1_postgres, tmp_path, monkeypatch):
+    # STUD-62: independent calls share the receipt destination without sharing a link or measurements.
+    from threading import Barrier
+
+    both = Barrier(2, timeout=5)
+    execute = PostgresBackend.execute
+
+    def overlap(backend, query, *args, **kwargs):
+        both.wait()
+        return execute(backend, query, *args, **kwargs)
+
+    monkeypatch.setattr(PostgresBackend, "execute", overlap)
+    audit = tmp_path / "receipts.jsonl"
+    with (_open_phase1(phase1, receipt_log=audit) as one, _open_phase1(phase1, receipt_log=audit) as two,
+          ThreadPoolExecutor(max_workers=2) as pool):
+        calls = [(one, "SELECT email FROM customers ORDER BY id", _action(), 1),
+                 (two, "SELECT id FROM orders WHERE id = -31", _action(), 0)]
+        futures = [pool.submit(session.run_query, sql, action_id=action) for session, sql, action, _ in calls]
+        records = [future.result(timeout=10) for future in futures]
+    persisted = {row["link"]["action_id"]: row for row in _audit_rows(audit)}
+    assert len(persisted) == 2 and len({event["link"]["query_id"] for event in records}) == 2
+    for (session, _, action, count), event in zip(calls, records):
+        assert event["link"]["session_id"] == session.opened["link"]["session_id"]
+        assert event["link"]["action_id"] == action
+        assert persisted[action]["link"] == event["link"] and persisted[action]["receipt"] == event["receipt"]
+        assert event["receipt"]["row_count"] == {"state": "available", "value": count}
+    print(json.dumps({"overlap": list(persisted.values())}, sort_keys=True))
+
+
+@pytest.mark.parametrize("fault", ["missing", "unsafe_metadata", "write"])
+def test_phase1_withholds_exposure_when_a_safe_receipt_cannot_be_completed(
+    phase1, phase1_postgres, tmp_path, monkeypatch, caplog, fault,
+):
+    # STUD-62: after successful PostgreSQL execution, the safe persistence boundary still gates the reply.
+    from pseudogate import _editor_receipt
+
+    audit = tmp_path / "receipts.jsonl"
+    token = expected_token("EMAIL", "ana.farah@example.com")
+    observed = []
+    execute = PostgresBackend.execute
+
+    def observe(backend, query, *args, **kwargs):
+        result = execute(backend, query, *args, **kwargs)
+        observed.extend(result.rows)
+        if fault == "unsafe_metadata":
+            query.tables[0].name = 'shop ' + token
+        return result
+
+    def bad_write(*args):
+        raise OSError(_CANARY)
+
+    monkeypatch.setattr(PostgresBackend, "execute", observe)
+    with _open_phase1(phase1, receipt_log=audit) as session:
+        if fault == "missing":
+            monkeypatch.setattr(_editor_receipt, "make_receipt", lambda *args, **kwargs: None)
+        elif fault == "write":
+            monkeypatch.setattr(_editor_receipt.ReceiptLog, "_append", bad_write)
+        with pytest.raises(editor.Phase1Failure) as failure:
+            session.run_query("SELECT email FROM customers ORDER BY id", action_id=_action())
+        event = _phase1_failure(phase1, failure, "read", "gateway_error")
+    assert observed == [(token,)]
+    assert event["receipt"] is None and "reply" not in event and failure.value.__context__ is None
+    assert audit.read_bytes() == b""
+    assert all(value not in json.dumps(event) + str(failure.value) + caplog.text for value in (_CANARY, token))
+    print(f"{fault}: protected row observed inside the backend; no result, receipt, or unsafe diagnostic delivered.")
+
+
+def test_phase1_selects_exact_catalog_identity_and_reports_only_known_access(
+    phase1, phase1_postgres, phase1_config, phase1_text_protection, tmp_path,
+):
+    # The pinned profile distinguishes two tables with one dotted label and keeps quoted case.
+    import psycopg
+
+    phase1_config.write_text(phase1_config.read_text() + 'schemas: [public, retail, retail.daily]\n')
+    first = {"schema": "retail.daily", "table": "Sales"}
+    second = {"schema": "retail", "table": "daily.Sales"}
+    email = "ana.farah@example.com"
+    token = expected_token("EMAIL", email)
+    audit = tmp_path / "receipts.jsonl"
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as owner:
+        owner.execute('CREATE SCHEMA "retail.daily"; CREATE SCHEMA retail')
+        try:
+            owner.execute('CREATE TABLE "retail.daily"."Sales" ("Code" integer, code integer, notes text[])')
+            owner.execute('CREATE TABLE retail."daily.Sales" (code integer)')
+            owner.execute('INSERT INTO "retail.daily"."Sales" VALUES (17, 33, %s)', [[f"Send the update to {email}."]])
+            owner.execute('INSERT INTO retail."daily.Sales" VALUES (42)')
+            owner.execute('GRANT USAGE ON SCHEMA "retail.daily", retail TO pseudogate_reader')
+            owner.execute('GRANT SELECT ON "retail.daily"."Sales", retail."daily.Sales" TO pseudogate_reader')
+            with _open_phase1(phase1, required_protection=phase1_text_protection, receipt_log=audit) as session:
+                catalog = session.schema(action_id=_action())
+                tables = [t for t in catalog["tables"] if t["table"] in (first, second)]
+                assert [t["table"] for t in tables] == [second, first]
+                assert {"name": "notes", "type": "ARRAY", "protection": "clean"} in tables[1]["columns"]
+                with pytest.raises(editor.Phase1Failure) as ambiguous:
+                    session.describe_table("retail.daily.Sales", action_id=_action())
+                refusal = _phase1_failure(phase1, ambiguous, "read", "unknown_table")
+                assert refusal["receipt"]["executed_sql"] == {"state": "unavailable", "reason": "not_applicable"}
+                samples = [session.describe_table(table, action_id=_action()) for table in (first, second)]
+                assert "| 17 | 33 |" in samples[0]["reply"]["text"]
+                assert "| 42 |" in samples[1]["reply"]["text"]
+                assert token in samples[0]["reply"]["text"] and email not in samples[0]["reply"]["text"]
+                for event, table in zip(samples, (first, second), strict=True):
+                    assert event["receipt"]["accessed_tables"] == {"state": "available", "value": [table]}
+                quoted = session.run_query('SELECT "Code" FROM "retail.daily"."Sales"', action_id=_action())
+                assert quoted["receipt"]["accessed_columns"] == {
+                    "state": "available", "value": [{"table": first, "column": "Code"}],
+                }
+                scoped = session.run_query('WITH unused AS (SELECT code FROM retail."daily.Sales") '
+                                           'SELECT "Code" FROM "retail.daily"."Sales"', action_id=_action())
+                distinct_alias = session.run_query(
+                    'SELECT DISTINCT ON (code) "Code" AS code FROM "retail.daily"."Sales"', action_id=_action(),
+                )
+                for event in (scoped, distinct_alias):
+                    assert "| 17 |" in event["reply"]["text"]
+                    for key in ("accessed_tables", "accessed_columns", "protections"):
+                        assert event["receipt"][key] == {"state": "unavailable", "reason": "not_reported"}
+                    assert event["receipt"]["executed_sql"]["state"] == "available"
+                closed = session.close(action_id=_action())
+            persisted = _audit_rows(audit)
+            events = [catalog, refusal, *samples, quoted, scoped, distinct_alias]
+            schema, profile, _ = phase1
+            check_replay(schema, {**profile, "events": [session.opened, *events, closed]})
+            assert [(row["link"], row["receipt"]) for row in persisted] == [
+                (event["link"], event["receipt"]) for event in events
+            ]
+            assert email not in audit.read_text() and token not in audit.read_text()
+            print(json.dumps({"catalog": tables, "events": events, "audit": persisted}, sort_keys=True))
+        finally:
+            owner.execute('DROP SCHEMA "retail.daily" CASCADE; DROP SCHEMA retail CASCADE')
+
+
+@pytest.mark.parametrize("write_fault", ["os_error", "short_write"])
+def test_phase1_failed_append_cannot_commit_later_and_close_releases_the_file(
+    phase1, phase1_postgres, tmp_path, monkeypatch, write_fault,
+):
+    # A real descriptor write fails or writes a prefix. Neither may reappear after a later successful action.
+    import errno
+    import os
+
+    audit = tmp_path / "receipts.jsonl"
+    sql = "SELECT email FROM customers ORDER BY id"
+    write = os.write
+    descriptor = None
+    broken_action = _action()
+    recovered_action = _action()
+    with _open_phase1(phase1, receipt_log=audit) as session:
+        readonly = os.open(audit, os.O_RDONLY)
+        inode = os.fstat(readonly).st_ino
+
+        def fail_first_write(fd, data):
+            nonlocal descriptor
+            if descriptor is None and os.fstat(fd).st_ino == inode:
+                descriptor = fd
+                if write_fault == "os_error":
+                    return write(readonly, data)
+                return write(fd, data[:len(data) // 2])
+            return write(fd, data)
+
+        try:
+            with monkeypatch.context() as fault:
+                fault.setattr(os, "write", fail_first_write)
+                with pytest.raises(editor.Phase1Failure) as denied:
+                    session.run_query(sql, action_id=broken_action)
+            event = _phase1_failure(phase1, denied, "read", "gateway_error")
+            assert descriptor is not None and audit.read_bytes() == b""
+            assert event["link"]["action_id"] == broken_action and event["receipt"] is None and "reply" not in event
+            recovered = session.run_query(sql, action_id=recovered_action)
+            assert "EMAIL_" in recovered["reply"]["text"]
+            assert session.close(action_id=_action())["kind"] == "session_closed"
+            with pytest.raises(OSError) as descriptor_state:
+                os.fstat(descriptor)
+            assert descriptor_state.value.errno == errno.EBADF
+        finally:
+            os.close(readonly)
+    row, = _audit_rows(audit)
+    assert row["link"]["action_id"] == recovered_action and row["receipt"] == recovered["receipt"]
+    assert broken_action not in audit.read_text()
+    print(f"{write_fault}: the original action has no persisted success; the new action does; explicit close released the descriptor.")
