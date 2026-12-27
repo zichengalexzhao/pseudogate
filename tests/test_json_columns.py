@@ -480,3 +480,81 @@ def test_approved_format_parity_legacy_native_checks_only_returned_encoding():
     legacy = cleaner.clean_value(document, json_keys=True)
     assert json.loads(legacy) == {"address": expected_token("ADDRESS", nested)}
     assert cleaner.clean_value(document, json_keys=True, content_policy=True) == JSON_WITHHELD
+
+
+@pytest.mark.parametrize(("message", "expected"), [
+    ("🛒 DOB: 04/16/1986.", "🛒 DOB: " + expected_token("DATE", "04/16/1986") + "."),
+    ("Cafe\u0301: member ID: AB-123456.", "Cafe\u0301: member ID: " + expected_token("ID", "AB-123456") + "."),
+    ("Cafe\u0301 🛒 order ID: AB-123456.", "Cafe\u0301 🛒 order ID: AB-123456."),
+])
+def test_approved_format_parity_decodes_contextual_identifiers_across_wrappers(message, expected):
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    for ensure_ascii in (False, True):
+        document = json.dumps({"message": message}, ensure_ascii=ensure_ascii)
+        for native in (False, True):
+            result = cleaner.clean_value(document, json_keys=native, content_policy=True)
+            assert json.loads(result)["message"] == expected
+        assert json.loads(cleaner.clean_value(document, json_keys=True))["message"] == expected
+    assert cleaner.clean_value(message, content_policy=True) == expected
+    assert cleaner.clean_value({"message": message}, content_policy=True)["message"] == expected
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_approved_format_parity_nested_precision_survives_masked_sibling(native):
+    from decimal import Decimal
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    inner = '{"values":[0.12345678901234567890123456789,900719925474099312345,1.234567890123456789e-200],"contact":"ada@example.test"}'
+    document = json.dumps({"nested": [{"arguments": inner}]})
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    result = cleaner.clean_value(document, json_keys=native, content_policy=True, mark="[masked]")
+    payload = json.loads(result)["nested"][0]["arguments"]
+    decoded = json.loads(payload, parse_float=Decimal)
+    assert decoded["values"] == [Decimal("0.12345678901234567890123456789"), 900719925474099312345, Decimal("1.234567890123456789e-200")]
+    assert type(decoded["values"][1]) is int
+    assert decoded["contact"] == "[masked]"
+    assert "1.234567890123456789e-200" in payload
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_approved_format_parity_withholds_escaped_duplicate_members(native):
+    from pseudogate.freetext import CELL_WITHHELD, Cleaner, JSON_WITHHELD, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    document = '{"item":"ada@example.test", "\\u0069tem":"ordinary"}'
+    assert cleaner.clean_value(document, json_keys=native, content_policy=True) == (JSON_WITHHELD if native else CELL_WITHHELD)
+    nested = json.dumps({"payload": document})
+    assert cleaner.clean_value(nested, json_keys=native, content_policy=True) == (JSON_WITHHELD if native else CELL_WITHHELD)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_approved_format_parity_keeps_occupied_collision_suffix_order(native):
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    token = expected_token("EMAIL", "ada@example.test")
+    source = {f"{token} (2)": "literal", "ada@example.test": "first", token: "second"}
+    result = cleaner.clean_value(json.dumps(source), json_keys=native, content_policy=True)
+    assert list(json.loads(result).items()) == [(f"{token} (2)", "literal"), (token, "first"), (f"{token} (3)", "second")]
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_approved_format_parity_counts_nested_cell_text_at_limit(offset):
+    from pseudogate.freetext import MAX_CELL_CHARS, Cleaner, PatternDetector, WITHHELD
+    from pseudogate.tokens import TokenKey
+
+    size = MAX_CELL_CHARS + offset
+    tail = "ada@example.test"
+    text = " " * (size - len("payload") - len(tail)) + tail
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    result = cleaner.clean_value({"payload": [text]}, mark="[masked]", content_policy=True)
+    if offset > 0:
+        assert result == WITHHELD
+    else:
+        assert result == {"payload": [text[:-len(tail)] + "[masked]"]}
