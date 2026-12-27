@@ -3,14 +3,16 @@ import json
 from pathlib import Path
 
 import pytest
-from jsonschema import Draft202012Validator, ValidationError
+from jsonschema import ValidationError
+
+from scripts.replay_editor_phase1 import check_replay, decode, encode, load_fixture, verify_export
 
 FIXTURES = Path(__file__).with_name("fixtures")
 
 
 @pytest.fixture
 def phase1():
-    return json.loads((FIXTURES / "editor-phase1-postgres.json").read_bytes())
+    return load_fixture(FIXTURES / "editor-phase1-postgres.json", FIXTURES / "editor-phase1-wheel.example.json")
 
 
 def test_editor_phase1_keeps_the_historical_replay_and_provenance_separate():
@@ -26,15 +28,16 @@ def test_editor_phase1_keeps_the_historical_replay_and_provenance_separate():
     manifest = json.loads((FIXTURES / "editor-phase1-wheel.example.json").read_bytes())
     pin = manifest["contract"]
     assert pin["fixture"] == "editor-phase1-postgres.json"
-    assert hashlib.sha256((FIXTURES / pin["fixture"]).read_bytes()).hexdigest() == pin["sha256"]
     assert (pin["profile"], pin["profile_version"]) == ("editor-postgres-phase1", 1)
     assert (manifest["status"], manifest["wheel"], manifest["qualification"]) == ("unqualified", None, None)
 
 
-def test_editor_phase1_replay_preserves_typed_receipts_and_links(phase1):
-    Draft202012Validator.check_schema(phase1)
-    replay, = phase1["examples"]
-    Draft202012Validator(phase1).validate(replay)
+def test_editor_phase1_replay_preserves_typed_receipts_and_links(phase1, tmp_path):
+    schema, expected, _digest = phase1
+    export = tmp_path / "replay.json"
+    check_replay(schema, expected)
+    export.write_bytes(encode(expected))
+    replay = verify_export(schema, expected, export.read_bytes())
     open_event, = (event for event in replay["events"] if event["kind"] == "session_opened")
     catalog, = (event for event in replay["events"] if event["kind"] == "catalog")
     read, = (event for event in replay["events"] if event["kind"] == "protected_read")
@@ -70,10 +73,13 @@ def test_editor_phase1_replay_preserves_typed_receipts_and_links(phase1):
 @pytest.mark.parametrize("control", [
     "wrong-profile", "catalog-query-id", "missing-query-id", "raw-sql-key", "missing-measurement",
     "invented-zero", "free-form-error", "startup-query-receipt", "successful-failed-receipt",
+    "startup-session", "failed-catalog-query-id", "failed-query-ids", "timeout-as-cancelled",
+    "catalog-delivered-count", "failed-delivered-truncation", "phi-configured-key", "scope-without-cleaning",
+    "dotted-table-string",
 ])
 def test_editor_phase1_schema_rejects_incompatible_records(phase1, control):
-    # The Phase 1 replay must not collapse missing evidence into successful measurements.
-    replay, = phase1["examples"]
+    # The approved receipt and protection contract must not claim observations it did not make.
+    schema, replay, _digest = phase1
     read = next(event for event in replay["events"] if event["kind"] == "protected_read")
     catalog = next(event for event in replay["events"] if event["kind"] == "catalog")
     failure = next(event for event in replay["events"] if event["kind"] == "failed")
@@ -93,8 +99,99 @@ def test_editor_phase1_schema_rejects_incompatible_records(phase1, control):
         failure["failure"]["message"] = "The orders table is unavailable."
     elif control == "startup-query-receipt":
         failure["receipt"] = read["receipt"]
+    elif control == "successful-failed-receipt":
+        next(event for event in replay["events"] if event.get("operation") == "read")["receipt"]["outcome"] = "ok"
+    elif control == "startup-session":
+        failure["link"]["session_id"] = read["link"]["session_id"]
+    elif control == "failed-catalog-query-id":
+        failure.update(operation="catalog", link=read["link"])
+    elif control == "failed-query-ids":
+        refused = next(event for event in replay["events"] if event.get("operation") == "read")
+        refused["link"].update(session_id=None, query_id=None)
+    elif control == "timeout-as-cancelled":
+        next(event for event in replay["events"] if event.get("failure", {}).get("code") == "timeout")["receipt"][
+            "outcome"] = "cancelled"
+    elif control == "catalog-delivered-count":
+        catalog["receipt"]["row_count"] = read["receipt"]["row_count"]
+    elif control == "failed-delivered-truncation":
+        next(event for event in replay["events"] if event.get("operation") == "read")["receipt"][
+            "truncated"] = read["receipt"]["truncated"]
+    elif control == "phi-configured-key":
+        next(event for event in replay["events"] if event["kind"] == "session_opened")["protection"]["mode"] = "phi"
+    elif control == "scope-without-cleaning":
+        protection = next(event for event in replay["events"] if event["kind"] == "session_opened")["protection"]
+        protection["text_cleaning"]["scope"] = "marked_columns"
     else:
-        failed_read = next(event for event in replay["events"] if event.get("operation") == "read")
-        failed_read["receipt"]["outcome"] = "ok"
+        catalog["tables"][0]["table"] = "public.customers"
     with pytest.raises(ValidationError):
-        Draft202012Validator(phase1).validate(replay)
+        check_replay(schema, replay)
+
+
+def test_editor_phase1_import_checks_exact_pinned_bytes(tmp_path):
+    source = FIXTURES / "editor-phase1-postgres.json"
+    candidate = tmp_path / source.name
+    candidate.write_bytes(source.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="does not match its contract pin"):
+        load_fixture(candidate, FIXTURES / "editor-phase1-wheel.example.json")
+
+
+def test_editor_phase1_import_rejects_an_export_that_changes_a_valid_observation(phase1):
+    schema, replay, _digest = phase1
+    imported = decode(encode(replay))
+    read = next(event for event in imported["events"] if event["kind"] == "protected_read")
+    read["receipt"]["truncated"]["value"] = True
+    with pytest.raises(ValueError, match="changed values or types"):
+        verify_export(schema, replay, encode(imported))
+
+
+def test_editor_phase1_import_preserves_distinct_quoted_postgres_names(phase1):
+    schema, replay, _digest = phase1
+    catalog = next(event for event in replay["events"] if event["kind"] == "catalog")
+    catalog["tables"] = [
+        {"table": {"schema": "Shop.East", "table": "customers"}, "columns": catalog["tables"][0]["columns"]},
+        {"table": {"schema": "Shop", "table": "East.customers"}, "columns": catalog["tables"][0]["columns"]},
+    ]
+    imported = verify_export(schema, replay, encode(replay))
+    tables = next(event["tables"] for event in imported["events"] if event["kind"] == "catalog")
+    assert [(entry["table"]["schema"], entry["table"]["table"]) for entry in tables] == [
+        ("Shop.East", "customers"), ("Shop", "East.customers"),
+    ]
+
+
+@pytest.mark.parametrize("field", ["action_id", "query_id"])
+def test_editor_phase1_import_rejects_duplicate_correlations(phase1, field):
+    schema, replay, _digest = phase1
+    read = next(event for event in replay["events"] if event["kind"] == "protected_read")
+    refused = next(event for event in replay["events"] if event.get("operation") == "read")
+    refused["link"][field] = read["link"][field]
+    with pytest.raises(ValueError, match="reuses an action or query ID"):
+        check_replay(schema, replay)
+
+
+def test_editor_phase1_import_rejects_a_turn_crossing_live_sessions(phase1):
+    schema, replay, _digest = phase1
+    events = replay["events"]
+    open_event = next(event for event in events if event["kind"] == "session_opened")
+    read = next(event for event in events if event["kind"] == "protected_read")
+    session = "ses_780c6fa65b944cd786ea4066e0eb1f59"
+    other_open = {**open_event, "link": {**open_event["link"], "session_id": session,
+                                         "action_id": "act_eac35315ae8846f2844f191c556075ba"}}
+    events.insert(events.index(open_event) + 1, other_open)
+    read["link"]["session_id"] = session
+    with pytest.raises(ValueError, match="crosses session boundaries"):
+        check_replay(schema, replay)
+
+
+def test_editor_phase1_import_rejects_activity_after_close(phase1):
+    schema, replay, _digest = phase1
+    events = replay["events"]
+    read = next(event for event in events if event["kind"] == "protected_read")
+    events.remove(read)
+    events.append(read)
+    with pytest.raises(ValueError, match="closed session cannot admit activity"):
+        check_replay(schema, replay)
+
+
+def test_editor_phase1_import_rejects_duplicate_json_fields():
+    with pytest.raises(ValueError, match="duplicate fields"):
+        decode(b'{"profile":"editor-postgres-phase1","profile":"studio-v1"}')

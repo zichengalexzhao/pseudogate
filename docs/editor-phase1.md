@@ -19,10 +19,21 @@ Pin SHA-256 of the exact UTF-8 file bytes, including the final LF; do not hash p
 or normalize it first. The [separate provenance manifest example](../tests/fixtures/editor-phase1-wheel.example.json)
 records that one digest and deliberately has no wheel or qualification. A qualified
 manifest replaces `status` with `qualified` and records `wheel` (`distribution`,
-`version`, `filename`, `source_commit`, `sha256`, `requires_python`, `extras` and
-`dependency_lock_sha256`) and `qualification` (`python_version`, `platform` and the
-executed clean-install check's immutable evidence reference). `extras` includes
-`postgres`. The lock digest refers to the resolved install inputs used for qualification.
+`version`, `filename`, `source_commit`, `sha256`, `requires_python` and `extras`),
+`dependencies` (`filename`, `sha256`) and `qualification` (`python_version`, `platform`
+and the executed clean-install check's immutable evidence reference). `extras` includes
+`postgres`.
+
+`dependencies` points to the exact hashed requirements export kept beside the wheel.
+Use the existing clean-wheel qualification route's locked export, with the Phase 1
+PostgreSQL extra: `uv export --locked --no-dev --no-emit-project --extra postgres` in
+the qualified source checkout. Keep markers and hashes. The trusted installer checks
+both file digests before installing, uses hashes for the dependency installation, and
+installs the independently verified wheel without resolving dependencies again. Before
+import, the host checks the isolated environment's installed distribution names and
+versions against that platform and Python version's requirements from the pinned export.
+Missing or different packages fail closed. A version listing alone does not verify
+package bytes; that is the job of the pinned clean installation.
 The package owner records these facts from an actual qualified build, not from a name,
 source checkout or fixture.
 
@@ -61,13 +72,25 @@ configuration format.
 | --- | --- |
 | Profile, engine, API version, capabilities | Gateway reports what it actually supports. Studio checks all required fields before using a source. |
 | `source`, `protection`, `session_opened`, `session_closed` | Studio supplies only owner-approved connection and policy inputs to the trusted Gateway. Gateway reports that the PostgreSQL source is configured and protection is effective, never connection material or credentials. |
-| `protection.mode`, `detection`, `text_cleaning`, `token_scope`, `owner_exemptions` | Gateway reports effective behavior, not requested settings. Studio supplies the owner floor and must not lower it. Any exemptions name only vetted catalog columns. If Studio cannot verify a required protection or exemption, do not proceed. |
+| `protection.mode`, `detection`, `text_cleaning`, `token_scope`, `owner_exemptions` | Gateway reports effective behavior, not requested settings. Studio supplies the owner floor and must not lower it. If Studio cannot verify a required protection or exemption, do not proceed. |
 | `catalog.tables`, columns, types and protection | Gateway emits only policy-visible, vetted metadata. `as_configured` means not transformed by this Gateway policy, not a finding that a column contains nothing personal. |
 | `protected_read.reply` | Gateway enforces a bounded read-only `SELECT` and returns only checked reply text. The trusted Studio host determines what explicitly authorized context reaches the provider. No partial reply when protection or output checks fail. |
 | `failed.failure` and `failed.operation` | Gateway reports a stable `code` and fixed `next_step`; a pre-import negotiation failure can also be made locally by Studio. No driver exception, SQL, secret, database address or caller-supplied message travels in these fields. |
 | `link.session_id`, `link.query_id` | Gateway assigns a fresh session ID per successful open. It assigns a fresh query ID for each admitted protected-read attempt before policy validation, including pre-execution refusal. No query ID for catalog, open, close or a request that never enters the session. |
 | `link.turn_id`, `link.action_id` | Studio allocates fresh opaque IDs in trusted code. A turn may have several actions; each dispatch or retry is a new action. Null turn means no provider turn. Do not copy provider IDs, connection labels or tokens into these fields. |
 | `receipt` | Gateway owns this row-free record. It is attached to the exact event link, not joined by time. Studio owns its detached inspector projection and may not backfill it from human rows or model reasoning. |
+
+Within a session, every catalog table, accessed table, column, exemption and applied
+protection uses the same PostgreSQL identity: separate `schema` and `table` strings,
+and a separate `column` string when needed. Values are exact vetted catalog identifiers,
+not SQL spelling or an address. Preserve dots, quotes and case as data, comparing each
+component without splitting, folding or joining on dots. Use Gateway's own quoting when
+building SQL, and do not expose an identifier that fails vetting.
+
+`detection` describes column detection; `text_cleaning` describes a detector and its
+scope separately. `off` has scope `none`; `patterns` and `model` cover only
+`marked_columns`, not every returned cell or provider prompt. The owner floor must be
+checked against both. PHI mode has a session token key; it cannot report `configured_key`.
 
 `session_id` is null if no session was opened. When a stale request is refused, keep the
 original ID only if it can be matched to its original trusted action, never a new
@@ -94,11 +117,14 @@ mark it `withheld`; never fall back to raw SQL. A safe receipt is not approval t
 SQL to a provider request.
 
 A `metadata` receipt distinguishes catalog reads from query execution. It does not claim
-the database performed no metadata I/O. A `query` receipt records outcome independently
-of measurements: `ok`, `refused`, `error`, `cancelled` or `withheld`. `failed.receipt: null`
-means there is no safe receipt available; it does not assert that nothing ran. For a
+the database performed no metadata I/O. Catalog receipts have no query ID or SQL
+display. A `query` receipt belongs to an admitted session and query ID. A `failed` event
+that never reached admission has no query ID or receipt. `failed.receipt: null` means
+there is no safe receipt available; it does not assert that nothing ran. For a
 pre-execution refusal, executed SQL is not applicable. For a late protection failure,
-withhold the reply even if a query ran. Do not record a partial result.
+withhold the reply even if a query ran. Without a delivered protected reply, row count
+and truncation are not applicable. An `ok` receipt cannot belong to a failed event.
+`cancelled` is reserved for a confirmed cancellation, not a timeout.
 
 Each measurement has either `state: available` and a typed `value`, or
 `state: unavailable` and a `reason`: `not_applicable` for no such measurement,
@@ -138,9 +164,16 @@ separate from revocation.
   keeps the original bytes, including its historical provenance fields, so Studio's
   existing digest guard still works. The gateway and person payloads are identical.
   Neither v1 file establishes wheel provenance for this profile.
-- Check the new fixture hash before parsing and replay `examples` with the embedded
-  schema. Preserve nulls, booleans, arrays, values and types in a lossless round trip.
-  Keep new profile records out of the v1 replay and reject changed bytes or substituted
-  flow/page artifacts. Test legacy replay with the recorded demo `shop.sql` bytes.
+- From the Gateway checkout, run `uv run python scripts/replay_editor_phase1.py
+  tests/fixtures/editor-phase1-postgres.json tests/fixtures/editor-phase1-wheel.example.json
+  NEW_EXPORT`. It checks the exact pin, validates the embedded schema, exports the replay
+  and imports the result again. Use `--check` with an independently produced export.
+  The verifier rejects duplicate keys and action/query IDs, unknown sessions, reuse of a
+  turn across sessions, and activity admitted after close. These checks validate a
+  transcript, not a live host's original dispatch authority.
+- Preserve nulls, booleans, arrays, values and types in that round trip. Keep the new
+  profile out of the v1 replay and reject changed bytes or substituted flow/page
+  artifacts. Test legacy replay with the recorded demo `shop.sql` bytes. Git checks the
+  pinned fixture and shop paths out with LF regardless of platform defaults.
 - These fixtures use made-up data. Run the configured-source, error and audit journeys
   against real installed runtime implementations once those parts are available.

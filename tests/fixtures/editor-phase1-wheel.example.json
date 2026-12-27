@@ -3,7 +3,7 @@
     "profile": "editor-postgres-phase1",
     "profile_version": 1,
     "fixture": "editor-phase1-postgres.json",
-    "sha256": "d967f2b737f9c271e1f208c90442329a01ad8130c8143cd09f0c1b2aa824274f"
+    "sha256": "1a432741c765323cf862c725288cdc723d787ce94e77a96923f99f071d4cda2d"
   },
   "status": "unqualified",
   "wheel": null,

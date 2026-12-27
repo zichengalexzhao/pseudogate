@@ -33,11 +33,17 @@
     }
   },
   "$defs": {
+    "table": {
+      "type": "object",
+      "required": ["schema", "table"],
+      "additionalProperties": false,
+      "properties": {"schema": {"type": "string", "minLength": 1}, "table": {"type": "string", "minLength": 1}}
+    },
     "column": {
       "type": "object",
       "required": ["table", "column"],
       "additionalProperties": false,
-      "properties": {"table": {"type": "string", "minLength": 1}, "column": {"type": "string", "minLength": 1}}
+      "properties": {"table": {"$ref": "#/$defs/table"}, "column": {"type": "string", "minLength": 1}}
     },
     "unavailable": {
       "type": "object",
@@ -164,14 +170,31 @@
             "mode": {"enum": ["standard", "strict", "phi"]},
             "detection": {"enum": ["off", "names", "patterns", "model"]},
             "token_scope": {"enum": ["configured_key", "session"]},
-            "text_cleaning": {"enum": ["off", "patterns", "model"]},
+            "text_cleaning": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "required": ["detector", "scope"],
+                  "additionalProperties": false,
+                  "properties": {"detector": {"const": "off"}, "scope": {"const": "none"}}
+                },
+                {
+                  "type": "object",
+                  "required": ["detector", "scope"],
+                  "additionalProperties": false,
+                  "properties": {"detector": {"enum": ["patterns", "model"]}, "scope": {"const": "marked_columns"}}
+                }
+              ]
+            },
             "owner_exemptions": {
               "allOf": [
                 {"$ref": "#/$defs/measurement"},
                 {"properties": {"value": {"type": "array", "items": {"$ref": "#/$defs/column"}}}}
               ]
             }
-          }
+          },
+          "if": {"properties": {"mode": {"const": "phi"}}},
+          "then": {"properties": {"token_scope": {"const": "session"}}}
         }
       }
     },
@@ -202,10 +225,10 @@
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["name", "columns"],
+            "required": ["table", "columns"],
             "additionalProperties": false,
             "properties": {
-              "name": {"type": "string", "minLength": 1},
+              "table": {"$ref": "#/$defs/table"},
               "columns": {
                 "type": "array",
                 "items": {
@@ -223,7 +246,39 @@
           }
         },
         "receipt": {
-          "allOf": [{"$ref": "#/$defs/receipt"}, {"properties": {"kind": {"const": "metadata"}, "outcome": {"const": "ok"}}}]
+          "allOf": [
+            {"$ref": "#/$defs/receipt"},
+            {
+              "properties": {
+                "kind": {"const": "metadata"},
+                "outcome": {"const": "ok"},
+                "row_count": {
+                  "type": "object",
+                  "required": ["state", "reason"],
+                  "additionalProperties": false,
+                  "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
+                },
+                "truncated": {
+                  "type": "object",
+                  "required": ["state", "reason"],
+                  "additionalProperties": false,
+                  "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
+                },
+                "requested_sql": {
+                  "type": "object",
+                  "required": ["state", "reason"],
+                  "additionalProperties": false,
+                  "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
+                },
+                "executed_sql": {
+                  "type": "object",
+                  "required": ["state", "reason"],
+                  "additionalProperties": false,
+                  "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
+                }
+              }
+            }
+          ]
         }
       }
     },
@@ -266,7 +321,21 @@
       },
       "allOf": [
         {
-          "if": {"properties": {"operation": {"enum": ["negotiate", "open", "close"]}}},
+          "if": {"properties": {"operation": {"enum": ["negotiate", "open"]}}},
+          "then": {
+            "properties": {
+              "receipt": {"const": null},
+              "link": {
+                "allOf": [
+                  {"$ref": "#/$defs/link"},
+                  {"properties": {"session_id": {"const": null}, "turn_id": {"const": null}, "query_id": {"const": null}}}
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {"properties": {"operation": {"const": "close"}}},
           "then": {
             "properties": {
               "receipt": {"const": null},
@@ -279,41 +348,126 @@
         {
           "if": {"properties": {"operation": {"const": "catalog"}}},
           "then": {
-            "properties": {
-              "receipt": {
-                "oneOf": [
-                  {
-                    "allOf": [
-                      {"$ref": "#/$defs/receipt"},
-                      {
-                        "properties": {"kind": {"const": "metadata"}, "outcome": {"enum": ["refused", "error", "cancelled", "withheld"]}}
-                      }
-                    ]
-                  },
-                  {"type": "null"}
-                ]
+            "properties": {"link": {"allOf": [{"$ref": "#/$defs/link"}, {"properties": {"query_id": {"const": null}}}]}},
+            "allOf": [
+              {
+                "if": {"properties": {"receipt": {"type": "object"}}},
+                "then": {
+                  "properties": {
+                    "receipt": {
+                      "allOf": [
+                        {"$ref": "#/$defs/receipt"},
+                        {
+                          "properties": {
+                            "kind": {"const": "metadata"},
+                            "outcome": {"enum": ["refused", "error", "cancelled", "withheld"]},
+                            "row_count": {
+                              "type": "object",
+                              "required": ["state", "reason"],
+                              "additionalProperties": false,
+                              "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
+                            },
+                            "truncated": {
+                              "type": "object",
+                              "required": ["state", "reason"],
+                              "additionalProperties": false,
+                              "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
+                            },
+                            "requested_sql": {
+                              "type": "object",
+                              "required": ["state", "reason"],
+                              "additionalProperties": false,
+                              "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
+                            },
+                            "executed_sql": {
+                              "type": "object",
+                              "required": ["state", "reason"],
+                              "additionalProperties": false,
+                              "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    "link": {
+                      "allOf": [
+                        {"$ref": "#/$defs/link"},
+                        {"properties": {"session_id": {"type": "string", "maxLength": 36, "pattern": "^ses_[a-f0-9]{32}$"}}}
+                      ]
+                    }
+                  }
+                }
               }
-            }
+            ]
           }
         },
         {
           "if": {"properties": {"operation": {"const": "read"}}},
           "then": {
-            "properties": {
-              "receipt": {
-                "oneOf": [
-                  {
-                    "allOf": [
-                      {"$ref": "#/$defs/receipt"},
-                      {
-                        "properties": {"kind": {"const": "query"}, "outcome": {"enum": ["refused", "error", "cancelled", "withheld"]}}
-                      }
-                    ]
-                  },
-                  {"type": "null"}
-                ]
+            "allOf": [
+              {
+                "if": {"properties": {"receipt": {"type": "object"}}},
+                "then": {
+                  "properties": {
+                    "receipt": {
+                      "allOf": [
+                        {"$ref": "#/$defs/receipt"},
+                        {
+                          "properties": {
+                            "kind": {"const": "query"},
+                            "outcome": {"enum": ["refused", "error", "cancelled", "withheld"]},
+                            "row_count": {
+                              "type": "object",
+                              "required": ["state", "reason"],
+                              "additionalProperties": false,
+                              "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
+                            },
+                            "truncated": {
+                              "type": "object",
+                              "required": ["state", "reason"],
+                              "additionalProperties": false,
+                              "properties": {"state": {"const": "unavailable"}, "reason": {"const": "not_applicable"}}
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    "link": {
+                      "allOf": [
+                        {"$ref": "#/$defs/link"},
+                        {
+                          "properties": {
+                            "session_id": {"type": "string", "maxLength": 36, "pattern": "^ses_[a-f0-9]{32}$"},
+                            "query_id": {"type": "string", "maxLength": 36, "pattern": "^qry_[a-f0-9]{32}$"}
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {"properties": {"link": {"properties": {"query_id": {"type": "string"}}}}},
+                "then": {
+                  "properties": {
+                    "link": {
+                      "allOf": [
+                        {"$ref": "#/$defs/link"},
+                        {"properties": {"session_id": {"type": "string", "maxLength": 36, "pattern": "^ses_[a-f0-9]{32}$"}}}
+                      ]
+                    }
+                  }
+                }
               }
-            }
+            ]
+          }
+        },
+        {
+          "if": {"properties": {"receipt": {"type": "object"}}},
+          "then": {
+            "if": {"properties": {"failure": {"properties": {"code": {"const": "cancelled"}}}}},
+            "then": {"properties": {"receipt": {"properties": {"outcome": {"const": "cancelled"}}}}},
+            "else": {"properties": {"receipt": {"properties": {"outcome": {"enum": ["refused", "error", "withheld"]}}}}}
           }
         }
       ]
@@ -348,7 +502,7 @@
         "accessed_tables": {
           "allOf": [
             {"$ref": "#/$defs/measurement"},
-            {"properties": {"value": {"type": "array", "items": {"type": "string", "minLength": 1}}}}
+            {"properties": {"value": {"type": "array", "items": {"$ref": "#/$defs/table"}}}}
           ]
         },
         "accessed_columns": {
@@ -369,7 +523,7 @@
                     "required": ["table", "column", "method"],
                     "additionalProperties": false,
                     "properties": {
-                      "table": {"type": "string", "minLength": 1},
+                      "table": {"$ref": "#/$defs/table"},
                       "column": {"type": "string", "minLength": 1},
                       "method": {"enum": ["as_configured", "token", "mask", "clean", "withhold"]}
                     }
@@ -453,7 +607,7 @@
             "mode": "standard",
             "detection": "names",
             "token_scope": "configured_key",
-            "text_cleaning": "off",
+            "text_cleaning": {"detector": "off", "scope": "none"},
             "owner_exemptions": {"state": "available", "value": []}
           }
         },
@@ -467,7 +621,7 @@
           },
           "tables": [
             {
-              "name": "public.customers",
+              "table": {"schema": "public", "table": "customers"},
               "columns": [
                 {"name": "id", "type": "integer", "protection": "as_configured"},
                 {"name": "email", "type": "text", "protection": "token"}
@@ -503,12 +657,18 @@
             "outcome": "ok",
             "requested_sql": {"state": "available", "value": "SELECT email FROM public.customers WHERE id = ?"},
             "executed_sql": {"state": "unavailable", "reason": "withheld"},
-            "accessed_tables": {"state": "available", "value": ["public.customers"]},
+            "accessed_tables": {"state": "available", "value": [{"schema": "public", "table": "customers"}]},
             "accessed_columns": {
               "state": "available",
-              "value": [{"table": "public.customers", "column": "id"}, {"table": "public.customers", "column": "email"}]
+              "value": [
+                {"table": {"schema": "public", "table": "customers"}, "column": "id"},
+                {"table": {"schema": "public", "table": "customers"}, "column": "email"}
+              ]
             },
-            "protections": {"state": "available", "value": [{"table": "public.customers", "column": "email", "method": "token"}]},
+            "protections": {
+              "state": "available",
+              "value": [{"table": {"schema": "public", "table": "customers"}, "column": "email", "method": "token"}]
+            },
             "row_count": {"state": "available", "value": 1},
             "truncated": {"state": "available", "value": false},
             "elapsed_ms": {"state": "available", "value": 3},
@@ -659,7 +819,7 @@
             "accessed_tables": {"state": "unavailable", "reason": "not_reported"},
             "accessed_columns": {"state": "unavailable", "reason": "not_reported"},
             "protections": {"state": "unavailable", "reason": "not_reported"},
-            "row_count": {"state": "unavailable", "reason": "withheld"},
+            "row_count": {"state": "unavailable", "reason": "not_applicable"},
             "truncated": {"state": "unavailable", "reason": "not_applicable"},
             "elapsed_ms": {"state": "unavailable", "reason": "not_reported"},
             "bytes_scanned": {"state": "unavailable", "reason": "unsupported"},
