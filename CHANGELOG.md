@@ -43,7 +43,7 @@ All notable changes to pseudogate are listed here. The format follows
 - DuckDB queries can use backtick-quoted names when the installed DuckDB supports them. The same read-only and column protection rules apply as for double-quoted names.
 - The Postgres answer bench uses ISO dates in its direct session, so a non-ISO database default no longer makes date-to-text comparisons report a changed answer.
 - With Presidio, lap times such as `1:16.806` no longer produce phone tokens. Phone numbers written beside a lap time still do. Start with `--rescan` if an earlier scan marked a lap-time column for cleaning.
-- Postgres top-level queries can select groupable columns while grouping by the table's complete primary key, including alongside a joined aggregate. Pseudogate keeps the masking projection and checks the key against Postgres. Columns PostgreSQL cannot group, such as plain `json`, remain unsupported in this form.
+- Postgres top-level queries can select groupable columns while grouping by the table's complete primary key, including alongside a joined aggregate. Pseudogate keeps the masking projection and checks the key against Postgres. The editor's executed SQL shape reflects the expanded grouping. Columns PostgreSQL cannot group, such as plain `json`, remain unsupported in this form.
 - Explicit `detect: names` now applies name rules inside stored `JSON` and `JSONB`, keeping document structure, exact numbers, and whole-column labels. Read cleaned documents whole or page them with outermost `substr`; SQL cannot extract fields before cleaning. This does not mark text columns that hold serialized JSON.
 
 ## [0.4.0] - 2026-12-25
