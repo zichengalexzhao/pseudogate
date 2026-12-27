@@ -1,0 +1,693 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PostgreSQL Phase 1 editor profile replay",
+  "type": "object",
+  "required": ["profile", "profile_version", "editor_api_version", "engine", "required_capabilities", "events"],
+  "additionalProperties": false,
+  "properties": {
+    "profile": {"const": "editor-postgres-phase1"},
+    "profile_version": {"const": 1},
+    "editor_api_version": {"const": 1},
+    "engine": {"const": "postgres"},
+    "required_capabilities": {
+      "const": [
+        "configured_session",
+        "protection_state",
+        "protected_catalog",
+        "protected_read",
+        "structured_failure",
+        "activity_receipts"
+      ]
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {"$ref": "#/$defs/session_opened"},
+          {"$ref": "#/$defs/catalog"},
+          {"$ref": "#/$defs/protected_read"},
+          {"$ref": "#/$defs/failed"},
+          {"$ref": "#/$defs/session_closed"}
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "column": {
+      "type": "object",
+      "required": ["table", "column"],
+      "additionalProperties": false,
+      "properties": {"table": {"type": "string", "minLength": 1}, "column": {"type": "string", "minLength": 1}}
+    },
+    "unavailable": {
+      "type": "object",
+      "required": ["state", "reason"],
+      "additionalProperties": false,
+      "properties": {"state": {"const": "unavailable"}, "reason": {"enum": ["not_applicable", "not_reported", "withheld", "unsupported"]}}
+    },
+    "measurement": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["state", "value"],
+          "additionalProperties": false,
+          "properties": {"state": {"const": "available"}, "value": {}}
+        },
+        {"$ref": "#/$defs/unavailable"}
+      ]
+    },
+    "link": {
+      "type": "object",
+      "required": ["session_id", "turn_id", "action_id", "query_id"],
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {"oneOf": [{"type": "string", "maxLength": 36, "pattern": "^ses_[a-f0-9]{32}$"}, {"type": "null"}]},
+        "turn_id": {"oneOf": [{"type": "string", "maxLength": 36, "pattern": "^trn_[a-f0-9]{32}$"}, {"type": "null"}]},
+        "action_id": {"type": "string", "maxLength": 36, "pattern": "^act_[a-f0-9]{32}$"},
+        "query_id": {"oneOf": [{"type": "string", "maxLength": 36, "pattern": "^qry_[a-f0-9]{32}$"}, {"type": "null"}]}
+      }
+    },
+    "lifecycle_link": {
+      "allOf": [
+        {"$ref": "#/$defs/link"},
+        {
+          "properties": {
+            "session_id": {"type": "string", "maxLength": 36, "pattern": "^ses_[a-f0-9]{32}$"},
+            "turn_id": {"const": null},
+            "query_id": {"const": null}
+          }
+        }
+      ]
+    },
+    "failure": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["code", "next_step"],
+          "additionalProperties": false,
+          "properties": {"code": {"const": "incompatible_profile"}, "next_step": {"const": "install_compatible_build"}}
+        },
+        {
+          "type": "object",
+          "required": ["code", "next_step"],
+          "additionalProperties": false,
+          "properties": {"code": {"const": "source_unavailable"}, "next_step": {"const": "check_connection"}}
+        },
+        {
+          "type": "object",
+          "required": ["code", "next_step"],
+          "additionalProperties": false,
+          "properties": {"code": {"const": "invalid_sql"}, "next_step": {"const": "edit_select"}}
+        },
+        {
+          "type": "object",
+          "required": ["code", "next_step"],
+          "additionalProperties": false,
+          "properties": {"code": {"const": "read_only"}, "next_step": {"const": "use_select"}}
+        },
+        {
+          "type": "object",
+          "required": ["code", "next_step"],
+          "additionalProperties": false,
+          "properties": {"code": {"const": "unknown_table"}, "next_step": {"const": "refresh_catalog"}}
+        },
+        {
+          "type": "object",
+          "required": ["code", "next_step"],
+          "additionalProperties": false,
+          "properties": {"code": {"const": "protection_unavailable"}, "next_step": {"const": "restore_required_protection"}}
+        },
+        {
+          "type": "object",
+          "required": ["code", "next_step"],
+          "additionalProperties": false,
+          "properties": {"code": {"const": "timeout"}, "next_step": {"const": "narrow_query"}}
+        },
+        {
+          "type": "object",
+          "required": ["code", "next_step"],
+          "additionalProperties": false,
+          "properties": {"code": {"const": "cancelled"}, "next_step": {"const": "none"}}
+        },
+        {
+          "type": "object",
+          "required": ["code", "next_step"],
+          "additionalProperties": false,
+          "properties": {"code": {"const": "session_closed"}, "next_step": {"const": "reopen_session"}}
+        },
+        {
+          "type": "object",
+          "required": ["code", "next_step"],
+          "additionalProperties": false,
+          "properties": {"code": {"const": "gateway_error"}, "next_step": {"const": "check_gateway"}}
+        }
+      ]
+    },
+    "session_opened": {
+      "type": "object",
+      "required": ["kind", "link", "source", "protection"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"const": "session_opened"},
+        "link": {"$ref": "#/$defs/lifecycle_link"},
+        "source": {
+          "type": "object",
+          "required": ["engine", "state"],
+          "additionalProperties": false,
+          "properties": {"engine": {"const": "postgres"}, "state": {"const": "configured"}}
+        },
+        "protection": {
+          "type": "object",
+          "required": ["mode", "detection", "token_scope", "text_cleaning", "owner_exemptions"],
+          "additionalProperties": false,
+          "properties": {
+            "mode": {"enum": ["standard", "strict", "phi"]},
+            "detection": {"enum": ["off", "names", "patterns", "model"]},
+            "token_scope": {"enum": ["configured_key", "session"]},
+            "text_cleaning": {"enum": ["off", "patterns", "model"]},
+            "owner_exemptions": {
+              "allOf": [
+                {"$ref": "#/$defs/measurement"},
+                {"properties": {"value": {"type": "array", "items": {"$ref": "#/$defs/column"}}}}
+              ]
+            }
+          }
+        }
+      }
+    },
+    "session_closed": {
+      "type": "object",
+      "required": ["kind", "link"],
+      "additionalProperties": false,
+      "properties": {"kind": {"const": "session_closed"}, "link": {"$ref": "#/$defs/lifecycle_link"}}
+    },
+    "catalog": {
+      "type": "object",
+      "required": ["kind", "link", "tables", "receipt"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"const": "catalog"},
+        "link": {
+          "allOf": [
+            {"$ref": "#/$defs/link"},
+            {
+              "properties": {
+                "session_id": {"type": "string", "maxLength": 36, "pattern": "^ses_[a-f0-9]{32}$"},
+                "query_id": {"const": null}
+              }
+            }
+          ]
+        },
+        "tables": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "columns"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {"type": "string", "minLength": 1},
+              "columns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["name", "type", "protection"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1},
+                    "type": {"type": "string", "minLength": 1},
+                    "protection": {"enum": ["as_configured", "token", "mask", "clean", "withhold"]}
+                  }
+                }
+              }
+            }
+          }
+        },
+        "receipt": {
+          "allOf": [{"$ref": "#/$defs/receipt"}, {"properties": {"kind": {"const": "metadata"}, "outcome": {"const": "ok"}}}]
+        }
+      }
+    },
+    "protected_read": {
+      "type": "object",
+      "required": ["kind", "link", "reply", "receipt"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"const": "protected_read"},
+        "link": {
+          "allOf": [
+            {"$ref": "#/$defs/link"},
+            {
+              "properties": {
+                "session_id": {"type": "string", "maxLength": 36, "pattern": "^ses_[a-f0-9]{32}$"},
+                "query_id": {"type": "string", "maxLength": 36, "pattern": "^qry_[a-f0-9]{32}$"}
+              }
+            }
+          ]
+        },
+        "reply": {
+          "type": "object",
+          "required": ["ok", "text"],
+          "additionalProperties": false,
+          "properties": {"ok": {"const": true}, "text": {"type": "string", "minLength": 1}}
+        },
+        "receipt": {"allOf": [{"$ref": "#/$defs/receipt"}, {"properties": {"kind": {"const": "query"}, "outcome": {"const": "ok"}}}]}
+      }
+    },
+    "failed": {
+      "type": "object",
+      "required": ["kind", "operation", "link", "failure", "receipt"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"const": "failed"},
+        "operation": {"enum": ["negotiate", "open", "close", "catalog", "read"]},
+        "link": {"$ref": "#/$defs/link"},
+        "failure": {"$ref": "#/$defs/failure"},
+        "receipt": {"oneOf": [{"$ref": "#/$defs/receipt"}, {"type": "null"}]}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"operation": {"enum": ["negotiate", "open", "close"]}}},
+          "then": {
+            "properties": {
+              "receipt": {"const": null},
+              "link": {
+                "allOf": [{"$ref": "#/$defs/link"}, {"properties": {"turn_id": {"const": null}, "query_id": {"const": null}}}]
+              }
+            }
+          }
+        },
+        {
+          "if": {"properties": {"operation": {"const": "catalog"}}},
+          "then": {
+            "properties": {
+              "receipt": {
+                "oneOf": [
+                  {
+                    "allOf": [
+                      {"$ref": "#/$defs/receipt"},
+                      {
+                        "properties": {"kind": {"const": "metadata"}, "outcome": {"enum": ["refused", "error", "cancelled", "withheld"]}}
+                      }
+                    ]
+                  },
+                  {"type": "null"}
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {"properties": {"operation": {"const": "read"}}},
+          "then": {
+            "properties": {
+              "receipt": {
+                "oneOf": [
+                  {
+                    "allOf": [
+                      {"$ref": "#/$defs/receipt"},
+                      {
+                        "properties": {"kind": {"const": "query"}, "outcome": {"enum": ["refused", "error", "cancelled", "withheld"]}}
+                      }
+                    ]
+                  },
+                  {"type": "null"}
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "receipt": {
+      "type": "object",
+      "required": [
+        "kind",
+        "outcome",
+        "requested_sql",
+        "executed_sql",
+        "accessed_tables",
+        "accessed_columns",
+        "protections",
+        "row_count",
+        "truncated",
+        "elapsed_ms",
+        "bytes_scanned",
+        "cost"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"enum": ["metadata", "query"]},
+        "outcome": {"enum": ["ok", "refused", "error", "cancelled", "withheld"]},
+        "requested_sql": {"allOf": [{"$ref": "#/$defs/measurement"}, {"properties": {"value": {"type": "string", "minLength": 1}}}]},
+        "executed_sql": {
+          "allOf": [
+            {"$ref": "#/$defs/measurement"},
+            {"properties": {"value": {"type": "array", "items": {"type": "string", "minLength": 1}}}}
+          ]
+        },
+        "accessed_tables": {
+          "allOf": [
+            {"$ref": "#/$defs/measurement"},
+            {"properties": {"value": {"type": "array", "items": {"type": "string", "minLength": 1}}}}
+          ]
+        },
+        "accessed_columns": {
+          "allOf": [
+            {"$ref": "#/$defs/measurement"},
+            {"properties": {"value": {"type": "array", "items": {"$ref": "#/$defs/column"}}}}
+          ]
+        },
+        "protections": {
+          "allOf": [
+            {"$ref": "#/$defs/measurement"},
+            {
+              "properties": {
+                "value": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["table", "column", "method"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "table": {"type": "string", "minLength": 1},
+                      "column": {"type": "string", "minLength": 1},
+                      "method": {"enum": ["as_configured", "token", "mask", "clean", "withhold"]}
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "row_count": {"allOf": [{"$ref": "#/$defs/measurement"}, {"properties": {"value": {"type": "integer", "minimum": 0}}}]},
+        "truncated": {"allOf": [{"$ref": "#/$defs/measurement"}, {"properties": {"value": {"type": "boolean"}}}]},
+        "elapsed_ms": {"allOf": [{"$ref": "#/$defs/measurement"}, {"properties": {"value": {"type": "integer", "minimum": 0}}}]},
+        "bytes_scanned": {"allOf": [{"$ref": "#/$defs/measurement"}, {"properties": {"value": {"type": "integer", "minimum": 0}}}]},
+        "cost": {
+          "allOf": [
+            {"$ref": "#/$defs/measurement"},
+            {
+              "properties": {
+                "value": {
+                  "type": "object",
+                  "required": ["currency", "amount"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "currency": {"type": "string", "pattern": "^[A-Z]{3}$"},
+                    "amount": {"type": "string", "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$"}
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "profile": "editor-postgres-phase1",
+      "profile_version": 1,
+      "editor_api_version": 1,
+      "engine": "postgres",
+      "required_capabilities": [
+        "configured_session",
+        "protection_state",
+        "protected_catalog",
+        "protected_read",
+        "structured_failure",
+        "activity_receipts"
+      ],
+      "events": [
+        {
+          "kind": "failed",
+          "operation": "negotiate",
+          "link": {"session_id": null, "turn_id": null, "action_id": "act_00000000000000000000000000000001", "query_id": null},
+          "failure": {"code": "incompatible_profile", "next_step": "install_compatible_build"},
+          "receipt": null
+        },
+        {
+          "kind": "failed",
+          "operation": "open",
+          "link": {"session_id": null, "turn_id": null, "action_id": "act_00000000000000000000000000000002", "query_id": null},
+          "failure": {"code": "source_unavailable", "next_step": "check_connection"},
+          "receipt": null
+        },
+        {
+          "kind": "failed",
+          "operation": "open",
+          "link": {"session_id": null, "turn_id": null, "action_id": "act_00000000000000000000000000000003", "query_id": null},
+          "failure": {"code": "protection_unavailable", "next_step": "restore_required_protection"},
+          "receipt": null
+        },
+        {
+          "kind": "session_opened",
+          "link": {
+            "session_id": "ses_9fc206567f404bca96e73ebd01c8ebfe",
+            "turn_id": null,
+            "action_id": "act_00000000000000000000000000000004",
+            "query_id": null
+          },
+          "source": {"engine": "postgres", "state": "configured"},
+          "protection": {
+            "mode": "standard",
+            "detection": "names",
+            "token_scope": "configured_key",
+            "text_cleaning": "off",
+            "owner_exemptions": {"state": "available", "value": []}
+          }
+        },
+        {
+          "kind": "catalog",
+          "link": {
+            "session_id": "ses_9fc206567f404bca96e73ebd01c8ebfe",
+            "turn_id": "trn_00000000000000000000000000000001",
+            "action_id": "act_00000000000000000000000000000005",
+            "query_id": null
+          },
+          "tables": [
+            {
+              "name": "public.customers",
+              "columns": [
+                {"name": "id", "type": "integer", "protection": "as_configured"},
+                {"name": "email", "type": "text", "protection": "token"}
+              ]
+            }
+          ],
+          "receipt": {
+            "kind": "metadata",
+            "outcome": "ok",
+            "requested_sql": {"state": "unavailable", "reason": "not_applicable"},
+            "executed_sql": {"state": "unavailable", "reason": "not_applicable"},
+            "accessed_tables": {"state": "unavailable", "reason": "not_reported"},
+            "accessed_columns": {"state": "unavailable", "reason": "not_reported"},
+            "protections": {"state": "unavailable", "reason": "not_reported"},
+            "row_count": {"state": "unavailable", "reason": "not_applicable"},
+            "truncated": {"state": "unavailable", "reason": "not_applicable"},
+            "elapsed_ms": {"state": "unavailable", "reason": "not_reported"},
+            "bytes_scanned": {"state": "unavailable", "reason": "unsupported"},
+            "cost": {"state": "unavailable", "reason": "unsupported"}
+          }
+        },
+        {
+          "kind": "protected_read",
+          "link": {
+            "session_id": "ses_9fc206567f404bca96e73ebd01c8ebfe",
+            "turn_id": "trn_00000000000000000000000000000001",
+            "action_id": "act_00000000000000000000000000000006",
+            "query_id": "qry_00000000000000000000000000000001"
+          },
+          "reply": {"ok": true, "text": "| email |\n| --- |\n| EMAIL_a26a3c1e28fbffe6 |\n1 row."},
+          "receipt": {
+            "kind": "query",
+            "outcome": "ok",
+            "requested_sql": {"state": "available", "value": "SELECT email FROM public.customers WHERE id = ?"},
+            "executed_sql": {"state": "unavailable", "reason": "withheld"},
+            "accessed_tables": {"state": "available", "value": ["public.customers"]},
+            "accessed_columns": {
+              "state": "available",
+              "value": [{"table": "public.customers", "column": "id"}, {"table": "public.customers", "column": "email"}]
+            },
+            "protections": {"state": "available", "value": [{"table": "public.customers", "column": "email", "method": "token"}]},
+            "row_count": {"state": "available", "value": 1},
+            "truncated": {"state": "available", "value": false},
+            "elapsed_ms": {"state": "available", "value": 3},
+            "bytes_scanned": {"state": "unavailable", "reason": "unsupported"},
+            "cost": {"state": "unavailable", "reason": "unsupported"}
+          }
+        },
+        {
+          "kind": "failed",
+          "operation": "read",
+          "link": {
+            "session_id": "ses_9fc206567f404bca96e73ebd01c8ebfe",
+            "turn_id": "trn_00000000000000000000000000000002",
+            "action_id": "act_00000000000000000000000000000007",
+            "query_id": "qry_00000000000000000000000000000002"
+          },
+          "failure": {"code": "invalid_sql", "next_step": "edit_select"},
+          "receipt": {
+            "kind": "query",
+            "outcome": "refused",
+            "requested_sql": {"state": "unavailable", "reason": "withheld"},
+            "executed_sql": {"state": "unavailable", "reason": "not_applicable"},
+            "accessed_tables": {"state": "unavailable", "reason": "not_reported"},
+            "accessed_columns": {"state": "unavailable", "reason": "not_reported"},
+            "protections": {"state": "unavailable", "reason": "not_reported"},
+            "row_count": {"state": "unavailable", "reason": "not_applicable"},
+            "truncated": {"state": "unavailable", "reason": "not_applicable"},
+            "elapsed_ms": {"state": "unavailable", "reason": "not_reported"},
+            "bytes_scanned": {"state": "unavailable", "reason": "unsupported"},
+            "cost": {"state": "unavailable", "reason": "unsupported"}
+          }
+        },
+        {
+          "kind": "failed",
+          "operation": "read",
+          "link": {
+            "session_id": "ses_9fc206567f404bca96e73ebd01c8ebfe",
+            "turn_id": "trn_00000000000000000000000000000002",
+            "action_id": "act_00000000000000000000000000000008",
+            "query_id": "qry_00000000000000000000000000000003"
+          },
+          "failure": {"code": "read_only", "next_step": "use_select"},
+          "receipt": {
+            "kind": "query",
+            "outcome": "refused",
+            "requested_sql": {"state": "unavailable", "reason": "withheld"},
+            "executed_sql": {"state": "unavailable", "reason": "not_applicable"},
+            "accessed_tables": {"state": "unavailable", "reason": "not_reported"},
+            "accessed_columns": {"state": "unavailable", "reason": "not_reported"},
+            "protections": {"state": "unavailable", "reason": "not_reported"},
+            "row_count": {"state": "unavailable", "reason": "not_applicable"},
+            "truncated": {"state": "unavailable", "reason": "not_applicable"},
+            "elapsed_ms": {"state": "unavailable", "reason": "not_reported"},
+            "bytes_scanned": {"state": "unavailable", "reason": "unsupported"},
+            "cost": {"state": "unavailable", "reason": "unsupported"}
+          }
+        },
+        {
+          "kind": "failed",
+          "operation": "read",
+          "link": {
+            "session_id": "ses_9fc206567f404bca96e73ebd01c8ebfe",
+            "turn_id": "trn_00000000000000000000000000000002",
+            "action_id": "act_00000000000000000000000000000009",
+            "query_id": "qry_00000000000000000000000000000004"
+          },
+          "failure": {"code": "unknown_table", "next_step": "refresh_catalog"},
+          "receipt": {
+            "kind": "query",
+            "outcome": "refused",
+            "requested_sql": {"state": "unavailable", "reason": "withheld"},
+            "executed_sql": {"state": "unavailable", "reason": "not_applicable"},
+            "accessed_tables": {"state": "unavailable", "reason": "not_reported"},
+            "accessed_columns": {"state": "unavailable", "reason": "not_reported"},
+            "protections": {"state": "unavailable", "reason": "not_reported"},
+            "row_count": {"state": "unavailable", "reason": "not_applicable"},
+            "truncated": {"state": "unavailable", "reason": "not_applicable"},
+            "elapsed_ms": {"state": "unavailable", "reason": "not_reported"},
+            "bytes_scanned": {"state": "unavailable", "reason": "unsupported"},
+            "cost": {"state": "unavailable", "reason": "unsupported"}
+          }
+        },
+        {
+          "kind": "failed",
+          "operation": "read",
+          "link": {
+            "session_id": "ses_9fc206567f404bca96e73ebd01c8ebfe",
+            "turn_id": "trn_00000000000000000000000000000002",
+            "action_id": "act_0000000000000000000000000000000a",
+            "query_id": "qry_00000000000000000000000000000005"
+          },
+          "failure": {"code": "timeout", "next_step": "narrow_query"},
+          "receipt": {
+            "kind": "query",
+            "outcome": "error",
+            "requested_sql": {"state": "unavailable", "reason": "withheld"},
+            "executed_sql": {"state": "unavailable", "reason": "withheld"},
+            "accessed_tables": {"state": "unavailable", "reason": "not_reported"},
+            "accessed_columns": {"state": "unavailable", "reason": "not_reported"},
+            "protections": {"state": "unavailable", "reason": "not_reported"},
+            "row_count": {"state": "unavailable", "reason": "not_applicable"},
+            "truncated": {"state": "unavailable", "reason": "not_applicable"},
+            "elapsed_ms": {"state": "available", "value": 250},
+            "bytes_scanned": {"state": "unavailable", "reason": "unsupported"},
+            "cost": {"state": "unavailable", "reason": "unsupported"}
+          }
+        },
+        {
+          "kind": "failed",
+          "operation": "read",
+          "link": {
+            "session_id": "ses_9fc206567f404bca96e73ebd01c8ebfe",
+            "turn_id": "trn_00000000000000000000000000000002",
+            "action_id": "act_0000000000000000000000000000000b",
+            "query_id": "qry_00000000000000000000000000000006"
+          },
+          "failure": {"code": "cancelled", "next_step": "none"},
+          "receipt": {
+            "kind": "query",
+            "outcome": "cancelled",
+            "requested_sql": {"state": "unavailable", "reason": "withheld"},
+            "executed_sql": {"state": "unavailable", "reason": "not_reported"},
+            "accessed_tables": {"state": "unavailable", "reason": "not_reported"},
+            "accessed_columns": {"state": "unavailable", "reason": "not_reported"},
+            "protections": {"state": "unavailable", "reason": "not_reported"},
+            "row_count": {"state": "unavailable", "reason": "not_applicable"},
+            "truncated": {"state": "unavailable", "reason": "not_applicable"},
+            "elapsed_ms": {"state": "unavailable", "reason": "not_reported"},
+            "bytes_scanned": {"state": "unavailable", "reason": "unsupported"},
+            "cost": {"state": "unavailable", "reason": "unsupported"}
+          }
+        },
+        {
+          "kind": "failed",
+          "operation": "read",
+          "link": {
+            "session_id": "ses_9fc206567f404bca96e73ebd01c8ebfe",
+            "turn_id": "trn_00000000000000000000000000000002",
+            "action_id": "act_0000000000000000000000000000000c",
+            "query_id": "qry_00000000000000000000000000000007"
+          },
+          "failure": {"code": "protection_unavailable", "next_step": "restore_required_protection"},
+          "receipt": {
+            "kind": "query",
+            "outcome": "withheld",
+            "requested_sql": {"state": "unavailable", "reason": "withheld"},
+            "executed_sql": {"state": "unavailable", "reason": "withheld"},
+            "accessed_tables": {"state": "unavailable", "reason": "not_reported"},
+            "accessed_columns": {"state": "unavailable", "reason": "not_reported"},
+            "protections": {"state": "unavailable", "reason": "not_reported"},
+            "row_count": {"state": "unavailable", "reason": "withheld"},
+            "truncated": {"state": "unavailable", "reason": "not_applicable"},
+            "elapsed_ms": {"state": "unavailable", "reason": "not_reported"},
+            "bytes_scanned": {"state": "unavailable", "reason": "unsupported"},
+            "cost": {"state": "unavailable", "reason": "unsupported"}
+          }
+        },
+        {
+          "kind": "session_closed",
+          "link": {
+            "session_id": "ses_9fc206567f404bca96e73ebd01c8ebfe",
+            "turn_id": null,
+            "action_id": "act_0000000000000000000000000000000d",
+            "query_id": null
+          }
+        },
+        {
+          "kind": "failed",
+          "operation": "read",
+          "link": {
+            "session_id": "ses_9fc206567f404bca96e73ebd01c8ebfe",
+            "turn_id": "trn_00000000000000000000000000000002",
+            "action_id": "act_0000000000000000000000000000000e",
+            "query_id": null
+          },
+          "failure": {"code": "session_closed", "next_step": "reopen_session"},
+          "receipt": null
+        }
+      ]
+    }
+  ]
+}
