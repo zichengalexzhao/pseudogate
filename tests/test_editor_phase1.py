@@ -628,8 +628,9 @@ def test_phase1_postgres_stop_waits_for_database_before_reporting_recovery(
             blocker.execute("LOCK TABLE orders IN ACCESS EXCLUSIVE MODE")
             try:
                 pending = worker.submit(session.run_query, "SELECT COUNT(*) AS orders FROM orders", action_id=_action())
+                # Psycopg can bind low PIDs as smallint; pg_blocking_pids returns integer[].
                 _until(lambda: watch.execute(
-                    "SELECT pg_blocking_pids(%s) = ARRAY[%s]", [pid, blocker.info.backend_pid],
+                    "SELECT pg_blocking_pids(%s) = ARRAY[%s::integer]", [pid, blocker.info.backend_pid],
                 ).fetchone()[0], "never observed the Gateway statement blocked by the test lock")
                 if cancel:
                     assert watch.execute("SELECT pg_cancel_backend(%s)", [pid]).fetchone() == (True,)
