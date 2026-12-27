@@ -42,7 +42,7 @@ function findingIsLeak(data, finding) {
     originKey(column.from) === finding.source_key && tracedLeak(column));
 }
 
-function prepare(data) {
+function prepare(data, format = "graph-v1") {
   if (!data || data.version !== 1 || !Array.isArray(data.nodes) || !Array.isArray(data.edges) ||
       !data.columns || typeof data.columns !== "object" || Array.isArray(data.columns) ||
       !Array.isArray(data.not_followed) || data.nodes.some((node) => !node || typeof node.id !== "string" ||
@@ -52,7 +52,11 @@ function prepare(data) {
         !column || typeof column.column !== "string" || (column.from != null && !Array.isArray(column.from))))) {
     throw new Error("A version 1 lineage graph with columns is required.");
   }
-  if (data.counted_columns && data.findings && data.incomplete) return data;
+  if (format === "setup") {
+    if (!data.counted_columns || !data.findings || !data.incomplete) throw new Error("Invalid setup lineage.");
+    return data;
+  }
+  if (format !== "graph-v1") throw new Error("Unsupported lineage format.");
   const findings = [];
   const nodes = data.nodes.map((node) => ({...node, is_model: node.kind === "model",
     personal_columns: node.personal_columns.map((column) => {
@@ -61,14 +65,14 @@ function prepare(data) {
       const path = column.path || [];
       if (column.leak) findings.push({node: node.id, output_key: output, source_key: key,
         file: node.file, line: null});
-      return {...column, output_key: output, from: {...column.from, key}, proven: path.length > 0,
+      return {...column, output_key: output, from: {...column.from, key}, proven: false,
         edges: path.slice(1).map((id, index) => [path[index], id])};
     })}));
   return {...data, nodes, findings, counted_columns: {}, incomplete: []};
 }
 
-function select(data, nodeId, column) {
-  const lineage = prepare(data);
+function select(data, nodeId, column, format = "graph-v1") {
+  const lineage = prepare(data, format);
   const node = lineage.nodes.find((item) => item.id === nodeId);
   if (!node) return {status: "node-not-found", node: nodeId, column};
   if (column != null && !(lineage.columns[nodeId] || []).some((item) => item.column === column)) {
@@ -79,18 +83,48 @@ function select(data, nodeId, column) {
 
 function render(data, {graph, foldButton = document.createElement("button"),
   paths = document.createElement("ul"), dependencies = document.createElement("ul"),
-  selected = "", showFolded = false}) {
+  selected = "", showFolded = false, format = "graph-v1", onSelect = null}) {
   graph.replaceChildren();
   paths.replaceChildren();
   dependencies.replaceChildren();
   foldButton.hidden = true;
-  const lineage = prepare(data);
+  const lineage = prepare(data, format);
   const selectedColumn = selected && typeof selected === "object" ? selected : null;
-  if (selectedColumn && select(lineage, selectedColumn.node, selectedColumn.column).status !== "selected") {
+  if (selectedColumn && select(lineage, selectedColumn.node, selectedColumn.column, format).status !== "selected") {
     throw new Error("The selected node or column is not in the lineage graph.");
   }
+  const highlighted = new Set();
+  const selectedColumns = new Map();
+  if (selectedColumn?.column != null) {
+    const links = [];
+    for (const [node, columns] of Object.entries(lineage.columns)) {
+      for (const column of columns) for (const parent of column.from || []) {
+        links.push({from: JSON.stringify([parent.node, parent.column]),
+          to: JSON.stringify([node, column.column]), edge: [parent.node, node]});
+      }
+    }
+    const start = JSON.stringify([selectedColumn.node, selectedColumn.column]);
+    const matched = new Set([start]);
+    for (const [input, output] of [["from", "to"], ["to", "from"]]) {
+      const reached = new Set([start]);
+      const pending = [start];
+      while (pending.length) {
+        const current = pending.pop();
+        for (const link of links) {
+          if (link[input] !== current) continue;
+          highlighted.add(JSON.stringify(link.edge));
+          if (!reached.has(link[output])) { reached.add(link[output]); matched.add(link[output]); pending.push(link[output]); }
+        }
+      }
+    }
+    for (const key of matched) {
+      const [node, column] = JSON.parse(key);
+      if (!selectedColumns.has(node)) selectedColumns.set(node, new Set());
+      selectedColumns.get(node).add(column);
+    }
+  }
   const notFollowed = new Set([...lineage.not_followed, ...lineage.incomplete].map((item) => item.node));
-  const folded = new Set(lineage.nodes.filter((node) => node.is_model && node.id !== selectedColumn?.node &&
+  const folded = new Set(lineage.nodes.filter((node) => node.is_model && !selectedColumns.has(node.id) && node.id !== selectedColumn?.node &&
     !node.personal_columns.length && !(lineage.counted_columns[node.id] || []).length && !notFollowed.has(node.id)).map((node) => node.id));
   foldButton.hidden = !folded.size;
   foldButton.textContent = showFolded ? `Hide ${folded.size} other models` : `Show ${folded.size} other models`;
@@ -123,36 +157,6 @@ function render(data, {graph, foldButton = document.createElement("button"),
     defs.append(marker);
   }
   graph.append(defs);
-  const highlighted = new Set();
-  const selectedColumns = new Map();
-  if (selectedColumn?.column != null) {
-    const links = [];
-    for (const [node, columns] of Object.entries(lineage.columns)) {
-      for (const column of columns) for (const parent of column.from || []) {
-        links.push({from: JSON.stringify([parent.node, parent.column]),
-          to: JSON.stringify([node, column.column]), edge: [parent.node, node]});
-      }
-    }
-    const start = JSON.stringify([selectedColumn.node, selectedColumn.column]);
-    const matched = new Set([start]);
-    for (const [input, output] of [["from", "to"], ["to", "from"]]) {
-      const reached = new Set([start]);
-      const pending = [start];
-      while (pending.length) {
-        const current = pending.pop();
-        for (const link of links) {
-          if (link[input] !== current) continue;
-          highlighted.add(JSON.stringify(link.edge));
-          if (!reached.has(link[output])) { reached.add(link[output]); matched.add(link[output]); pending.push(link[output]); }
-        }
-      }
-    }
-    for (const key of matched) {
-      const [node, column] = JSON.parse(key);
-      if (!selectedColumns.has(node)) selectedColumns.set(node, new Set());
-      selectedColumns.get(node).add(column);
-    }
-  }
   for (const node of lineage.nodes) {
     const carried = [...node.personal_columns, ...(lineage.counted_columns[node.id] || [])];
     for (const column of carried) if (originKey(column.from) === selected) {
@@ -243,8 +247,9 @@ function render(data, {graph, foldButton = document.createElement("button"),
       if (last >= 0 && lines[last].length + state.length + 3 <= 21) lines[last] += ` · ${state}`;
       else lines.push(state);
     }
-    const columnNames = selectedColumn ? [...(selectedColumns.get(node.id) || [])].join(", ") :
-      [...new Set([...carried, ...counted].map((column) => column.column))].join(", ");
+    const columns = selectedColumn ? [...(selectedColumns.get(node.id) || [])] :
+      [...new Set([...carried, ...counted].map((column) => column.column))];
+    const columnNames = columns.join(", ");
     const group = svgElement("g", {"data-node": node.id,
       class: `graph-node${leak ? " leak" : ""}${notFollowed.has(node.id) || warning ? " unknown" : ""}${selectedColumn?.node === node.id ? " selected" : ""}`});
     group.append(svgElement("rect", {x: pos.x, y: pos.y, width: 210,
@@ -262,6 +267,16 @@ function render(data, {graph, foldButton = document.createElement("button"),
     graph.append(group);
     fitLabel(nameLabel, node.name);
     if (columnLabel) fitLabel(columnLabel, columnNames);
+    if (onSelect && columnLabel?.textContent === columnNames) {
+      columnLabel.replaceChildren();
+      columns.forEach((column, index) => {
+        if (index) columnLabel.append(document.createTextNode(", "));
+        columnLabel.append(svgElement("tspan", {"data-column": column}, column));
+      });
+    }
+    if (onSelect) group.addEventListener("click", (event) => onSelect({node: node.id,
+      column: event.target.getAttribute("data-column") ??
+        (event.target === columnLabel && columns.length === 1 ? columns[0] : null)}));
   }
 }
 

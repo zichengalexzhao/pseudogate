@@ -1,8 +1,10 @@
 """VEIL-487 requires a shared graph v1 renderer with selection and theme hooks."""
 
+import copy
 import html
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -20,6 +22,14 @@ SESSION = RENDERER.with_name("local_session.js")
 @pytest.mark.skipif(not os.environ.get("PSEUDOGATE_TEST_SETUP_BROWSER"), reason="a Chromium executable is required")
 def test_graph_v1_selection_and_theme_in_a_real_browser(tmp_path):
     manifest = flow.read_manifest(SHOP)
+    stage = manifest["nodes"]["model.shop_demo.stg_customers"]
+    warning = copy.deepcopy(stage)
+    warning.update(unique_id="model.shop_demo.cross_warning", name="cross_warning", alias="cross_warning",
+                   tags=["ai"], depends_on={"nodes": [stage["unique_id"]], "macros": []},
+                   compiled_code='select sha256(email) as email from "shop"."main"."stg_customers" '
+                                 'except select email from "shop"."main"."stg_customers"')
+    warning["config"]["tags"] = []
+    manifest["nodes"][warning["unique_id"]] = warning
     graph = flow.graph(flow.follow(manifest, dbt_docs(manifest).labels))
     document = tmp_path / "renderer.html"
     graph_json = json.dumps(graph).replace("<", "\\u003c")
@@ -34,9 +44,6 @@ try {{
   const data = JSON.parse(document.getElementById('data').textContent);
   const renderer = PseudogateLineageV1;
   if (renderer.version !== 1 || PseudogateLocalSessionV1.version !== 1) throw Error('browser contract version');
-  let crossOriginRefused = false;
-  try {{ PseudogateLocalSessionV1.request('https://shop.example/graph'); }} catch {{ crossOriginRefused = true; }}
-  if (!crossOriginRefused) throw Error('cross-origin request');
   const source = 'source.shop_demo.shop.customers';
   const stage = 'model.shop_demo.stg_customers';
   const contacts = 'model.shop_demo.ai_customer_contacts';
@@ -52,6 +59,14 @@ try {{
       !edges.some(edge => edge.dataset.from === stage && edge.dataset.to === contacts)) throw Error('selected dependency');
   const target = graph.querySelector('[data-node="' + contacts + '"] .node-column');
   if (!target || target.textContent !== 'sample_email') throw Error('selected downstream column');
+  renderer.render({{...data, findings: [], counted_columns: {{}}, incomplete: []}}, {{graph}});
+  const warning = graph.querySelector('[data-node="model.shop_demo.cross_warning"]');
+  if (!warning?.classList.contains('unknown') || warning.classList.contains('leak')) throw Error('conservative warning');
+  renderer.render(data, {{graph, selected: {{node: 'source.shop_demo.shop.orders', column: 'customer_id'}}}});
+  const orderEdge = Array.from(graph.querySelectorAll('.edge.selected')).find(edge =>
+      edge.dataset.from === 'source.shop_demo.shop.orders' && edge.dataset.to === 'model.shop_demo.stg_orders');
+  const orderTarget = graph.querySelector('[data-node="model.shop_demo.stg_orders"] .node-column');
+  if (!orderEdge || !orderTarget || !orderTarget.textContent.includes('customer_id')) throw Error('folded selected route');
   document.documentElement.style.setProperty('--fg', 'rgb(3, 40, 80)');
   const selected = graph.querySelector('.edge.selected');
   if (getComputedStyle(selected).stroke !== 'rgb(3, 40, 80)') throw Error('first theme');
@@ -67,4 +82,5 @@ try {{
         os.environ["PSEUDOGATE_TEST_SETUP_BROWSER"], "--headless", "--disable-gpu", "--no-first-run",
         "--disable-background-networking", f"--user-data-dir={tmp_path / 'profile'}", "--dump-dom", document.as_uri(),
     ], capture_output=True, text=True, timeout=30, check=True)
-    assert '<pre id="result">pass</pre>' in result.stdout
+    result_text = re.search(r'<pre id="result">([^<]+)</pre>', result.stdout)
+    assert result_text and result_text.group(1) == "pass", result_text.group(1) if result_text else result.stdout

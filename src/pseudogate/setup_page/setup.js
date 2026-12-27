@@ -98,7 +98,7 @@ function drawLineage() {
   PseudogateLineageV1.render(lineage, {
     graph: byId("lineage-graph"), foldButton: byId("lineage-fold"),
     paths: byId("lineage-paths"), dependencies: byId("lineage-dependencies"),
-    selected: byId("lineage-column").value, showFolded,
+    selected: byId("lineage-column").value, showFolded, format: "setup",
   });
 }
 

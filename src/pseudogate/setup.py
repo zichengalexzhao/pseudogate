@@ -385,32 +385,27 @@ def _browser_failed() -> None:
     print("Could not open a browser. Run setup in a terminal to see its address.", file=sys.stderr)
 
 
-def _serve_local(*, assets=None, routes=None, no_browser: bool = False) -> None:
-    """Serve trusted local routes from a terminal on an OS-assigned loopback port."""
-    if not (sys.stdin and sys.stdin.isatty() and sys.stdout and sys.stdout.isatty()):
-        raise RuntimeError("Start the local page from a terminal.")
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind((LOOPBACK, 0))
-        port = listener.getsockname()[1]
-        server = SetupServer(LocalPage(port, assets=assets, routes=routes), port, no_browser=no_browser)
-        try:
-            server.run(sockets=[listener])
-        except KeyboardInterrupt:
-            pass
-        finally:
-            server.stop_browser_helper()
-
-
-def serve_setup(status: dict, *, no_browser: bool, labels=None, safe=lambda text: text, manifest=None, labels_error=False) -> None:
+def _serve(page_factory, *, no_browser: bool) -> None:
     # Keep the OS-assigned socket open through startup, rather than re-binding a freed port.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((LOOPBACK, 0))
         port = listener.getsockname()[1]
-        server = SetupServer(SetupPage(port, status, labels=labels, safe=safe, manifest=manifest,
-                                       labels_error=labels_error), port, no_browser=no_browser)
+        server = SetupServer(page_factory(port), port, no_browser=no_browser)
         try:
             server.run(sockets=[listener])
         except KeyboardInterrupt:
             pass
         finally:
             server.stop_browser_helper()
+
+
+def _serve_local(*, assets=None, routes=None, no_browser: bool = False) -> None:
+    """Serve trusted local routes from a terminal on an OS-assigned loopback port."""
+    if not (sys.stdin and sys.stdin.isatty() and sys.stdout and sys.stdout.isatty()):
+        raise RuntimeError("Start the local page from a terminal.")
+    _serve(lambda port: LocalPage(port, assets=assets, routes=routes), no_browser=no_browser)
+
+
+def serve_setup(status: dict, *, no_browser: bool, labels=None, safe=lambda text: text, manifest=None, labels_error=False) -> None:
+    _serve(lambda port: SetupPage(port, status, labels=labels, safe=safe, manifest=manifest,
+                                 labels_error=labels_error), no_browser=no_browser)

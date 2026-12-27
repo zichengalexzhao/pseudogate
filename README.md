@@ -1855,9 +1855,13 @@ flow graph v1, including `nodes`, `edges`, `columns` and `not_followed`. Pass
 `showFolded: true` to show all models. A selection is `{node: dbtUniqueId, column:
 columnName}`; omit `column` for a table. `select(graph, node, column)` returns
 `selected`, `node-not-found` or `column-not-found` in its `status` field, so a
-caller can resolve its own table and column controls without guessing names. The
-SVG uses `data-node`, `data-from` and `data-to` for those controls. The renderer
-only traces known static dependencies; a missing or not-followed path is not a
+caller can resolve its own table and column controls without guessing names. Pass
+`onSelect: ({node, column}) => ...` to receive a pointer selection: a table name
+returns its dbt ID and `column: null`, while clicking a fully visible column returns
+its name. The SVG uses `data-node`, `data-from` and `data-to` for caller controls.
+The default input is the public graph v1, whose paths and leak flags are conservative,
+not verified provenance. Setup explicitly selects its separate enriched format. The
+renderer follows known static dependencies; a missing or not-followed path is not a
 runtime permission. Apply the shared stylesheet and supply `--bg`, `--fg`, `--edge`,
 `--muted`, `--problem` and `--warn` CSS variables for each theme. It does not
 attach editor actions or fetch data.
