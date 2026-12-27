@@ -1,0 +1,11 @@
+{
+  "contract": {
+    "profile": "editor-postgres-phase1",
+    "profile_version": 1,
+    "fixture": "editor-phase1-postgres.json",
+    "sha256": "e1fca19a2679055165d4242aa8a1d013f24262bacd1cf7b786cebe44a593ffbe"
+  },
+  "status": "unqualified",
+  "wheel": null,
+  "qualification": null
+}

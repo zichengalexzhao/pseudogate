@@ -87,11 +87,18 @@ class GatewayError(Exception):
     query stopped at query_timeout on any database.
     """
 
-    def __init__(self, message: str, reason: str | None = None, sqlstate: str | None = None):
+    def __init__(
+        self, message: str, reason: str | None = None, sqlstate: str | None = None, *, editor_code: str | None = None,
+    ):
         super().__init__(message)
         self.reason = reason
         self.sqlstate = sqlstate
+        self.editor_code = editor_code
         self.shown: set[str] = set()
+
+
+class _ProtectionRefusal(Refused):
+    """A required check failed, rather than successfully ruling against the query."""
 
 
 class _ReadAgain(Exception):
@@ -257,13 +264,16 @@ class Gateway:
         logger.info("list_tables ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
-    def schema(self) -> str:
+    def schema(self, *, clean_table_notes: bool = False) -> str:
         catalog = self.catalog
         if not catalog.tables:
             return "No tables you can read."
         waiting = self.scan.waiting() if self.scan else frozenset()
         shown: set[str] = set()
-        lines = [_schema_line(table, self, waiting, self._note, self._hints(table, waiting), shown) for table in catalog.tables]
+        lines = [
+            _schema_line(table, self, waiting, self._note, self._hints(table, waiting), shown, clean_table_notes=clean_table_notes)
+            for table in catalog.tables
+        ]
         if self._cleans_text(catalog) and not self.names_in_text:
             lines.append(f"tokens-inside: {NAMES_NEED_PRESIDIO}")
         if not self.phi and any(c.detected == JSON_KEYS for t in catalog.tables for c in t.columns):
@@ -276,23 +286,37 @@ class Gateway:
         logger.info("schema ok tables=%d", len(catalog.tables))
         return self._reply("\n".join(lines), shown)
 
-    def describe_table(self, table: str, client: str | None = None, user: dict | None = None) -> str:
+    def describe_table(
+        self, table: str | tuple[str, str], client: str | None = None, user: dict | None = None, *,
+        clean_table_notes: bool = False, entry: Entry | None = None,
+    ) -> str:
+        def find(catalog: Catalog) -> Table | None:
+            if isinstance(table, tuple) or (entry is not None and entry.executions is not None):
+                return catalog.find_exact(table)
+            return catalog.find(table)
+
         catalog = self.catalog
-        found = catalog.find(table)
+        found = find(catalog)
         if found is None and _OnDemand(self).reloaded(catalog):
             catalog = self.catalog
-            found = catalog.find(table)
+            found = find(catalog)
         if found is None:
             logger.info("describe_table refused reason=unknown-table")
-            raise GatewayError(f"Table {table} is not available. Call list_tables to see the tables you can read.")
+            raise GatewayError(
+                f"Table {table} is not available. Call list_tables to see the tables you can read.",
+                editor_code="unknown_table",
+            )
         ref = catalog.table_ref(found).sql(dialect=catalog.dialect)
         # The sample rows come first: their query waits for the table's value check, and the
         # columns are described with what that check found.
-        entry = Entry("describe_table", f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}", client, user, phi=self.phi is not None)
-        result = self._run(entry.sql, entry.tool, entry=entry)
+        sql = f"SELECT * FROM {ref} LIMIT {SAMPLE_ROWS}"
+        entry = entry or Entry("describe_table", sql, client, user, phi=self.phi is not None)
+        entry.sql = sql
+        result = self._run(sql, entry.tool, entry=entry)
         # The table as the sample query read it: a reload while it waited can have changed its columns.
         found = entry.query.tables[0] if entry.query is not None and entry.query.tables else found
-        lines = [f"{found.display_name}" + (f": {found.description}" if found.description else "")]
+        description = self._note(found.description) if clean_table_notes else found.description
+        lines = [f"{found.display_name}" + (f": {description}" if description else "")]
         lines.append("| column | type | comes back as | description |")
         lines.append("| --- | --- | --- | --- |")
         cutoff = self.phi.cutoff() if self.phi else 0
@@ -381,10 +405,12 @@ class Gateway:
         logger.info("list_tables ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
-    def run_query(self, sql: str, client: str | None = None, user: dict | None = None) -> str:
+    def run_query(
+        self, sql: str, client: str | None = None, user: dict | None = None, *, entry: Entry | None = None,
+    ) -> str:
         """``client`` is the name the MCP client gave and ``user`` who signed in over HTTP, for the audit log."""
-        entry = Entry("run_query", sql, client, user, phi=self.phi is not None)
-        result = self._run(entry.sql, entry.tool, entry=entry)
+        entry = entry or Entry("run_query", sql, client, user, phi=self.phi is not None)
+        result = self._run(sql, entry.tool, entry=entry)
         lines = [STORED_TEXT_NOTE] if entry.stored_text else []
         shown: set[str] = set()
         lines.append(_table(result, shown))
@@ -477,6 +503,15 @@ class Gateway:
             except _ReadAgain:
                 continue
 
+    def _execute(self, entry: Entry, query: Rewritten, max_rows: int) -> Result:
+        executions = entry.executions
+        if executions is not None:
+            executions.append((query, False))
+        result = self.backend.execute(query, self.key, max_rows)
+        if executions is not None:
+            executions[-1] = (query, True)
+        return result
+
     def _query_once(self, entry: Entry, max_rows: int, on_demand: _OnDemand) -> Result:
         sql, tool = entry.sql, entry.tool
         cleaner = self.cleaner
@@ -498,6 +533,7 @@ class Gateway:
                         phi=self.phi,
                         search_words=self.search,
                         searchable=self.searchable,
+                        observe_access=entry.executions is not None,
                     )
                 except Refused as refusal:
                     if refusal.reason in ("unknown-table", "unknown-column") and on_demand.reloaded(catalog):
@@ -528,11 +564,14 @@ class Gateway:
             if query.searches:
                 query, read_bytes = self._match_searches(query, catalog, entry, max_rows)
                 entry.query = query
-            result = self.backend.execute(query, self.key, max_rows)
+            result = self._execute(entry, query, max_rows)
             if query.json_output_width is not None:
                 if len(result.columns) != query.json_output_width:
                     entry.outcome = "withheld"
-                    raise GatewayError("The result was withheld because pseudogate could not locate the JSON to clean.")
+                    raise GatewayError(
+                        "The result was withheld because pseudogate could not locate the JSON to clean.",
+                        editor_code="protection_unavailable",
+                    )
                 if catalog.dialect == "bigquery" and result.types is not None:
                     result = replace(result, types=["JSON" if i in query.json_key_columns else t for i, t in enumerate(result.types)])
             if read_bytes is not None and result.bytes_scanned is not None:
@@ -565,11 +604,14 @@ class Gateway:
             # pseudogate token refuses in PHI mode and without a fixed key, so only here is it a way forward.
             if refusal.token_kind and self.phi is None and not self.random_key:
                 message += " " + filter_note(refusal.token_kind, http=entry.user is not None)
-            raise GatewayError(self._checked(message), refusal.reason) from None
+            code = "protection_unavailable" if isinstance(refusal, _ProtectionRefusal) else None
+            raise GatewayError(self._checked(message), refusal.reason, editor_code=code) from None
         except QueryTimeout as stopped:
             entry.outcome, entry.reason = "error", "timeout"
             logger.info("%s timeout seconds=%g", tool, stopped.seconds)
-            raise GatewayError(self._checked(str(stopped)), sqlstate=stopped.sqlstate) from None
+            raise GatewayError(
+                self._checked(str(stopped)), sqlstate=stopped.sqlstate, editor_code=stopped.editor_code,
+            ) from None
         except DatabaseError as error:
             # A column the query names that the catalog lacks may be new, and one only pseudogate
             # wrote was dropped or renamed: either is read again at once, and the query run again.
@@ -600,19 +642,23 @@ class Gateway:
                 message = self.phi.fakes.swap_text(message)
             else:
                 message = self._clean_error(message, cleaner)
-            failure = GatewayError(self._checked(f"The database rejected the query: {message}"), sqlstate=error.sqlstate)
+            failure = GatewayError(
+                self._checked(f"The database rejected the query: {message}"),
+                sqlstate=error.sqlstate, editor_code=error.editor_code,
+            )
             failure.shown.update(shown_tokens(message))
             raise failure from None
         if query.searches:
             result = replace(result, searched=tuple(dict.fromkeys(search.column.name for search in query.searches)))
-        logger.info(
-            "%s ok rows=%d cut=%s tables=%s ms=%d",
-            tool,
-            len(result.rows),
-            "yes" if result.truncated else "no",
-            ",".join(t.display_name for t in query.tables),
-            (time.monotonic() - entry.started) * 1000,
-        )
+        if entry.executions is None:
+            logger.info(
+                "%s ok rows=%d cut=%s tables=%s ms=%d",
+                tool,
+                len(result.rows),
+                "yes" if result.truncated else "no",
+                ",".join(t.display_name for t in query.tables),
+                (time.monotonic() - entry.started) * 1000,
+            )
         entry.stored_text = _holds_stored_text(result, marked)
         entry.outcome, entry.result = "ok", result
         return result
@@ -701,6 +747,7 @@ class Gateway:
                     "running pseudogate to raise query_timeout."
                 ),
                 sqlstate=QUERY_CANCELED,
+                editor_code="timeout",
             )
 
     def _search_batches(self, texts: list[tuple[str, str]]) -> Iterator[list[tuple[str, str]]]:
@@ -735,7 +782,8 @@ class Gateway:
             entry.outcome = "withheld"
             raise GatewayError(
                 "The result was withheld because pseudogate could not clean the free text a search "
-                "reads. Ask the person running pseudogate to check it."
+                "reads. Ask the person running pseudogate to check it.",
+                editor_code="protection_unavailable",
             ) from None
 
     def _search_bytes(
@@ -785,7 +833,7 @@ class Gateway:
         entry.search_sql.append(log_sql)
         first = Rewritten(sql=sql, tables=[search.table], uses_key=read.uses_key, log_sql=log_sql, scanned=scanned)
         try:
-            rows = self.backend.execute(first, self.key, self.search_rows + 1).rows
+            rows = self._execute(entry, first, self.search_rows + 1).rows
         except QueryTimeout as stopped:
             # The general advice, to filter or aggregate, changes nothing about this read.
             entry.outcome, entry.reason = "error", "timeout"
@@ -797,6 +845,7 @@ class Gateway:
                     "search, or ask the person running pseudogate to raise query_timeout."
                 ),
                 sqlstate=stopped.sqlstate,
+                editor_code=stopped.editor_code,
             ) from None
         if len(rows) > self.search_rows:
             table = search.table.display_name
@@ -840,7 +889,7 @@ class Gateway:
             changed = any(cleaner.clean_text(text, mark) != text for text in query.typed_text)
         except Exception as error:
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
-            raise Refused(
+            raise _ProtectionRefusal(
                 "typed-value",
                 "The query was refused because pseudogate could not check the text typed in it. "
                 "Ask the person running pseudogate to check it.",
@@ -932,7 +981,8 @@ class Gateway:
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
             raise GatewayError(
                 "The result was withheld because pseudogate could not clean the free text in it. "
-                "Select fewer text columns, or ask the person running pseudogate to check it."
+                "Select fewer text columns, or ask the person running pseudogate to check it.",
+                editor_code="protection_unavailable",
             ) from None
         entry.built_marks = _gained_mark(result, cleaned, built)
         return cleaned
@@ -943,7 +993,10 @@ class Gateway:
         # statement text, which a server message can quote, so there it is a guard in use.
         if self.key.appears_in(text):
             logger.error("withheld a reply that contained the token key")
-            raise GatewayError("The reply was withheld because it contained the server's token key.")
+            raise GatewayError(
+                "The reply was withheld because it contained the server's token key.",
+                editor_code="protection_unavailable",
+            )
         if self.phi and has_token(text):
             # Every keyed token was swapped for its stand-in; one left over, in any spelling,
             # means a path the swap did not reach.
@@ -965,7 +1018,10 @@ _PHI_MARK = {
 }
 
 
-def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda text: text, hints=None, shown=None) -> str:
+def _schema_line(
+    table, gateway: Gateway, waiting: frozenset[str], note=lambda text: text, hints=None, shown=None, *,
+    clean_table_notes: bool = False,
+) -> str:
     hints = hints or {}
     served = [] if gateway.phi else table.parts
     columns = []
@@ -982,7 +1038,8 @@ def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda t
     if waiting and table.display_name in waiting:
         line += " (still checking)"
     if table.description:
-        line += " -- " + " ".join(table.description.split())
+        description = note(table.description) if clean_table_notes else table.description
+        line += " -- " + " ".join(description.split())
     return line
 
 

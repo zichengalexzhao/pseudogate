@@ -35,6 +35,15 @@ def test_the_demo_note_returns_tokens_for_the_phone_and_the_email(presidio_missi
     ]
 
 
+def test_clean_free_text_help_distinguishes_returned_text_from_sampling(capsys):
+    with pytest.raises(SystemExit) as finished:
+        parse_args(["--help"])
+    assert finished.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "in returned text, including JSON; recognizes birth dates and IDs with explicit cues" in help_text
+    assert "separate from startup value detection" in help_text
+
+
 def test_check_no_longer_reports_the_note_as_stored(presidio_missing, capsys, monkeypatch):
     monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
     with pytest.raises(SystemExit) as finished:
@@ -43,8 +52,8 @@ def test_check_no_longer_reports_the_note_as_stored(presidio_missing, capsys, mo
     assert finished.value.code == 0
     assert [line for line in out if "main.support_notes.note" in line] == [
         "ok      text: main.support_notes.note: email addresses, phone numbers, card numbers, IP addresses, street "
-        "addresses and secrets inside the text become tokens, detected by its values; names inside it come back as "
-        "stored, as they are found only with the presidio extra"
+        "addresses, secrets, and birth dates and IDs with explicit cues inside the text become tokens, detected by "
+        "its values; names inside it come back as stored, as they are found only with the presidio extra"
     ]
     assert out[-1] == "ready: an MCP client can start pseudogate with these settings"
 

@@ -894,8 +894,8 @@ def test_without_presidio_the_endpoint_cleans_the_note_and_says_names_stay(presi
     phone = expected_token("PHONE", TOP_CUSTOMER["phone"])
     assert note == f"Kenji Bauer called from {phone} about a late parcel. Send the update to {KENJI_EMAIL}."
     assert described.startswith(  # then the column's own comment
-        "Email addresses, phone numbers, card numbers, IP addresses, street addresses and secrets inside this text "
-        "come back as tokens; names come back as stored."
+        "Email addresses, phone numbers, card numbers, IP addresses, street addresses, secrets, and birth dates "
+        "and IDs with explicit cues inside this text come back as tokens; names come back as stored."
     )
 
 

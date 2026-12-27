@@ -88,11 +88,13 @@ class DatabaseError(Exception):
         *,
         type_error: bool = False,
         missing_column: MissingColumn | None = None,
+        editor_code: str | None = None,
     ):
         super().__init__(message)
         self.sqlstate = sqlstate  # Postgres's error code, or a QueryTimeout's; the Postgres endpoint passes it on
         self.type_error = type_error
         self.missing_column = missing_column
+        self.editor_code = editor_code
 
 
 class PostgresLimitsError(DatabaseError):
@@ -102,11 +104,12 @@ class PostgresLimitsError(DatabaseError):
 class QueryTimeout(DatabaseError):
     """The query ran past query_timeout and was stopped; the message is worded for the agent."""
 
-    def __init__(self, seconds: float):
+    def __init__(self, seconds: float, *, editor_code: str | None = "timeout"):
         super().__init__(
             f"The query ran longer than {seconds:g} s and was stopped. "
             "Add filters, aggregate first or use a smaller LIMIT.",
             QUERY_CANCELED,
+            editor_code=editor_code,
         )
         self.seconds = seconds
 
@@ -526,7 +529,7 @@ class DuckDBBackend:
 class PostgresBackend:
     dialect = "postgres"
 
-    def __init__(self, dsn: str, timeout: float = DEFAULT_QUERY_TIMEOUT, password: str | None = None):
+    def __init__(self, dsn: str, timeout: float = DEFAULT_QUERY_TIMEOUT, password: str | None = None, *, reconnect: bool = True):
         """``password``, when given, is passed to libpq at each connect, in place of the address's
         or PGPASSWORD's, and never set in os.environ, where programs this process starts would read it."""
         try:
@@ -550,6 +553,7 @@ class PostgresBackend:
         )
         self._conninfo = make_conninfo(dsn, options=options.strip())
         self._password = password
+        self._reconnect = reconnect
         self._conn, self.pooler = self._connect()
         self._lock = threading.Lock()
         self._hint_conn = None  # opened for schema hints and closed once they are read
@@ -618,15 +622,34 @@ class PostgresBackend:
         return self._psycopg.RawCursor(conn) if raw else conn.cursor()
 
     def _open(self):
-        """The connection, opened again when the server closed it.
+        """Reuse the connection or, only for callers that allow it, reconnect after loss.
 
-        A restart, a failover or a proxy that drops idle connections closes it. The query that
-        finds it closed fails; the next one gets a new connection with the same settings, so a
-        long-running serve-http needs no restart.
+        Legacy serving can reconnect on the next request after a disconnect. A trusted Phase 1
+        handle instead stays unavailable until its caller explicitly opens a new session.
         """
         if self._conn.closed:
+            if not self._reconnect:
+                raise DatabaseError("The configured Postgres connection ended.", editor_code="source_unavailable")
             self._conn, self.pooler = self._connect()
         return self._conn
+
+    @property
+    def connection_closed(self) -> bool:
+        return self._conn.closed
+
+    def check_connection(self) -> None:
+        """Check the lease even before serving cached metadata from a closed server connection."""
+        with self._lock:
+            try:
+                try:
+                    with self._transaction_cursor(self._open(), self.timeout) as cursor:
+                        cursor.execute("SELECT 1")
+                finally:
+                    self._end_transaction()
+            except self._psycopg.Error as error:
+                raise DatabaseError(
+                    "Postgres did not answer the connection check.", editor_code=self._editor_error_code(error),
+                ) from None
 
     def refuse_powerful_role(self) -> None:
         """Stop when the login role can read or write server files or run programs on the server.
@@ -752,17 +775,38 @@ class PostgresBackend:
                     else:
                         rows = cursor.fetchmany(max_rows + 1)
             except self._psycopg.Error as error:
+                code = self._editor_error_code(error)
                 if self._timed_out(error, started):
-                    raise QueryTimeout(self.timeout) from None
+                    raise QueryTimeout(self.timeout, editor_code=code) from None
                 raise DatabaseError(
                     str(error).strip(),
                     error.sqlstate,
                     type_error=error.sqlstate in POSTGRES_TYPE_ERRORS,
                     missing_column=_postgres_missing_column(error),
+                    editor_code=code,
                 ) from None
             finally:
                 self._end_transaction()
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
+
+    def _editor_error_code(self, error) -> str | None:
+        state = error.sqlstate or ""
+        if state == QUERY_CANCELED:
+            # 57014 also covers timeouts, and a stored routine can raise it. Require PostgreSQL's
+            # own interrupt site and a known diagnostic; localized or unfamiliar diagnostics stay unknown.
+            if error.diag.source_function == "ProcessInterrupts":
+                return {
+                    "canceling statement due to statement timeout": "timeout",
+                    "canceling statement due to user request": "cancelled",
+                }.get(error.diag.message_primary)
+            return None
+        if state == "42P01":
+            return "unknown_table"
+        if self._conn.closed or state.startswith("08") or state in {"57P01", "57P02", "57P03"}:
+            return "source_unavailable"
+        if state == "42601":
+            return "invalid_sql"
+        return None
 
     def sample(
         self,

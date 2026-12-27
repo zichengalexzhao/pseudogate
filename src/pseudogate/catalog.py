@@ -151,6 +151,13 @@ class Catalog:
                 return candidates[0]
         return None
 
+    def find_exact(self, name: str | tuple[str, str]) -> Table | None:
+        if isinstance(name, tuple):
+            return self._index.get(name)
+        # A dotted display label can describe more than one exact PostgreSQL identity.
+        matches = [table for table in self.tables if name in (table.name, table.display_name)]
+        return matches[0] if len(matches) == 1 else None
+
     def table_ref(self, table: Table) -> exp.Table:
         """A fully qualified, quoted reference, so the database resolves exactly this table."""
         ref = exp.Table(this=_quoted(table.name), db=_quoted(table.schema))

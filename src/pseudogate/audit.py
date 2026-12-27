@@ -48,6 +48,9 @@ class Entry:
     token: str | None = None  # the token a reveal lookup looks for; never the value it finds
     # The query that read each searched column whole before a keyword search on cleaned text.
     search_sql: list[str] = field(default_factory=list)
+    # The trusted editor needs actual backend dispatches, not a rewrite that may still be refused.
+    # Keep this off the legacy audit projection. The flag means the backend returned a result.
+    executions: list[tuple[Rewritten, bool]] | None = None
     at: datetime.datetime = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
     started: float = field(default_factory=time.monotonic)
 
