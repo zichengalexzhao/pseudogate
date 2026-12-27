@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
 import {closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
+import {setTimeout as deadlineAfter} from "node:timers/promises";
 
 const {browser, scratch, address, expect, withhold = [], screenshots, lifetime, lineage} = JSON.parse(readFileSync(0, "utf8"));
 const profile = mkdtempSync(join(scratch, "setup-browser-"));
@@ -11,9 +12,22 @@ const origin = new URL(address).origin;
 const child = spawn(browser, [
   "--headless", "--remote-debugging-pipe", `--user-data-dir=${profile}`,
   "--no-first-run", "--disable-background-networking", "--disable-component-update",
+  // A disposable profile does not isolate the macOS Keychain.
+  ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
   "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "about:blank",
 ], {stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"]});
 const stopped = new Promise((resolve) => child.once("close", resolve));
+const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+
+async function stoppedWithinDeadline() {
+  const deadline = new AbortController();
+  try {
+    return await Promise.race([stopped.then(() => true), deadlineAfter(1000, false, {signal: deadline.signal})]);
+  } finally {
+    deadline.abort();
+  }
+}
+
 const replies = new Map();
 const events = new Map();
 const requests = [];
@@ -93,9 +107,7 @@ try {
     return current.text;
   }
 
-  let pageLoad = loaded();
-  await call("Page.navigate", {url: address});
-  await pageLoad;
+  await Promise.all([loaded(), call("Page.navigate", {url: address})]);
   await view();
   if (lineage) {
     const result = await call("Runtime.evaluate", {expression: `new Promise(resolve => {
@@ -218,9 +230,7 @@ try {
   const {cookies} = await call("Network.getCookies", {urls: [origin]});
   assert.equal(cookies.length, 1);
   assert.ok(cookies[0].httpOnly && cookies[0].sameSite === "Strict");
-  pageLoad = loaded();
-  await call("Page.reload");
-  await pageLoad;
+  await Promise.all([loaded(), call("Page.reload")]);
   const text = await view();
   const cookieOnly = await call("Runtime.evaluate", {expression: `fetch('/status').then(r => r.status)`, awaitPromise: true});
   assert.equal(cookieOnly.result.value, 401, "the loopback cookie alone unlocked Status");
@@ -229,9 +239,7 @@ try {
   const fresh = await send("Target.attachToTarget", {targetId: secondTarget.targetId, flatten: true});
   const freshCall = (method, params) => send(method, params, fresh.sessionId);
   await freshCall("Page.enable");
-  pageLoad = loaded(fresh.sessionId);
-  await freshCall("Page.navigate", {url: `${origin}/`});
-  await pageLoad;
+  await Promise.all([loaded(fresh.sessionId), freshCall("Page.navigate", {url: `${origin}/`})]);
   const denied = await freshCall("Runtime.evaluate", {expression: `document.getElementById('report').hidden &&
     document.getElementById('message').textContent.includes('This tab has no setup session')`});
   assert.equal(denied.result.value, true, "a fresh tab inherited the original tab's session");
@@ -263,7 +271,15 @@ try {
     console.log("The same browser tab still showed its report after setup and its helper stopped.");
   }
 } finally {
-  child.kill();
-  await stopped;
+  child.stdio[3].destroy();
+  child.stdio[4].destroy();
+  if (running()) child.kill();
+  if (!(await stoppedWithinDeadline())) {
+    if (running()) child.kill("SIGKILL");
+    if (!(await stoppedWithinDeadline())) {
+      child.unref();
+      throw new Error("Could not stop the disposable browser; its profile was retained");
+    }
+  }
   rmSync(profile, {recursive: true, force: true});
 }
