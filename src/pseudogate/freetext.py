@@ -104,12 +104,35 @@ def finds_names(finder) -> bool:
     return getattr(finder, "finds_names", True)
 
 
+_LAP_TIME = re.compile(
+    r"\b(?:(?P<phone>phone|telephone|tel\.?|mobile|cell(?:phone)?|fax)"
+    r"(?:[ \t]+(?:number|no\.?))?[ \t]+(?:#[ \t]*)?)?"
+    r"\d+:(?P<seconds>[0-5]\d\.\d{3})(?!\w|\.\d)",
+    re.IGNORECASE,
+)
+
+
+def _without_lap_phones(text: str, spans: list[Span]) -> list[Span]:
+    if ":" not in text or not any(span.kind == "PHONE" for span in spans):
+        return spans
+    # The regional recognizer can read the same decimal as a phone after a numbered label.
+    lap_seconds = {m.span("seconds") for m in _LAP_TIME.finditer(text) if not m["phone"]}
+    return [s for s in spans if s.kind != "PHONE" or (s.start, s.end) not in lap_seconds]
+
+
 class Detector(_Finder):
     def __init__(self, analyzer=None):
         self._analyzer = analyzer or _load_analyzer()
 
     def spans(self, text: str, entities: dict[str, str] = ENTITY_KINDS) -> list[Span]:
-        """Every span Presidio finds of the given entities, in token kinds, overlapping ones included."""
+        """Presidio spans in token kinds, excluding lap-time phone hits and retaining overlaps."""
+        return _without_lap_phones(text, self._analyze(text, entities))
+
+    def _cleaning_spans(self, text: str) -> list[Span]:
+        # A chunk can start after a lap time's colon, leaving its suffix without context.
+        return _without_lap_phones(text, _chunked_spans(text, self._analyze))
+
+    def _analyze(self, text: str, entities: dict[str, str]) -> list[Span]:
         try:
             found = self._analyzer.analyze(
                 text=text, language="en", entities=list(entities), score_threshold=MIN_SCORE
@@ -383,6 +406,14 @@ def chunks(text: str) -> list[tuple[int, int]]:
         start = _cut(text, end - 2 * CHUNK_OVERLAP, end - CHUNK_OVERLAP)
     pieces.append((start, len(text)))
     return pieces
+
+
+def _chunked_spans(text: str, find_spans) -> list[Span]:
+    return [
+        Span(start + span.start, start + span.end, span.kind)
+        for start, end in chunks(text)
+        for span in find_spans(text[start:end], CLEANING_ENTITY_KINDS)
+    ]
 
 
 def outside_tokens(spans, text: str) -> list:
@@ -883,9 +914,10 @@ class Cleaner:
             for match in pattern.finditer(text):
                 start, end = match.span("v") if "v" in pattern.groupindex else match.span()
                 found.append(Span(start, end, kind))
-        for start, end in chunks(text):
-            for span in self.detector.spans(text[start:end], CLEANING_ENTITY_KINDS):
-                found.append(Span(start + span.start, start + span.end, span.kind))
+        if isinstance(self.detector, Detector):
+            found.extend(self.detector._cleaning_spans(text))
+        else:
+            found.extend(_chunked_spans(text, self.detector.spans))
         contextual = contextual_spans(text, emails=(span for span in found if span.kind == "EMAIL"))
         if contextual:
             # A wide hit can sweep up a cue, as when an address recognizer treats an MRN as a ZIP.

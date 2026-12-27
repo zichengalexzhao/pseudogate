@@ -41,6 +41,7 @@ All notable changes to pseudogate are listed here. The format follows
 - Cleaned free text now tokenizes values after explicit birth-date, member ID, medical record and insurance ID cues. The cues leave an identical shipment date or ordinary order ID unchanged.
 - DuckDB queries can use backtick-quoted names when the installed DuckDB supports them. The same read-only and column protection rules apply as for double-quoted names.
 - The Postgres answer bench uses ISO dates in its direct session, so a non-ISO database default no longer makes date-to-text comparisons report a changed answer.
+- With Presidio, lap times such as `1:16.806` no longer produce phone tokens. Phone numbers written beside a lap time still do. Start with `--rescan` if an earlier scan marked a lap-time column for cleaning.
 - Explicit `detect: names` now applies name rules inside stored `JSON` and `JSONB`, keeping document structure, exact numbers, and whole-column labels. Read cleaned documents whole or page them with outermost `substr`; SQL cannot extract fields before cleaning. This does not mark text columns that hold serialized JSON.
 
 ## [0.4.0] - 2026-12-25
