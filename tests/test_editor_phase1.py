@@ -859,3 +859,112 @@ def test_phase1_withholds_exposure_when_a_safe_receipt_cannot_be_completed(
     assert audit.read_bytes() == b""
     assert all(value not in json.dumps(event) + str(failure.value) + caplog.text for value in (_CANARY, token))
     print(f"{fault}: protected row observed inside the backend; no result, receipt, or unsafe diagnostic delivered.")
+
+
+def test_phase1_selects_exact_catalog_identity_and_reports_only_known_access(
+    phase1, phase1_postgres, phase1_config, phase1_text_protection, tmp_path,
+):
+    # The pinned profile distinguishes two tables with one dotted label and keeps quoted case.
+    import psycopg
+
+    phase1_config.write_text(phase1_config.read_text() + 'schemas: [public, retail, retail.daily]\n')
+    first = {"schema": "retail.daily", "table": "Sales"}
+    second = {"schema": "retail", "table": "daily.Sales"}
+    email = "ana.farah@example.com"
+    token = expected_token("EMAIL", email)
+    audit = tmp_path / "receipts.jsonl"
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as owner:
+        owner.execute('CREATE SCHEMA "retail.daily"; CREATE SCHEMA retail')
+        try:
+            owner.execute('CREATE TABLE "retail.daily"."Sales" ("Code" integer, code integer, notes text[])')
+            owner.execute('CREATE TABLE retail."daily.Sales" (code integer)')
+            owner.execute('INSERT INTO "retail.daily"."Sales" VALUES (17, 33, %s)', [[f"Send the update to {email}."]])
+            owner.execute('INSERT INTO retail."daily.Sales" VALUES (42)')
+            owner.execute('GRANT USAGE ON SCHEMA "retail.daily", retail TO pseudogate_reader')
+            owner.execute('GRANT SELECT ON "retail.daily"."Sales", retail."daily.Sales" TO pseudogate_reader')
+            with _open_phase1(phase1, required_protection=phase1_text_protection, receipt_log=audit) as session:
+                catalog = session.schema(action_id=_action())
+                tables = [t for t in catalog["tables"] if t["table"] in (first, second)]
+                assert [t["table"] for t in tables] == [second, first]
+                assert {"name": "notes", "type": "ARRAY", "protection": "clean"} in tables[1]["columns"]
+                with pytest.raises(editor.Phase1Failure) as ambiguous:
+                    session.describe_table("retail.daily.Sales", action_id=_action())
+                refusal = _phase1_failure(phase1, ambiguous, "read", "unknown_table")
+                assert refusal["receipt"]["executed_sql"] == {"state": "unavailable", "reason": "not_applicable"}
+                samples = [session.describe_table(table, action_id=_action()) for table in (first, second)]
+                assert "| 17 | 33 |" in samples[0]["reply"]["text"]
+                assert "| 42 |" in samples[1]["reply"]["text"]
+                assert token in samples[0]["reply"]["text"] and email not in samples[0]["reply"]["text"]
+                for event, table in zip(samples, (first, second), strict=True):
+                    assert event["receipt"]["accessed_tables"] == {"state": "available", "value": [table]}
+                quoted = session.run_query('SELECT "Code" FROM "retail.daily"."Sales"', action_id=_action())
+                assert quoted["receipt"]["accessed_columns"] == {
+                    "state": "available", "value": [{"table": first, "column": "Code"}],
+                }
+                scoped = session.run_query('WITH unused AS (SELECT code FROM retail."daily.Sales") '
+                                           'SELECT "Code" FROM "retail.daily"."Sales"', action_id=_action())
+                assert "| 17 |" in scoped["reply"]["text"]
+                for key in ("accessed_tables", "accessed_columns", "protections"):
+                    assert scoped["receipt"][key] == {"state": "unavailable", "reason": "not_reported"}
+                assert scoped["receipt"]["executed_sql"]["state"] == "available"
+                closed = session.close(action_id=_action())
+            persisted = _audit_rows(audit)
+            events = [catalog, refusal, *samples, quoted, scoped]
+            schema, profile, _ = phase1
+            check_replay(schema, {**profile, "events": [session.opened, *events, closed]})
+            assert [(row["link"], row["receipt"]) for row in persisted] == [
+                (event["link"], event["receipt"]) for event in events
+            ]
+            assert email not in audit.read_text() and token not in audit.read_text()
+            print(json.dumps({"catalog": tables, "events": events, "audit": persisted}, sort_keys=True))
+        finally:
+            owner.execute('DROP SCHEMA "retail.daily" CASCADE; DROP SCHEMA retail CASCADE')
+
+
+@pytest.mark.parametrize("write_fault", ["os_error", "short_write"])
+def test_phase1_failed_append_cannot_commit_later_and_close_releases_the_file(
+    phase1, phase1_postgres, tmp_path, monkeypatch, write_fault,
+):
+    # A real descriptor write fails or writes a prefix. Neither may reappear after a later successful action.
+    import errno
+    import os
+
+    audit = tmp_path / "receipts.jsonl"
+    sql = "SELECT email FROM customers ORDER BY id"
+    write = os.write
+    descriptor = None
+    broken_action = _action()
+    recovered_action = _action()
+    with _open_phase1(phase1, receipt_log=audit) as session:
+        readonly = os.open(audit, os.O_RDONLY)
+        inode = os.fstat(readonly).st_ino
+
+        def fail_first_write(fd, data):
+            nonlocal descriptor
+            if descriptor is None and os.fstat(fd).st_ino == inode:
+                descriptor = fd
+                if write_fault == "os_error":
+                    return write(readonly, data)
+                return write(fd, data[:len(data) // 2])
+            return write(fd, data)
+
+        try:
+            with monkeypatch.context() as fault:
+                fault.setattr(os, "write", fail_first_write)
+                with pytest.raises(editor.Phase1Failure) as denied:
+                    session.run_query(sql, action_id=broken_action)
+            event = _phase1_failure(phase1, denied, "read", "gateway_error")
+            assert descriptor is not None and audit.read_bytes() == b""
+            assert event["link"]["action_id"] == broken_action and event["receipt"] is None and "reply" not in event
+            recovered = session.run_query(sql, action_id=recovered_action)
+            assert "EMAIL_" in recovered["reply"]["text"]
+            assert session.close(action_id=_action())["kind"] == "session_closed"
+            with pytest.raises(OSError) as descriptor_state:
+                os.fstat(descriptor)
+            assert descriptor_state.value.errno == errno.EBADF
+        finally:
+            os.close(readonly)
+    row, = _audit_rows(audit)
+    assert row["link"]["action_id"] == recovered_action and row["receipt"] == recovered["receipt"]
+    assert broken_action not in audit.read_text()
+    print(f"{write_fault}: the original action has no persisted success; the new action does; explicit close released the descriptor.")

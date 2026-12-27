@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import stat
 import time
 from collections.abc import Iterable
+from pathlib import Path
+from threading import Lock
 
 from sqlglot import Dialect
 from sqlglot.errors import TokenError
 from sqlglot.tokens import TokenType
 
-from .audit import Entry, _JsonLines
+from .audit import Entry
 from .catalog import Catalog, Column, Table
+from .detect import holds_text
 from .fakes import has_token
 
 
@@ -19,9 +25,46 @@ class ReceiptUnavailable(ValueError):
     pass
 
 
-class ReceiptLog(_JsonLines):
+class ReceiptLog:
+    # Several sessions in one trusted host can share a destination. Serialize the append
+    # and any short-write rollback so an incomplete record cannot damage the next one.
+    _lock = Lock()
+
+    def __init__(self, path: str | Path):
+        flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("The receipt log must be a regular file.")
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd: int | None = fd
+
     def write_event(self, event: dict) -> None:
         self._append({key: event[key] for key in ("kind", "operation", "link", "receipt", "failure") if key in event})
+
+    def _append(self, fields: dict) -> None:
+        line = (json.dumps(fields, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        with self._lock:
+            fd = self._fd
+            if fd is None:
+                raise ValueError("The receipt log is closed.")
+            size = os.lseek(fd, 0, os.SEEK_END)
+            if size:
+                os.lseek(fd, -1, os.SEEK_END)
+                if os.read(fd, 1) != b"\n":
+                    raise OSError("The receipt log ends in an incomplete record.")
+            # No buffered retry can turn a withheld reply into a later successful receipt.
+            if os.write(fd, line) != len(line):
+                os.ftruncate(fd, size)
+                raise OSError("The receipt log write was incomplete.")
+
+    def close(self) -> None:
+        with self._lock:
+            fd, self._fd = self._fd, None
+            if fd is not None:
+                os.close(fd)
 
 
 def _identifier(value: str) -> str:
@@ -39,7 +82,7 @@ def _table(table: Table) -> dict:
 def _catalog_protection(column: Column, clean_text: bool) -> str:
     if column.kind:
         return "token"
-    if column.clean_text or (clean_text and any(word in column.type for word in ("text", "char", "json", "USER-DEFINED"))):
+    if column.clean_text or (clean_text and holds_text(column.type)):
         return "clean"
     return "as_configured"
 
@@ -129,20 +172,16 @@ def make_receipt(entry: Entry, *, catalog: bool, code: str | None, cleans_all_te
     elif all(completed for _, completed in entry.executions):
         executed = [_sql_shape(query.sql) for query, _ in entry.executions]
         receipt["executed_sql"] = _available(executed) if all(executed) else _unavailable("withheld")
-        tables = {(table.schema, table.name): _table(table) for query, _ in entry.executions for table in query.tables}
-        receipt["accessed_tables"] = _available(list(tables.values()))
-        # The clean-text search's preliminary read can include copied predicates with no column
-        # lineage of their own. Do not report a partial column or protection list as complete.
-        if len(entry.executions) == 1 and (query := entry.executions[0][0]) is entry.query and not query.searches:
-            columns = list(_references(query.columns))
-            parts = list(_references(query.parts))
-            accessed = {(ref["table"]["schema"], ref["table"]["table"], ref["column"]): ref for ref, _ in columns + parts}
-            receipt["accessed_columns"] = _available(list(accessed.values()))
-            if not cleans_all_text and query.text_columns == frozenset():
-                receipt["protections"] = _available(
-                    [{**ref, "method": "token"} for ref, column in columns if column.kind]
-                    + [{**ref, "method": "mask"} for ref, _ in parts]
-                )
+        if len(entry.executions) == 1:
+            query = entry.executions[0][0]
+            if query.observed_columns is not None and not query.searches:
+                columns = list(_references(query.observed_columns))
+                receipt["accessed_tables"] = _available([_table(table) for table in query.tables])
+                receipt["accessed_columns"] = _available([ref for ref, _ in columns])
+                if not cleans_all_text and query.text_columns == frozenset():
+                    receipt["protections"] = _available(
+                        [{**ref, "method": "token"} for ref, column in columns if column.kind]
+                    )
     else:
         # A driver call that failed does not confirm that a statement reached PostgreSQL.
         receipt["executed_sql"] = _unavailable("not_reported")

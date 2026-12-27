@@ -1769,6 +1769,12 @@ it. An unsuccessful reply has `ok: false`, `reason` (the gateway refusal code, o
 refusal through another connection. `EditorStartupError` means the editor cannot
 start its gateway. Close the context only after calls have finished.
 
+For configured PostgreSQL, `open_phase1` is a separate trusted interface with
+structured catalog, read and failure events. Its optional `receipt_log` path keeps
+row-free JSON Lines receipts apart from the protected results and the legacy audit.
+Use the [PostgreSQL Phase 1 profile](docs/editor-phase1.md) to verify compatibility
+and configure receipt storage. The external MCP tools are unchanged.
+
 `pseudogate.editor_person` is a separate v1 import for the trusted person's code,
 not an agent tool. It advertises `bounded_duckdb_read`, `pattern_cleaning` and
 `known_value_token` in `CAPABILITIES`:

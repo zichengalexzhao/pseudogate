@@ -287,14 +287,19 @@ class Gateway:
         return self._reply("\n".join(lines), shown)
 
     def describe_table(
-        self, table: str, client: str | None = None, user: dict | None = None, *, clean_table_notes: bool = False,
-        entry: Entry | None = None,
+        self, table: str | tuple[str, str], client: str | None = None, user: dict | None = None, *,
+        clean_table_notes: bool = False, entry: Entry | None = None,
     ) -> str:
+        def find(catalog: Catalog) -> Table | None:
+            if isinstance(table, tuple) or (entry is not None and entry.executions is not None):
+                return catalog.find_exact(table)
+            return catalog.find(table)
+
         catalog = self.catalog
-        found = catalog.find(table)
+        found = find(catalog)
         if found is None and _OnDemand(self).reloaded(catalog):
             catalog = self.catalog
-            found = catalog.find(table)
+            found = find(catalog)
         if found is None:
             logger.info("describe_table refused reason=unknown-table")
             raise GatewayError(
@@ -528,6 +533,7 @@ class Gateway:
                         phi=self.phi,
                         search_words=self.search,
                         searchable=self.searchable,
+                        observe_access=entry.executions is not None,
                     )
                 except Refused as refusal:
                     if refusal.reason in ("unknown-table", "unknown-column") and on_demand.reloaded(catalog):

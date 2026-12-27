@@ -112,18 +112,18 @@ def token_kinds(rows: list[tuple]) -> set[str]:
     return kinds
 
 
-class _JsonLines:
-    """Appends and flushes one JSON line at a time, safe across threads."""
+class AuditLog:
+    """Appends lines to a file, one write and flush per query, safe across threads."""
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
-        # Audit files can describe private activity, even when the SQL and rows are withheld.
+        # A new file is readable by its owner only: the SQL an agent sends can quote a value it was told.
         descriptor = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         self._file = os.fdopen(descriptor, "a", encoding="utf-8")
         self._lock = threading.Lock()
 
-    def _append(self, fields: dict) -> None:
-        line = json.dumps(fields, ensure_ascii=False)
+    def write(self, entry: Entry) -> None:
+        line = json.dumps(entry.fields(), ensure_ascii=False)
         with self._lock:
             self._file.write(line + "\n")
             self._file.flush()
@@ -131,8 +131,3 @@ class _JsonLines:
     def close(self) -> None:
         with self._lock:
             self._file.close()
-
-
-class AuditLog(_JsonLines):
-    def write(self, entry: Entry) -> None:
-        self._append(entry.fields())

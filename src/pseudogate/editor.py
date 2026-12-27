@@ -184,6 +184,11 @@ class ProtectionState(TypedDict):
     owner_exemptions: _EmptyExemptions
 
 
+class _TableRef(TypedDict):
+    schema: str
+    table: str
+
+
 class _Link(TypedDict):
     session_id: str | None
     turn_id: str | None
@@ -260,16 +265,16 @@ class Phase1Session:
 
     def __init__(
         self, gateway: _Gateway, settings: Settings, protection: ProtectionState, action_id: str,
-        receipt_log: _editor_receipt.ReceiptLog | None,
+        receipt_log: str | Path | None,
     ):
         self.__gateway: _Gateway | None = gateway
         self.__settings = settings
         self.__protection = protection
         self.__action_id = action_id
-        self.__receipt_log = receipt_log
         self.__session_id = f"ses_{uuid4().hex}"
         self.__lock = Lock()
         self.__closing = Event()
+        self.__receipt_log = None if receipt_log is None else _editor_receipt.ReceiptLog(receipt_log)
 
     @property
     def opened(self) -> dict:
@@ -281,13 +286,22 @@ class Phase1Session:
     def schema(self, *, action_id: str, turn_id: str | None = None) -> dict:
         return self._call("catalog", "schema", action_id, turn_id)
 
-    def describe_table(self, table: str, *, action_id: str, turn_id: str | None = None) -> dict:
-        return self._call("read", "describe_table", action_id, turn_id, table)
+    def describe_table(self, table: str | _TableRef, *, action_id: str, turn_id: str | None = None) -> dict:
+        ref: str | tuple[str, str] = ""
+        if isinstance(table, str):
+            ref = table
+        elif (isinstance(table, dict) and table.keys() == {"schema", "table"}
+              and isinstance(table["schema"], str) and isinstance(table["table"], str)):
+            ref = (table["schema"], table["table"])
+        return self._call("read", "describe_table", action_id, turn_id, table=ref)
 
     def run_query(self, sql: str, *, action_id: str, turn_id: str | None = None) -> dict:
-        return self._call("read", "run_query", action_id, turn_id, sql)
+        return self._call("read", "run_query", action_id, turn_id, sql=sql)
 
-    def _call(self, operation: _Operation, tool: str, action_id: str, turn_id: str | None, *args: str) -> dict:
+    def _call(
+        self, operation: _Operation, tool: str, action_id: str, turn_id: str | None, *,
+        sql: str = "", table: str | tuple[str, str] = "",
+    ) -> dict:
         with self.__lock:
             gateway = self.__gateway
             if gateway is None or self.__closing.is_set():
@@ -295,7 +309,7 @@ class Phase1Session:
             link = _link(action_id, self.__session_id, turn_id, read=operation == "read")
             if gateway.audit is not None:
                 raise Phase1Failure(operation, link, "protection_unavailable")
-            entry = Entry(tool, args[0] if tool == "run_query" else None, executions=[])
+            entry = Entry(tool, sql if tool == "run_query" else None, executions=[])
             code = None
             unsafe_metadata = False
             try:
@@ -310,9 +324,9 @@ class Phase1Session:
                 else:
                     with _without_parser_diagnostics():
                         if tool == "run_query":
-                            reply = gateway.run_query(*args, entry=entry)
+                            reply = gateway.run_query(sql, entry=entry)
                         else:
-                            reply = gateway.describe_table(*args, clean_table_notes=True, entry=entry)
+                            reply = gateway.describe_table(table, clean_table_notes=True, entry=entry)
                     payload = {"kind": "protected_read", "reply": {"ok": True, "text": reply}}
                 if code is None and _protection(gateway, self.__settings) != self.__protection:
                     code = "protection_unavailable"
@@ -358,7 +372,7 @@ class Phase1Session:
         link = _link(action_id, self.__session_id)
         self.__closing.set()
         with self.__lock:
-            if self.__gateway is None:
+            if self.__gateway is None and self.__receipt_log is None:
                 raise Phase1Failure("close", link, "session_closed")
             try:
                 self._close_locked()
@@ -367,9 +381,17 @@ class Phase1Session:
         return {"kind": "session_closed", "link": link}
 
     def _close_locked(self) -> None:
-        if self.__gateway is not None:
-            _close_phase1_gateway(self.__gateway)
-            self.__gateway = None
+        try:
+            if self.__gateway is not None:
+                _close_phase1_gateway(self.__gateway)
+                self.__gateway = None
+        finally:
+            if self.__receipt_log is not None:
+                log, self.__receipt_log = self.__receipt_log, None
+                try:
+                    log.close()
+                except OSError:
+                    raise RuntimeError("The Phase 1 editor could not close its receipt log.") from None
 
     def _cleanup(self) -> None:
         self.__closing.set()
@@ -427,7 +449,6 @@ def open_phase1(
         code = "source_unavailable" if type(error).__module__.startswith("psycopg") else "gateway_error"
         raise Phase1Failure("open", link, code) from None
     session = None
-    log = None
     failed = False
     try:
         protection = _protection(gateway, settings)
@@ -438,12 +459,10 @@ def open_phase1(
         except Exception as error:
             _logger.error("Phase 1 editor startup failed: %s", type(error).__name__)
             raise Phase1Failure("open", link, "gateway_error") from None
-        if receipt_log is not None:
-            try:
-                log = _editor_receipt.ReceiptLog(receipt_log)
-            except (OSError, ValueError):
-                raise Phase1Failure("open", link, "gateway_error") from None
-        session = Phase1Session(gateway, settings, protection, action_id, log)
+        try:
+            session = Phase1Session(gateway, settings, protection, action_id, receipt_log)
+        except (OSError, ValueError):
+            raise Phase1Failure("open", link, "gateway_error") from None
         yield session
     except BaseException:
         failed = True
@@ -457,10 +476,3 @@ def open_phase1(
         except RuntimeError:
             if not failed:
                 raise
-        finally:
-            if log is not None:
-                try:
-                    log.close()
-                except (OSError, ValueError):
-                    if not failed:
-                        raise RuntimeError("The Phase 1 editor could not close its receipt log.") from None

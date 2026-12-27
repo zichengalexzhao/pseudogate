@@ -72,8 +72,9 @@ cleaner the Gateway can start. It will not admit value-scan configurations that 
 name-only decisions after an unavailable sample, PHI, `public` exemptions or the legacy
 SQL-retaining audit log. It does not disable an owner's audit to open a session. A trusted
 caller can pass a separate local `receipt_log` path to `open_phase1` for JSON Lines persistence.
-No file is written by default. When configured, Gateway flushes each safe activity record
-before releasing its event. A receipt or write failure withholds the result. To
+Use a regular file owned by one trusted host; sessions in that host may share it. No file is
+written by default. When configured, Gateway writes each safe activity record before releasing
+its event. A receipt or write failure withholds the result. Explicit close releases the file. To
 investigate a connection or configuration problem, run the existing `pseudogate check`
 in the operator's terminal; its detailed diagnostics do not go in the shared event.
 
@@ -81,8 +82,10 @@ Pass a fresh opaque action ID to open, catalog, query or close; catalog and read
 an opaque turn ID. `session.opened` and explicit `session.close` return lifecycle events.
 Exiting the context also drains resources, without creating an action event. `session.schema`
 returns a `catalog` event with vetted tables and visible columns, not descriptions or samples.
-`session.run_query` and `session.describe_table` return `protected_read` events. The latter
-can read a protected sample, including cleaned table notes when text cleaning is enabled.
+`session.run_query` and `session.describe_table` return `protected_read` events. Pass the
+catalog's `{"schema": "…", "table": "…"}` object to `describe_table` for an exact protected
+sample. It accepts an exact bare name or display label only if that string matches one table.
+Sample replies include cleaned table notes when text cleaning is enabled.
 The `reply` holds the checked result; the receipt is separate. `Phase1Failure.event` has a
 fixed code and next step, plus a receipt only when it can be safely built and, if configured,
 written. Do not use legacy error text as a fallback. A lost PostgreSQL connection revokes the handle, including its cached
@@ -177,8 +180,10 @@ Each measurement has either `state: available` and a typed `value`, or
 `unsupported` when the backend cannot supply it. Zero, `false`, and an observed empty
 list are not missing data. Accessed tables and columns are vetted references for
 observed accesses, not inferred from SQL that did not run. Record applied protections,
-not requested ones. `row_count` counts rows delivered in a protected reply, `truncated`
-describes that reply and `elapsed_ms` is elapsed milliseconds for the Gateway operation.
+not requested ones. The runtime reports known references for direct reads; scopes where the
+executed rewrite does not establish catalog access stay `not_reported`. `row_count` counts
+rows delivered in a protected reply, `truncated` describes that reply and `elapsed_ms` is
+elapsed milliseconds for the Gateway operation.
 `executed_sql` may describe multiple executed statements, in execution order, only if
 all can be safely shown. Bytes and cost are available only when measured or reported;
 no estimation from time or rows. Cost uses a decimal string and currency. The replay's
