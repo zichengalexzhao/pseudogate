@@ -346,7 +346,7 @@ def contextual_spans(text: str, *, emails: Iterable[Span] = ()) -> list[tuple[tu
     return found
 
 
-# Outside broad content policy, field-shaped JSON keys are kept; other keys are cleaned like values.
+# When the walker does not inspect every key, field-shaped JSON keys are kept; other keys are cleaned.
 _FIELD_NAME = re.compile(r"[@$]?[A-Za-z_][A-Za-z0-9_.:-]{0,63}")
 
 # Words of a person's name: letters, with apostrophes and hyphens inside (O'Neil, Weber-Ruiz).
