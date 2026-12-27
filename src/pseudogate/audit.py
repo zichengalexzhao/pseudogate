@@ -48,6 +48,9 @@ class Entry:
     token: str | None = None  # the token a reveal lookup looks for; never the value it finds
     # The query that read each searched column whole before a keyword search on cleaned text.
     search_sql: list[str] = field(default_factory=list)
+    # The trusted editor needs actual backend dispatches, not a rewrite that may still be refused.
+    # Keep this off the legacy audit projection. The flag means the backend returned a result.
+    executions: list[tuple[Rewritten, bool]] | None = None
     at: datetime.datetime = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
     started: float = field(default_factory=time.monotonic)
 
@@ -109,18 +112,18 @@ def token_kinds(rows: list[tuple]) -> set[str]:
     return kinds
 
 
-class AuditLog:
-    """Appends lines to a file, one write and flush per query, safe across threads."""
+class _JsonLines:
+    """Appends and flushes one JSON line at a time, safe across threads."""
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
-        # A new file is readable by its owner only: the SQL an agent sends can quote a value it was told.
+        # Audit files can describe private activity, even when the SQL and rows are withheld.
         descriptor = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         self._file = os.fdopen(descriptor, "a", encoding="utf-8")
         self._lock = threading.Lock()
 
-    def write(self, entry: Entry) -> None:
-        line = json.dumps(entry.fields(), ensure_ascii=False)
+    def _append(self, fields: dict) -> None:
+        line = json.dumps(fields, ensure_ascii=False)
         with self._lock:
             self._file.write(line + "\n")
             self._file.flush()
@@ -128,3 +131,8 @@ class AuditLog:
     def close(self) -> None:
         with self._lock:
             self._file.close()
+
+
+class AuditLog(_JsonLines):
+    def write(self, entry: Entry) -> None:
+        self._append(entry.fields())

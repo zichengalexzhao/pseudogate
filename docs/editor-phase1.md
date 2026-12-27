@@ -1,8 +1,7 @@
 # PostgreSQL Phase 1 editor contract
 
-This fixture-backed contract describes the complete Phase 1 profile. The partial runtime
-below does not advertise profile support. The existing `pseudogate.editor` API stays at version 1, with
-its four MCP methods and unchanged replies. `pseudogate.editor_person` and `studio-v1` flow, resolver,
+This fixture-backed contract describes the PostgreSQL Phase 1 profile. The existing
+`pseudogate.editor` API stays at version 1, with its four MCP methods and unchanged replies. `pseudogate.editor_person` and `studio-v1` flow, resolver,
 local page and SVG exports are separate contracts. PostgreSQL is the only engine in this
 profile. There is no raw PostgreSQL person reader: both person and agent previews use
 protected reads. The MCP server does not depend on Studio or this profile.
@@ -52,38 +51,41 @@ if it breaks that API), not an edit to the v1 contract or its pins.
 | Published PyPI `0.4.0` | Clean synthetic stdio check served four tools and denied a write. | Lacks both editor modules; incompatible. |
 | Earlier Gateway source with editor API v1 | Existing MCP contract; no Studio dependency. | Legacy tools and person API only. The historical Studio wire replay is not installed-package proof. |
 | PostgreSQL Phase 1 schema and replay | No MCP change. | Defines the additive interface; not a running implementation or a wheel. |
-| Gateway source with the trusted PostgreSQL session subset | No MCP change. | Allows isolated lifecycle and failure checks only. It does not advertise the complete profile or qualify a wheel. |
+| Gateway source with the trusted PostgreSQL profile | No MCP change. | Exposes the profile capabilities and runtime envelopes. Source alone does not qualify an installed wheel. |
 | `studio-v1` flow/page artifact | Not part of MCP. | Separate compatibility and package qualification; it cannot satisfy the editor profile. |
 | Qualified installed candidate | Must verify standalone clean install and external MCP independently. | Requires exact build pins, supported profile and both-repository integration proof. Not yet verified for this profile. |
 | Released compatible pair | Recheck the actual released package in a clean install. | Repeat the installed Studio journey on the released artifact. Clean desktop, live provider and independent user proof remain separate. |
 
-## Trusted PostgreSQL session subset
+## Trusted PostgreSQL session
 
-The trusted integration entry point `open_phase1` checks the requested profile, versions,
-engine and capability set before resolving the source. The partial implementation does
-not add an advertised profile or capability list. Full profile negotiation fails until
-`protected_catalog`, `protected_read` and `activity_receipts` have their structured success
-events and receipts. Do not substitute the fixture or legacy tooling for any of them.
+The installed `pseudogate.editor` module exposes `PHASE1_PROFILE`, `PHASE1_PROFILE_VERSION`,
+`PHASE1_ENGINE` and `PHASE1_CAPABILITIES` separately from `API_VERSION` and the legacy
+`CAPABILITIES`. `open_phase1` checks the requested profile, versions, engine and capability
+set before resolving the source. Require all six capabilities in the pinned fixture for
+Phase 1. Neither these Python constants alone nor a fixture replay qualifies a package.
 
 Pass `open_phase1` the owner-approved Gateway configuration and the required effective
 `ProtectionState`, using the `protection` shape below. The session checks the state for
-an exact match; it does not rewrite settings or lower a floor. This subset supports
+an exact match; it does not rewrite settings or lower a floor. The runtime supports
 explicit `detect: names` or `detect: off`, regular or strict mode, and the effective
 cleaner the Gateway can start. It will not admit value-scan configurations that can serve
 name-only decisions after an unavailable sample, PHI, `public` exemptions or the legacy
-SQL-retaining audit log. It does not disable an owner's audit to open a session. To
+SQL-retaining audit log. It does not disable an owner's audit to open a session. A trusted
+caller can pass a separate local `receipt_log` path to `open_phase1` for JSON Lines persistence.
+No file is written by default. When configured, Gateway flushes each safe activity record
+before releasing its event. A receipt or write failure withholds the result. To
 investigate a connection or configuration problem, run the existing `pseudogate check`
 in the operator's terminal; its detailed diagnostics do not go in the shared event.
 
-Pass a fresh opaque action ID to open, query or close; reads can include a turn ID.
-`session.opened` and explicit `session.close` return lifecycle events. Exiting the context
-also drains resources, without creating an action event. `schema`, `describe_table` and
-`run_query` use the same Gateway checking, read-only policy and budgets. Table notes use the
-configured text cleaner, and the subset does not open a second connection for schema hints.
-These calls return checked reply text, not full catalog or read events. `describe_table` can read a protected
-sample, so its failures are read failures. A `Phase1Failure` provides an `event` with only
-an opaque link, fixed code, fixed next step and `receipt: null`. Do not use legacy error
-text as a fallback. A lost PostgreSQL connection revokes the handle, including its cached
+Pass a fresh opaque action ID to open, catalog, query or close; catalog and reads can include
+an opaque turn ID. `session.opened` and explicit `session.close` return lifecycle events.
+Exiting the context also drains resources, without creating an action event. `session.schema`
+returns a `catalog` event with vetted tables and visible columns, not descriptions or samples.
+`session.run_query` and `session.describe_table` return `protected_read` events. The latter
+can read a protected sample, including cleaned table notes when text cleaning is enabled.
+The `reply` holds the checked result; the receipt is separate. `Phase1Failure.event` has a
+fixed code and next step, plus a receipt only when it can be safely built and, if configured,
+written. Do not use legacy error text as a fallback. A lost PostgreSQL connection revokes the handle, including its cached
 catalog; the old handle does not reconnect. Close and explicitly reopen to recheck protection
 and create a fresh session. Close and reopen before changing the trusted connection or policy.
 
@@ -152,8 +154,10 @@ It is not durable history, audit content, a diagnostic or default provider conte
 structural displays, never execution inputs. Do not copy comments, literals (including
 numbers and tokens), bind values, hash/pad material or unvetted identifiers. Do not treat
 normalization, SQL parsing or ordinary pattern cleaning as sufficient to authorize a
-display. When no safe display can be built, especially for unparsed or refused input,
-mark it `withheld`; never fall back to raw SQL. A safe receipt is not approval to attach
+display. The runtime builds a `SQL shape:` display from fixed SQL structural tokens and
+placeholders. Neither identifiers nor literal text ever come from that token stream. Exact
+vetted catalog names are carried separately. When no safe display can be built, especially
+for unparsed or refused input, mark it `withheld`; never fall back to raw SQL. A safe receipt is not approval to attach
 SQL to a provider request.
 
 A `metadata` receipt distinguishes catalog reads from query execution. It does not claim
@@ -180,7 +184,10 @@ all can be safely shown. Bytes and cost are available only when measured or repo
 no estimation from time or rows. Cost uses a decimal string and currency. The replay's
 receipt values illustrate the contract; they are not measurements from a live run.
 
-Gateway retains only vetted, row-free audit metadata. Studio may retain the vetted
+The Phase 1 JSON Lines log retains the exact activity link, row-free receipt and fixed
+failure code where applicable. It never serializes the legacy audit entry or the protected
+reply. It does not backfill reads from a failed dispatch or incomplete search metadata.
+The standalone legacy audit option is unchanged and may retain raw SQL. Studio may retain the vetted
 receipt and a separate, explicitly allowed snapshot of what the provider actually
 received, under its local retention policy. Neither may retain raw replies, raw SQL,
 unvetted context, human rows, credentials, keys or model reasoning in logs. Keep

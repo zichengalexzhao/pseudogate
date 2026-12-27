@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -16,7 +17,8 @@ from uuid import uuid4
 
 from sqlglot.errors import TokenError
 
-from . import cli as _cli
+from . import _editor_receipt, cli as _cli
+from .audit import Entry
 from .backends import DatabaseError, PostgresLimitsError, UnsafeRoleError
 from .config import Settings, load_settings
 from .connection import ConnectionNameError as _ConnectionNameError
@@ -31,6 +33,7 @@ from .server import _editor_tool_specs
 
 __all__ = [
     "API_VERSION", "CAPABILITIES", "EditorGateway", "EditorStartupError", "ToolReply", "open_gateway",
+    "PHASE1_PROFILE", "PHASE1_PROFILE_VERSION", "PHASE1_ENGINE", "PHASE1_CAPABILITIES",
     "Phase1Failure", "Phase1Session", "ProtectionState", "open_phase1",
 ]
 
@@ -138,10 +141,13 @@ def open_gateway(*, config: str | Path | None = None) -> Iterator[EditorGateway]
         yield editor
 
 
-_PHASE1_PROFILE = "editor-postgres-phase1"
-_PHASE1_VERSION = 1
-_PHASE1_ENGINE = "postgres"
-_PHASE1_IMPLEMENTED = ("configured_session", "protection_state", "structured_failure")
+PHASE1_PROFILE = "editor-postgres-phase1"
+PHASE1_PROFILE_VERSION = 1
+PHASE1_ENGINE = "postgres"
+PHASE1_CAPABILITIES = (
+    "configured_session", "protection_state", "protected_catalog", "protected_read",
+    "structured_failure", "activity_receipts",
+)
 
 _NEXT_STEP = {
     "incompatible_profile": "install_compatible_build",
@@ -197,11 +203,11 @@ def _link(action_id: str, session_id: str | None = None, turn_id: str | None = N
 class Phase1Failure(RuntimeError):
     """A fixed contract failure. Driver and legacy tool messages are not part of the event."""
 
-    def __init__(self, operation: _Operation, link: _Link, code: str):
+    def __init__(self, operation: _Operation, link: _Link, code: str, *, receipt: dict | None = None):
         code = code if code in _NEXT_STEP else "gateway_error"
         super().__init__(code)
         self.event = {"kind": "failed", "operation": operation, "link": link,
-                      "failure": {"code": code, "next_step": _NEXT_STEP[code]}, "receipt": None}
+                      "failure": {"code": code, "next_step": _NEXT_STEP[code]}, "receipt": receipt}
 
 
 def _protection(gateway: _Gateway, settings: Settings) -> ProtectionState:
@@ -252,11 +258,15 @@ def _close_phase1_gateway(gateway: _Gateway) -> None:
 class Phase1Session:
     """A configured, serial trusted handle. Close waits for an admitted call; it is not cancel."""
 
-    def __init__(self, gateway: _Gateway, settings: Settings, protection: ProtectionState, action_id: str):
+    def __init__(
+        self, gateway: _Gateway, settings: Settings, protection: ProtectionState, action_id: str,
+        receipt_log: _editor_receipt.ReceiptLog | None,
+    ):
         self.__gateway: _Gateway | None = gateway
         self.__settings = settings
         self.__protection = protection
         self.__action_id = action_id
+        self.__receipt_log = receipt_log
         self.__session_id = f"ses_{uuid4().hex}"
         self.__lock = Lock()
         self.__closing = Event()
@@ -264,53 +274,85 @@ class Phase1Session:
     @property
     def opened(self) -> dict:
         return {"kind": "session_opened", "link": _link(self.__action_id, self.__session_id),
-                "source": {"engine": _PHASE1_ENGINE, "state": "configured"},
+                "source": {"engine": PHASE1_ENGINE, "state": "configured"},
                 "protection": {**self.__protection, "text_cleaning": self.__protection["text_cleaning"].copy(),
                                "owner_exemptions": {"state": "available", "value": []}}}
 
-    def schema(self, *, action_id: str, turn_id: str | None = None) -> _Success:
+    def schema(self, *, action_id: str, turn_id: str | None = None) -> dict:
         return self._call("catalog", "schema", action_id, turn_id)
 
-    def describe_table(self, table: str, *, action_id: str, turn_id: str | None = None) -> _Success:
+    def describe_table(self, table: str, *, action_id: str, turn_id: str | None = None) -> dict:
         return self._call("read", "describe_table", action_id, turn_id, table)
 
-    def run_query(self, sql: str, *, action_id: str, turn_id: str | None = None) -> _Success:
+    def run_query(self, sql: str, *, action_id: str, turn_id: str | None = None) -> dict:
         return self._call("read", "run_query", action_id, turn_id, sql)
 
-    def _call(self, operation: _Operation, tool: str, action_id: str, turn_id: str | None, *args: str) -> _Success:
+    def _call(self, operation: _Operation, tool: str, action_id: str, turn_id: str | None, *args: str) -> dict:
         with self.__lock:
             gateway = self.__gateway
             if gateway is None or self.__closing.is_set():
                 raise Phase1Failure(operation, _link(action_id, self.__session_id, turn_id), "session_closed")
             link = _link(action_id, self.__session_id, turn_id, read=operation == "read")
-            if _protection(gateway, self.__settings) != self.__protection:
+            if gateway.audit is not None:
                 raise Phase1Failure(operation, link, "protection_unavailable")
+            entry = Entry(tool, args[0] if tool == "run_query" else None, executions=[])
+            code = None
+            unsafe_metadata = False
             try:
-                # Only schema can return cached data without touching PostgreSQL.
-                if tool == "schema":
+                if _protection(gateway, self.__settings) != self.__protection:
+                    code = "protection_unavailable"
+                elif operation == "catalog":
+                    # The cached catalog must not survive a lost PostgreSQL session.
                     gateway.backend.check_connection()
-                with _without_parser_diagnostics():
-                    if tool == "run_query":
-                        reply = gateway.run_query(*args)
-                    else:
-                        reply = _CALLS[tool](gateway, *args, clean_table_notes=True)
+                    payload = {"kind": "catalog", "tables": _editor_receipt.catalog_tables(
+                        gateway.catalog, clean_text=gateway.cleaner is not None,
+                    )}
+                else:
+                    with _without_parser_diagnostics():
+                        if tool == "run_query":
+                            reply = gateway.run_query(*args, entry=entry)
+                        else:
+                            reply = gateway.describe_table(*args, clean_table_notes=True, entry=entry)
+                    payload = {"kind": "protected_read", "reply": {"ok": True, "text": reply}}
+                if code is None and _protection(gateway, self.__settings) != self.__protection:
+                    code = "protection_unavailable"
             except TokenError:
                 code = "invalid_sql"
+            except _editor_receipt.ReceiptUnavailable:
+                unsafe_metadata = True
             except _GatewayError as error:
                 code = error.editor_code or _REFUSAL_CODE.get(error.reason, "gateway_error")
             except DatabaseError as error:
                 code = error.editor_code or "gateway_error"
-            except Exception as error:
-                _logger.error("Phase 1 editor %s failed: %s", tool, type(error).__name__)
+            except Exception:
+                _logger.error("Phase 1 editor %s failed", tool)
                 code = "gateway_error"
-            else:
-                if _protection(gateway, self.__settings) != self.__protection:
-                    raise Phase1Failure(operation, link, "protection_unavailable")
-                return {"ok": True, "text": reply}
+            if unsafe_metadata:
+                raise Phase1Failure(operation, link, "protection_unavailable")
             if code == "source_unavailable" or gateway.backend.connection_closed:
                 self.__closing.set()
                 code = "source_unavailable"
-            raise Phase1Failure(operation, link, code)
+
+            try:
+                receipt = _editor_receipt.make_receipt(
+                    entry, catalog=operation == "catalog", code=code, cleans_all_text=gateway.cleaner is not None,
+                )
+                if not receipt:
+                    raise _editor_receipt.ReceiptUnavailable("A receipt is required.")
+                failure = Phase1Failure(operation, link, code, receipt=receipt) if code is not None else None
+                event = failure.event if failure is not None else {**payload, "link": link, "receipt": receipt}
+                metadata = {key: value for key, value in event.items() if key != "reply"}
+                gateway._checked(json.dumps(metadata, allow_nan=False, ensure_ascii=False))
+                if self.__receipt_log is not None:
+                    self.__receipt_log.write_event(event)
+            except Exception:
+                _logger.error("Phase 1 editor could not complete a safe activity receipt")
+                event = None
+            if event is None:
+                raise Phase1Failure(operation, link, "gateway_error")
+            if failure is not None:
+                raise failure
+            return event
 
     def close(self, *, action_id: str) -> dict:
         link = _link(action_id, self.__session_id)
@@ -338,20 +380,20 @@ class Phase1Session:
 @contextmanager
 def open_phase1(
     *, action_id: str, required_protection: ProtectionState, required_capabilities: Collection[str],
-    config: str | Path | None = None, profile: str = _PHASE1_PROFILE, profile_version: int = _PHASE1_VERSION,
-    editor_api_version: int = API_VERSION, engine: str = _PHASE1_ENGINE,
+    config: str | Path | None = None, profile: str = PHASE1_PROFILE, profile_version: int = PHASE1_PROFILE_VERSION,
+    editor_api_version: int = API_VERSION, engine: str = PHASE1_ENGINE, receipt_log: str | Path | None = None,
 ) -> Iterator[Phase1Session]:
-    """Admit only the implemented profile slice and the owner's exact effective protection.
+    """Admit the PostgreSQL profile and require the owner's exact effective protection.
 
     Configuration comes from the same trusted inputs as open_gateway. For a refusal's
     connection or configuration details, use the existing terminal `pseudogate check`.
     """
     link = _link(action_id)
     if (
-        profile != _PHASE1_PROFILE or engine != _PHASE1_ENGINE
-        or type(profile_version) is not int or profile_version != _PHASE1_VERSION
+        profile != PHASE1_PROFILE or engine != PHASE1_ENGINE
+        or type(profile_version) is not int or profile_version != PHASE1_PROFILE_VERSION
         or type(editor_api_version) is not int or editor_api_version != API_VERSION
-        or not set(required_capabilities).issubset(_PHASE1_IMPLEMENTED)
+        or not set(required_capabilities).issubset(PHASE1_CAPABILITIES)
     ):
         raise Phase1Failure("negotiate", link, "incompatible_profile")
     args = _cli.parse_args([])
@@ -363,7 +405,7 @@ def open_phase1(
         raise Phase1Failure("open", link, "source_unavailable") from None
     if source is None:
         raise Phase1Failure("open", link, "source_unavailable")
-    if source.kind != _PHASE1_ENGINE:
+    if source.kind != PHASE1_ENGINE:
         raise Phase1Failure("open", link, "incompatible_profile")
     try:
         settings = load_settings(args.config)
@@ -385,6 +427,7 @@ def open_phase1(
         code = "source_unavailable" if type(error).__module__.startswith("psycopg") else "gateway_error"
         raise Phase1Failure("open", link, code) from None
     session = None
+    log = None
     failed = False
     try:
         protection = _protection(gateway, settings)
@@ -395,7 +438,12 @@ def open_phase1(
         except Exception as error:
             _logger.error("Phase 1 editor startup failed: %s", type(error).__name__)
             raise Phase1Failure("open", link, "gateway_error") from None
-        session = Phase1Session(gateway, settings, protection, action_id)
+        if receipt_log is not None:
+            try:
+                log = _editor_receipt.ReceiptLog(receipt_log)
+            except (OSError, ValueError):
+                raise Phase1Failure("open", link, "gateway_error") from None
+        session = Phase1Session(gateway, settings, protection, action_id, log)
         yield session
     except BaseException:
         failed = True
@@ -409,3 +457,10 @@ def open_phase1(
         except RuntimeError:
             if not failed:
                 raise
+        finally:
+            if log is not None:
+                try:
+                    log.close()
+                except (OSError, ValueError):
+                    if not failed:
+                        raise RuntimeError("The Phase 1 editor could not close its receipt log.") from None
