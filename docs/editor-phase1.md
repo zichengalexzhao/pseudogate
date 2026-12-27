@@ -1,8 +1,8 @@
 # PostgreSQL Phase 1 editor contract
 
-This is a fixture-backed contract for the trusted Studio host, not a runtime capability
-announcement. The existing `pseudogate.editor` API stays at version 1, with its four MCP
-methods and unchanged replies. `pseudogate.editor_person` and `studio-v1` flow, resolver,
+This fixture-backed contract describes the complete Phase 1 profile. The runtime reports
+which parts it implements. The existing `pseudogate.editor` API stays at version 1, with
+its four MCP methods and unchanged replies. `pseudogate.editor_person` and `studio-v1` flow, resolver,
 local page and SVG exports are separate contracts. PostgreSQL is the only engine in this
 profile. There is no raw PostgreSQL person reader: both person and agent previews use
 protected reads. The MCP server does not depend on Studio or this profile.
@@ -13,7 +13,7 @@ The [canonical artifact](../tests/fixtures/editor-phase1-postgres.json) contains
 Schema (draft 2020-12) with a complete replay under `examples`. Its identity is
 `editor-postgres-phase1`, profile version `1`, over editor API version `1`. Its schema
 models trusted host-visible results; the replay envelope is not an MCP message or a
-proposed set of new MCP tools. No methods or capabilities are added to the runtime here.
+proposed set of new MCP tools.
 
 Pin SHA-256 of the exact UTF-8 file bytes, including the final LF; do not hash parsed JSON
 or normalize it first. The [separate provenance manifest example](../tests/fixtures/editor-phase1-wheel.example.json)
@@ -55,6 +55,41 @@ if it breaks that API), not an edit to the v1 contract or its pins.
 | `studio-v1` flow/page artifact | Not part of MCP. | Separate compatibility and package qualification; it cannot satisfy the editor profile. |
 | Qualified installed candidate | Must verify standalone clean install and external MCP independently. | Requires exact build pins, supported profile and both-repository integration proof. Not yet verified for this profile. |
 | Released compatible pair | Recheck the actual released package in a clean install. | Repeat the installed Studio journey on the released artifact. Clean desktop, live provider and independent user proof remain separate. |
+
+## Trusted PostgreSQL session subset
+
+`pseudogate.editor` exports `PHASE1_PROFILE`, `PHASE1_VERSION`, `PHASE1_ENGINE`,
+`API_VERSION` and `PHASE1_CAPABILITIES`. `open_phase1` checks the requested profile,
+versions, engine and capability set before resolving the source. This subset advertises
+`configured_session`, `protection_state` and `structured_failure`. It does not satisfy
+full profile negotiation: `protected_catalog`, `protected_read` and `activity_receipts`
+require the structured success events and receipts. Do not substitute the fixture or
+legacy tooling for any of them.
+
+Pass `open_phase1` the owner-approved Gateway configuration and the required effective
+`ProtectionState`, using the `protection` shape below. The session checks the state for
+an exact match; it does not rewrite settings or lower a floor. This subset supports
+explicit `detect: names` or `detect: off`, regular or strict mode, and the effective
+cleaner the Gateway can start. It will not admit value-scan configurations that can serve
+name-only decisions after an unavailable sample, PHI, `public` exemptions or the legacy
+SQL-retaining audit log. It does not disable an owner's audit to open a session. To
+investigate a connection or configuration problem, run the existing `pseudogate check`
+in the operator's terminal; its detailed diagnostics do not go in the shared event.
+
+Pass a fresh opaque action ID to open, query or close; reads can include a turn ID.
+`session.opened` and explicit `session.close` return lifecycle events. Exiting the context
+also drains resources, without creating an action event. `schema`, `describe_table` and
+`run_query` use the same Gateway checking, read-only policy and budgets. They return
+checked reply text, not full catalog or read events. `describe_table` can read a protected
+sample, so its failures are read failures. A `Phase1Failure` provides an `event` with only
+an opaque link, fixed code, fixed next step and `receipt: null`. Do not use legacy error
+text as a fallback. Close and reopen before changing the trusted connection or policy.
+
+For reads, the subset distinguishes PostgreSQL's own statement timeout from a server-confirmed
+user-requested cancellation when PostgreSQL supplies the recognized diagnostic. SQLSTATE
+`57014` by itself does not qualify. Unrecognized diagnostics, including localized variants,
+get no cancellation claim. This interface does not initiate cancellation from the editor.
+Closing waits for an admitted operation and drains the Gateway; it is not an interrupt.
 
 ## Fields and owners
 

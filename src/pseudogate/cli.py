@@ -1053,7 +1053,7 @@ class _UnchangedStorePassword(Exception):
 
 def _prepare(
     args: argparse.Namespace, *, demo_labels: bool = True, detect: bool = True, serve: bool = True,
-    environ=os.environ, demo_folder: Path | None = None,
+    environ=os.environ, demo_folder: Path | None = None, settings: Settings | None = None,
 ) -> tuple[Settings, object, Catalog]:
     """Settings, an open backend and its catalog with every label applied.
 
@@ -1073,7 +1073,8 @@ def _prepare(
 
     if _source(args) == (None, None):
         raise ValueError(f"no database is set: pass {SOURCE_OPTIONS}, or set {SOURCE_ENV}")
-    settings: Settings = load_settings(args.config)
+    if settings is None:
+        settings = load_settings(args.config)
     if args.max_rows is not None:
         settings.max_rows = positive_int(args.max_rows, "--max-rows")
     if args.max_bytes is not None:
@@ -1161,12 +1162,14 @@ def _value_detector(settings: Settings, wanted: bool):
 
 
 def build_gateway(
-    args: argparse.Namespace, *, value_hints: bool = True, demo_folder: Path | None = None
+    args: argparse.Namespace, *, value_hints: bool = True, demo_folder: Path | None = None,
+    settings: Settings | None = None,
 ) -> Gateway:
     """The gateway the arguments describe. ``value_hints`` False skips schema's value hints, for
     serve-pg, which has no schema tool; ``value_hints: false`` in the config skips them too.
-    A caller that supplies a demo folder owns its cleanup after the database closes."""
-    settings, backend, catalog = _prepare(args, demo_folder=demo_folder)
+    A caller that supplies a demo folder owns its cleanup after the database closes.
+    The trusted editor can pass the same settings it checked for session admission."""
+    settings, backend, catalog = _prepare(args, demo_folder=demo_folder, settings=settings)
     with ExitStack() as startup:
         startup.callback(backend.close)
         value_hints = value_hints and settings.value_hints

@@ -88,11 +88,13 @@ class DatabaseError(Exception):
         *,
         type_error: bool = False,
         missing_column: MissingColumn | None = None,
+        editor_code: str | None = None,
     ):
         super().__init__(message)
         self.sqlstate = sqlstate  # Postgres's error code, or a QueryTimeout's; the Postgres endpoint passes it on
         self.type_error = type_error
         self.missing_column = missing_column
+        self.editor_code = editor_code
 
 
 class PostgresLimitsError(DatabaseError):
@@ -102,11 +104,12 @@ class PostgresLimitsError(DatabaseError):
 class QueryTimeout(DatabaseError):
     """The query ran past query_timeout and was stopped; the message is worded for the agent."""
 
-    def __init__(self, seconds: float):
+    def __init__(self, seconds: float, *, editor_code: str | None = "timeout"):
         super().__init__(
             f"The query ran longer than {seconds:g} s and was stopped. "
             "Add filters, aggregate first or use a smaller LIMIT.",
             QUERY_CANCELED,
+            editor_code=editor_code,
         )
         self.seconds = seconds
 
@@ -752,17 +755,38 @@ class PostgresBackend:
                     else:
                         rows = cursor.fetchmany(max_rows + 1)
             except self._psycopg.Error as error:
+                code = self._editor_error_code(error)
                 if self._timed_out(error, started):
-                    raise QueryTimeout(self.timeout) from None
+                    raise QueryTimeout(self.timeout, editor_code=code) from None
                 raise DatabaseError(
                     str(error).strip(),
                     error.sqlstate,
                     type_error=error.sqlstate in POSTGRES_TYPE_ERRORS,
                     missing_column=_postgres_missing_column(error),
+                    editor_code=code,
                 ) from None
             finally:
                 self._end_transaction()
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
+
+    def _editor_error_code(self, error) -> str | None:
+        state = error.sqlstate or ""
+        if state == QUERY_CANCELED:
+            # 57014 also covers timeouts, and a stored routine can raise it. Require PostgreSQL's
+            # own interrupt site and a known diagnostic; localized or unfamiliar diagnostics stay unknown.
+            if error.diag.source_function == "ProcessInterrupts":
+                return {
+                    "canceling statement due to statement timeout": "timeout",
+                    "canceling statement due to user request": "cancelled",
+                }.get(error.diag.message_primary)
+            return None
+        if state == "42P01":
+            return "unknown_table"
+        if self._conn.closed or state.startswith("08") or state in {"57P01", "57P02", "57P03"}:
+            return "source_unavailable"
+        if state == "42601":
+            return "invalid_sql"
+        return None
 
     def sample(
         self,

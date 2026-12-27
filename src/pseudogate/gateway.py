@@ -87,10 +87,13 @@ class GatewayError(Exception):
     query stopped at query_timeout on any database.
     """
 
-    def __init__(self, message: str, reason: str | None = None, sqlstate: str | None = None):
+    def __init__(
+        self, message: str, reason: str | None = None, sqlstate: str | None = None, *, editor_code: str | None = None,
+    ):
         super().__init__(message)
         self.reason = reason
         self.sqlstate = sqlstate
+        self.editor_code = editor_code
         self.shown: set[str] = set()
 
 
@@ -284,7 +287,10 @@ class Gateway:
             found = catalog.find(table)
         if found is None:
             logger.info("describe_table refused reason=unknown-table")
-            raise GatewayError(f"Table {table} is not available. Call list_tables to see the tables you can read.")
+            raise GatewayError(
+                f"Table {table} is not available. Call list_tables to see the tables you can read.",
+                editor_code="unknown_table",
+            )
         ref = catalog.table_ref(found).sql(dialect=catalog.dialect)
         # The sample rows come first: their query waits for the table's value check, and the
         # columns are described with what that check found.
@@ -532,7 +538,10 @@ class Gateway:
             if query.json_output_width is not None:
                 if len(result.columns) != query.json_output_width:
                     entry.outcome = "withheld"
-                    raise GatewayError("The result was withheld because pseudogate could not locate the JSON to clean.")
+                    raise GatewayError(
+                        "The result was withheld because pseudogate could not locate the JSON to clean.",
+                        editor_code="protection_unavailable",
+                    )
                 if catalog.dialect == "bigquery" and result.types is not None:
                     result = replace(result, types=["JSON" if i in query.json_key_columns else t for i, t in enumerate(result.types)])
             if read_bytes is not None and result.bytes_scanned is not None:
@@ -569,7 +578,9 @@ class Gateway:
         except QueryTimeout as stopped:
             entry.outcome, entry.reason = "error", "timeout"
             logger.info("%s timeout seconds=%g", tool, stopped.seconds)
-            raise GatewayError(self._checked(str(stopped)), sqlstate=stopped.sqlstate) from None
+            raise GatewayError(
+                self._checked(str(stopped)), sqlstate=stopped.sqlstate, editor_code=stopped.editor_code,
+            ) from None
         except DatabaseError as error:
             # A column the query names that the catalog lacks may be new, and one only pseudogate
             # wrote was dropped or renamed: either is read again at once, and the query run again.
@@ -600,7 +611,10 @@ class Gateway:
                 message = self.phi.fakes.swap_text(message)
             else:
                 message = self._clean_error(message, cleaner)
-            failure = GatewayError(self._checked(f"The database rejected the query: {message}"), sqlstate=error.sqlstate)
+            failure = GatewayError(
+                self._checked(f"The database rejected the query: {message}"),
+                sqlstate=error.sqlstate, editor_code=error.editor_code,
+            )
             failure.shown.update(shown_tokens(message))
             raise failure from None
         if query.searches:
@@ -701,6 +715,7 @@ class Gateway:
                     "running pseudogate to raise query_timeout."
                 ),
                 sqlstate=QUERY_CANCELED,
+                editor_code="timeout",
             )
 
     def _search_batches(self, texts: list[tuple[str, str]]) -> Iterator[list[tuple[str, str]]]:
@@ -735,7 +750,8 @@ class Gateway:
             entry.outcome = "withheld"
             raise GatewayError(
                 "The result was withheld because pseudogate could not clean the free text a search "
-                "reads. Ask the person running pseudogate to check it."
+                "reads. Ask the person running pseudogate to check it.",
+                editor_code="protection_unavailable",
             ) from None
 
     def _search_bytes(
@@ -797,6 +813,7 @@ class Gateway:
                     "search, or ask the person running pseudogate to raise query_timeout."
                 ),
                 sqlstate=stopped.sqlstate,
+                editor_code=stopped.editor_code,
             ) from None
         if len(rows) > self.search_rows:
             table = search.table.display_name
@@ -932,7 +949,8 @@ class Gateway:
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
             raise GatewayError(
                 "The result was withheld because pseudogate could not clean the free text in it. "
-                "Select fewer text columns, or ask the person running pseudogate to check it."
+                "Select fewer text columns, or ask the person running pseudogate to check it.",
+                editor_code="protection_unavailable",
             ) from None
         entry.built_marks = _gained_mark(result, cleaned, built)
         return cleaned
@@ -943,7 +961,10 @@ class Gateway:
         # statement text, which a server message can quote, so there it is a guard in use.
         if self.key.appears_in(text):
             logger.error("withheld a reply that contained the token key")
-            raise GatewayError("The reply was withheld because it contained the server's token key.")
+            raise GatewayError(
+                "The reply was withheld because it contained the server's token key.",
+                editor_code="protection_unavailable",
+            )
         if self.phi and has_token(text):
             # Every keyed token was swapped for its stand-in; one left over, in any spelling,
             # means a path the swap did not reach.
