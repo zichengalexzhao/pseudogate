@@ -74,7 +74,7 @@ class UnsafeRoleError(RuntimeError):
 
 
 class DatabaseError(Exception):
-    """The database rejected a query; the message is the database's own unless a subclass replaces it.
+    """A failed database operation, with a message from the database or pseudogate.
 
     ``type_error`` is True when the database could not apply a function, operator,
     comparison or cast to a value of the type it was given, such as year() on text.
