@@ -1,72 +1,14 @@
 // Intent: the approved setup page removes its one-time address and reloads with an HttpOnly cookie.
 // The launcher passes the address on stdin. The browser uses a disposable profile and a private pipe.
 import assert from "node:assert/strict";
-import {spawn} from "node:child_process";
+import {browserPipe} from "./browser_pipe.mjs";
 import {closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
-import {setTimeout as deadlineAfter} from "node:timers/promises";
 
 const {browser, scratch, address, expect, withhold = [], screenshots, lifetime, lineage} = JSON.parse(readFileSync(0, "utf8"));
 const profile = mkdtempSync(join(scratch, "setup-browser-"));
 const origin = new URL(address).origin;
-const child = spawn(browser, [
-  "--headless", "--remote-debugging-pipe", `--user-data-dir=${profile}`,
-  "--no-first-run", "--disable-background-networking", "--disable-component-update",
-  // A disposable profile does not isolate the macOS Keychain.
-  ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
-  "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "about:blank",
-], {stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"]});
-const stopped = new Promise((resolve) => child.once("close", resolve));
-const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
-
-async function stoppedWithinDeadline() {
-  const deadline = new AbortController();
-  try {
-    return await Promise.race([stopped.then(() => true), deadlineAfter(1000, false, {signal: deadline.signal})]);
-  } finally {
-    deadline.abort();
-  }
-}
-
-const replies = new Map();
-const events = new Map();
-const requests = [];
-let id = 0;
-let pending = "";
-
-function wait(map, key, label) {
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      map.delete(key);
-      reject(new Error(`Browser did not respond to ${label}`));
-    }, 8000);
-    map.set(key, (data) => { clearTimeout(timeout); resolve(data); });
-  });
-}
-
-child.stdio[4].setEncoding("utf8").on("data", (chunk) => {
-  pending += chunk;
-  let end;
-  while ((end = pending.indexOf("\0")) !== -1) {
-    const payload = JSON.parse(pending.slice(0, end));
-    pending = pending.slice(end + 1);
-    const key = payload.id ?? `${payload.sessionId}:${payload.method}`;
-    const map = payload.id ? replies : events;
-    map.get(key)?.(payload);
-    map.delete(key);
-    if (payload.method === "Network.requestWillBeSent") requests.push(payload.params.request.url);
-  }
-});
-child.on("error", () => {});
-child.stdio[3].on("error", () => {});
-
-async function send(method, params = {}, sessionId) {
-  const reply = wait(replies, ++id, method);
-  child.stdio[3].write(`${JSON.stringify({id, method, params, sessionId})}\0`);
-  const result = await reply;
-  if (result.error) throw new Error(`Browser rejected ${method}: ${result.error.code}`);
-  return result.result;
-}
+const {send, event, requests, close} = browserPipe(browser, profile);
 
 try {
   const {targetId} = await send("Target.createTarget", {url: "about:blank"});
@@ -75,7 +17,7 @@ try {
   await call("Page.enable");
   await call("Network.enable");
   await call("Emulation.setDeviceMetricsOverride", {width: 900, height: 980, deviceScaleFactor: 1, mobile: false});
-  const loaded = (session = sessionId) => wait(events, `${session}:Page.loadEventFired`, "page load");
+  const loaded = (session = sessionId) => event(session, "Page.loadEventFired", "page load");
   async function view() {
     const {result} = await call("Runtime.evaluate", {expression: `new Promise(resolve => {
       const report = document.getElementById('report');
@@ -271,15 +213,6 @@ try {
     console.log("The same browser tab still showed its report after setup and its helper stopped.");
   }
 } finally {
-  child.stdio[3].destroy();
-  child.stdio[4].destroy();
-  if (running()) child.kill();
-  if (!(await stoppedWithinDeadline())) {
-    if (running()) child.kill("SIGKILL");
-    if (!(await stoppedWithinDeadline())) {
-      child.unref();
-      throw new Error("Could not stop the disposable browser; its profile was retained");
-    }
-  }
+  await close();
   rmSync(profile, {recursive: true, force: true});
 }

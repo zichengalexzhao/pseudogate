@@ -19,6 +19,7 @@ from pathlib import Path
 
 mode, *args = sys.argv[1:]
 profile = Path(next(arg for arg in args if arg.startswith('--user-data-dir=')).partition('=')[2])
+profile.mkdir(parents=True, exist_ok=True)
 
 def graceful_shutdown(*_):
     Path('term-profile-present').write_text(str(profile.is_dir()))
@@ -57,12 +58,13 @@ with os.fdopen(3, 'rb') as pipe:
 """
 
 
-def run_browser_stand_in(tmp_path, mode, error):
+def run_browser_stand_in(tmp_path, mode, error, runner_name):
     browser = tmp_path / "browser"
     browser.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -c {shlex.quote(BROWSER)} {mode} "$@"\n')
     browser.chmod(0o700)
-    runner = Path(__file__).with_name("setup_browser.mjs")
-    settings = dict(browser=str(browser), scratch=str(tmp_path), address="http://127.0.0.1:9/", expect=[])
+    runner = Path(__file__).with_name(runner_name)
+    settings = dict(browser=str(browser), scratch=str(tmp_path), profile=str(tmp_path / "shared-profile"),
+                    address="http://127.0.0.1:9/", expect=[])
     lifetime = tmp_path / "browser-lifetime"
     os.mkfifo(lifetime)
     reader = os.open(lifetime, os.O_RDONLY | os.O_NONBLOCK)
@@ -84,15 +86,17 @@ def run_browser_stand_in(tmp_path, mode, error):
     return launch["args"]
 
 
-def test_setup_browser_uses_a_private_pipe_and_the_mac_mock_keychain(tmp_path):
-    args = run_browser_stand_in(tmp_path, "reject", "Browser rejected Target.createTarget: -32000")
+@pytest.mark.parametrize("runner_name", ["setup_browser.mjs", "shared_page_browser.mjs"])
+def test_setup_browser_uses_a_private_pipe_and_the_mac_mock_keychain(tmp_path, runner_name):
+    args = run_browser_stand_in(tmp_path, "reject", "Browser rejected Target.createTarget: -32000", runner_name)
     assert "--remote-debugging-pipe" in args
     assert not any(arg.startswith("--remote-debugging-port") for arg in args)
     assert ("--use-mock-keychain" in args) is (sys.platform == "darwin")
 
 
-def test_setup_browser_stops_a_silent_child_before_deleting_its_profile(tmp_path):
-    run_browser_stand_in(tmp_path, "silent", "Browser did not respond to page load")
+@pytest.mark.parametrize("runner_name", ["setup_browser.mjs", "shared_page_browser.mjs"])
+def test_setup_browser_stops_a_silent_child_before_deleting_its_profile(tmp_path, runner_name):
+    run_browser_stand_in(tmp_path, "silent", "Browser did not respond to page load", runner_name)
     assert (tmp_path / "navigation-stalled").exists()
     assert (tmp_path / "term-profile-present").read_text() == "True"
     assert not (tmp_path / "backstop").exists(), "the runner left the browser alive until its test backstop"
