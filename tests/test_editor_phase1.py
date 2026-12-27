@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -7,9 +8,10 @@ from threading import Event
 from uuid import uuid4
 
 import pytest
+import sqlglot
 from jsonschema import Draft202012Validator, ValidationError
 
-from conftest import CUSTOMER_COUNT, ORDER_COUNT, POSTGRES_DSN, TEST_KEY
+from conftest import CUSTOMER_COUNT, ORDER_COUNT, POSTGRES_DSN, TEST_KEY, expected_token
 from pseudogate import cli, editor
 from pseudogate.backends import PostgresBackend
 from pseudogate.freetext import Cleaner
@@ -458,13 +460,21 @@ def test_phase1_cleanup_preserves_refusal_and_keeps_failed_close_owned(phase1, p
 def test_phase1_reads_protected_rows_and_recovers_without_exposing_refused_input(phase1, phase1_postgres, caplog, monkeypatch):
     # A SELECT reaches PostgreSQL; the unsupported write must not reach the execution boundary.
     dispatched = []
+    transactions = 0
     real_execute = PostgresBackend.execute
+    real_cursor = PostgresBackend._transaction_cursor
 
     def observe(backend, query, *args, **kwargs):
         dispatched.append(query.sql)
         return real_execute(backend, query, *args, **kwargs)
 
+    def observe_transaction(backend, *args, **kwargs):
+        nonlocal transactions
+        transactions += 1
+        return real_cursor(backend, *args, **kwargs)
+
     monkeypatch.setattr(PostgresBackend, "execute", observe)
+    monkeypatch.setattr(PostgresBackend, "_transaction_cursor", observe_transaction)
     with _open_phase1(phase1) as session:
         turn_id = f"trn_{uuid4().hex}"
         controls = [
@@ -492,9 +502,62 @@ def test_phase1_reads_protected_rows_and_recovers_without_exposing_refused_input
         reply = session.run_query("SELECT id, email FROM customers ORDER BY id", action_id=_action())
         assert "| 1 | EMAIL_" in reply["text"] and "Showing the first 1 rows" in reply["text"]
         assert "ana.farah@example.com" not in reply["text"]
+        transactions = 0
         count = session.run_query("SELECT COUNT(*) AS customers FROM customers", action_id=_action())
-        assert f"| {CUSTOMER_COUNT} |" in count["text"]
+        assert f"| {CUSTOMER_COUNT} |" in count["text"] and transactions == 1
+        sample = session.describe_table("customers", action_id=_action())
+        assert "Sample rows" in sample["text"] and transactions == 2
     print("read: parser diagnostics withheld, writes not dispatched, corrected reads protected and bounded")
+
+
+def test_phase1_concurrent_parser_refusals_do_not_expose_either_query(phase1, phase1_postgres, caplog, monkeypatch):
+    # Hold one trusted call inside its parser scope. On the broken implementation, its
+    # teardown shifts the second call's filter out of the logger's current iteration.
+    first, second, legacy = "shop_first_private_literal", "shop_second_private_literal", "shop_legacy_literal"
+    first_parsed, finish_first, second_emitting, finish_second = Event(), Event(), Event(), Event()
+    real_parse = sqlglot.parse
+    logger = logging.getLogger("sqlglot")
+
+    def pause_after_parse(sql, *args, **kwargs):
+        parsed = real_parse(sql, *args, **kwargs)
+        if first in sql:
+            first_parsed.set()
+            assert finish_first.wait(5)
+        return parsed
+
+    def pause_during_emission(record):
+        if second in record.getMessage():
+            second_emitting.set()
+            assert finish_second.wait(5)
+        return True
+
+    def refuse(session, marker):
+        with pytest.raises(editor.Phase1Failure) as failure:
+            session.run_query(f"VACUUM '{marker}'", action_id=_action())
+        _phase1_failure(phase1, failure, "read", "read_only")
+
+    monkeypatch.setattr(sqlglot, "parse", pause_after_parse)
+    with (
+        _open_phase1(phase1) as one, _open_phase1(phase1) as two, editor.open_gateway() as old,
+        ThreadPoolExecutor(max_workers=2) as pool, caplog.at_level("WARNING", logger="sqlglot"),
+    ):
+        first_call = pool.submit(refuse, one, first)
+        try:
+            assert first_parsed.wait(5)
+            logger.addFilter(pause_during_emission)
+            assert not old.run_query(f"VACUUM '{legacy}'")["ok"]
+            second_call = pool.submit(refuse, two, second)
+            second_call.add_done_callback(lambda _: second_emitting.set())
+            assert second_emitting.wait(5)
+            finish_first.set()
+            first_call.result(timeout=5)
+            finish_second.set()
+            second_call.result(timeout=5)
+        finally:
+            finish_first.set()
+            finish_second.set()
+            logger.removeFilter(pause_during_emission)
+    assert legacy in caplog.text and first not in caplog.text and second not in caplog.text
 
 
 @pytest.fixture
@@ -524,8 +587,13 @@ def test_phase1_withholds_the_entire_reply_when_cleaning_fails(
                 session.run_query(sql, action_id=_action())
             event = _phase1_failure(phase1, failure, "read", "protection_unavailable")
             assert "private_shop_detector_detail" not in str(event) + str(failure.value) + caplog.text
-        checked = session.run_query(sql, action_id=_action())
-        assert checked["ok"]
+        text = session.run_query(sql, action_id=_action())["text"]
+        if method == "clean_text":
+            assert "| stock at noon |" in text
+        else:
+            email = "kenji.bauer@example.com"
+            assert f"about a late parcel. Send the update to {expected_token('EMAIL', email)}." in text
+            assert email not in text
     print(f"withholding: the {method} failure returned no rows or diagnostic detail; explicit protected retry succeeded")
 
 

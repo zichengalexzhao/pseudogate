@@ -1835,7 +1835,7 @@ def _stop_checks(scan: ValueScan | None, hints: ValueHints | None, *, drain_work
 
 
 def _close(gateway: Gateway, *, drain_workers: bool = False) -> None:
-    # Even if a worker fails to drain, ownership of the backend and audit still ends here.
+    # Attempt to close the backend and audit even if a worker fails to drain.
     with ExitStack() as cleanup:
         if gateway.audit:
             cleanup.callback(gateway.audit.close)

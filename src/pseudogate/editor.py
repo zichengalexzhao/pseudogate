@@ -8,8 +8,9 @@ import re
 import tempfile
 from collections.abc import Collection, Iterator
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from threading import Event, Lock, current_thread
+from threading import Event, Lock
 from typing import Literal, TypedDict
 from uuid import uuid4
 
@@ -219,21 +220,25 @@ def _protection(gateway: _Gateway, settings: Settings) -> ProtectionState:
             "text_cleaning": cleaning, "owner_exemptions": {"state": "available", "value": []}}
 
 
+_suppress_parser_diagnostics = ContextVar("suppress_parser_diagnostics", default=False)
+
+
+def _allow_parser_diagnostic(_record: logging.LogRecord) -> bool:
+    return not _suppress_parser_diagnostics.get()
+
+
+# SQLGlot can log raw SQL before a refusal. Keep the filter list stable during emission
+# and scope suppression to the call so concurrent legacy tools still log as before.
+logging.getLogger("sqlglot").addFilter(_allow_parser_diagnostic)
+
+
 @contextmanager
 def _without_parser_diagnostics() -> Iterator[None]:
-    # SQLGlot logs unsupported SQL before it returns the parse result. Do not change
-    # how adjacent MCP calls log when a trusted editor call runs on another thread.
-    logger = logging.getLogger("sqlglot")
-    caller = current_thread()
-
-    def other_calls(_record: logging.LogRecord) -> bool:
-        return current_thread() is not caller
-
-    logger.addFilter(other_calls)
+    token = _suppress_parser_diagnostics.set(True)
     try:
         yield
     finally:
-        logger.removeFilter(other_calls)
+        _suppress_parser_diagnostics.reset(token)
 
 
 def _close_phase1_gateway(gateway: _Gateway) -> None:
@@ -281,7 +286,9 @@ class Phase1Session:
             if _protection(gateway, self.__settings) != self.__protection:
                 raise Phase1Failure(operation, link, "protection_unavailable")
             try:
-                gateway.backend.check_connection()
+                # Only schema can return cached data without touching PostgreSQL.
+                if tool == "schema":
+                    gateway.backend.check_connection()
                 with _without_parser_diagnostics():
                     if tool == "run_query":
                         reply = gateway.run_query(*args)

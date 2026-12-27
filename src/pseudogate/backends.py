@@ -622,11 +622,10 @@ class PostgresBackend:
         return self._psycopg.RawCursor(conn) if raw else conn.cursor()
 
     def _open(self):
-        """The connection, opened again when the server closed it.
+        """Reuse the connection or, only for callers that allow it, reconnect after loss.
 
-        A restart, a failover or a proxy that drops idle connections closes it. The query that
-        finds it closed fails; the next one gets a new connection with the same settings, so a
-        long-running serve-http needs no restart.
+        Legacy serving can reconnect on the next request after a disconnect. A trusted Phase 1
+        handle instead stays unavailable until its caller explicitly opens a new session.
         """
         if self._conn.closed:
             if not self._reconnect:
