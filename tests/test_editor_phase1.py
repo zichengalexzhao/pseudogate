@@ -903,13 +903,17 @@ def test_phase1_selects_exact_catalog_identity_and_reports_only_known_access(
                 }
                 scoped = session.run_query('WITH unused AS (SELECT code FROM retail."daily.Sales") '
                                            'SELECT "Code" FROM "retail.daily"."Sales"', action_id=_action())
-                assert "| 17 |" in scoped["reply"]["text"]
-                for key in ("accessed_tables", "accessed_columns", "protections"):
-                    assert scoped["receipt"][key] == {"state": "unavailable", "reason": "not_reported"}
-                assert scoped["receipt"]["executed_sql"]["state"] == "available"
+                distinct_alias = session.run_query(
+                    'SELECT DISTINCT ON (code) "Code" AS code FROM "retail.daily"."Sales"', action_id=_action(),
+                )
+                for event in (scoped, distinct_alias):
+                    assert "| 17 |" in event["reply"]["text"]
+                    for key in ("accessed_tables", "accessed_columns", "protections"):
+                        assert event["receipt"][key] == {"state": "unavailable", "reason": "not_reported"}
+                    assert event["receipt"]["executed_sql"]["state"] == "available"
                 closed = session.close(action_id=_action())
             persisted = _audit_rows(audit)
-            events = [catalog, refusal, *samples, quoted, scoped]
+            events = [catalog, refusal, *samples, quoted, scoped, distinct_alias]
             schema, profile, _ = phase1
             check_replay(schema, {**profile, "events": [session.opened, *events, closed]})
             assert [(row["link"], row["receipt"]) for row in persisted] == [

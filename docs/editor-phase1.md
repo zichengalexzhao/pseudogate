@@ -72,8 +72,9 @@ cleaner the Gateway can start. It will not admit value-scan configurations that 
 name-only decisions after an unavailable sample, PHI, `public` exemptions or the legacy
 SQL-retaining audit log. It does not disable an owner's audit to open a session. A trusted
 caller can pass a separate local `receipt_log` path to `open_phase1` for JSON Lines persistence.
-Use a regular file owned by one trusted host; sessions in that host may share it. No file is
-written by default. When configured, Gateway writes each safe activity record before releasing
+Use one writer process per regular receipt file. Gateway sessions in that process may share
+it; other processes must not append to it. No file is written by default. When configured,
+Gateway writes each safe activity record before releasing
 its event. A receipt or write failure withholds the result. Explicit close releases the file. To
 investigate a connection or configuration problem, run the existing `pseudogate check`
 in the operator's terminal; its detailed diagnostics do not go in the shared event.

@@ -641,8 +641,12 @@ def _single_scope_columns(tree: exp.Expression, sources: list[tuple[exp.Table, T
     # means. Leave those observations unknown rather than reporting legacy candidates.
     if (not isinstance(tree, exp.Select) or len(sources) > 1
         or any(tree.args.get(key) for key in ("with_", "joins", "group", "having", "laterals"))
-        or any(query is not tree for query in tree.find_all(exp.Query))
-        or (tree.args.get("order") and any(isinstance(item, exp.Alias) for item in tree.expressions))):
+        or any(query is not tree for query in tree.find_all(exp.Query))):
+        return None
+    distinct = tree.args.get("distinct")
+    if (tree.args.get("order") or (distinct is not None and distinct.args.get("on"))) and any(
+        isinstance(item, exp.Alias) for item in tree.expressions
+    ):
         return None
     if not sources:
         return [] if tree.args.get("from_") is None else None

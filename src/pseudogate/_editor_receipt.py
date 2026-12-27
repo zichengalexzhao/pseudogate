@@ -26,8 +26,8 @@ class ReceiptUnavailable(ValueError):
 
 
 class ReceiptLog:
-    # Several sessions in one trusted host can share a destination. Serialize the append
-    # and any short-write rollback so an incomplete record cannot damage the next one.
+    # One writer process owns the file. Its sessions serialize appends and short-write
+    # rollbacks so an incomplete record cannot damage the next one.
     _lock = Lock()
 
     def __init__(self, path: str | Path):
