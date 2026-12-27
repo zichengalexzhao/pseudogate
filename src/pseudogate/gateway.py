@@ -97,6 +97,10 @@ class GatewayError(Exception):
         self.shown: set[str] = set()
 
 
+class _ProtectionRefusal(Refused):
+    """A required check failed, rather than successfully ruling against the query."""
+
+
 class _ReadAgain(Exception):
     """A reload changed the catalog the query was read against: run it again."""
 
@@ -260,13 +264,16 @@ class Gateway:
         logger.info("list_tables ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
-    def schema(self) -> str:
+    def schema(self, *, clean_table_notes: bool = False) -> str:
         catalog = self.catalog
         if not catalog.tables:
             return "No tables you can read."
         waiting = self.scan.waiting() if self.scan else frozenset()
         shown: set[str] = set()
-        lines = [_schema_line(table, self, waiting, self._note, self._hints(table, waiting), shown) for table in catalog.tables]
+        lines = [
+            _schema_line(table, self, waiting, self._note, self._hints(table, waiting), shown, clean_table_notes=clean_table_notes)
+            for table in catalog.tables
+        ]
         if self._cleans_text(catalog) and not self.names_in_text:
             lines.append(f"tokens-inside: {NAMES_NEED_PRESIDIO}")
         if not self.phi and any(c.detected == JSON_KEYS for t in catalog.tables for c in t.columns):
@@ -279,7 +286,9 @@ class Gateway:
         logger.info("schema ok tables=%d", len(catalog.tables))
         return self._reply("\n".join(lines), shown)
 
-    def describe_table(self, table: str, client: str | None = None, user: dict | None = None) -> str:
+    def describe_table(
+        self, table: str, client: str | None = None, user: dict | None = None, *, clean_table_notes: bool = False,
+    ) -> str:
         catalog = self.catalog
         found = catalog.find(table)
         if found is None and _OnDemand(self).reloaded(catalog):
@@ -298,7 +307,8 @@ class Gateway:
         result = self._run(entry.sql, entry.tool, entry=entry)
         # The table as the sample query read it: a reload while it waited can have changed its columns.
         found = entry.query.tables[0] if entry.query is not None and entry.query.tables else found
-        lines = [f"{found.display_name}" + (f": {found.description}" if found.description else "")]
+        description = self._note(found.description) if clean_table_notes else found.description
+        lines = [f"{found.display_name}" + (f": {description}" if description else "")]
         lines.append("| column | type | comes back as | description |")
         lines.append("| --- | --- | --- | --- |")
         cutoff = self.phi.cutoff() if self.phi else 0
@@ -574,7 +584,8 @@ class Gateway:
             # pseudogate token refuses in PHI mode and without a fixed key, so only here is it a way forward.
             if refusal.token_kind and self.phi is None and not self.random_key:
                 message += " " + filter_note(refusal.token_kind, http=entry.user is not None)
-            raise GatewayError(self._checked(message), refusal.reason) from None
+            code = "protection_unavailable" if isinstance(refusal, _ProtectionRefusal) else None
+            raise GatewayError(self._checked(message), refusal.reason, editor_code=code) from None
         except QueryTimeout as stopped:
             entry.outcome, entry.reason = "error", "timeout"
             logger.info("%s timeout seconds=%g", tool, stopped.seconds)
@@ -857,7 +868,7 @@ class Gateway:
             changed = any(cleaner.clean_text(text, mark) != text for text in query.typed_text)
         except Exception as error:
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
-            raise Refused(
+            raise _ProtectionRefusal(
                 "typed-value",
                 "The query was refused because pseudogate could not check the text typed in it. "
                 "Ask the person running pseudogate to check it.",
@@ -986,7 +997,10 @@ _PHI_MARK = {
 }
 
 
-def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda text: text, hints=None, shown=None) -> str:
+def _schema_line(
+    table, gateway: Gateway, waiting: frozenset[str], note=lambda text: text, hints=None, shown=None, *,
+    clean_table_notes: bool = False,
+) -> str:
     hints = hints or {}
     served = [] if gateway.phi else table.parts
     columns = []
@@ -1003,7 +1017,8 @@ def _schema_line(table, gateway: Gateway, waiting: frozenset[str], note=lambda t
     if waiting and table.display_name in waiting:
         line += " (still checking)"
     if table.description:
-        line += " -- " + " ".join(table.description.split())
+        description = note(table.description) if clean_table_notes else table.description
+        line += " -- " + " ".join(description.split())
     return line
 
 

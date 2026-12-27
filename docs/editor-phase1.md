@@ -50,8 +50,9 @@ if it breaks that API), not an edit to the v1 contract or its pins.
 | Artifact or proof level | Standalone MCP | Editor or Studio acceptance |
 | --- | --- | --- |
 | Published PyPI `0.4.0` | Clean synthetic stdio check served four tools and denied a write. | Lacks both editor modules; incompatible. |
-| Gateway source containing editor API v1 | Existing MCP contract; no Studio dependency. | Legacy tools and person API only. The historical Studio wire replay is not installed-package proof. |
+| Earlier Gateway source with editor API v1 | Existing MCP contract; no Studio dependency. | Legacy tools and person API only. The historical Studio wire replay is not installed-package proof. |
 | PostgreSQL Phase 1 schema and replay | No MCP change. | Defines the additive interface; not a running implementation or a wheel. |
+| Gateway source with the trusted PostgreSQL session subset | No MCP change. | Allows isolated lifecycle and failure checks only. It does not advertise the complete profile or qualify a wheel. |
 | `studio-v1` flow/page artifact | Not part of MCP. | Separate compatibility and package qualification; it cannot satisfy the editor profile. |
 | Qualified installed candidate | Must verify standalone clean install and external MCP independently. | Requires exact build pins, supported profile and both-repository integration proof. Not yet verified for this profile. |
 | Released compatible pair | Recheck the actual released package in a clean install. | Repeat the installed Studio journey on the released artifact. Clean desktop, live provider and independent user proof remain separate. |
@@ -77,11 +78,14 @@ in the operator's terminal; its detailed diagnostics do not go in the shared eve
 Pass a fresh opaque action ID to open, query or close; reads can include a turn ID.
 `session.opened` and explicit `session.close` return lifecycle events. Exiting the context
 also drains resources, without creating an action event. `schema`, `describe_table` and
-`run_query` use the same Gateway checking, read-only policy and budgets. They return
-checked reply text, not full catalog or read events. `describe_table` can read a protected
+`run_query` use the same Gateway checking, read-only policy and budgets. Table notes use the
+configured text cleaner, and the subset does not open a second connection for schema hints.
+These calls return checked reply text, not full catalog or read events. `describe_table` can read a protected
 sample, so its failures are read failures. A `Phase1Failure` provides an `event` with only
 an opaque link, fixed code, fixed next step and `receipt: null`. Do not use legacy error
-text as a fallback. Close and reopen before changing the trusted connection or policy.
+text as a fallback. A lost PostgreSQL connection revokes the handle, including its cached
+catalog; the old handle does not reconnect. Close and explicitly reopen to recheck protection
+and create a fresh session. Close and reopen before changing the trusted connection or policy.
 
 For reads, the subset distinguishes PostgreSQL's own statement timeout from a server-confirmed
 user-requested cancellation when PostgreSQL supplies the recognized diagnostic. SQLSTATE

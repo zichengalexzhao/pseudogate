@@ -10,8 +10,10 @@ import pytest
 from jsonschema import Draft202012Validator, ValidationError
 
 from conftest import CUSTOMER_COUNT, ORDER_COUNT, POSTGRES_DSN, TEST_KEY
-from pseudogate import editor
+from pseudogate import cli, editor
+from pseudogate.backends import PostgresBackend
 from pseudogate.freetext import Cleaner
+from pseudogate.refresh import Refresh
 from scripts import replay_editor_phase1
 from scripts.replay_editor_phase1 import check_replay, decode, encode, load_fixture, verify_export
 
@@ -384,22 +386,103 @@ def test_phase1_source_and_protection_refusal_are_safe_and_can_reopen(phase1, ph
     print("open: PostgreSQL configured-key policy; unknown database and missing key refused; close and reopen separated")
 
 
-def test_phase1_reads_protected_rows_and_recovers_without_exposing_refused_input(phase1, phase1_postgres, caplog):
-    # The prescribed query failures are distinct; the rejected write never changes the shop.
+@pytest.mark.parametrize("first", ["catalog", "read"])
+def test_phase1_connection_loss_revokes_admission_until_explicit_reopen(phase1, phase1_postgres, monkeypatch, first):
+    # The server stays available. A silent replacement under the old session would therefore succeed.
+    import psycopg
+
+    _, app_name = phase1_postgres
+    sql = "SELECT COUNT(*) FROM customers"
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as watch:
+        with _open_phase1(phase1) as session:
+            session_id = session.opened["link"]["session_id"]
+            (pid, _, _), = _connections(watch, app_name)
+            assert watch.execute("SELECT pg_terminate_backend(%s, 5000)", [pid]).fetchone() == (True,)
+            with pytest.raises(editor.Phase1Failure) as lost:
+                if first == "catalog":
+                    session.schema(action_id=_action())
+                else:
+                    session.run_query(sql, action_id=_action())
+            _phase1_failure(phase1, lost, first, "source_unavailable")
+            with pytest.raises(editor.Phase1Failure) as stale:
+                session.run_query(sql, action_id=_action())
+            event = _phase1_failure(phase1, stale, "read", "session_closed")
+            assert event["link"]["session_id"] == session_id and event["link"]["query_id"] is None
+            assert _connections(watch, app_name) == []
+        with monkeypatch.context() as env:
+            env.delenv("PSEUDOGATE_TOKEN_KEY")
+            with pytest.raises(editor.Phase1Failure) as refused, _open_phase1(phase1):
+                pytest.fail("reopen skipped the protection check")
+            _phase1_failure(phase1, refused, "open", "protection_unavailable")
+        with _open_phase1(phase1) as fresh:
+            assert fresh.opened["link"]["session_id"] != session_id
+            assert f"| {CUSTOMER_COUNT} |" in fresh.run_query(sql, action_id=_action())["text"]
+            (new_pid, _, _), = _connections(watch, app_name)
+            assert new_pid != pid
+        _until(lambda: not _connections(watch, app_name), "reopened source kept a backend after close")
+    print(f"source loss on {first}: backend {pid} ended; explicit reopen admitted backend {new_pid}")
+
+
+def test_phase1_cleanup_preserves_refusal_and_keeps_failed_close_owned(phase1, phase1_postgres, phase1_config, monkeypatch):
+    # Failed worker drain must not invent a different admission error or orphan the PostgreSQL connection.
+    import psycopg
+
+    phase1_config.write_text(phase1_config.read_text().replace("refresh_minutes: 0", "refresh_minutes: 1"))
+    _, app_name = phase1_postgres
+
+    def fail_cleanup(*args):
+        raise RuntimeError("synthetic cleanup failure")
+
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as watch:
+        with monkeypatch.context() as fault:
+            fault.delenv("PSEUDOGATE_TOKEN_KEY")
+            fault.setattr(Refresh, "join", fail_cleanup)
+            with pytest.raises(editor.Phase1Failure) as refused, _open_phase1(phase1):
+                pytest.fail("unverified key opened a session")
+            _phase1_failure(phase1, refused, "open", "protection_unavailable")
+            _until(lambda: not _connections(watch, app_name), "failed drain orphaned an unadmitted connection")
+        with _open_phase1(phase1) as session:
+            with monkeypatch.context() as fault:
+                fault.setattr(PostgresBackend, "close", fail_cleanup)
+                with pytest.raises(editor.Phase1Failure) as failed_close:
+                    session.close(action_id=_action())
+                _phase1_failure(phase1, failed_close, "close", "gateway_error")
+                assert len(_connections(watch, app_name)) == 1
+            with pytest.raises(editor.Phase1Failure) as stale:
+                session.schema(action_id=_action())
+            _phase1_failure(phase1, stale, "catalog", "session_closed")
+            assert session.close(action_id=_action())["kind"] == "session_closed"
+        _until(lambda: not _connections(watch, app_name), "could not finish a previously failed close")
+
+
+def test_phase1_reads_protected_rows_and_recovers_without_exposing_refused_input(phase1, phase1_postgres, caplog, monkeypatch):
+    # A SELECT reaches PostgreSQL; the unsupported write must not reach the execution boundary.
+    dispatched = []
+    real_execute = PostgresBackend.execute
+
+    def observe(backend, query, *args, **kwargs):
+        dispatched.append(query.sql)
+        return real_execute(backend, query, *args, **kwargs)
+
+    monkeypatch.setattr(PostgresBackend, "execute", observe)
     with _open_phase1(phase1) as session:
         turn_id = f"trn_{uuid4().hex}"
         controls = [
             (session.describe_table, "not_a_table_private_shop", "unknown_table"),
             (session.run_query, "SELECT * FROM not_a_table_private_shop", "unknown_table"),
             (session.run_query, "SELEC 'private_shop_literal'", "invalid_sql"),
-            (session.run_query, "DELETE FROM customers WHERE email = 'private_shop_literal'", "read_only"),
+            (session.run_query, "SELECT 'private_shop_literal", "invalid_sql"),
+            (session.run_query, "VACUUM 'private_shop_literal'", "read_only"),
+            (session.run_query, "DELETE FROM customers WHERE id = 1", "read_only"),
             (session.run_query, "SELECT CAST('private_shop_literal' AS INTEGER)", "gateway_error"),
         ]
         query_ids = set()
         for call, argument, code in controls:
             action_id = _action()
+            dispatched.clear()
             with caplog.at_level("INFO"), pytest.raises(editor.Phase1Failure) as failure:
                 call(argument, action_id=action_id, turn_id=turn_id)
+            assert len(dispatched) == (1 if code == "gateway_error" else 0)
             event = _phase1_failure(phase1, failure, "read", code)
             assert event["link"]["action_id"] == action_id and event["link"]["turn_id"] == turn_id
             assert event["link"]["query_id"] not in query_ids and event["link"]["query_id"] is not None
@@ -411,29 +494,54 @@ def test_phase1_reads_protected_rows_and_recovers_without_exposing_refused_input
         assert "ana.farah@example.com" not in reply["text"]
         count = session.run_query("SELECT COUNT(*) AS customers FROM customers", action_id=_action())
         assert f"| {CUSTOMER_COUNT} |" in count["text"]
-    print("read: unknown table, invalid SQL, write and driver failure are safe; corrected reads are protected and bounded")
+    print("read: parser diagnostics withheld, writes not dispatched, corrected reads protected and bounded")
 
 
-def test_phase1_withholds_the_entire_reply_when_cleaning_fails(phase1, phase1_postgres, phase1_config, monkeypatch, caplog):
-    # A real PostgreSQL read reaches the configured cleaner and never delivers its rows on failure.
+@pytest.fixture
+def phase1_text_protection(phase1_config, detector, monkeypatch):
+    monkeypatch.setattr(cli, "Detector", lambda: detector)
     phase1_config.write_text(phase1_config.read_text() + "clean_free_text: true\n")
-    expected = {"mode": "standard", "detection": "names", "token_scope": "configured_key",
-                "text_cleaning": {"detector": "model", "scope": "all_returned_text"},
-                "owner_exemptions": {"state": "available", "value": []}}
+    return {"mode": "standard", "detection": "names", "token_scope": "configured_key",
+            "text_cleaning": {"detector": "model", "scope": "all_returned_text"},
+            "owner_exemptions": {"state": "available", "value": []}}
 
+
+@pytest.mark.parametrize(("method", "sql"), [
+    ("clean_text", "SELECT 'stock at noon' AS status"),
+    ("clean", "SELECT note FROM support_notes ORDER BY id"),
+])
+def test_phase1_withholds_the_entire_reply_when_cleaning_fails(
+    phase1, phase1_postgres, phase1_text_protection, monkeypatch, caplog, method, sql,
+):
+    # An unavailable cleaner withholds the reply both before execution and after the PostgreSQL read.
     def failed_clean(*args, **kwargs):
         raise RuntimeError("private_shop_detector_detail")
 
-    with _open_phase1(phase1, required_protection=expected) as session:
+    with _open_phase1(phase1, required_protection=phase1_text_protection) as session:
         with monkeypatch.context() as fault:
-            fault.setattr(Cleaner, "clean", failed_clean)
+            fault.setattr(Cleaner, method, failed_clean)
             with pytest.raises(editor.Phase1Failure) as failure:
-                session.run_query("SELECT note FROM support_notes ORDER BY id", action_id=_action())
+                session.run_query(sql, action_id=_action())
             event = _phase1_failure(phase1, failure, "read", "protection_unavailable")
             assert "private_shop_detector_detail" not in str(event) + str(failure.value) + caplog.text
-        checked = session.run_query("SELECT note FROM support_notes ORDER BY id", action_id=_action())
-        assert checked["ok"] and "note" in checked["text"]
-    print("withholding: failed cleaner returned no rows or diagnostic detail; explicit protected retry succeeded")
+        checked = session.run_query(sql, action_id=_action())
+        assert checked["ok"]
+    print(f"withholding: the {method} failure returned no rows or diagnostic detail; explicit protected retry succeeded")
+
+
+def test_phase1_cleans_table_notes_in_both_metadata_replies(phase1, phase1_postgres, phase1_text_protection):
+    # The approved text policy covers table descriptions, not only data rows and column comments.
+    import psycopg
+
+    email = "ana.farah@example.com"
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as owner:
+        owner.execute(f"COMMENT ON TABLE customers IS 'Shop help: {email}'")
+        try:
+            with _open_phase1(phase1, required_protection=phase1_text_protection) as session:
+                for result in (session.schema(action_id=_action()), session.describe_table("customers", action_id=_action())):
+                    assert "Shop help: EMAIL_" in result["text"] and email not in result["text"]
+        finally:
+            owner.execute("COMMENT ON TABLE customers IS NULL")
 
 
 @pytest.mark.parametrize(("cancel", "code"), [(False, "timeout"), (True, "cancelled")])

@@ -529,7 +529,7 @@ class DuckDBBackend:
 class PostgresBackend:
     dialect = "postgres"
 
-    def __init__(self, dsn: str, timeout: float = DEFAULT_QUERY_TIMEOUT, password: str | None = None):
+    def __init__(self, dsn: str, timeout: float = DEFAULT_QUERY_TIMEOUT, password: str | None = None, *, reconnect: bool = True):
         """``password``, when given, is passed to libpq at each connect, in place of the address's
         or PGPASSWORD's, and never set in os.environ, where programs this process starts would read it."""
         try:
@@ -553,6 +553,7 @@ class PostgresBackend:
         )
         self._conninfo = make_conninfo(dsn, options=options.strip())
         self._password = password
+        self._reconnect = reconnect
         self._conn, self.pooler = self._connect()
         self._lock = threading.Lock()
         self._hint_conn = None  # opened for schema hints and closed once they are read
@@ -628,8 +629,28 @@ class PostgresBackend:
         long-running serve-http needs no restart.
         """
         if self._conn.closed:
+            if not self._reconnect:
+                raise DatabaseError("The configured Postgres connection ended.", editor_code="source_unavailable")
             self._conn, self.pooler = self._connect()
         return self._conn
+
+    @property
+    def connection_closed(self) -> bool:
+        return self._conn.closed
+
+    def check_connection(self) -> None:
+        """Check the lease even before serving cached metadata from a closed server connection."""
+        with self._lock:
+            try:
+                try:
+                    with self._transaction_cursor(self._open(), self.timeout) as cursor:
+                        cursor.execute("SELECT 1")
+                finally:
+                    self._end_transaction()
+            except self._psycopg.Error as error:
+                raise DatabaseError(
+                    "Postgres did not answer the connection check.", editor_code=self._editor_error_code(error),
+                ) from None
 
     def refuse_powerful_role(self) -> None:
         """Stop when the login role can read or write server files or run programs on the server.

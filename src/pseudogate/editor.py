@@ -9,12 +9,14 @@ import tempfile
 from collections.abc import Collection, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event, Lock, current_thread
 from typing import Literal, TypedDict
 from uuid import uuid4
 
+from sqlglot.errors import TokenError
+
 from . import cli as _cli
-from .backends import PostgresLimitsError, UnsafeRoleError
+from .backends import DatabaseError, PostgresLimitsError, UnsafeRoleError
 from .config import Settings, load_settings
 from .connection import ConnectionNameError as _ConnectionNameError
 from .connection import InvalidStoredKey
@@ -217,6 +219,23 @@ def _protection(gateway: _Gateway, settings: Settings) -> ProtectionState:
             "text_cleaning": cleaning, "owner_exemptions": {"state": "available", "value": []}}
 
 
+@contextmanager
+def _without_parser_diagnostics() -> Iterator[None]:
+    # SQLGlot logs unsupported SQL before it returns the parse result. Do not change
+    # how adjacent MCP calls log when a trusted editor call runs on another thread.
+    logger = logging.getLogger("sqlglot")
+    caller = current_thread()
+
+    def other_calls(_record: logging.LogRecord) -> bool:
+        return current_thread() is not caller
+
+    logger.addFilter(other_calls)
+    try:
+        yield
+    finally:
+        logger.removeFilter(other_calls)
+
+
 def _close_phase1_gateway(gateway: _Gateway) -> None:
     try:
         _cli._close(gateway, drain_workers=True)
@@ -262,16 +281,29 @@ class Phase1Session:
             if _protection(gateway, self.__settings) != self.__protection:
                 raise Phase1Failure(operation, link, "protection_unavailable")
             try:
-                reply = _CALLS[tool](gateway, *args)
+                gateway.backend.check_connection()
+                with _without_parser_diagnostics():
+                    if tool == "run_query":
+                        reply = gateway.run_query(*args)
+                    else:
+                        reply = _CALLS[tool](gateway, *args, clean_table_notes=True)
+            except TokenError:
+                code = "invalid_sql"
             except _GatewayError as error:
                 code = error.editor_code or _REFUSAL_CODE.get(error.reason, "gateway_error")
-                raise Phase1Failure(operation, link, code) from None
+            except DatabaseError as error:
+                code = error.editor_code or "gateway_error"
             except Exception as error:
                 _logger.error("Phase 1 editor %s failed: %s", tool, type(error).__name__)
-                raise Phase1Failure(operation, link, "gateway_error") from None
-            if _protection(gateway, self.__settings) != self.__protection:
-                raise Phase1Failure(operation, link, "protection_unavailable")
-            return {"ok": True, "text": reply}
+                code = "gateway_error"
+            else:
+                if _protection(gateway, self.__settings) != self.__protection:
+                    raise Phase1Failure(operation, link, "protection_unavailable")
+                return {"ok": True, "text": reply}
+            if code == "source_unavailable" or gateway.backend.connection_closed:
+                self.__closing.set()
+                code = "source_unavailable"
+            raise Phase1Failure(operation, link, code)
 
     def close(self, *, action_id: str) -> dict:
         link = _link(action_id, self.__session_id)
@@ -286,9 +318,9 @@ class Phase1Session:
         return {"kind": "session_closed", "link": link}
 
     def _close_locked(self) -> None:
-        gateway, self.__gateway = self.__gateway, None
-        if gateway is not None:
-            _close_phase1_gateway(gateway)
+        if self.__gateway is not None:
+            _close_phase1_gateway(self.__gateway)
+            self.__gateway = None
 
     def _cleanup(self) -> None:
         self.__closing.set()
@@ -335,7 +367,7 @@ def open_phase1(
     if settings.phi or settings.public or settings.audit_log is not None or settings.detect not in ("off", "names"):
         raise Phase1Failure("open", link, "protection_unavailable")
     try:
-        gateway = _cli.build_gateway(args, settings=settings)
+        gateway = _cli.build_gateway(args, settings=settings, postgres_reconnect=False, value_hints=False)
     except MissingExtra as error:
         code = "incompatible_profile" if error.extra == "postgres" else "protection_unavailable"
         raise Phase1Failure("open", link, code) from None
@@ -345,8 +377,9 @@ def open_phase1(
         _logger.error("Phase 1 editor startup failed: %s", type(error).__name__)
         code = "source_unavailable" if type(error).__module__.startswith("psycopg") else "gateway_error"
         raise Phase1Failure("open", link, code) from None
-    with ExitStack() as stack:
-        stack.callback(_close_phase1_gateway, gateway)
+    session = None
+    failed = False
+    try:
         protection = _protection(gateway, settings)
         if protection != required_protection:
             raise Phase1Failure("open", link, "protection_unavailable")
@@ -356,6 +389,16 @@ def open_phase1(
             _logger.error("Phase 1 editor startup failed: %s", type(error).__name__)
             raise Phase1Failure("open", link, "gateway_error") from None
         session = Phase1Session(gateway, settings, protection, action_id)
-        stack.pop_all()
-        stack.callback(session._cleanup)
         yield session
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        try:
+            if session is None:
+                _close_phase1_gateway(gateway)
+            else:
+                session._cleanup()
+        except RuntimeError:
+            if not failed:
+                raise

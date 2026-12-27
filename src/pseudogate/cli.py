@@ -1054,6 +1054,7 @@ class _UnchangedStorePassword(Exception):
 def _prepare(
     args: argparse.Namespace, *, demo_labels: bool = True, detect: bool = True, serve: bool = True,
     environ=os.environ, demo_folder: Path | None = None, settings: Settings | None = None,
+    postgres_reconnect: bool = True,
 ) -> tuple[Settings, object, Catalog]:
     """Settings, an open backend and its catalog with every label applied.
 
@@ -1097,8 +1098,12 @@ def _prepare(
         refused = getattr(args, "refused_password", None)
         if refused is not None and args.database_password == refused[0]:
             raise _UnchangedStorePassword(refused[1])
-        backend_class = PostgresBackend if kind == "postgres" else MySQLBackend
-        backend = backend_class(target, timeout=settings.query_timeout, password=args.database_password)
+        if kind == "postgres":
+            backend = PostgresBackend(
+                target, timeout=settings.query_timeout, password=args.database_password, reconnect=postgres_reconnect,
+            )
+        else:
+            backend = MySQLBackend(target, timeout=settings.query_timeout, password=args.database_password)
         if serve:
             try:
                 backend.refuse_powerful_role()
@@ -1163,13 +1168,15 @@ def _value_detector(settings: Settings, wanted: bool):
 
 def build_gateway(
     args: argparse.Namespace, *, value_hints: bool = True, demo_folder: Path | None = None,
-    settings: Settings | None = None,
+    settings: Settings | None = None, postgres_reconnect: bool = True,
 ) -> Gateway:
     """The gateway the arguments describe. ``value_hints`` False skips schema's value hints, for
     serve-pg, which has no schema tool; ``value_hints: false`` in the config skips them too.
     A caller that supplies a demo folder owns its cleanup after the database closes.
     The trusted editor can pass the same settings it checked for session admission."""
-    settings, backend, catalog = _prepare(args, demo_folder=demo_folder, settings=settings)
+    settings, backend, catalog = _prepare(
+        args, demo_folder=demo_folder, settings=settings, postgres_reconnect=postgres_reconnect,
+    )
     with ExitStack() as startup:
         startup.callback(backend.close)
         value_hints = value_hints and settings.value_hints
@@ -1828,16 +1835,16 @@ def _stop_checks(scan: ValueScan | None, hints: ValueHints | None, *, drain_work
 
 
 def _close(gateway: Gateway, *, drain_workers: bool = False) -> None:
-    if gateway.refresh is not None:
-        gateway.refresh.stop()
-        if drain_workers:
-            gateway.refresh.join()
-    _stop_checks(gateway.scan, gateway.hints, drain_workers=drain_workers)
-    try:
-        gateway.backend.close()
-    finally:
+    # Even if a worker fails to drain, ownership of the backend and audit still ends here.
+    with ExitStack() as cleanup:
         if gateway.audit:
-            gateway.audit.close()
+            cleanup.callback(gateway.audit.close)
+        cleanup.callback(gateway.backend.close)
+        cleanup.callback(_stop_checks, gateway.scan, gateway.hints, drain_workers=drain_workers)
+        if gateway.refresh is not None:
+            gateway.refresh.stop()
+            if drain_workers:
+                gateway.refresh.join()
 
 
 def main(argv: list[str] | None = None) -> None:
