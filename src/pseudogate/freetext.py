@@ -19,6 +19,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass
+from decimal import Decimal
 
 from .backends import Result
 from .detect import SECRET_FIELDS, kind_for_name
@@ -345,8 +346,7 @@ def contextual_spans(text: str, *, emails: Iterable[Span] = ()) -> list[tuple[tu
     return found
 
 
-# A JSON object key that looks like a field name, such as role, content or tool_calls, is kept as it
-# is. Any other key, such as a person's name used as a key, is cleaned like a value.
+# When the walker does not inspect every key, field-shaped JSON keys are kept; other keys are cleaned.
 _FIELD_NAME = re.compile(r"[@$]?[A-Za-z_][A-Za-z0-9_.:-]{0,63}")
 
 # Words of a person's name: letters, with apostrophes and hyphens inside (O'Neil, Weber-Ruiz).
@@ -509,9 +509,27 @@ def _not_json(_constant: str):
     raise ValueError("not a JSON number")
 
 
-def _load_native_json(text: str):
+class _DuplicateJson(Exception):
+    pass
+
+
+def _load_native_json(text: str, *, reject_duplicates: bool = False):
     # Let the decoder validate each number's spelling, then keep that spelling rather than a float.
-    return json.loads(text, parse_int=_JsonNumber, parse_float=_JsonNumber, parse_constant=_not_json)
+    duplicate = False
+
+    def pairs(items):
+        nonlocal duplicate
+        result = dict(items)
+        duplicate |= len(result) != len(items)
+        return result
+
+    value = json.loads(
+        text, parse_int=_JsonNumber, parse_float=_JsonNumber, parse_constant=_not_json,
+        object_pairs_hook=pairs if reject_duplicates else None,
+    )
+    if duplicate:
+        raise _DuplicateJson
+    return value
 
 
 def _dump_native_json(value) -> str:
@@ -525,18 +543,19 @@ def _dump_native_json(value) -> str:
 
 
 JSON_WITHHELD = json.dumps("[withheld: could not clean the native JSON document]")
+CELL_WITHHELD = "[withheld: unsupported or unreadable cell]"
 
 
-def _json_container(text: str, *, exact: bool = False):
-    """The object or array a text holds as JSON, or None."""
+def _json_container(text: str, *, exact: bool = False, reject_duplicates: bool = False, quoted: bool = False):
+    """The object, array or allowed quoted string a text holds as JSON, or None."""
     stripped = text.lstrip()
-    if not stripped.startswith(("{", "[")):
+    if not stripped.startswith(("{", "[", '"') if quoted else ("{", "[")):
         return None
     try:
-        parsed = _load_native_json(text) if exact else json.loads(text)
+        parsed = _load_native_json(text, reject_duplicates=reject_duplicates) if exact else json.loads(text)
     except ValueError:
         return None
-    return parsed if isinstance(parsed, (dict, list)) else None
+    return parsed if isinstance(parsed, (dict, list)) or (quoted and isinstance(parsed, str)) else None
 
 
 def _is_secret_field(key) -> bool:
@@ -571,7 +590,8 @@ def walk(value, clean, keyed=None, *, every_key: bool = False, keep_key=None, du
     its stored key, and returns its value, or WALK_ON. ``dump`` and ``suffix`` can preserve
     span information when JSON is written or a colliding key is numbered.
     """
-    return _Walk(clean, keyed, every_key, keep_key, False, dump, suffix).cell(value)
+    hook = None if keyed is None else lambda key, value, walk_value: keyed(key, value)
+    return _Walk(clean, hook, every_key, keep_key, False, dump, suffix).cell(value)
 
 
 _JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
@@ -625,12 +645,13 @@ def _entries(pairs, suffix) -> dict:
 
 
 class _Walk:
-    def __init__(self, clean, keyed, every_key: bool, keep_key, normalize_json: bool, dump=None, suffix=None):
+    def __init__(self, clean, keyed, every_key: bool, keep_key, normalize_json: bool, dump=None, suffix=None, *, preserve_json=False):
         self.clean = clean
         self.keyed = keyed
         self.every_key = every_key
         self.keep_key = keep_key
         self.normalize_json = normalize_json
+        self.preserve_json = preserve_json
         self.dump = dump or (lambda value: json.dumps(value, ensure_ascii=False))
         self.suffix = suffix or (lambda key, tail: f"{key}{tail}")
 
@@ -649,12 +670,17 @@ class _Walk:
         return value
 
     def text(self, text: str) -> str:
-        parsed = _json_container(text, exact=self.normalize_json)
+        parsed = _json_container(text, exact=self.normalize_json, reject_duplicates=self.preserve_json, quoted=self.preserve_json)
         if parsed is None:
             return self.clean(text, False)
-        cleaned = self.parsed(parsed)
+        return self.finish_json(text, parsed, self.parsed(parsed))
+
+    def finish_json(self, text, parsed, cleaned):
         if self.normalize_json:
-            return _dump_native_json(cleaned)
+            rendered = _dump_native_json(cleaned)
+            if self.preserve_json:
+                rendered.encode("utf-8")
+            return text if self.preserve_json and cleaned == parsed else rendered
         # Unchanged JSON keeps its own spacing; changed JSON is written again, still valid JSON.
         return text if cleaned == parsed else self.dump(cleaned)
 
@@ -667,7 +693,8 @@ class _Walk:
             return _entries(
                 (
                     (
-                        k if (not self.every_key and _FIELD_NAME.fullmatch(k)) or self.kept(k) else self.clean(k, False),
+                        k if (not self.every_key and _FIELD_NAME.fullmatch(k)) or self.kept(k)
+                        else self.text(k) if self.preserve_json else self.clean(k, False),
                         self.field(k, v, self.parsed),
                     )
                     for k, v in value.items()
@@ -678,7 +705,7 @@ class _Walk:
 
     def field(self, key, value, walk_value):
         if self.keyed is not None:
-            found = self.keyed(key, value)
+            found = self.keyed(key, value, walk_value)
             if found is not WALK_ON:
                 return found
         if _is_secret_field(key) and isinstance(value, str) and value.strip():
@@ -703,15 +730,42 @@ class Cleaner:
     def clean_text(self, text: str, mark: str | None = None) -> str:
         return self.clean_value(text, mark)
 
-    def clean_value(self, value, mark: str | None = None, *, json_keys: bool = False):
+    def clean_value(self, value, mark: str | None = None, *, json_keys: bool = False, content_policy: bool = False):
         """A cell with its text, nested text and JSON cleaned; a cell over MAX_CELL_CHARS is withheld whole.
 
         The cell is read twice: first to find every full name in it, then to replace, so a lone
         first or last name anywhere in the cell takes the token of its full name. With ``mark``,
         each value found becomes the mark instead of its token.
         """
-        if _text_size(value) > MAX_CELL_CHARS:
-            return json.dumps(WITHHELD) if json_keys else WITHHELD
+        def supported(item):
+            if item is None or isinstance(item, (str, bool, int, float, Decimal, _JsonNumber)):
+                return True
+            if isinstance(item, (list, tuple)):
+                return all(supported(v) for v in item)
+            if isinstance(item, dict):
+                return all(isinstance(k, str) and supported(v) for k, v in item.items())
+            return False
+
+        def check_encoding(item):
+            if isinstance(item, str):
+                item.encode("utf-8")
+            elif isinstance(item, (list, tuple)):
+                for child in item:
+                    check_encoding(child)
+            elif isinstance(item, dict):
+                for key, child in item.items():
+                    check_encoding(key)
+                    check_encoding(child)
+
+        try:
+            if content_policy and not json_keys and not supported(value):
+                return CELL_WITHHELD
+            if _text_size(value) > MAX_CELL_CHARS:
+                return json.dumps(WITHHELD) if json_keys else WITHHELD
+        except RecursionError:
+            if not content_policy:
+                raise
+            return JSON_WITHHELD if json_keys else CELL_WITHHELD
         if json_keys:
             if value is None:  # SQL NULL, distinct from a native JSON null
                 return None
@@ -722,8 +776,8 @@ class Cleaner:
                         return json.dumps(WITHHELD)
                 if not isinstance(value, str):
                     return JSON_WITHHELD
-                value = _load_native_json(value)
-            except (ValueError, RecursionError):
+                value = _load_native_json(value, reject_duplicates=content_policy)
+            except (ValueError, RecursionError, _DuplicateJson):
                 return JSON_WITHHELD
         names = _Names()
         found: dict[str, tuple[Span, ...]] = {}
@@ -741,33 +795,46 @@ class Cleaner:
                 return self.key.token("SECRET", text) if mark is None else mark
             return self._replace(text, found[text], names, mark)
 
-        def named_value(value, kind: str):
-            if isinstance(value, list):
-                return [named_value(item, kind) for item in value]
+        def named_value(value, kind: str, walk_value):
+            if isinstance(value, (list, tuple)):
+                return type(value)(named_value(item, kind, walk_value) for item in value)
             if isinstance(value, dict):
-                return replacement.parsed(value)
+                return walk_value(value)
             if value is None or isinstance(value, bool):
                 return value
+            if content_policy and isinstance(value, str):
+                parsed = _json_container(value, exact=True, reject_duplicates=True, quoted=True)
+                if isinstance(parsed, (list, str)):
+                    cleaned = named_value(parsed, kind, replacement.parsed)
+                    return replacement.finish_json(value, parsed, cleaned)
+                if parsed is not None:
+                    return replacement.finish_json(value, parsed, replacement.parsed(parsed))
             text = value.literal if isinstance(value, _JsonNumber) else str(value)
             if not text.strip() or TOKEN_PATTERN.fullmatch(text):
                 return value
             return self.key.token(kind, text) if mark is None else mark
 
-        def keyed(key, value):
+        def keyed(key, value, walk_value):
             kind = kind_for_name(key) if isinstance(key, str) else None
-            return named_value(value, kind) if kind and not isinstance(value, dict) else WALK_ON
+            return named_value(value, kind, walk_value) if kind and not isinstance(value, dict) else WALK_ON
 
-        if not json_keys:
+        if not json_keys and not content_policy:
             walk(value, collect)
             return walk(value, replace)
         try:
-            _Walk(collect, None, False, None, True).parsed(value)
-            replacement = _Walk(replace, keyed, False, None, True)
+            collector = _Walk(collect, None, content_policy, None, True, preserve_json=content_policy)
+            replacement = _Walk(replace, keyed, content_policy, None, True, preserve_json=content_policy)
+            if not json_keys:
+                collector.cell(value)
+                cleaned = replacement.cell(value)
+                check_encoding(cleaned)
+                return cleaned
+            collector.parsed(value)
             cleaned = _dump_native_json(replacement.parsed(value))
             cleaned.encode("utf-8")  # A database may store an unpaired surrogate in a JSON escape.
             return cleaned
-        except (UnicodeError, RecursionError):
-            return JSON_WITHHELD
+        except (UnicodeError, RecursionError, _DuplicateJson):
+            return JSON_WITHHELD if json_keys else CELL_WITHHELD
 
     def clean(
         self,
@@ -777,6 +844,7 @@ class Cleaner:
         mark: str | None = None,
         mark_at: frozenset[int] | None = frozenset(),
         json_keys_at: frozenset[int] = frozenset(),
+        content_policy: bool = False,
     ) -> Result:
         """Clean every column, or only the columns at the positions in ``only``. At the positions
         in ``mark_at``, each value found becomes ``mark``. At the positions in ``json_keys_at``,
@@ -784,7 +852,8 @@ class Cleaner:
         rows = [
             tuple(
                 self.clean_value(
-                    v, mark if mark_at is None or i in mark_at else None, json_keys=i in json_keys_at
+                    v, mark if mark_at is None or i in mark_at else None, json_keys=i in json_keys_at,
+                    content_policy=content_policy,
                 ) if only is None or i in only else v
                 for i, v in enumerate(row)
             )
