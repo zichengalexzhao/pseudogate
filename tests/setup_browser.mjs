@@ -11,6 +11,8 @@ const origin = new URL(address).origin;
 const child = spawn(browser, [
   "--headless", "--remote-debugging-pipe", `--user-data-dir=${profile}`,
   "--no-first-run", "--disable-background-networking", "--disable-component-update",
+  // A disposable profile does not isolate the macOS Keychain.
+  ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
   "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "about:blank",
 ], {stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"]});
 const stopped = new Promise((resolve) => child.once("close", resolve));
