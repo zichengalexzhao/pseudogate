@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
 import {closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
+import {setTimeout as deadlineAfter} from "node:timers/promises";
 
 const {browser, scratch, address, expect, withhold = [], screenshots, lifetime, lineage} = JSON.parse(readFileSync(0, "utf8"));
 const profile = mkdtempSync(join(scratch, "setup-browser-"));
@@ -16,6 +17,17 @@ const child = spawn(browser, [
   "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "about:blank",
 ], {stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"]});
 const stopped = new Promise((resolve) => child.once("close", resolve));
+const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+
+async function stoppedWithinDeadline() {
+  const deadline = new AbortController();
+  try {
+    return await Promise.race([stopped.then(() => true), deadlineAfter(1000, false, {signal: deadline.signal})]);
+  } finally {
+    deadline.abort();
+  }
+}
+
 const replies = new Map();
 const events = new Map();
 const requests = [];
@@ -265,7 +277,15 @@ try {
     console.log("The same browser tab still showed its report after setup and its helper stopped.");
   }
 } finally {
-  child.kill();
-  await stopped;
+  child.stdio[3].destroy();
+  child.stdio[4].destroy();
+  if (running()) child.kill();
+  if (!(await stoppedWithinDeadline())) {
+    if (running()) child.kill("SIGKILL");
+    if (!(await stoppedWithinDeadline())) {
+      child.unref();
+      throw new Error("Could not stop the disposable browser; its profile was retained");
+    }
+  }
   rmSync(profile, {recursive: true, force: true});
 }
