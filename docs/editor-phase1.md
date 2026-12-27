@@ -1,7 +1,7 @@
 # PostgreSQL Phase 1 editor contract
 
-This fixture-backed contract describes the complete Phase 1 profile. The runtime reports
-which parts it implements. The existing `pseudogate.editor` API stays at version 1, with
+This fixture-backed contract describes the complete Phase 1 profile. The partial runtime
+below does not advertise profile support. The existing `pseudogate.editor` API stays at version 1, with
 its four MCP methods and unchanged replies. `pseudogate.editor_person` and `studio-v1` flow, resolver,
 local page and SVG exports are separate contracts. PostgreSQL is the only engine in this
 profile. There is no raw PostgreSQL person reader: both person and agent previews use
@@ -58,13 +58,11 @@ if it breaks that API), not an edit to the v1 contract or its pins.
 
 ## Trusted PostgreSQL session subset
 
-`pseudogate.editor` exports `PHASE1_PROFILE`, `PHASE1_VERSION`, `PHASE1_ENGINE`,
-`API_VERSION` and `PHASE1_CAPABILITIES`. `open_phase1` checks the requested profile,
-versions, engine and capability set before resolving the source. This subset advertises
-`configured_session`, `protection_state` and `structured_failure`. It does not satisfy
-full profile negotiation: `protected_catalog`, `protected_read` and `activity_receipts`
-require the structured success events and receipts. Do not substitute the fixture or
-legacy tooling for any of them.
+The trusted integration entry point `open_phase1` checks the requested profile, versions,
+engine and capability set before resolving the source. The partial implementation does
+not add an advertised profile or capability list. Full profile negotiation fails until
+`protected_catalog`, `protected_read` and `activity_receipts` have their structured success
+events and receipts. Do not substitute the fixture or legacy tooling for any of them.
 
 Pass `open_phase1` the owner-approved Gateway configuration and the required effective
 `ProtectionState`, using the `protection` shape below. The session checks the state for

@@ -28,7 +28,6 @@ from .server import _editor_tool_specs
 
 __all__ = [
     "API_VERSION", "CAPABILITIES", "EditorGateway", "EditorStartupError", "ToolReply", "open_gateway",
-    "PHASE1_PROFILE", "PHASE1_VERSION", "PHASE1_ENGINE", "PHASE1_CAPABILITIES",
     "Phase1Failure", "Phase1Session", "ProtectionState", "open_phase1",
 ]
 
@@ -136,10 +135,10 @@ def open_gateway(*, config: str | Path | None = None) -> Iterator[EditorGateway]
         yield editor
 
 
-PHASE1_PROFILE = "editor-postgres-phase1"
-PHASE1_VERSION = 1
-PHASE1_ENGINE = "postgres"
-PHASE1_CAPABILITIES = ("configured_session", "protection_state", "structured_failure")
+_PHASE1_PROFILE = "editor-postgres-phase1"
+_PHASE1_VERSION = 1
+_PHASE1_ENGINE = "postgres"
+_PHASE1_IMPLEMENTED = ("configured_session", "protection_state", "structured_failure")
 
 _NEXT_STEP = {
     "incompatible_profile": "install_compatible_build",
@@ -241,7 +240,7 @@ class Phase1Session:
     @property
     def opened(self) -> dict:
         return {"kind": "session_opened", "link": _link(self.__action_id, self.__session_id),
-                "source": {"engine": PHASE1_ENGINE, "state": "configured"},
+                "source": {"engine": _PHASE1_ENGINE, "state": "configured"},
                 "protection": {**self.__protection, "text_cleaning": self.__protection["text_cleaning"].copy(),
                                "owner_exemptions": {"state": "available", "value": []}}}
 
@@ -300,8 +299,8 @@ class Phase1Session:
 @contextmanager
 def open_phase1(
     *, action_id: str, required_protection: ProtectionState, required_capabilities: Collection[str],
-    config: str | Path | None = None, profile: str = PHASE1_PROFILE, profile_version: int = PHASE1_VERSION,
-    editor_api_version: int = API_VERSION, engine: str = PHASE1_ENGINE,
+    config: str | Path | None = None, profile: str = _PHASE1_PROFILE, profile_version: int = _PHASE1_VERSION,
+    editor_api_version: int = API_VERSION, engine: str = _PHASE1_ENGINE,
 ) -> Iterator[Phase1Session]:
     """Admit only the implemented profile slice and the owner's exact effective protection.
 
@@ -310,10 +309,10 @@ def open_phase1(
     """
     link = _link(action_id)
     if (
-        profile != PHASE1_PROFILE or engine != PHASE1_ENGINE
-        or type(profile_version) is not int or profile_version != PHASE1_VERSION
+        profile != _PHASE1_PROFILE or engine != _PHASE1_ENGINE
+        or type(profile_version) is not int or profile_version != _PHASE1_VERSION
         or type(editor_api_version) is not int or editor_api_version != API_VERSION
-        or not set(required_capabilities).issubset(PHASE1_CAPABILITIES)
+        or not set(required_capabilities).issubset(_PHASE1_IMPLEMENTED)
     ):
         raise Phase1Failure("negotiate", link, "incompatible_profile")
     args = _cli.parse_args([])
@@ -325,7 +324,7 @@ def open_phase1(
         raise Phase1Failure("open", link, "source_unavailable") from None
     if source is None:
         raise Phase1Failure("open", link, "source_unavailable")
-    if source.kind != PHASE1_ENGINE:
+    if source.kind != _PHASE1_ENGINE:
         raise Phase1Failure("open", link, "incompatible_profile")
     try:
         settings = load_settings(args.config)

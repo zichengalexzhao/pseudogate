@@ -270,6 +270,13 @@ def phase1_config(tmp_path, monkeypatch):
     return config
 
 
+def test_phase1_partial_runtime_is_not_advertised():
+    # The captain held compatibility announcement until the full profile is implemented.
+    v1 = json.loads((FIXTURES / "editor-v1-studio.json").read_bytes())["gateway"]
+    assert editor.CAPABILITIES == tuple(v1["capabilities"])
+    assert not hasattr(editor, "PHASE1_CAPABILITIES")
+
+
 @pytest.mark.parametrize("changes", [
     {"profile": "studio-v1"}, {"profile_version": 2}, {"editor_api_version": 2}, {"engine": "duckdb"},
     {"profile_version": True}, {"required_capabilities": ("activity_receipts",)},
