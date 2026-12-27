@@ -99,7 +99,8 @@ def test_editor_phase1_schema_rejects_incompatible_records(phase1, control):
     elif control == "free-form-error":
         failure["failure"]["message"] = "The orders table is unavailable."
     elif control == "startup-query-receipt":
-        failure["receipt"] = read["receipt"]
+        refusal = next(event for event in replay["events"] if event.get("failure", {}).get("code") == "read_only")
+        failure["receipt"] = refusal["receipt"]
     elif control == "successful-failed-receipt":
         next(event for event in replay["events"] if event.get("operation") == "read")["receipt"]["outcome"] = "ok"
     elif control == "startup-session":
