@@ -1,10 +1,21 @@
 import hashlib
 import json
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
+from uuid import uuid4
 
 import pytest
-from jsonschema import ValidationError
+import sqlglot
+from jsonschema import Draft202012Validator, ValidationError
 
+from conftest import CUSTOMER_COUNT, ORDER_COUNT, POSTGRES_DSN, TEST_KEY, expected_token
+from pseudogate import cli, editor
+from pseudogate.backends import PostgresBackend
+from pseudogate.freetext import Cleaner
+from pseudogate.refresh import Refresh
 from scripts import replay_editor_phase1
 from scripts.replay_editor_phase1 import check_replay, decode, encode, load_fixture, verify_export
 
@@ -224,3 +235,435 @@ def test_editor_phase1_import_rejects_activity_after_close(phase1):
 def test_editor_phase1_import_rejects_duplicate_json_fields():
     with pytest.raises(ValueError, match="duplicate fields"):
         decode(b'{"profile":"editor-postgres-phase1","profile":"studio-v1"}')
+
+
+def _action():
+    return f"act_{uuid4().hex}"
+
+
+def _open_phase1(phase1, **changes):
+    _schema, replay, _ = phase1
+    opened = next(event for event in replay["events"] if event["kind"] == "session_opened")
+    args = {"action_id": _action(), "required_protection": opened["protection"],
+            "required_capabilities": ("configured_session", "protection_state", "structured_failure")}
+    return editor.open_phase1(**(args | changes))
+
+
+def _phase1_failure(phase1, failure, operation, code):
+    schema, replay, _ = phase1
+    event = failure.value.event
+    Draft202012Validator({"$defs": schema["$defs"], "$ref": "#/$defs/failed"}).validate(event)
+    expected = next((row["failure"] for row in replay["events"] if row.get("failure", {}).get("code") == code),
+                    {"code": "gateway_error", "next_step": "check_gateway"})
+    assert event["operation"] == operation and event["failure"] == expected
+    assert event["receipt"] is None
+    return event
+
+
+@pytest.fixture
+def phase1_config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("PSEUDOGATE_CONNECTION", raising=False)
+    monkeypatch.delenv("PSEUDOGATE_SOURCE", raising=False)
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text("detect: names\nvalue_hints: false\nrefresh_minutes: 0\nmax_rows: 1\n")
+    monkeypatch.setenv("PSEUDOGATE_CONFIG", str(config))
+    return config
+
+
+def test_phase1_partial_runtime_is_not_advertised():
+    # The captain held compatibility announcement until the full profile is implemented.
+    v1 = json.loads((FIXTURES / "editor-v1-studio.json").read_bytes())["gateway"]
+    assert editor.CAPABILITIES == tuple(v1["capabilities"])
+    assert not hasattr(editor, "PHASE1_CAPABILITIES")
+
+
+@pytest.mark.parametrize("changes", [
+    {"profile": "studio-v1"}, {"profile_version": 2}, {"editor_api_version": 2}, {"engine": "duckdb"},
+    {"profile_version": True}, {"required_capabilities": ("activity_receipts",)},
+    {"required_capabilities": ("protected_read",)}, {"required_capabilities": ("protected_catalog",)},
+])
+def test_phase1_rejects_incompatible_profile_before_accessing_source(phase1, phase1_config, changes):
+    # The canonical profile requires negotiation before source access; receipts belong to a later slice.
+    with pytest.raises(editor.Phase1Failure) as failure, _open_phase1(phase1, **changes):
+        pytest.fail("incompatible request opened a session")
+    _phase1_failure(phase1, failure, "negotiate", "incompatible_profile")
+
+
+@pytest.mark.parametrize(("source", "code"), [(None, "source_unavailable"), ("demo", "incompatible_profile")])
+def test_phase1_never_substitutes_a_source(phase1, phase1_config, monkeypatch, source, code):
+    # The approved PostgreSQL-only runtime must not fall back to either existing DuckDB route.
+    if source is not None:
+        monkeypatch.setenv("PSEUDOGATE_SOURCE", source)
+    with pytest.raises(editor.Phase1Failure) as failure, _open_phase1(phase1):
+        pytest.fail("unavailable or different source opened a session")
+    _phase1_failure(phase1, failure, "open", code)
+
+
+@pytest.mark.parametrize("policy", [
+    "audit_log: private-shop-audit.jsonl", "public: [customers.email]", "phi: safe_harbor", "detect: values",
+])
+def test_phase1_does_not_lower_or_silently_replace_unsupported_protection(phase1, phase1_config, monkeypatch, policy):
+    # Do not connect at all for a profile whose required safety cannot be asserted in this slice.
+    monkeypatch.setenv("PSEUDOGATE_SOURCE", f"host='{phase1_config.parent}' dbname=shop connect_timeout=2")
+    phase1_config.write_text(f"{policy}\n" if policy.startswith("detect:") else f"detect: names\n{policy}\n")
+    with pytest.raises(editor.Phase1Failure) as failure, _open_phase1(phase1):
+        pytest.fail("unsupported policy opened a session")
+    _phase1_failure(phase1, failure, "open", "protection_unavailable")
+    assert not phase1_config.with_name("private-shop-audit.jsonl").exists()
+
+
+@pytest.fixture
+def phase1_postgres(postgres_demo, phase1_config, monkeypatch):
+    from psycopg.conninfo import make_conninfo
+
+    app_name = f"editor_phase1_{uuid4().hex}"
+    source = make_conninfo(postgres_demo, application_name=app_name, connect_timeout=3)
+    monkeypatch.setenv("PSEUDOGATE_SOURCE", source)
+    return source, app_name
+
+
+def _until(observe, description):
+    deadline = time.monotonic() + 5
+    wait = Event()
+    while time.monotonic() < deadline:
+        if result := observe():
+            return result
+        wait.wait(0.01)
+    pytest.fail(description)
+
+
+def _connections(watch, app_name):
+    return watch.execute(
+        "SELECT pid, state, xact_start IS NULL FROM pg_stat_activity WHERE application_name = %s", [app_name],
+    ).fetchall()
+
+
+def test_phase1_source_and_protection_refusal_are_safe_and_can_reopen(phase1, phase1_postgres, monkeypatch, caplog):
+    # Observe actual source failure and the configured-key floor, then check close and reopen on PostgreSQL.
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+
+    source, app_name = phase1_postgres
+    missing_db = "shop_intentionally_unavailable"
+    with monkeypatch.context() as env:
+        env.setenv("PSEUDOGATE_SOURCE", make_conninfo(source, dbname=missing_db))
+        with pytest.raises(editor.Phase1Failure) as failure, _open_phase1(phase1):
+            pytest.fail("missing database opened a session")
+        unavailable = _phase1_failure(phase1, failure, "open", "source_unavailable")
+        assert unavailable["link"]["session_id"] is None
+        assert missing_db not in str(unavailable) + str(failure.value) + caplog.text
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as watch:
+        with monkeypatch.context() as env:
+            env.delenv("PSEUDOGATE_TOKEN_KEY")
+            with pytest.raises(editor.Phase1Failure) as failure, _open_phase1(phase1):
+                pytest.fail("generated key satisfied the configured-key requirement")
+            denied = _phase1_failure(phase1, failure, "open", "protection_unavailable")
+            assert denied["link"]["session_id"] is None
+            _until(lambda: not _connections(watch, app_name), "protection refusal kept a backend open")
+        with _open_phase1(phase1) as session:
+            schema, replay, _ = phase1
+            expected = next(event for event in replay["events"] if event["kind"] == "session_opened")
+            opened = session.opened
+            assert opened["source"] == expected["source"] and opened["protection"] == expected["protection"]
+            Draft202012Validator({"$defs": schema["$defs"], "$ref": "#/$defs/session_opened"}).validate(opened)
+            session_id = opened["link"]["session_id"]
+            assert "customers" in session.schema(action_id=_action())["text"]
+            assert len(_connections(watch, app_name)) == 1
+            close_id = _action()
+            closed = session.close(action_id=close_id)
+            Draft202012Validator({"$defs": schema["$defs"], "$ref": "#/$defs/session_closed"}).validate(closed)
+            assert closed["link"] == {"session_id": session_id, "turn_id": None, "action_id": close_id, "query_id": None}
+            _until(lambda: not _connections(watch, app_name), "explicit close kept a backend open")
+            with pytest.raises(editor.Phase1Failure) as failure:
+                session.run_query("SELECT COUNT(*) FROM customers", action_id=_action())
+            stale = _phase1_failure(phase1, failure, "read", "session_closed")
+            assert stale["link"]["session_id"] == session_id and stale["link"]["query_id"] is None
+        with _open_phase1(phase1) as reopened:
+            assert reopened.opened["link"]["session_id"] != session_id
+        _until(lambda: not _connections(watch, app_name), "context exit kept a backend open")
+    print("open: PostgreSQL configured-key policy; unknown database and missing key refused; close and reopen separated")
+
+
+@pytest.mark.parametrize("first", ["catalog", "read"])
+def test_phase1_connection_loss_revokes_admission_until_explicit_reopen(phase1, phase1_postgres, monkeypatch, first):
+    # The server stays available. A silent replacement under the old session would therefore succeed.
+    import psycopg
+
+    _, app_name = phase1_postgres
+    sql = "SELECT COUNT(*) FROM customers"
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as watch:
+        with _open_phase1(phase1) as session:
+            session_id = session.opened["link"]["session_id"]
+            (pid, _, _), = _connections(watch, app_name)
+            assert watch.execute("SELECT pg_terminate_backend(%s, 5000)", [pid]).fetchone() == (True,)
+            with pytest.raises(editor.Phase1Failure) as lost:
+                if first == "catalog":
+                    session.schema(action_id=_action())
+                else:
+                    session.run_query(sql, action_id=_action())
+            _phase1_failure(phase1, lost, first, "source_unavailable")
+            with pytest.raises(editor.Phase1Failure) as stale:
+                session.run_query(sql, action_id=_action())
+            event = _phase1_failure(phase1, stale, "read", "session_closed")
+            assert event["link"]["session_id"] == session_id and event["link"]["query_id"] is None
+            assert _connections(watch, app_name) == []
+        with monkeypatch.context() as env:
+            env.delenv("PSEUDOGATE_TOKEN_KEY")
+            with pytest.raises(editor.Phase1Failure) as refused, _open_phase1(phase1):
+                pytest.fail("reopen skipped the protection check")
+            _phase1_failure(phase1, refused, "open", "protection_unavailable")
+        with _open_phase1(phase1) as fresh:
+            assert fresh.opened["link"]["session_id"] != session_id
+            assert f"| {CUSTOMER_COUNT} |" in fresh.run_query(sql, action_id=_action())["text"]
+            (new_pid, _, _), = _connections(watch, app_name)
+            assert new_pid != pid
+        _until(lambda: not _connections(watch, app_name), "reopened source kept a backend after close")
+    print(f"source loss on {first}: backend {pid} ended; explicit reopen admitted backend {new_pid}")
+
+
+def test_phase1_cleanup_preserves_refusal_and_keeps_failed_close_owned(phase1, phase1_postgres, phase1_config, monkeypatch):
+    # Failed worker drain must not invent a different admission error or orphan the PostgreSQL connection.
+    import psycopg
+
+    phase1_config.write_text(phase1_config.read_text().replace("refresh_minutes: 0", "refresh_minutes: 1"))
+    _, app_name = phase1_postgres
+
+    def fail_cleanup(*args):
+        raise RuntimeError("synthetic cleanup failure")
+
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as watch:
+        with monkeypatch.context() as fault:
+            fault.delenv("PSEUDOGATE_TOKEN_KEY")
+            fault.setattr(Refresh, "join", fail_cleanup)
+            with pytest.raises(editor.Phase1Failure) as refused, _open_phase1(phase1):
+                pytest.fail("unverified key opened a session")
+            _phase1_failure(phase1, refused, "open", "protection_unavailable")
+            _until(lambda: not _connections(watch, app_name), "failed drain orphaned an unadmitted connection")
+        with _open_phase1(phase1) as session:
+            with monkeypatch.context() as fault:
+                fault.setattr(PostgresBackend, "close", fail_cleanup)
+                with pytest.raises(editor.Phase1Failure) as failed_close:
+                    session.close(action_id=_action())
+                _phase1_failure(phase1, failed_close, "close", "gateway_error")
+                assert len(_connections(watch, app_name)) == 1
+            with pytest.raises(editor.Phase1Failure) as stale:
+                session.schema(action_id=_action())
+            _phase1_failure(phase1, stale, "catalog", "session_closed")
+            assert session.close(action_id=_action())["kind"] == "session_closed"
+        _until(lambda: not _connections(watch, app_name), "could not finish a previously failed close")
+
+
+def test_phase1_reads_protected_rows_and_recovers_without_exposing_refused_input(phase1, phase1_postgres, caplog, monkeypatch):
+    # A SELECT reaches PostgreSQL; the unsupported write must not reach the execution boundary.
+    dispatched = []
+    transactions = 0
+    real_execute = PostgresBackend.execute
+    real_cursor = PostgresBackend._transaction_cursor
+
+    def observe(backend, query, *args, **kwargs):
+        dispatched.append(query.sql)
+        return real_execute(backend, query, *args, **kwargs)
+
+    def observe_transaction(backend, *args, **kwargs):
+        nonlocal transactions
+        transactions += 1
+        return real_cursor(backend, *args, **kwargs)
+
+    monkeypatch.setattr(PostgresBackend, "execute", observe)
+    monkeypatch.setattr(PostgresBackend, "_transaction_cursor", observe_transaction)
+    with _open_phase1(phase1) as session:
+        turn_id = f"trn_{uuid4().hex}"
+        controls = [
+            (session.describe_table, "not_a_table_private_shop", "unknown_table"),
+            (session.run_query, "SELECT * FROM not_a_table_private_shop", "unknown_table"),
+            (session.run_query, "SELEC 'private_shop_literal'", "invalid_sql"),
+            (session.run_query, "SELECT 'private_shop_literal", "invalid_sql"),
+            (session.run_query, "VACUUM 'private_shop_literal'", "read_only"),
+            (session.run_query, "DELETE FROM customers WHERE id = 1", "read_only"),
+            (session.run_query, "SELECT CAST('private_shop_literal' AS INTEGER)", "gateway_error"),
+        ]
+        query_ids = set()
+        for call, argument, code in controls:
+            action_id = _action()
+            dispatched.clear()
+            with caplog.at_level("INFO"), pytest.raises(editor.Phase1Failure) as failure:
+                call(argument, action_id=action_id, turn_id=turn_id)
+            assert len(dispatched) == (1 if code == "gateway_error" else 0)
+            event = _phase1_failure(phase1, failure, "read", code)
+            assert event["link"]["action_id"] == action_id and event["link"]["turn_id"] == turn_id
+            assert event["link"]["query_id"] not in query_ids and event["link"]["query_id"] is not None
+            query_ids.add(event["link"]["query_id"])
+            for marker in ("private_shop_literal", "not_a_table_private_shop"):
+                assert marker not in str(event) + str(failure.value) + caplog.text
+        reply = session.run_query("SELECT id, email FROM customers ORDER BY id", action_id=_action())
+        assert "| 1 | EMAIL_" in reply["text"] and "Showing the first 1 rows" in reply["text"]
+        assert "ana.farah@example.com" not in reply["text"]
+        transactions = 0
+        count = session.run_query("SELECT COUNT(*) AS customers FROM customers", action_id=_action())
+        assert f"| {CUSTOMER_COUNT} |" in count["text"] and transactions == 1
+        sample = session.describe_table("customers", action_id=_action())
+        assert "Sample rows" in sample["text"] and transactions == 2
+    print("read: parser diagnostics withheld, writes not dispatched, corrected reads protected and bounded")
+
+
+def test_phase1_concurrent_parser_refusals_do_not_expose_either_query(phase1, phase1_postgres, caplog, monkeypatch):
+    # Hold one trusted call inside its parser scope. On the broken implementation, its
+    # teardown shifts the second call's filter out of the logger's current iteration.
+    first, second, legacy = "shop_first_private_literal", "shop_second_private_literal", "shop_legacy_literal"
+    first_parsed, finish_first, second_emitting, finish_second = Event(), Event(), Event(), Event()
+    real_parse = sqlglot.parse
+    logger = logging.getLogger("sqlglot")
+
+    def pause_after_parse(sql, *args, **kwargs):
+        parsed = real_parse(sql, *args, **kwargs)
+        if first in sql:
+            first_parsed.set()
+            assert finish_first.wait(5)
+        return parsed
+
+    def pause_during_emission(record):
+        if second in record.getMessage():
+            second_emitting.set()
+            assert finish_second.wait(5)
+        return True
+
+    def refuse(session, marker):
+        with pytest.raises(editor.Phase1Failure) as failure:
+            session.run_query(f"VACUUM '{marker}'", action_id=_action())
+        _phase1_failure(phase1, failure, "read", "read_only")
+
+    monkeypatch.setattr(sqlglot, "parse", pause_after_parse)
+    with (
+        _open_phase1(phase1) as one, _open_phase1(phase1) as two, editor.open_gateway() as old,
+        ThreadPoolExecutor(max_workers=2) as pool, caplog.at_level("WARNING", logger="sqlglot"),
+    ):
+        first_call = pool.submit(refuse, one, first)
+        try:
+            assert first_parsed.wait(5)
+            logger.addFilter(pause_during_emission)
+            assert not old.run_query(f"VACUUM '{legacy}'")["ok"]
+            second_call = pool.submit(refuse, two, second)
+            second_call.add_done_callback(lambda _: second_emitting.set())
+            assert second_emitting.wait(5)
+            finish_first.set()
+            first_call.result(timeout=5)
+            finish_second.set()
+            second_call.result(timeout=5)
+        finally:
+            finish_first.set()
+            finish_second.set()
+            logger.removeFilter(pause_during_emission)
+    assert legacy in caplog.text and first not in caplog.text and second not in caplog.text
+
+
+@pytest.fixture
+def phase1_text_protection(phase1_config, detector, monkeypatch):
+    monkeypatch.setattr(cli, "Detector", lambda: detector)
+    phase1_config.write_text(phase1_config.read_text() + "clean_free_text: true\n")
+    return {"mode": "standard", "detection": "names", "token_scope": "configured_key",
+            "text_cleaning": {"detector": "model", "scope": "all_returned_text"},
+            "owner_exemptions": {"state": "available", "value": []}}
+
+
+@pytest.mark.parametrize(("method", "sql"), [
+    ("clean_text", "SELECT 'stock at noon' AS status"),
+    ("clean", "SELECT note FROM support_notes ORDER BY id"),
+])
+def test_phase1_withholds_the_entire_reply_when_cleaning_fails(
+    phase1, phase1_postgres, phase1_text_protection, monkeypatch, caplog, method, sql,
+):
+    # An unavailable cleaner withholds the reply both before execution and after the PostgreSQL read.
+    def failed_clean(*args, **kwargs):
+        raise RuntimeError("private_shop_detector_detail")
+
+    with _open_phase1(phase1, required_protection=phase1_text_protection) as session:
+        with monkeypatch.context() as fault:
+            fault.setattr(Cleaner, method, failed_clean)
+            with pytest.raises(editor.Phase1Failure) as failure:
+                session.run_query(sql, action_id=_action())
+            event = _phase1_failure(phase1, failure, "read", "protection_unavailable")
+            assert "private_shop_detector_detail" not in str(event) + str(failure.value) + caplog.text
+        text = session.run_query(sql, action_id=_action())["text"]
+        if method == "clean_text":
+            assert "| stock at noon |" in text
+        else:
+            email = "kenji.bauer@example.com"
+            assert f"about a late parcel. Send the update to {expected_token('EMAIL', email)}." in text
+            assert email not in text
+    print(f"withholding: the {method} failure returned no rows or diagnostic detail; explicit protected retry succeeded")
+
+
+def test_phase1_cleans_table_notes_in_both_metadata_replies(phase1, phase1_postgres, phase1_text_protection):
+    # The approved text policy covers table descriptions, not only data rows and column comments.
+    import psycopg
+
+    email = "ana.farah@example.com"
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as owner:
+        owner.execute(f"COMMENT ON TABLE customers IS 'Shop help: {email}'")
+        try:
+            with _open_phase1(phase1, required_protection=phase1_text_protection) as session:
+                for result in (session.schema(action_id=_action()), session.describe_table("customers", action_id=_action())):
+                    assert "Shop help: EMAIL_" in result["text"] and email not in result["text"]
+        finally:
+            owner.execute("COMMENT ON TABLE customers IS NULL")
+
+
+@pytest.mark.parametrize(("cancel", "code"), [(False, "timeout"), (True, "cancelled")])
+def test_phase1_postgres_stop_waits_for_database_before_reporting_recovery(
+    phase1, phase1_postgres, phase1_config, cancel, code,
+):
+    # A still-held lock makes normal completion impossible. Check the server, not just the client's code.
+    import psycopg
+
+    _source, app_name = phase1_postgres
+    seconds = 10 if cancel else 2
+    phase1_config.write_text(phase1_config.read_text() + f"query_timeout: {seconds}\n")
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as watch, psycopg.connect(POSTGRES_DSN) as blocker:
+        with _open_phase1(phase1) as session, ThreadPoolExecutor(max_workers=1) as worker:
+            (pid, _, _), = _connections(watch, app_name)
+            blocker.execute("LOCK TABLE orders IN ACCESS EXCLUSIVE MODE")
+            try:
+                pending = worker.submit(session.run_query, "SELECT COUNT(*) AS orders FROM orders", action_id=_action())
+                # Psycopg can bind low PIDs as smallint; pg_blocking_pids returns integer[].
+                _until(lambda: watch.execute(
+                    "SELECT pg_blocking_pids(%s) = ARRAY[%s::integer]", [pid, blocker.info.backend_pid],
+                ).fetchone()[0], "never observed the Gateway statement blocked by the test lock")
+                if cancel:
+                    assert watch.execute("SELECT pg_cancel_backend(%s)", [pid]).fetchone() == (True,)
+                with pytest.raises(editor.Phase1Failure) as failure:
+                    pending.result(timeout=seconds + 2)
+                _phase1_failure(phase1, failure, "read", code)
+                assert watch.execute(
+                    "SELECT granted FROM pg_locks WHERE pid = %s AND relation = 'orders'::regclass "
+                    "AND mode = 'AccessExclusiveLock'", [blocker.info.backend_pid],
+                ).fetchone() == (True,)
+                assert _connections(watch, app_name) == [(pid, "idle", True)]
+            finally:
+                blocker.rollback()
+            reply = session.run_query("SELECT COUNT(*) AS orders FROM orders", action_id=_action())
+            assert f"| {ORDER_COUNT} |" in reply["text"]
+            assert _connections(watch, app_name) == [(pid, "idle", True)]
+        _until(lambda: not _connections(watch, app_name), "stopped session left a backend after close")
+    print(f"{code}: observed lock wait, stopped while lock remained held, idle without a transaction, same backend retried, closed")
+
+
+def test_phase1_does_not_call_an_unconfirmed_57014_cancellation(phase1, phase1_postgres, phase1_config):
+    # A stored routine may report the same SQLSTATE and wording without a PostgreSQL interrupt.
+    import psycopg
+
+    phase1_config.write_text(phase1_config.read_text() + "allow_functions: [shop_interruption]\n")
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as owner:
+        owner.execute("""CREATE FUNCTION public.shop_interruption() RETURNS integer LANGUAGE plpgsql AS $$
+            BEGIN RAISE SQLSTATE '57014' USING MESSAGE = 'canceling statement due to user request'; END $$""")
+        try:
+            with _open_phase1(phase1) as session:
+                with pytest.raises(editor.Phase1Failure) as failure:
+                    session.run_query("SELECT shop_interruption()", action_id=_action())
+                _phase1_failure(phase1, failure, "read", "gateway_error")
+        finally:
+            owner.execute("DROP FUNCTION public.shop_interruption()")
+    print("unconfirmed 57014: a routine's lookalike error did not claim cancellation")

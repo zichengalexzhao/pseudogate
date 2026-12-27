@@ -1,22 +1,38 @@
-"""Version 1 of the trusted editor's gateway interface. Not a Python sandbox."""
+"""Trusted editor gateway interfaces. Not a Python sandbox."""
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+from threading import Event, Lock
 from typing import Literal, TypedDict
+from uuid import uuid4
+
+from sqlglot.errors import TokenError
 
 from . import cli as _cli
+from .backends import DatabaseError, PostgresLimitsError, UnsafeRoleError
+from .config import Settings, load_settings
 from .connection import ConnectionNameError as _ConnectionNameError
+from .connection import InvalidStoredKey
+from .detect import JSON_KEYS
+from .diagnostics import ValidationError
+from .extras import MissingExtra
+from .freetext import DetectionError
 from .gateway import Gateway as _Gateway
 from .gateway import GatewayError as _GatewayError
 from .server import _editor_tool_specs
 
-__all__ = ["API_VERSION", "CAPABILITIES", "EditorGateway", "EditorStartupError", "ToolReply", "open_gateway"]
+__all__ = [
+    "API_VERSION", "CAPABILITIES", "EditorGateway", "EditorStartupError", "ToolReply", "open_gateway",
+    "Phase1Failure", "Phase1Session", "ProtectionState", "open_phase1",
+]
 
 API_VERSION = 1
 CAPABILITIES = ("mcp_tools", "structured_refusals")
@@ -120,3 +136,276 @@ def open_gateway(*, config: str | Path | None = None) -> Iterator[EditorGateway]
         stack.callback(editor._close)
         _cli._serving(gateway)
         yield editor
+
+
+_PHASE1_PROFILE = "editor-postgres-phase1"
+_PHASE1_VERSION = 1
+_PHASE1_ENGINE = "postgres"
+_PHASE1_IMPLEMENTED = ("configured_session", "protection_state", "structured_failure")
+
+_NEXT_STEP = {
+    "incompatible_profile": "install_compatible_build",
+    "source_unavailable": "check_connection",
+    "invalid_sql": "edit_select",
+    "read_only": "use_select",
+    "unknown_table": "refresh_catalog",
+    "protection_unavailable": "restore_required_protection",
+    "timeout": "narrow_query",
+    "cancelled": "none",
+    "session_closed": "reopen_session",
+    "gateway_error": "check_gateway",
+}
+_REFUSAL_CODE = {"parse": "invalid_sql", "read-only": "read_only", "unknown-table": "unknown_table"}
+_Operation = Literal["negotiate", "open", "close", "catalog", "read"]
+_Detector = Literal["off", "patterns", "model"]
+
+
+class _TextCleaning(TypedDict):
+    detector: _Detector
+    scope: Literal["none", "marked_columns", "all_returned_text"]
+
+
+class _EmptyExemptions(TypedDict):
+    state: Literal["available"]
+    value: list[dict]
+
+
+class ProtectionState(TypedDict):
+    mode: Literal["standard", "strict"]
+    detection: Literal["off", "names"]
+    token_scope: Literal["configured_key", "session"]
+    text_cleaning: _TextCleaning
+    owner_exemptions: _EmptyExemptions
+
+
+class _Link(TypedDict):
+    session_id: str | None
+    turn_id: str | None
+    action_id: str
+    query_id: str | None
+
+
+def _link(action_id: str, session_id: str | None = None, turn_id: str | None = None, *, read: bool = False) -> _Link:
+    if not re.fullmatch(r"act_[0-9a-f]{32}", action_id) or (
+        turn_id is not None and not re.fullmatch(r"trn_[0-9a-f]{32}", turn_id)
+    ):
+        raise ValueError("Use opaque action and turn IDs from the trusted caller.")
+    return {"session_id": session_id, "turn_id": turn_id, "action_id": action_id,
+            "query_id": f"qry_{uuid4().hex}" if read else None}
+
+
+class Phase1Failure(RuntimeError):
+    """A fixed contract failure. Driver and legacy tool messages are not part of the event."""
+
+    def __init__(self, operation: _Operation, link: _Link, code: str):
+        code = code if code in _NEXT_STEP else "gateway_error"
+        super().__init__(code)
+        self.event = {"kind": "failed", "operation": operation, "link": link,
+                      "failure": {"code": code, "next_step": _NEXT_STEP[code]}, "receipt": None}
+
+
+def _protection(gateway: _Gateway, settings: Settings) -> ProtectionState:
+    def detector(cleaner) -> _Detector:
+        return "model" if cleaner.finds_names else "patterns"
+
+    if gateway.cleaner is not None:
+        cleaning: _TextCleaning = {"detector": detector(gateway.cleaner), "scope": "all_returned_text"}
+    elif any(c.detected == JSON_KEYS for table in gateway.catalog.tables for c in table.columns):
+        cleaning = {"detector": "patterns", "scope": "marked_columns"}
+    else:
+        cleaning = {"detector": "off", "scope": "none"}
+    return {"mode": "strict" if settings.strict else "standard",
+            "detection": "names" if settings.detect == "names" else "off",
+            "token_scope": "session" if gateway.random_key else "configured_key",
+            "text_cleaning": cleaning, "owner_exemptions": {"state": "available", "value": []}}
+
+
+_suppress_parser_diagnostics = ContextVar("suppress_parser_diagnostics", default=False)
+
+
+def _allow_parser_diagnostic(_record: logging.LogRecord) -> bool:
+    return not _suppress_parser_diagnostics.get()
+
+
+# SQLGlot can log raw SQL before a refusal. Keep the filter list stable during emission
+# and scope suppression to the call so concurrent legacy tools still log as before.
+logging.getLogger("sqlglot").addFilter(_allow_parser_diagnostic)
+
+
+@contextmanager
+def _without_parser_diagnostics() -> Iterator[None]:
+    token = _suppress_parser_diagnostics.set(True)
+    try:
+        yield
+    finally:
+        _suppress_parser_diagnostics.reset(token)
+
+
+def _close_phase1_gateway(gateway: _Gateway) -> None:
+    try:
+        _cli._close(gateway, drain_workers=True)
+    except Exception as error:
+        _logger.error("Phase 1 editor cleanup failed: %s", type(error).__name__)
+        raise RuntimeError("The Phase 1 editor could not finish cleanup.") from None
+
+
+class Phase1Session:
+    """A configured, serial trusted handle. Close waits for an admitted call; it is not cancel."""
+
+    def __init__(self, gateway: _Gateway, settings: Settings, protection: ProtectionState, action_id: str):
+        self.__gateway: _Gateway | None = gateway
+        self.__settings = settings
+        self.__protection = protection
+        self.__action_id = action_id
+        self.__session_id = f"ses_{uuid4().hex}"
+        self.__lock = Lock()
+        self.__closing = Event()
+
+    @property
+    def opened(self) -> dict:
+        return {"kind": "session_opened", "link": _link(self.__action_id, self.__session_id),
+                "source": {"engine": _PHASE1_ENGINE, "state": "configured"},
+                "protection": {**self.__protection, "text_cleaning": self.__protection["text_cleaning"].copy(),
+                               "owner_exemptions": {"state": "available", "value": []}}}
+
+    def schema(self, *, action_id: str, turn_id: str | None = None) -> _Success:
+        return self._call("catalog", "schema", action_id, turn_id)
+
+    def describe_table(self, table: str, *, action_id: str, turn_id: str | None = None) -> _Success:
+        return self._call("read", "describe_table", action_id, turn_id, table)
+
+    def run_query(self, sql: str, *, action_id: str, turn_id: str | None = None) -> _Success:
+        return self._call("read", "run_query", action_id, turn_id, sql)
+
+    def _call(self, operation: _Operation, tool: str, action_id: str, turn_id: str | None, *args: str) -> _Success:
+        with self.__lock:
+            gateway = self.__gateway
+            if gateway is None or self.__closing.is_set():
+                raise Phase1Failure(operation, _link(action_id, self.__session_id, turn_id), "session_closed")
+            link = _link(action_id, self.__session_id, turn_id, read=operation == "read")
+            if _protection(gateway, self.__settings) != self.__protection:
+                raise Phase1Failure(operation, link, "protection_unavailable")
+            try:
+                # Only schema can return cached data without touching PostgreSQL.
+                if tool == "schema":
+                    gateway.backend.check_connection()
+                with _without_parser_diagnostics():
+                    if tool == "run_query":
+                        reply = gateway.run_query(*args)
+                    else:
+                        reply = _CALLS[tool](gateway, *args, clean_table_notes=True)
+            except TokenError:
+                code = "invalid_sql"
+            except _GatewayError as error:
+                code = error.editor_code or _REFUSAL_CODE.get(error.reason, "gateway_error")
+            except DatabaseError as error:
+                code = error.editor_code or "gateway_error"
+            except Exception as error:
+                _logger.error("Phase 1 editor %s failed: %s", tool, type(error).__name__)
+                code = "gateway_error"
+            else:
+                if _protection(gateway, self.__settings) != self.__protection:
+                    raise Phase1Failure(operation, link, "protection_unavailable")
+                return {"ok": True, "text": reply}
+            if code == "source_unavailable" or gateway.backend.connection_closed:
+                self.__closing.set()
+                code = "source_unavailable"
+            raise Phase1Failure(operation, link, code)
+
+    def close(self, *, action_id: str) -> dict:
+        link = _link(action_id, self.__session_id)
+        self.__closing.set()
+        with self.__lock:
+            if self.__gateway is None:
+                raise Phase1Failure("close", link, "session_closed")
+            try:
+                self._close_locked()
+            except RuntimeError:
+                raise Phase1Failure("close", link, "gateway_error") from None
+        return {"kind": "session_closed", "link": link}
+
+    def _close_locked(self) -> None:
+        if self.__gateway is not None:
+            _close_phase1_gateway(self.__gateway)
+            self.__gateway = None
+
+    def _cleanup(self) -> None:
+        self.__closing.set()
+        with self.__lock:
+            self._close_locked()
+
+
+@contextmanager
+def open_phase1(
+    *, action_id: str, required_protection: ProtectionState, required_capabilities: Collection[str],
+    config: str | Path | None = None, profile: str = _PHASE1_PROFILE, profile_version: int = _PHASE1_VERSION,
+    editor_api_version: int = API_VERSION, engine: str = _PHASE1_ENGINE,
+) -> Iterator[Phase1Session]:
+    """Admit only the implemented profile slice and the owner's exact effective protection.
+
+    Configuration comes from the same trusted inputs as open_gateway. For a refusal's
+    connection or configuration details, use the existing terminal `pseudogate check`.
+    """
+    link = _link(action_id)
+    if (
+        profile != _PHASE1_PROFILE or engine != _PHASE1_ENGINE
+        or type(profile_version) is not int or profile_version != _PHASE1_VERSION
+        or type(editor_api_version) is not int or editor_api_version != API_VERSION
+        or not set(required_capabilities).issubset(_PHASE1_IMPLEMENTED)
+    ):
+        raise Phase1Failure("negotiate", link, "incompatible_profile")
+    args = _cli.parse_args([])
+    if config is not None:
+        args.config = str(config)
+    try:
+        source = _cli.apply_source(args, os.environ)
+    except ValueError:
+        raise Phase1Failure("open", link, "source_unavailable") from None
+    if source is None:
+        raise Phase1Failure("open", link, "source_unavailable")
+    if source.kind != _PHASE1_ENGINE:
+        raise Phase1Failure("open", link, "incompatible_profile")
+    try:
+        settings = load_settings(args.config)
+    except (ValueError, OSError):
+        raise Phase1Failure("open", link, "protection_unavailable") from None
+    # Value scans can fall back to name detection after an unreadable sample. The legacy audit
+    # retains SQL. Neither is compatible with asserting this slice's effective policy.
+    if settings.phi or settings.public or settings.audit_log is not None or settings.detect not in ("off", "names"):
+        raise Phase1Failure("open", link, "protection_unavailable")
+    try:
+        gateway = _cli.build_gateway(args, settings=settings, postgres_reconnect=False, value_hints=False)
+    except MissingExtra as error:
+        code = "incompatible_profile" if error.extra == "postgres" else "protection_unavailable"
+        raise Phase1Failure("open", link, code) from None
+    except (PostgresLimitsError, UnsafeRoleError, InvalidStoredKey, DetectionError, ValidationError):
+        raise Phase1Failure("open", link, "protection_unavailable") from None
+    except Exception as error:
+        _logger.error("Phase 1 editor startup failed: %s", type(error).__name__)
+        code = "source_unavailable" if type(error).__module__.startswith("psycopg") else "gateway_error"
+        raise Phase1Failure("open", link, code) from None
+    session = None
+    failed = False
+    try:
+        protection = _protection(gateway, settings)
+        if protection != required_protection:
+            raise Phase1Failure("open", link, "protection_unavailable")
+        try:
+            _cli._serving(gateway)
+        except Exception as error:
+            _logger.error("Phase 1 editor startup failed: %s", type(error).__name__)
+            raise Phase1Failure("open", link, "gateway_error") from None
+        session = Phase1Session(gateway, settings, protection, action_id)
+        yield session
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        try:
+            if session is None:
+                _close_phase1_gateway(gateway)
+            else:
+                session._cleanup()
+        except RuntimeError:
+            if not failed:
+                raise
