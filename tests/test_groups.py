@@ -184,6 +184,8 @@ def test_a_result_whose_counts_cannot_be_found_is_withheld(shop, monkeypatch):
         "The result was withheld because pseudogate could not find the people counts it adds to a query on a "
         "table that answers only in groups. Ask the person running pseudogate to check it."
     )
+    # As for every other withheld result, an editor is told to restore the protection.
+    assert withheld.value.editor_code == "protection_unavailable"
 
 
 def test_the_audit_line_counts_the_groups_left_out(shop_source, monkeypatch, tmp_path):

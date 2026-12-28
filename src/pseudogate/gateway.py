@@ -1294,7 +1294,8 @@ def _drop_small_groups(result: Result, counts: tuple[group_rules.Count, ...], en
         logger.error("withheld a result whose people counts did not line up")
         raise GatewayError(
             "The result was withheld because pseudogate could not find the people counts it adds to a query on a "
-            "table that answers only in groups. Ask the person running pseudogate to check it."
+            "table that answers only in groups. Ask the person running pseudogate to check it.",
+            editor_code="protection_unavailable",
         )
     rows = [row[:width] for row in result.rows if all(_enough(row[count.position], count.minimum) for count in counts)]
     return replace(
