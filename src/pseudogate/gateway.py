@@ -419,9 +419,9 @@ class Gateway:
         shown: set[str] = set()
         lines.append(_table(result, shown))
         if result.truncated:
-            shown = f"{len(result.rows)} of the first" if result.hidden_groups else "the first"
+            kept = f"{len(result.rows)} of the first" if result.hidden_groups else "the first"
             lines.append(
-                f"Showing {shown} {self.max_rows} rows; more rows were cut. "
+                f"Showing {kept} {self.max_rows} rows; more rows were cut. "
                 "Add filters, GROUP BY or a smaller LIMIT to see fewer."
             )
         else:
