@@ -194,13 +194,16 @@ def test_the_audit_line_counts_the_groups_left_out(shop_source, monkeypatch, tmp
     try:
         mark(gateway, customers=Rule("id", 2))
         gateway.run_query(BY_CITY)
+        gateway.run_query("SELECT count(*) FROM customers")
         with pytest.raises(GatewayError):
             gateway.run_query("SELECT * FROM customers WHERE city = 'Brookside'")
     finally:
         gateway.audit.close()
         gateway.backend.close()
-    grouped, refused = (json.loads(line) for line in log.read_text(encoding="utf-8").splitlines())
+    grouped, total, refused = (json.loads(line) for line in log.read_text(encoding="utf-8").splitlines())
     assert (grouped["outcome"], grouped["rows"], grouped["hidden_groups"]) == ("ok", 7, 1)
+    # The engine reads id even when the query names no column. Its synthetic output is not a catalog column.
+    assert [(c["table"], c["column"]) for c in total["columns"]] == [(name(gateway, "customers"), "id")]
     assert (refused["outcome"], refused["reason"]) == ("refused", "groups-only")
 
 
@@ -237,18 +240,19 @@ def test_a_keyword_search_on_a_marked_table_leaves_out_small_groups(gateway, mar
     )
 
 
-def test_a_search_on_a_marked_table_reads_every_text_whatever_the_where_holds(gateway, monkeypatch):
-    # Typed from src/pseudogate/demo/shop.sql: support_notes holds 5 different notes, 2 of them
-    # customer 7's. Unmarked, the search's first query copies customer_id = 7 and reads those 2, so
-    # whether it is refused would tell something about one customer's notes.
-    mark(gateway, support_notes=Rule("customer_id", 2))
-    monkeypatch.setattr(gateway, "search_rows", 2)
+def test_a_search_on_a_marked_table_reads_every_text_whatever_the_where_holds(shop, monkeypatch):
+    # Typed from the demo shop: support_notes holds 5 distinct notes, 2 of them customer 7's.
+    # Only the one about a late parcel matches. The same cap must observe different read scopes.
+    sql = "SELECT count(*) AS notes FROM support_notes WHERE customer_id = 7 AND note ILIKE '%parcel%'"
+    monkeypatch.setattr(shop, "search_rows", 2)
+    assert table_rows(shop.run_query(sql)) == [["1"]]
+    mark(shop, support_notes=Rule("customer_id", 2))
     with pytest.raises(GatewayError) as refused:
-        gateway.run_query("SELECT count(*) AS notes FROM support_notes WHERE customer_id = 7 AND note ILIKE '%parcel%'")
+        shop.run_query(sql)
     assert refused.value.reason == "search-rows"
     assert str(refused.value) == (
         f"A search on note cleans each different text it reads before it matches, at most 2, and note in "
-        f"{name(gateway, 'support_notes')} holds more. On a table that answers only in groups, a search reads every "
+        f"{name(shop, 'support_notes')} holds more. On a table that answers only in groups, a search reads every "
         "text in its column, whatever its WHERE holds. Answer without the search, or ask the person running "
         "pseudogate to raise search_rows."
     )

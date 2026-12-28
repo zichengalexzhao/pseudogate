@@ -362,6 +362,13 @@ def rewrite(
     observed_columns = (
         _single_scope_columns(tree, sources) if observe_access and dialect == "postgres" and not allow_functions else None
     )
+    if marked:
+        # Report the resolved reads without tracing generated SQL or making an unknown receipt available.
+        people = {(id(ref.table), id(ref.person)): (ref.table, ref.person) for ref in marked}
+        for reads in (columns, observed_columns):
+            if reads is not None:
+                seen = {(id(table), id(column)) for table, column in reads}
+                reads.extend(pair for identity, pair in people.items() if identity not in seen)
     references = _references(sources)
 
     for column in tree.find_all(exp.Column):

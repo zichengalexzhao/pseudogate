@@ -58,6 +58,7 @@ from pseudogate.demo import DEMO_CONFIG
 from pseudogate.fakes import Fakes
 from pseudogate.freetext import Cleaner, PatternDetector
 from pseudogate.gateway import Gateway, GatewayError, missing_column_answer
+from pseudogate.groups import Rule
 from pseudogate.hints import ValueHints
 from pseudogate.labels import apply_labels, labels_from_config
 from pseudogate.parts import apply_parts, rules_from_config
@@ -621,6 +622,25 @@ def test_a_bigquery_search_keeps_case_for_like_and_reports_the_bytes_of_both_que
     refund = hashlib.md5(b"Refund of order 1004 approved by the shop team.").hexdigest()
     assert (digests.array_type, digests.values) == ("STRING", ["", refund])
     assert "searchable: note" in gateway.list_tables()
+
+
+def test_bigquery_rewrite_leaves_the_filter_out_of_a_marked_tables_search_read(search_gateway):
+    # The group-size plan keeps the search cap independent of filters on a marked table.
+    # Inspect the generated SQL locally; the BigQuery stand-in does not execute that filter.
+    gateway, _ = search_gateway(lambda notes: SearchesNotes(notes, read=2_000, scanned=3_000))
+    table = gateway.catalog.find("support_notes").display_name
+    sql = "SELECT count(*) FROM support_notes WHERE customer_id = 7 AND note ILIKE '%parcel%'"
+    for rules in ({}, {table: Rule("customer_id", 2)}):
+        query = rewrite(sql, gateway.catalog, max_rows=10, searchable=gateway.searchable, groups_only=rules)
+        [first] = query.search_reads
+        sent = first.select.sql(dialect="bigquery")
+        if rules:
+            assert sent == (
+                "SELECT DISTINCT `note`, TO_HEX(MD5(`note`)) FROM `demo-project`.`shop`.`support_notes` "
+                "WHERE NOT `note` IS NULL"
+            )
+        else:
+            assert sent.endswith("WHERE NOT `note` IS NULL AND customer_id = 7")
 
 
 class CountsOrders(DryRunOnly):

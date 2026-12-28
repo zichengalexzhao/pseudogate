@@ -12,6 +12,7 @@ from conftest import POSTGRES_DSN, READER_ROLE, TEST_KEY, TOP_CUSTOMER, expected
 from test_mcp_server import connect, text_of
 
 from pseudogate.cli import _close, build_gateway, parse_args
+from pseudogate.groups import Rule
 
 
 @pytest.fixture(params=["duckdb", "postgres"])
@@ -87,6 +88,48 @@ def test_names_only_keeps_the_document_shape_with_matching_values_tokenized(tmp_
     assert read_document(document) == read_document(table_rows(text_of(repeat))[0][0]) == {
         "shipment": {
             "recipients": [{"first_name": expected_token("PERSON", "Kenji"), "email": email_token}, None],
+            "packages": [2, {"gift_wrap": True, "color": "blue"}],
+        },
+    }
+
+
+def test_names_only_cleans_the_kept_document_after_removing_group_counts(tmp_path, order_document, monkeypatch):
+    # The group-size plan removes counts before cleaning. Two recipients share the fixture's
+    # shipment document; the separate gift parcel has only one recipient.
+    args, read_document = order_document
+    if args[0] == "--duckdb":
+        db = duckdb.connect(args[1])
+        bind = "?"
+    else:
+        import psycopg
+
+        db = psycopg.connect(POSTGRES_DSN, autocommit=True)
+        bind = "%s"
+    with db:
+        db.execute(f"INSERT INTO shipments (email, details) SELECT {bind}, details FROM shipments", ["reader@example.org"])
+        db.execute(f"INSERT INTO shipments (email, details) VALUES ({bind}, {bind})", [
+            "gift@example.org", '{"shipment":{"gift_wrap":true}}',
+        ])
+
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    gateway = build_gateway(parse_args([
+        *args, "--config", str(names_config(tmp_path)), "--detected-file", str(tmp_path / "detected.yaml"),
+    ]))
+    try:
+        table = gateway.catalog.find("shipments").display_name
+        gateway.groups_only = {table: Rule("email", 2)}
+        result = gateway.query("SELECT details, count(*) AS parcels FROM shipments GROUP BY details", "query")
+    finally:
+        _close(gateway)
+
+    assert result.columns == ["details", "parcels"]
+    assert result.hidden_groups == 1
+    [(document, parcels)] = result.rows
+    assert parcels == 2
+    assert read_document(document) == {
+        "shipment": {
+            "recipients": [{"first_name": expected_token("PERSON", "Kenji"),
+                            "email": expected_token("EMAIL", TOP_CUSTOMER["email"])}, None],
             "packages": [2, {"gift_wrap": True, "color": "blue"}],
         },
     }

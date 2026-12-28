@@ -15,6 +15,7 @@ from conftest import CUSTOMER_COUNT, ORDER_COUNT, POSTGRES_DSN, TEST_KEY, expect
 from pseudogate import cli, editor
 from pseudogate.backends import PostgresBackend
 from pseudogate.freetext import Cleaner
+from pseudogate.groups import Rule
 from pseudogate.refresh import Refresh
 from scripts import replay_editor_phase1
 from scripts.replay_editor_phase1 import check_replay, decode, encode, load_fixture, verify_export
@@ -723,6 +724,24 @@ def test_phase1_runtime_events_match_pin_and_audit_is_row_free(phase1, phase1_po
     assert all(set(row) == {"kind", "link", "receipt"} for row in persisted)
     assert token not in audit.read_text() and "ana.farah@example.com" not in audit.read_text()
     print(json.dumps({"events": events, "audit": persisted}, sort_keys=True))
+
+
+def test_phase1_reports_the_person_column_its_group_count_reads(phase1, phase1_postgres, monkeypatch):
+    # The engine's hidden count is an actual read, even when the requested SQL names no columns.
+    build_gateway = cli.build_gateway
+
+    def with_groups(*args, **kwargs):
+        gateway = build_gateway(*args, **kwargs)
+        gateway.groups_only = {"public.customers": Rule("id", 2)}
+        return gateway
+
+    monkeypatch.setattr(cli, "build_gateway", with_groups)
+    with _open_phase1(phase1) as session:
+        read = session.run_query("SELECT count(*) AS customers FROM customers", action_id=_action())
+    assert read["receipt"]["accessed_columns"] == {"state": "available", "value": [
+        {"table": {"schema": "public", "table": "customers"}, "column": "id"},
+    ]}
+    assert f"| {CUSTOMER_COUNT} |" in read["reply"]["text"]
 
 
 _CANARY = "CANARY_R7X42"

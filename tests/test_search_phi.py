@@ -35,6 +35,7 @@ from pseudogate.cli import _close
 from pseudogate.demo import CLINIC_CONFIG, build_demo_duckdb
 from pseudogate.fakes import SHAPES, Fakes
 from pseudogate.gateway import GatewayError
+from pseudogate.groups import Rule
 from pseudogate.server import build_server, tool_descriptions
 from pseudogate.tokens import TOKEN_IN_TEXT
 
@@ -350,6 +351,22 @@ def test_a_narrowed_search_sends_the_keyed_token_and_logs_the_stand_in(noted, tm
     line = json.dumps(entry)
     assert not TOKEN_IN_TEXT.search(line)
     assert not DIGEST.search(line)
+
+
+def test_marked_phi_search_does_not_narrow_to_the_patient_stand_in(clinic, monkeypatch):
+    # The group-size plan applies in PHI mode too. PT-0001 has two visit notes in the demo clinic;
+    # only VS-0002 says readmitted, and the rest of the clinic's notes exceed a cap of two.
+    patient = shown(clinic, clinic.run_query("SELECT id FROM patients"), "KEY", "PT-0001")
+    condition = f"patient_id = '{patient}' AND diagnosis_notes ILIKE '%readmitted%'"
+    monkeypatch.setattr(clinic, "search_rows", 2)
+    assert count(clinic, condition) == 1
+
+    table = clinic.catalog.find("visits").display_name
+    clinic.groups_only = {table: Rule("patient_id", 2)}
+    with pytest.raises(GatewayError) as refusal:
+        count(clinic, condition)
+    assert refusal.value.reason == "search-rows"
+    assert "a search reads every text in its column" in str(refusal.value)
 
 
 def test_a_postgres_client_is_told_the_notes_were_matched_after_cleaning(duckdb_clinic):
