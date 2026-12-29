@@ -200,6 +200,8 @@ class Result:
     cleaned: frozenset[int] | None = frozenset()
     # The columns whose cleaned text keyword searches matched to choose the rows; a reply says so.
     searched: tuple[str, ...] = ()
+    # Rows the gateway left out for holding fewer people than a marked table's minimum (groups.py).
+    hidden_groups: int = 0
 
 
 def _missing_driver(extra: str, database: str) -> MissingExtra:
