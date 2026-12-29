@@ -4,19 +4,24 @@ from conftest import POSTGRES_DSN, open_gateway
 
 
 def test_gateway_preserves_postgres_order_totals_at_half_cent_boundaries(postgres_demo, monkeypatch):
-    """VEIL-785: Gateway text must match the cents stored in the demo shop's numeric(10,2) column."""
+    """Gateway text must match the cents stored in the demo shop's numeric(10,2) column."""
     import psycopg
 
-    orders = [
-        (1001, "12.004", "12.00"),
-        (1002, "12.005", "12.01"),
-        (1003, "12.006", "12.01"),
-        (1004, "-12.004", "-12.00"),
-        (1005, "-12.005", "-12.01"),
-        (1006, "-12.006", "-12.01"),
+    amounts = [
+        ("12.004", "12.00"),
+        ("12.005", "12.01"),
+        ("12.006", "12.01"),
+        ("-12.004", "-12.00"),
+        ("-12.005", "-12.01"),
+        ("-12.006", "-12.01"),
     ]
-    selection = f"FROM orders WHERE id BETWEEN {orders[0][0]} AND {orders[-1][0]}"
     with psycopg.connect(POSTGRES_DSN, autocommit=True) as database:
+        (last_order_id,) = database.execute("SELECT max(id) FROM orders").fetchone()
+        orders = [
+            (order_id, amount, expected)
+            for order_id, (amount, expected) in enumerate(amounts, last_order_id + 1)
+        ]
+        selection = f"FROM orders WHERE id BETWEEN {orders[0][0]} AND {orders[-1][0]}"
         with database.transaction(), database.cursor() as cursor:
             cursor.executemany(
                 "INSERT INTO orders (id, customer_id, ordered_on, total, status) "
