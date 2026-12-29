@@ -775,10 +775,18 @@ def _decode_binary(data: bytes, oid: int):
             return _numeric_from_binary(data)
         if oid == 17:
             return bytes(data)
+        # Postgres reserves the signed limits for infinities. Use their text spellings
+        # before converting finite offsets to Python dates and timestamps.
         if oid == 1082:
-            return _EPOCH_DATE + datetime.timedelta(days=struct.unpack(">i", data)[0])
+            days = struct.unpack(">i", data)[0]
+            if days in (-(2**31), 2**31 - 1):
+                return "-infinity" if days < 0 else "infinity"
+            return _EPOCH_DATE + datetime.timedelta(days=days)
         if oid == 1114:
-            return _EPOCH + datetime.timedelta(microseconds=struct.unpack(">q", data)[0])
+            micros = struct.unpack(">q", data)[0]
+            if micros in (-(2**63), 2**63 - 1):
+                return "-infinity" if micros < 0 else "infinity"
+            return _EPOCH + datetime.timedelta(microseconds=micros)
         if oid == 1184:
             return _EPOCH_UTC + datetime.timedelta(microseconds=struct.unpack(">q", data)[0])
         if oid == 1083:
