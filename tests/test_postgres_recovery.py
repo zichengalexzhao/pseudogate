@@ -13,9 +13,9 @@ def test_direct_postgres_read_after_sql_error_keeps_transaction_limits(postgres_
     backend = PostgresBackend(postgres_demo, timeout=10)
     try:
         pid = backend._conn.info.backend_pid
-        # Do not let the startup timeout mask a missing transaction-local timeout.
+        # Startup defaults must not mask missing limits in the next transaction.
         with backend._conn.transaction():
-            backend._conn.execute("SET statement_timeout = 0")
+            backend._conn.execute("SET default_transaction_read_only = off; SET statement_timeout = 0")
 
         with pytest.raises(DatabaseError) as rejected:
             backend.execute(Rewritten("SELECT 1 / 0", [], False), key, 1)
