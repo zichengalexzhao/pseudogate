@@ -298,6 +298,34 @@ Each suggestion goes in a `personal:` block of a `pseudogate.yaml` file (see
 
 ### Postgres
 
+**Using existing credentials with a separate agent role.** A login that can write
+ordinary tables can already connect. For a privileged login, choose an existing
+restricted role in the owner-controlled `pseudogate.yaml` used by Gateway or Studio.
+
+```yaml
+postgres_agent_role: reporting_reader
+```
+
+The login must be allowed to assume this role. Use a role with only schema usage and
+SELECT on the intended objects. It should not own those tables because owners normally
+bypass row-level security. Review policies, views and functions for the intended access.
+Gateway does not create the role or change grants. Custom `allow_functions` are disabled
+with this option. Keep credentials and configuration outside the agent's reach.
+
+Before reading metadata, sampling or running SQL, Gateway starts a read-only
+transaction, uses `SET LOCAL ROLE` and checks the effective role, read-only mode and
+timeout. If a check fails the read stops. SQL checks and tokenization still apply.
+There is no fallback to administrative execution. Without the option, the usual
+privileged-role refusal applies.
+
+A dedicated reader login provides stronger isolation. PostgreSQL still retains the
+original session identity after a role change. A role switch cannot protect against
+compromise of the Gateway process or use of the original credentials outside Gateway.
+For the distinction see [SET ROLE](https://www.postgresql.org/docs/17/sql-set-role.html)
+and [row security](https://www.postgresql.org/docs/17/ddl-rowsecurity.html).
+
+**Setting up the demo.**
+
 Needs a Postgres server you can create a database on, and its `psql` and `createdb` tools;
 no Postgres? Use the demo above or a DuckDB file. The commands assume the server is on
 `localhost:5432`. If it is elsewhere, set `PGHOST`, `PGPORT` and `PGUSER` for `psql` and
@@ -2383,8 +2411,8 @@ proxy works the same way when it passes the `Host` header on.
 ## Read-only and limits
 
 - DuckDB opens the file read-only with external access off.
-- Postgres sessions run read-only. Connect as
-  a role that can only `SELECT` the tables you serve. pseudogate refuses to serve as
+- Postgres sessions run read-only. Use a dedicated reader login or configure an
+  [agent role](#postgres) with only the required table access. pseudogate refuses to serve as
   a superuser or a member of `pg_execute_server_program`, `pg_read_server_files` or
   `pg_write_server_files`, roles that can run programs or read files on the server.
 - MySQL and MariaDB sessions run read-only, and each query runs in a `START TRANSACTION

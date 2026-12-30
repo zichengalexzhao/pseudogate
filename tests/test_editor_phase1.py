@@ -1045,3 +1045,35 @@ def test_phase1_follow_up_keeps_june_customers_and_links_both_reads(
         {"kind": "protected_read", "link": e["link"], "receipt": e["receipt"]} for e in (first, second)
     ]
     assert "@example." not in audit.read_text()
+
+
+def test_phase1_privileged_login_reads_only_as_the_configured_role(
+    phase1, phase1_config, postgres_demo, monkeypatch,
+):
+    import psycopg
+
+    from conftest import READER_ROLE, table_rows
+
+    monkeypatch.setenv("PSEUDOGATE_SOURCE", POSTGRES_DSN)
+    with pytest.raises(editor.Phase1Failure) as refused, _open_phase1(phase1):
+        pytest.fail("unrestricted administrator session opened")
+    _phase1_failure(phase1, refused, "open", "protection_unavailable")
+    phase1_config.write_text(phase1_config.read_text() + f"postgres_agent_role: {READER_ROLE}\n")
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as admin:
+        admin.execute("CREATE TABLE agent_scope_test (id int, email text)")
+        try:
+            admin.execute("INSERT INTO agent_scope_test SELECT id, email FROM customers WHERE id IN (1, 2)")
+            admin.execute("ALTER TABLE agent_scope_test ENABLE ROW LEVEL SECURITY")
+            admin.execute("CREATE POLICY visible ON agent_scope_test USING (id = 2)")
+            admin.execute("GRANT SELECT ON agent_scope_test TO pseudogate_reader")
+            with _open_phase1(phase1) as session:
+                with pytest.raises(editor.Phase1Failure) as refusal:
+                    session.run_query("DELETE FROM agent_scope_test", action_id=_action())
+                _phase1_failure(phase1, refusal, "read", "read_only")
+                event = session.run_query("SELECT id, email FROM agent_scope_test ORDER BY id", action_id=_action())
+                row, = table_rows(event["reply"]["text"])
+                assert row[0] == "2" and row[1].startswith("EMAIL_")
+                assert event["receipt"]["truncated"]["value"] is False
+            assert admin.execute("SELECT count(*) FROM agent_scope_test").fetchone() == (2,)
+        finally:
+            admin.execute("DROP TABLE agent_scope_test")

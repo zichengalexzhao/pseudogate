@@ -13,6 +13,8 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Added
 
+- PostgreSQL connections can reuse an existing login with an owner-selected `postgres_agent_role`. Gateway switches to the restricted role for every read-only transaction and stops if it cannot verify the role and limits.
+
 - The server instructions tell agents to keep all categories when the user gives inclusive examples and to limit a result only when the user asks for a subset.
 
 - PostgreSQL editor receipts identify the input tables and columns for simple, qualified inner and left joins, including grouped follow-up queries.
