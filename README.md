@@ -428,9 +428,9 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 
 | Tool | What it does |
 | --- | --- |
-| `schema` | Every table in one reply: names, column names and types, token kinds, each part the owner serves beside a token, primary keys, foreign keys, any table note and each column's note cut at 120 characters. A column that comes back as stored also shows its few short values or a date's first and last (see below). No sample rows. The server instructions tell the agent to start here |
+| `schema` | Every table in one reply: names, column names and types, token kinds, each part the owner serves beside a token, primary keys, foreign keys, any table note and each column's note cut at 120 characters. A column that comes back as stored also shows its few short values or a date's first and last (see below). No sample rows. At startup the server suggests this tool for up to 200 columns across the catalog. For larger catalogs it suggests `list_tables` followed by `describe_table` |
 | `list_tables` | Tables the agent can read, their descriptions, which columns come back as tokens, which the owner hid, and any part served beside a token (in PHI mode, what each column becomes) |
-| `describe_table` | Columns, types, descriptions and three sample rows, already tokenized, with any part served beside a token |
+| `describe_table` | Columns, types, descriptions, known primary and foreign key columns and three protected sample rows |
 | `run_query` | One read-only `SELECT`, returned as a short table, cut at the row cap with a note |
 
 Each has a title and is marked read-only (`readOnlyHint`) and closed-world
@@ -458,9 +458,9 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 811 tokens of tool definitions: 3,244 characters of tool names, parameter names and
+- About 785 tokens of tool definitions: 3,140 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
-- About 1739 characters of server instructions.
+- About 1907 characters of server instructions.
 
 A test recomputes these from the server and fails when this list drifts from them.
 

@@ -351,6 +351,11 @@ class Gateway:
             heading = "Sample rows (personal columns already tokenized):"
             if any(c.hidden for c in found.columns):
                 heading = "Sample rows (personal columns already tokenized; columns the owner hid are left out):"
+        # A reload can replace the catalog during the sample. Never combine
+        # key metadata from two snapshots.
+        keys = _table_keys(found, catalog) if self.catalog is catalog else ""
+        if keys:
+            lines += ["", keys]
         lines += ["", heading]
         if entry.stored_text:
             lines.append(STORED_TEXT_NOTE)
@@ -1070,6 +1075,38 @@ def search_note(columns: tuple[str, ...], *, phi: bool = False) -> str:
     verb = "was" if len(columns) == 1 else "were"
     pieces = "stand-ins" if phi else "tokens"
     return f"{names} {verb} matched after cleaning: only common English words and whole {pieces} are searched."
+
+
+def _table_keys(table: Table, catalog: Catalog) -> str:
+    """Show declared key columns without another read or an inferred join.
+
+    The catalog stores column pairs, not constraint names or key order. Do not
+    turn a list of pairs into a join condition or suggest a partial primary key.
+    """
+    def visible(column: Column) -> bool:
+        return not column.hidden and column.change not in phi_rules.HIDDEN
+
+    def name(identifier: str) -> str:
+        if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", identifier):
+            return identifier
+        return '"' + identifier.replace('"', '""').replace("\r", "\\r").replace("\n", "\\n") + '"'
+
+    primary = [column for column in table.columns if column.primary]
+    lines = []
+    if primary and all(visible(column) for column in primary):
+        lines.append("Primary key columns: " + ", ".join(name(column.name) for column in primary))
+    pairs = []
+    for column in table.columns:
+        if not column.references or not visible(column):
+            continue
+        schema, relation, field = column.references
+        target = catalog.find_exact((schema, relation))
+        if target is None or not any(c.name == field and visible(c) for c in target.columns):
+            continue
+        pairs.append(f"{name(column.name)} -> " + ".".join(map(name, column.references)))
+    if pairs:
+        lines.append("Foreign key columns: " + ", ".join(pairs))
+    return "\n".join(lines)
 
 
 def _load_time_note(table: Table) -> str:

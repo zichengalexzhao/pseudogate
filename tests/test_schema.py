@@ -13,7 +13,7 @@ from conftest import CUSTOMER_COUNT, DETECTED_FILE, ORDER_DATES, STATUS_VALUES, 
 
 from pseudogate.catalog import Catalog, Column, Table
 from pseudogate.gateway import Gateway
-from pseudogate.server import SELF_CONTAINED_CHARS, instructions
+from pseudogate.server import SELF_CONTAINED_CHARS, instructions, tool_descriptions
 from pseudogate.tokens import TokenKey
 
 FOREIGN_KEY = "fk:clinic.patients.id"
@@ -70,6 +70,30 @@ def test_instructions_tell_the_agent_to_start_with_schema():
     assert shop.startswith("pseudogate gives read-only SQL access to its demo shop on DuckDB. The data is made up. Start with schema.")
     assert "Start with schema." in shop[:SELF_CONTAINED_CHARS]
     assert "Start with schema." in clinic[:SELF_CONTAINED_CHARS]
+
+
+@pytest.mark.parametrize("phi", [False, True])
+def test_discovery_guidance_for_large_catalogs_and_follow_ups(phi):
+    text = instructions("postgres", phi=phi, large_catalog=True)
+    assert "Start with list_tables, then describe_table." in text[:SELF_CONTAINED_CHARS]
+    assert 'You can tell the user: "' in text[:SELF_CONTAINED_CHARS]
+    assert len(text.split("\n\n")[0]) <= SELF_CONTAINED_CHARS
+    assert "Reuse current schema details" in text
+    assert "Clarify ambiguous metrics or state filters" in text[:2048]
+    assert "offer a supported alternative" in text[:2048]
+    if not phi:
+        assert "Rank by measures, never by tokens." in text[:2048]
+        assert "An IN filter excludes every unlisted category" in text[:2048]
+        assert "it measures addresses, not domains" in text[:2048]
+    assert "Start with schema, then run_query" not in text
+
+
+def test_table_listing_distinguishes_join_keys_from_sample_rows():
+    routes = tool_descriptions(None)
+    assert "describe_table for keys" in routes["list_tables"]
+    assert "primary and foreign key columns" in routes["describe_table"]
+    assert "No sample rows" in routes["schema"]
+    assert "Call it before run_query" not in routes["schema"]
 
 
 # Comments on shop.sql columns, typed from that file. customers.email has none.

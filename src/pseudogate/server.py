@@ -45,6 +45,9 @@ RETRY_SECONDS = 5
 # instructions at 2,048. So the start alone says what the server is, when to use it, what never
 # to do, and what to tell the user.
 SELF_CONTAINED_CHARS = 512
+# A discovery hint, never a limit on the schema tool. Estimate size from
+# metadata alone so startup never samples values or renders the catalog.
+COMPACT_SCHEMA_COLUMNS = 200
 
 RULES = (
     "Personal data comes back as tokens. "
@@ -53,14 +56,14 @@ RULES = (
     'You can tell the user: "Tokens are pseudonyms, not anonymous data. Use schema to see what comes back as stored."'
 )
 USAGE = """\
-Personal columns (names, emails, phones, dates of birth, IDs) and personal data found
-inside text come back as tokens. A token is a pseudonym, not anonymous data, and the
-same value gives the same token every time, so you can join, group by, count
-(COUNT(DISTINCT email) is the real number) and follow one person across queries by
-filtering on a token you saw. Schema shows which columns are stored, tokenized, hidden or cleaned.
+Personal columns and identifiers found in text come back as stable tokens. Use them for joins,
+grouping and COUNT(DISTINCT email), or filter on a token from an earlier reply to follow one person.
+Schema shows which columns are stored, tokenized, hidden or cleaned.
 Explicit detect: names also cleans native JSON and JSONB by key, not JSON serialized in a text column.
 Select a cleaned document whole; SQL cannot extract fields before cleaning. You cannot filter a token
-column by a real value. Start with schema, then run_query. describe_table adds sample rows for one table.
+column by a real value. If email domains are unavailable, offer a count of distinct whole email
+tokens and explain that it measures addresses, not domains.
+Rank by measures, never by tokens. Treat “including” as inclusive. An IN filter excludes every unlisted category. Ask if scope is unclear.
 """
 
 # Only where reveal works: a database is served, outside PHI mode, with a key that was not drawn at random.
@@ -112,12 +115,11 @@ in this process by a finder that can miss identifiers when the phi extra is inst
 withheld otherwise; you can select, group
 by, count and test them for NULL, and read a long cell in pieces with substr(column, 198,
 200) in the outermost select list. Other SQL that reads the raw text is refused. PHI mode returns stand-ins for identifiers
-it finds and can miss others. A year 90 or more years back comes back grouped. Other years, 3-digit ZIP codes, sex,
+it finds and can miss others. Other years, 3-digit ZIP codes, sex,
 clinical values, numbers no rule names and anything the finder missed come back as stored,
 except that a whole-number column whose values differ in nearly every row, such as a record
 number, code or row number, comes back as key stand-ins unless its name marks a measure such
 as a charge, and so do number columns of its name.
-Start with schema, then run_query. describe_table adds sample rows for one table.
 """
 
 # tools/list carries these in each tool's input schema, where clients and tool scorers such as
@@ -138,14 +140,18 @@ SelectSql = Annotated[
 ]
 
 LIST_TABLES_ROUTES = (
-    "It holds no column types, keys or rows. schema returns those for every table in one reply, and "
-    "describe_table adds sample rows for one table. Every table comes in this one reply, with no paging."
+    "No types, keys or rows. For a large catalog, narrow this list to relevant tables, then use "
+    "describe_table for keys, columns and samples."
 )
 SCHEMA_ROUTES = (
-    "Call it before run_query. list_tables is the short list of names; describe_table adds sample rows for one table."
+    "Use for joins or a small catalog. For one known table, describe_table adds sample rows."
+)
+FOLLOW_UP = (
+    "Reuse current schema details. Keep the requested cohort. Clarify ambiguous metrics or state filters. "
+    "If blocked, offer a supported alternative."
 )
 DESCRIBE_TABLE_ROUTES = (
-    "Use it to learn column names and how values look before writing SQL; for more rows, filters, joins or "
+    "Includes known primary and foreign key columns. For more rows, filters, joins or "
     "counts, use run_query. An unknown table name returns an error saying to call list_tables."
 )
 STORED_TEXT = (
@@ -290,6 +296,7 @@ def _read_only(tool: str) -> ToolAnnotations:
 def instructions(
     dialect: str | None,
     *,
+    large_catalog: bool = False,
     demo: str | None = None,
     phi: bool = False,
     failed: bool = False,
@@ -327,7 +334,12 @@ def instructions(
     rules, usage = (PHI_RULES, PHI_USAGE) if phi else (RULES, USAGE)
     # The first 512 characters are what some clients read when deciding how to use the server,
     # so the compact call is named here, before the longer rules.
-    text = f"{opening} Start with schema. {rules}\n\n{usage}"
+    route = "Start with schema."
+    if large_catalog and dialect and not failed:
+        route = "Start with list_tables, then describe_table."
+    text = f"{opening} {route} {rules}\n\n{usage}"
+    if not failed and (dialect or demo):
+        text += f"{FOLLOW_UP}\n"
     if not names_in_text and not phi:
         text += f"{NAMES_NEED_PRESIDIO}\n"
     if bool(dialect) if search is None else search:
@@ -422,6 +434,9 @@ def build_server(
         name="pseudogate",
         instructions=instructions(
             gateway.catalog.dialect if gateway else None,
+            large_catalog=gateway is not None and sum(
+                len(table.columns) for table in gateway.catalog.tables
+            ) > COMPACT_SCHEMA_COLUMNS,
             demo=demo,
             phi=phi,
             failed=failure is not None,
