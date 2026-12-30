@@ -581,7 +581,7 @@ class Gateway:
             if query.group_counts:
                 # First: no cleaner, stand-in or trace of the select list sees a row left out or a
                 # count, and the JSON width below counts the client's columns alone.
-                result = _drop_small_groups(result, query.group_counts, entry)
+                result = _drop_small_groups(result, query.group_counts, entry, query.group_sort_width)
             if query.json_output_width is not None:
                 if len(result.columns) != query.json_output_width:
                     entry.outcome = "withheld"
@@ -1323,16 +1323,22 @@ def _phi_clean_positions(settled: tuple[str | None, ...] | None, columns: list[s
     return frozenset(i for i, name in enumerate(settled) if name is None)
 
 
-def _drop_small_groups(result: Result, counts: tuple[group_rules.Count, ...], entry: Entry) -> Result:
-    """The result without each row whose people count is under its minimum, and without the counts."""
-    width = len(result.columns) - len(counts)
-    if width < 1 or [ascii_lower(str(name)) for name in result.columns[width:]] != [count.name for count in counts]:
+def _drop_small_groups(result: Result, counts: tuple[group_rules.Count, ...], entry: Entry, sort_width: int) -> Result:
+    """Remove small groups and the internal columns, or refuse a failed database verdict."""
+    width = len(result.columns) - len(counts) - sort_width
+    if width < 1 or [ascii_lower(str(name)) for name in result.columns[-len(counts):]] != [count.name for count in counts]:
         entry.outcome = "withheld"
         logger.error("withheld a result whose people counts did not line up")
         raise GatewayError(
             "The result was withheld because pseudogate could not find the people counts it adds to a query on a "
             "table that answers only in groups. Ask the person running pseudogate to check it.",
             editor_code="protection_unavailable",
+        )
+    if any(row[counts[0].position] == group_rules.NONUNIFORM_OUTPUT for row in result.rows):
+        raise Refused(
+            group_rules.REASON,
+            "The database found more than one value for an output in a group. "
+            "Group by an expression that returns the same value for each row, or use an allowed aggregate.",
         )
     rows = [row[:width] for row in result.rows if all(_enough(row[count.position], count.minimum) for count in counts)]
     return replace(

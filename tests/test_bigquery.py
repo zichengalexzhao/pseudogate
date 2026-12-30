@@ -1037,6 +1037,87 @@ def test_live_null_records_and_json_stay_null(bigquery_client):
     assert tuple(row.values()) == (None, None, expected_token("PII", '{"street":"1 Main St"}'))
 
 
+def _observe_shared_group_input(sql: str) -> str:
+    """Check two reads of the actual grouped input in the same synthetic-view job."""
+    exp = sqlglot.exp
+    statement = sqlglot.parse_one(sql, read="bigquery")
+    source = next(cte for cte in statement.ctes if cte.this.find(exp.RowNumber) is not None)
+    slots = {item.unalias().name: item.alias for item in source.this.selects if isinstance(item.unalias(), exp.Column)}
+    person, marker = (exp.to_identifier(slots[name], quoted=True).sql("bigquery") for name in ("id", "read_marker"))
+    saved = source.args["alias"].this.sql("bigquery")
+    checked = sqlglot.parse_one(f"""
+        SELECT * FROM page_result
+        WHERE IF((SELECT COUNT(*) = 2 AND COUNTIF(a.{marker} = b.{marker}) = 2
+                  FROM {saved} AS a JOIN {saved} AS b ON a.{person} = b.{person}),
+                 TRUE, ERROR('Shared group input did not retain both per-row markers'))
+    """, read="bigquery")
+    checked.set("with_", statement.args["with_"].copy())
+    statement.set("with_", None)
+    checked.args["from_"].set("this", statement.subquery("page_result"))
+    return checked.sql("bigquery")
+
+
+def test_live_marked_groups_check_values_in_the_database(bigquery_client, monkeypatch):
+    # VEIL-446: a real BigQuery grouping can compare two differently spelled values as equal.
+    from google.cloud import bigquery
+
+    submit = bigquery_client.query
+    attempts = observed_attempts = 0
+    observe_input = False
+
+    def query_once(sql, *, job_config):
+        nonlocal attempts, observed_attempts
+        if observe_input:
+            sql = _observe_shared_group_input(sql)
+        if not job_config.dry_run:
+            assert attempts < 3, "The sandbox check may only attempt three SELECT jobs"
+            attempts += 1
+            observed_attempts += int(observe_input)
+        job = submit(sql, job_config=job_config, retry=None, job_retry=None)
+        result = job.result
+
+        # The backend sets its own job retry at result time, which can resubmit a failed SELECT.
+        def read_once(**kwargs):
+            return result(**{**kwargs, "retry": None, "job_retry": None})
+
+        monkeypatch.setattr(job, "result", read_once)
+        return job
+
+    monkeypatch.setattr(bigquery_client, "query", query_once)
+    dataset = bigquery.Dataset(f"{BIGQUERY_PROJECT}.pseudogate_guard_{uuid.uuid4().hex[:12]}")
+    dataset.location = "US"
+    dataset = bigquery_client.create_dataset(dataset)
+    try:
+        view = bigquery.Table(f"{dataset.project}.{dataset.dataset_id}.signups")
+        view.view_query = """
+            SELECT *, COLLATE(city, 'und:ci') AS city_ci, GENERATE_UUID() AS read_marker FROM UNNEST([
+                STRUCT(2 AS id, 'FAIRVIEW' AS city), STRUCT(27 AS id, 'Fairview' AS city),
+                STRUCT(3 AS id, 'Lakeview' AS city), STRUCT(10 AS id, 'Lakeview' AS city)
+            ])
+        """
+        bigquery_client.create_table(view)
+        settings = BigQuerySettings(project=dataset.project, datasets=[dataset.dataset_id], max_bytes=64 * 1024**2)
+        backend = BigQueryBackend(settings, client=bigquery_client)
+        catalog = backend.load_catalog([])
+        table = catalog.find("signups")
+        gateway = Gateway(backend, catalog, TokenKey(TEST_KEY.encode()), groups_only={table.display_name: Rule("id", 2)})
+        sql = "SELECT COLLATE(city, 'und:ci') AS place, COUNT(*) AS people FROM signups WHERE {} GROUP BY 1"
+        assert table_rows(gateway.run_query(sql.format("id IN (3, 10)"))) == [["Lakeview", "2"]]
+        with pytest.raises(GatewayError, match="The database found more than one value") as refusal:
+            gateway.run_query(sql.format("id IN (2, 27)") + " LIMIT 0")
+        assert refusal.value.reason == "groups-only"
+        normalized = (
+            "SELECT CASE WHEN COUNT(*) = 2 THEN LOWER(city_ci) "
+            "ELSE CAST(CAST(city_ci AS INT64) AS STRING) END AS place, COUNT(read_marker) AS samples "
+            "FROM signups WHERE id IN (2, 27) GROUP BY city_ci"
+        )
+        observe_input = True
+        assert table_rows(gateway.run_query(normalized)) == [["fairview", "2"]]
+        assert attempts == 3 and observed_attempts == 1
+    finally:
+        bigquery_client.delete_dataset(dataset.reference, delete_contents=True)
+
+
 def test_live_misspelled_column_is_answered_with_the_table_and_its_columns(bigquery_demo):
     # From the SQL-errors work: a misspelled column is answered with the table's columns and the
     # database's close matches, on BigQuery as on DuckDB and Postgres.

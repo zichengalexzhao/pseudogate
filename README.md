@@ -2450,11 +2450,11 @@ The audit log is off unless set. A line holds:
 | `client` | the name the MCP client gave when it connected, such as `claude-code`; for a Postgres client, its `application_name`, else its user name |
 | `user` | over HTTP, who signed in: the token's `subject`, a `name` (the first of its `email`, `preferred_username`, `upn` or `name` claims) and the OAuth `client_id`; null over stdio and for a Postgres client |
 | `tool` | `run_query` or `describe_table`; `reveal` for a `pseudogate reveal` lookup; `token` for a `pseudogate token` run; for a Postgres client, `postgres` for a query, `postgres-catalog` for one answered from the catalog copy, and `postgres-session` for `BEGIN`, `SET`, `SHOW` and the like, and for a statement the endpoint refuses itself, such as several statements in one prepared statement |
-| `outcome` | `ok`; `refused` by pseudogate, before the database except for a keyword search's `search-rows` and `search-too-long`, which come after its first query; `error` from the database; or `withheld` when free-text cleaning failed |
+| `outcome` | `ok`; `refused` by pseudogate, either before dispatch or after a database result, as with a keyword search limit or a marked group with differing output values; `error` from the database; or `withheld` when free-text cleaning failed |
 | `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter`; for a statement `serve-pg` refuses itself, why, such as `statements`, `setting`, `transaction`, `failed-transaction` or `function-call`; for `error`, `timeout` when the query ran past `query_timeout` and was stopped |
 | `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in; null for `reveal` and `token` |
 | `token` | for `reveal`, the token looked up; absent otherwise |
-| `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
+| `rewritten_sql` | the database SQL pseudogate prepared for the query, or null if no rewrite was recorded; a refusal after execution can still include it |
 | `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, with any conditions copied from the search's `WHERE`, one per different query; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql`, which on MySQL and MariaDB writes them into the statement the server receives, and never written here |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |

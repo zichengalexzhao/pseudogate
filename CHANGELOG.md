@@ -36,6 +36,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Changed
 
+- On tables that answer only in groups, the database now checks that each output with a nonaggregate column has one value per group. It checks the value the expression returns, including the selected `CASE` or `COALESCE` arm, against the same grouped input and aggregates used for the result. A group with different output values causes a refusal even outside the requested page. The database defers projections needed only for the reply until it knows which groups will be returned. Name grouped columns instead of selecting `*`, use stable expressions outside aggregates, and filter groups with `HAVING` rather than `QUALIFY`. MySQL enables `ONLY_FULL_GROUP_BY` for marked reads and restores the session mode afterward; unmarked reads keep their existing SQL and session mode.
 - MCP instructions guide agents to narrow large catalogs with `list_tables`, look up join keys with `schema` and reuse relevant metadata across follow-up questions.
 
 - The trusted person API's `read_duckdb` accepts optional `max_rows` and `query_timeout` caller limits. Each read uses the stricter of the caller's limit and the configured limit; omitted limits use the configuration. Invalid limits raise `PersonError` with code `configuration`.

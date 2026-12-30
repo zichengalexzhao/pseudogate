@@ -12,7 +12,7 @@ import os
 import re
 import threading
 import time
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 
 from sqlglot import exp
@@ -1238,23 +1238,56 @@ class MySQLBackend:
                 self._end_transaction()
         _mark_keys(catalog, rows)
 
+    @contextmanager
+    def _marked_grouping(self, marked: bool):
+        if not marked:
+            yield
+            return
+        conn = self._open()
+        if self.mariadb:
+            yield
+            return
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT @@SESSION.sql_mode")
+            (original,) = cursor.fetchone()
+        modes = original.split(",") if original else []
+        if "ONLY_FULL_GROUP_BY" in modes:
+            yield
+            return
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("SET SESSION sql_mode = %s", [",".join([*modes, "ONLY_FULL_GROUP_BY"])])
+            yield
+        finally:
+            if conn.open:
+                try:
+                    with conn.cursor() as cursor:
+                        cursor.execute("SET SESSION sql_mode = %s", [original])
+                except BaseException:
+                    # An ordinary query must never reuse a session whose mode could not be restored.
+                    if conn.open:
+                        conn.close()
+                    raise
+
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         sql, args = bind_mysql(query.sql, key.params() if query.uses_key else [], query.digests)
         with self._lock:
             try:
-                cursor = self._begin()
-                cursor.execute(sql, args)
-                columns = [d[0] for d in cursor.description or ()]
-                # PEP 249's description holds no character set, and only the field's tells
-                # BINARY, VARBINARY and BLOB from CHAR, VARCHAR and TEXT, as PyMySQL itself tells
-                # them apart, so the type is read from its field packets.
-                fields = cursor._result.fields if cursor.description else []
-                types = [mysql_type_name(f.type_code, f.charsetnr) for f in fields]
-                rows = cursor.fetchmany(max_rows + 1)
+                with self._marked_grouping(bool(query.group_counts)):
+                    try:
+                        cursor = self._begin()
+                        cursor.execute(sql, args)
+                        columns = [d[0] for d in cursor.description or ()]
+                        # PEP 249's description holds no character set, and only the field's tells
+                        # BINARY, VARBINARY and BLOB from CHAR, VARCHAR and TEXT, as PyMySQL itself tells
+                        # them apart, so the type is read from its field packets.
+                        fields = cursor._result.fields if cursor.description else []
+                        types = [mysql_type_name(f.type_code, f.charsetnr) for f in fields]
+                        rows = cursor.fetchmany(max_rows + 1)
+                    finally:
+                        self._end_transaction()
             except self._pymysql.MySQLError as error:
                 raise self._error(error) from None
-            finally:
-                self._end_transaction()
         return Result(columns, list(rows[:max_rows]), truncated=len(rows) > max_rows, types=types)
 
     def sample(
