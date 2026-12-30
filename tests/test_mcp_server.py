@@ -529,3 +529,26 @@ def test_the_first_512_characters_of_the_instructions_hold_every_rule(dialect, d
         assert "The data is made up." in opening
     if failed:
         assert "could not start serving the one set: each tool says why and how to fix it. Tell the user." in opening
+
+
+def test_postgres_agent_role_keeps_mcp_read_only(postgres_demo, tmp_path, monkeypatch):
+    from conftest import POSTGRES_DSN, READER_ROLE
+
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(f"postgres_agent_role: {READER_ROLE}\ndetect: names\nvalue_hints: false\nrefresh_minutes: 0\n")
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+
+    async def check(gateway):
+        async with Client(build_server(gateway)) as client:
+            for sql in ("DELETE FROM customers WHERE id = 1", "RESET ROLE", "SET TRANSACTION READ WRITE"):
+                rejected = await client.call_tool("run_query", {"sql": sql})
+                assert rejected.is_error
+            result = await client.call_tool("run_query", {"sql": TOP_EMAIL_SQL})
+            assert not result.is_error
+            assert table_rows(result.content[0].text) == [[expected_token("EMAIL", TOP_CUSTOMER["email"])]]
+
+    gateway = build_gateway(parse_args(["--postgres", POSTGRES_DSN, "--config", str(config)]))
+    try:
+        anyio.run(check, gateway)
+    finally:
+        _close(gateway, drain_workers=True)

@@ -153,7 +153,7 @@ class Catalog:
 
     def find_exact(self, name: str | tuple[str, str]) -> Table | None:
         if isinstance(name, tuple):
-            return self._index.get(name)
+            return self._index.get((self._fold(name[0]), self._fold(name[1])))
         # A dotted display label can describe more than one exact PostgreSQL identity.
         matches = [table for table in self.tables if name in (table.name, table.display_name)]
         return matches[0] if len(matches) == 1 else None

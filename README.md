@@ -298,6 +298,34 @@ Each suggestion goes in a `personal:` block of a `pseudogate.yaml` file (see
 
 ### Postgres
 
+**Using existing credentials with a separate agent role.** A login that can write
+ordinary tables can already connect. For a privileged login, choose an existing
+restricted role in the owner-controlled `pseudogate.yaml` used by Gateway or Studio.
+
+```yaml
+postgres_agent_role: reporting_reader
+```
+
+The login must be allowed to assume this role. Use a role with only schema usage and
+SELECT on the intended objects. It should not own those tables because owners normally
+bypass row-level security. Review policies, views and functions for the intended access.
+Gateway does not create the role or change grants. Custom `allow_functions` are disabled
+with this option. Keep credentials and configuration outside the agent's reach.
+
+Before reading metadata, sampling or running SQL, Gateway starts a read-only
+transaction, uses `SET LOCAL ROLE` and checks the effective role, read-only mode and
+timeout. If a check fails the read stops. SQL checks and tokenization still apply.
+There is no fallback to administrative execution. Without the option, the usual
+privileged-role refusal applies.
+
+A dedicated reader login provides stronger isolation. PostgreSQL still retains the
+original session identity after a role change. A role switch cannot protect against
+compromise of the Gateway process or use of the original credentials outside Gateway.
+For the distinction see [SET ROLE](https://www.postgresql.org/docs/17/sql-set-role.html)
+and [row security](https://www.postgresql.org/docs/17/ddl-rowsecurity.html).
+
+**Setting up the demo.**
+
 Needs a Postgres server you can create a database on, and its `psql` and `createdb` tools;
 no Postgres? Use the demo above or a DuckDB file. The commands assume the server is on
 `localhost:5432`. If it is elsewhere, set `PGHOST`, `PGPORT` and `PGUSER` for `psql` and
@@ -428,9 +456,9 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 
 | Tool | What it does |
 | --- | --- |
-| `schema` | Every table in one reply: names, column names and types, token kinds, each part the owner serves beside a token, primary keys, foreign keys, any table note and each column's note cut at 120 characters. A column that comes back as stored also shows its few short values or a date's first and last (see below). No sample rows. The server instructions tell the agent to start here |
+| `schema` | Every table in one reply: names, column names and types, token kinds, each part the owner serves beside a token, primary keys, foreign keys, any table note and each column's note cut at 120 characters. A column that comes back as stored also shows its few short values or a date's first and last (see below). No sample rows. At startup the server suggests this tool for up to 200 columns across the catalog. For larger catalogs it suggests `list_tables` followed by `describe_table` |
 | `list_tables` | Tables the agent can read, their descriptions, which columns come back as tokens, which the owner hid, and any part served beside a token (in PHI mode, what each column becomes) |
-| `describe_table` | Columns, types, descriptions and three sample rows, already tokenized, with any part served beside a token |
+| `describe_table` | Columns, types, descriptions, known primary and foreign key columns and three protected sample rows |
 | `run_query` | One read-only `SELECT`, returned as a short table, cut at the row cap with a note |
 
 Each has a title and is marked read-only (`readOnlyHint`) and closed-world
@@ -458,9 +486,9 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 811 tokens of tool definitions: 3,244 characters of tool names, parameter names and
+- About 785 tokens of tool definitions: 3,140 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
-- About 1739 characters of server instructions.
+- About 1960 characters of server instructions.
 
 A test recomputes these from the server and fails when this list drifts from them.
 
@@ -2383,8 +2411,8 @@ proxy works the same way when it passes the `Host` header on.
 ## Read-only and limits
 
 - DuckDB opens the file read-only with external access off.
-- Postgres sessions run read-only. Connect as
-  a role that can only `SELECT` the tables you serve. pseudogate refuses to serve as
+- Postgres sessions run read-only. Use a dedicated reader login or configure an
+  [agent role](#postgres) with only the required table access. pseudogate refuses to serve as
   a superuser or a member of `pg_execute_server_program`, `pg_read_server_files` or
   `pg_write_server_files`, roles that can run programs or read files on the server.
 - MySQL and MariaDB sessions run read-only, and each query runs in a `START TRANSACTION
@@ -2450,11 +2478,11 @@ The audit log is off unless set. A line holds:
 | `client` | the name the MCP client gave when it connected, such as `claude-code`; for a Postgres client, its `application_name`, else its user name |
 | `user` | over HTTP, who signed in: the token's `subject`, a `name` (the first of its `email`, `preferred_username`, `upn` or `name` claims) and the OAuth `client_id`; null over stdio and for a Postgres client |
 | `tool` | `run_query` or `describe_table`; `reveal` for a `pseudogate reveal` lookup; `token` for a `pseudogate token` run; for a Postgres client, `postgres` for a query, `postgres-catalog` for one answered from the catalog copy, and `postgres-session` for `BEGIN`, `SET`, `SHOW` and the like, and for a statement the endpoint refuses itself, such as several statements in one prepared statement |
-| `outcome` | `ok`; `refused` by pseudogate, before the database except for a keyword search's `search-rows` and `search-too-long`, which come after its first query; `error` from the database; or `withheld` when free-text cleaning failed |
+| `outcome` | `ok`; `refused` by pseudogate, either before dispatch or after a database result, as with a keyword search limit or a marked group with differing output values; `error` from the database; or `withheld` when free-text cleaning failed |
 | `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter`; for a statement `serve-pg` refuses itself, why, such as `statements`, `setting`, `transaction`, `failed-transaction` or `function-call`; for `error`, `timeout` when the query ran past `query_timeout` and was stopped |
 | `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in; null for `reveal` and `token` |
 | `token` | for `reveal`, the token looked up; absent otherwise |
-| `rewritten_sql` | the SQL pseudogate sent to the database, or null when refused |
+| `rewritten_sql` | the database SQL pseudogate prepared for the query, or null if no rewrite was recorded; a refusal after execution can still include it |
 | `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, with any conditions copied from the search's `WHERE`, one per different query; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql`, which on MySQL and MariaDB writes them into the statement the server receives, and never written here |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |

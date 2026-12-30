@@ -1101,6 +1101,7 @@ def _prepare(
         if kind == "postgres":
             backend = PostgresBackend(
                 target, timeout=settings.query_timeout, password=args.database_password, reconnect=postgres_reconnect,
+                agent_role=settings.postgres_agent_role,
             )
         else:
             backend = MySQLBackend(target, timeout=settings.query_timeout, password=args.database_password)

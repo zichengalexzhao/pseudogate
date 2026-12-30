@@ -232,3 +232,48 @@ def test_an_unrelated_postgres_startup_error_is_not_retried(postgres_demo, monke
 def _check(dsn, folder):
     args = parse_args(["--postgres", dsn, "--config", str(DEMO_CONFIG)], check=True)
     return run_check(args, {"PSEUDOGATE_TOKEN_KEY": TEST_KEY}, folder, folder)
+
+
+@pytest.mark.parametrize("value", ["null", "true", "[]", "''", "NONE", "a" * 64,
+                                   "reader\nallow_functions: [custom_function]"])
+def test_invalid_agent_role_never_defaults_to_login(tmp_path, value):
+    from pseudogate.config import load_settings
+    from pseudogate.diagnostics import ValidationError
+
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(f"postgres_agent_role: {value}\n")
+    with pytest.raises(ValidationError, match="postgres_agent_role"):
+        load_settings(config)
+
+
+def test_restricted_role_applies_to_each_transaction_and_hint_connection(postgres_demo):
+    from conftest import PROGRAM_ROLE
+
+    with psycopg.connect(POSTGRES_DSN) as conn:
+        login = conn.execute("SELECT current_user").fetchone()[0]
+    for role in (login, PROGRAM_ROLE, "pseudogate_missing_role"):
+        with pytest.raises(PostgresLimitsError):
+            PostgresBackend(POSTGRES_DSN, agent_role=role)
+    with pytest.raises(PostgresLimitsError):
+        PostgresBackend(postgres_demo, agent_role=login)
+
+    backend = PostgresBackend(POSTGRES_DSN, agent_role=READER_ROLE)
+    try:
+        backend.refuse_powerful_role()
+        probe = "SELECT current_user, current_setting('transaction_read_only')"
+        expected = [(READER_ROLE, "on")]
+        for _ in range(2):
+            assert backend.hint_rows(probe, 1) == expected
+            assert backend.execute(Rewritten(probe, [], False), TokenKey(TEST_KEY.encode()), 1).rows == expected
+            backend._conn.close()
+        with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
+            conn.execute("ALTER ROLE pseudogate_reader BYPASSRLS")
+            try:
+                with pytest.raises(PostgresLimitsError):
+                    backend.hint_rows(probe, 1)
+                with pytest.raises(PostgresLimitsError):
+                    backend.load_catalog(["public"])
+            finally:
+                conn.execute("ALTER ROLE pseudogate_reader NOBYPASSRLS")
+    finally:
+        backend.close()

@@ -24,6 +24,7 @@ from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
 from sqlglot.tokens import TokenType
 
+from . import group_query
 from . import groups as group_rules
 from . import parts as part_rules
 from . import phi as phi_rules
@@ -239,9 +240,9 @@ class Rewritten:
     json_key_columns: frozenset[int] = frozenset()
     json_output_width: int | None = None
     # The people counts added as the last output columns, one for each reference to a table that
-    # answers only in groups. They are not the client's: the gateway drops each row with a count
-    # under its minimum, then removes them.
+    # answers only in groups. The first may report a failed group check instead of a count.
     group_counts: tuple[group_rules.Count, ...] = ()
+    group_sort_width: int = 0
 
     def params(self, key: TokenKey) -> list | None:
         """The bind parameters for ``sql`` on DuckDB or Postgres, or None when it takes none."""
@@ -303,6 +304,7 @@ def rewrite(
         dialect=dialect,
     )
 
+    group_names = group_rules.held_names(tree, sources, dialect=dialect) if marked else None
     named_columns = frozenset(
         ascii_lower(node.name) for node in tree.find_all(exp.Column) if not isinstance(node.this, exp.Star)
     )
@@ -403,10 +405,6 @@ def rewrite(
             uses_key = uses_key or any(c.change == phi_rules.FAKE for c in table.columns)
         else:
             uses_key = uses_key or bool(table.personal)
-    # After every trace of the select list, whose outputs are the client's alone. The counts read
-    # the token subqueries, so a person column that holds tokens is counted by its tokens, one per value.
-    group_counts = group_rules.add_counts(tree, marked)
-
     def search_reads_now() -> tuple[SearchRead, ...]:
         # After the tables were replaced, so each copied condition reads as the second query does.
         return tuple(_search_read(search, found, catalog, pseudo, cutoff) for search, found in zip(searches, narrowing))
@@ -421,7 +419,16 @@ def rewrite(
     _leave_parts_out_of_stars(tree, served_parts, dialect)
     _cap_rows(tree, max_rows + 1)
     unique = list({id(t): t for _, t in sources}.values())
-    log_sql = _generate(tree, dialect)
+
+    def grouped_sql() -> tuple[str, tuple[group_rules.Count, ...], int]:
+        if not marked:
+            return _generate(tree, dialect), (), 0
+        # Build the counts after tracing the client's columns. Copy the value checks separately
+        # for logged and executed SQL: PHI stand-ins are swapped for tokens only in the latter.
+        statement, counts, hidden_width = group_query.rewrite(tree, marked, dialect, group_names)
+        return _generate(statement, dialect), counts, hidden_width
+
+    log_sql, group_counts, group_sort_width = grouped_sql()
     for literal, token in swaps:
         literal.set("this", token)
         literal.set("is_string", True)
@@ -432,7 +439,7 @@ def rewrite(
             replace(read, log_select=logged.select) for read, logged in zip(search_reads_now(), search_reads)
         )
     return Rewritten(
-        sql=_generate(tree, dialect) if swaps else log_sql,
+        sql=grouped_sql()[0] if swaps else log_sql,
         tables=unique,
         uses_key=uses_key,
         text_columns=text_columns,
@@ -452,6 +459,7 @@ def rewrite(
         search_reads=search_reads,
         parts=list({id(c): (t, c) for t, listed in served_parts.values() for c in listed}.values()),
         group_counts=group_counts,
+        group_sort_width=group_sort_width,
     )
 
 
@@ -671,12 +679,60 @@ def _in_join_condition(node: exp.Expression) -> bool:
     return False
 
 
+def _joined_columns(tree: exp.Select, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]] | None:
+    """Resolve only a direct two-table join with explicit, qualified inputs."""
+    (left, first), (right, second) = sources
+    source = tree.args.get("from_")
+    joins = tree.args.get("joins") or []
+    if (source is None or source.this is not left or len(joins) != 1 or joins[0].this is not right
+        or first is second or any(tree.args.get(key) for key in ("distinct", "windows", "having", "qualify"))):
+        return None
+    join = joins[0]
+    if (not join.args.get("on") or join.args.get("using") or join.method
+        or join.side not in ("", "LEFT") or join.kind not in ("", "INNER", "OUTER")):
+        return None
+    visible = {}
+    for node, table in sources:
+        alias = node.args.get("alias")
+        if (alias and alias.args.get("columns")) or any(node.args.get(k) for k in ("joins", "pivots", "laterals")):
+            return None
+        qualifier = normalize(alias.this if alias else node.this, "postgres")
+        if qualifier in visible:
+            return None
+        visible[qualifier] = {c.name for c in table.columns if not c.hidden}
+    aliases = [normalize(item.args["alias"], "postgres") for item in tree.expressions if isinstance(item, exp.Alias)]
+    if len(aliases) != len(set(aliases)) or tree.find(exp.Star):
+        return None
+    picked = set()
+    for column in tree.find_all(exp.Column):
+        if column.args.get("catalog") or column.args.get("db") or not isinstance(column.this, exp.Identifier):
+            return None
+        name = normalize(column.this, "postgres")
+        ref = column.args.get("table")
+        if ref is None:
+            # Only the top-level ORDER BY can use a standalone output alias here.
+            ordered = column.parent
+            if (isinstance(ordered, exp.Ordered) and ordered.parent is tree.args.get("order")
+                and name in aliases and all(name not in names for names in visible.values())):
+                continue
+            return None
+        qualifier = normalize(ref, "postgres")
+        if qualifier not in visible or name not in visible[qualifier]:
+            return None
+        picked.add((qualifier, name))
+    return [(table, c) for qualifier, (_, table) in zip(visible, sources, strict=True)
+            for c in table.columns if (qualifier, c.name) in picked]
+
+
 def _single_scope_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]] | None:
-    # A CTE may never run, and derived relations, joins and aliases can change what a name
-    # means. Leave those observations unknown rather than reporting legacy candidates.
-    if (not isinstance(tree, exp.Select) or len(sources) > 1
-        or any(tree.args.get(key) for key in ("with_", "joins", "group", "having", "laterals"))
+    # A CTE may never run. Do not infer its accesses from the legacy candidates.
+    if (not isinstance(tree, exp.Select) or len(sources) > 2
+        or any(tree.args.get(key) for key in ("with_", "laterals"))
         or any(query is not tree for query in tree.find_all(exp.Query))):
+        return None
+    if len(sources) == 2:
+        return _joined_columns(tree, sources)
+    if any(tree.args.get(key) for key in ("joins", "group", "having")):
         return None
     distinct = tree.args.get("distinct")
     if (tree.args.get("order") or (distinct is not None and distinct.args.get("on"))) and any(

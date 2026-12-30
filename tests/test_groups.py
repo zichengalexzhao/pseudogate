@@ -13,21 +13,29 @@ and on Postgres, MySQL and MariaDB when their variables are set.
 from __future__ import annotations
 
 import json
+import random
 from dataclasses import replace
 
 import pytest
 import sqlglot
-from conftest import CLINIC_SCHEMA, CUSTOMER_COUNT, DETECTED_FILE, TEST_KEY, open_gateway, table_rows
+from conftest import (
+    CLINIC_SCHEMA, CUSTOMER_COUNT, DETECTED_FILE, MYSQL_READER, POSTGRES_DSN, READER_ROLE, TEST_KEY, open_gateway, table_rows,
+)
 from test_parts import shop_with_year  # noqa: F401  (a fixture)
 from test_search_run import REPLY_LINE as SEARCH_LINE
 
+from pseudogate import groups
+from pseudogate import rewrite as rewrite_module
+from pseudogate.audit import Entry
+from pseudogate.backends import DatabaseError, DuckDBBackend, MySQLBackend, PostgresBackend
 from pseudogate.catalog import Catalog
 from pseudogate.cli import build_gateway, parse_args
 from pseudogate.demo import CLINIC_CONFIG
-from pseudogate.gateway import GatewayError
+from pseudogate.gateway import Gateway, GatewayError
 from pseudogate.groups import Count, Rule
 from pseudogate.refusal import Refused
-from pseudogate.rewrite import rewrite
+from pseudogate.rewrite import Rewritten, rewrite
+from pseudogate.tokens import TokenKey
 
 WAY_FORWARD = "Send GROUP BY with count, sum or avg instead."
 # Customers in each city, typed from src/pseudogate/demo/shop.sql. Brookside has one: customer 29.
@@ -150,7 +158,13 @@ def test_the_allowed_aggregates_give_the_database_answer_for_each_group_kept(sho
     unmarked = table_rows(shop.run_query(sql))
     mark(shop, customers=Rule("id", 6))
     kept = {"Fairview", "Lakeview", "Milltown", "Riverton"}  # the cities with 6 customers or more
-    assert table_rows(shop.run_query(sql)) == [row for row in unmarked if row[0] in kept]
+    actual = table_rows(shop.run_query(sql))
+    expected = [row for row in unmarked if row[0] in kept]
+    assert [row[:5] for row in actual] == [row[:5] for row in expected]
+    # The engine can accumulate variance in a different row order after the page selects its groups.
+    assert [float(value) for row in actual for value in row[5:]] == pytest.approx(
+        [float(value) for row in expected for value in row[5:]], rel=1e-12,
+    )
 
 
 def test_the_counts_are_removed_and_the_cut_flag_kept(shop):
@@ -901,9 +915,395 @@ def test_rollup_written_the_mysql_way_is_refused(shop_catalog):
         "ON TRUE GROUP BY newsletter_signups.signed_up_on ORDER BY signed_up_on",
     ],
 )
-def test_a_grouped_query_runs_with_a_people_count_after_its_own_columns(shop_catalog, sql):
+def test_a_grouped_query_runs_with_a_people_count_after_its_own_columns(shop_catalog, demo_duckdb, sql):
     query = rewrite(sql, shop_catalog, max_rows=100, groups_only=MARKED)
     assert query.group_counts == (Count("main.customers", 11, "pseudogate_people_1", -1),)
-    outputs = sqlglot.parse_one(query.sql, read="duckdb").selects
-    assert len(outputs) == len(sqlglot.parse_one(sql, read="duckdb").selects) + 1
-    assert outputs[-1].sql("duckdb") == 'COUNT(DISTINCT customers."id") AS "pseudogate_people_1"'
+    backend = DuckDBBackend(str(demo_duckdb))
+    try:
+        key = TokenKey(TEST_KEY.encode())
+        result = backend.execute(query, key, 100)
+        original = backend.execute(rewrite(sql, shop_catalog, max_rows=100), key, 100)
+    finally:
+        backend.close()
+    assert result.columns[:len(original.columns)] == original.columns
+    assert result.columns[-1] == "pseudogate_people_1"
+    assert result.rows and all(1 <= row[-1] <= CUSTOMER_COUNT for row in result.rows)
+
+
+@pytest.mark.parametrize(
+    "label, different",
+    [("'Lakeview'", 0), ("NULL", 0), ("CASE WHEN id = 1 THEN NULL ELSE 'Lakeview' END", 1)],
+    ids=["uniform-text", "uniform-null", "mixed-null-and-text"],
+)
+def test_the_sql_group_guard_counts_null_as_its_own_value(shop, label, different):
+    # VEIL-446: exercise the aggregate in the real engine without selecting a representative value.
+    source = rewrite(f"SELECT {label} AS label FROM customers WHERE id IN (1, 3)", shop.catalog, max_rows=2)
+    check = groups._nonuniform(sqlglot.exp.column("label", table="labels"), shop.catalog.dialect)
+    statement = f"SELECT CASE WHEN {check.sql(shop.catalog.dialect)} THEN 1 ELSE 0 END FROM ({source.sql}) AS labels"
+    result = shop.backend.execute(replace(source, sql=statement), shop.key, 1)
+    assert result.rows == [(different,)]
+
+
+@pytest.fixture
+def case_insensitive_collation(shop):
+    if shop.catalog.dialect != "postgres":
+        yield "NOCASE" if shop.catalog.dialect == "duckdb" else "utf8mb4_general_ci"
+        return
+    import psycopg
+
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as db:
+        db.execute("CREATE COLLATION pseudogate_group_case (provider = icu, locale = 'und-u-ks-level2', deterministic = false)")
+        try:
+            yield "pseudogate_group_case"
+        finally:
+            db.execute("DROP COLLATION pseudogate_group_case")
+
+
+@pytest.mark.parametrize("page", ["LIMIT 1", "LIMIT 0", "LIMIT 1 OFFSET 99"])
+def test_the_guard_refuses_a_group_outside_the_page(shop, case_insensitive_collation, page):
+    # VEIL-446: Lakeview has both spellings, but the earlier Fairview group has just one.
+    label = f"(CASE WHEN id = 1 THEN 'LAKEVIEW' ELSE city END) COLLATE {case_insensitive_collation}"
+    ordered = (f"SELECT city AS place, {label} AS label, COUNT(*) AS people FROM customers "
+               f"WHERE city IN ('Fairview', 'Lakeview') GROUP BY 1, 2 ORDER BY place {page}")
+    expected = [["Fairview", "Fairview", "6"]] if page == "LIMIT 1" else []
+    assert table_rows(shop.run_query(ordered)) == expected
+    mark(shop, customers=Rule("id", 2))
+    query = rewrite(ordered, shop.catalog, max_rows=100, groups_only=shop.groups_only)
+    result = shop.backend.execute(query, shop.key, 100)
+    assert result.rows == [(None, None, None, 0, -1)]
+    entry = Entry("run_query", ordered, executions=[])
+    with pytest.raises(GatewayError, match="The database found more than one value") as refusal:
+        shop.run_query(ordered, entry=entry)
+    assert refusal.value.reason == "groups-only"
+    assert len(entry.executions) == 1 and entry.executions[0][1]
+    uniform = ordered.replace("'Fairview', 'Lakeview'", "'Fairview'")
+    assert table_rows(shop.run_query(uniform)) == expected
+
+
+def test_a_guarded_offset_keeps_the_order_and_width_of_a_page(shop):
+    # VEIL-853: the verdict cannot change the sort order or add columns to an ordinary page.
+    sql = "SELECT city, COUNT(*) FROM customers GROUP BY city ORDER BY LENGTH(city), city LIMIT 3 OFFSET 1"
+    expected = [["Fairview", "6"], ["Lakeview", "6"], ["Milltown", "6"]]
+    assert table_rows(shop.run_query(sql)) == expected
+    mark(shop, customers=Rule("id", 2))
+    assert table_rows(shop.run_query(sql)) == expected
+
+
+@pytest.mark.parametrize("shop_source", ["postgres"], indirect=True)
+def test_postgres_paged_groups_keep_case_distinct_output_names(shop):
+    # VEIL-853: the quoted group and sort key names the city, not the count under an unquoted name.
+    sql = 'SELECT city AS "Place", COUNT(*) AS place FROM customers GROUP BY "Place" ORDER BY "Place" LIMIT 2 OFFSET 1'
+    expected = [["Fairview", "6"], ["Hillcrest", "4"]]
+    assert table_rows(shop.run_query(sql)) == expected
+    mark(shop, customers=Rule("id", 2))
+    assert table_rows(shop.run_query(sql)) == expected
+
+
+@pytest.mark.parametrize("page", ["LIMIT 0", "LIMIT 1 OFFSET 99"])
+def test_the_empty_page_does_not_evaluate_discarded_aggregate_outputs(shop, page):
+    # VEIL-853: the guard needs city, but no row needs the aggregate that casts its spelling to a number.
+    mark(shop, customers=Rule("id", 2))
+    sql = f"SELECT city, SUM(CAST(city AS INTEGER)) FROM customers GROUP BY city {page}"
+    assert table_rows(shop.run_query(sql)) == []
+
+
+@pytest.mark.parametrize("select_city", [True, False], ids=["checked-output", "aggregate-only"])
+def test_only_the_selected_group_evaluates_a_discardable_aggregate(shop, select_city):
+    # VEIL-853: only Fairview can cast its projected aggregate argument to a number.
+    mark(shop, customers=Rule("id", 2))
+    projection = "city, " if select_city else ""
+    sql = (f"SELECT {projection}SUM(CAST(CASE WHEN city = 'Fairview' THEN '7' ELSE city END AS INTEGER)) AS total "
+           "FROM customers GROUP BY city ORDER BY CASE WHEN city = 'Fairview' THEN 0 ELSE 1 END, city LIMIT 1")
+    assert table_rows(shop.run_query(sql)) == [["Fairview", "42"] if select_city else ["42"]]
+
+
+def test_a_small_group_does_not_evaluate_its_discarded_aggregate(shop):
+    # VEIL-853: the hidden Brookside row needs its people count, not the failing cast.
+    mark(shop, customers=Rule("id", 2))
+    sql = ("SELECT city, SUM(CAST(CASE WHEN city = 'Fairview' THEN '7' ELSE city END AS INTEGER)) AS total "
+           "FROM customers WHERE city IN ('Brookside', 'Fairview') GROUP BY city ORDER BY city")
+    result = shop.run_query(sql)
+    assert table_rows(result) == [["Fairview", "42"]]
+    assert "1 group held fewer than 2 people and was left out:" in result
+
+
+@pytest.mark.parametrize("branch", ["case", "coalesce"])
+def test_marked_groups_check_the_value_a_conditional_returns(shop, case_insensitive_collation, branch):
+    # VEIL-853: the active arm can turn different inputs into one output.
+    conditional = ("CASE WHEN COUNT(*) = 2 THEN {value} ELSE 'wrong size' END" if branch == "case"
+                   else "COALESCE(NULLIF(CONCAT(COUNT(*)), '2'), {value})")
+    select = (f"SELECT {conditional} AS place FROM customers JOIN ("
+              f"SELECT customer_id, (CASE WHEN id = 1000 THEN 'LAKEVIEW' ELSE 'Lakeview' END) "
+              f"COLLATE {case_insensitive_collation} AS city_label FROM orders WHERE id IN (1000, 1006)"
+              f") AS labels ON customers.id = labels.customer_id GROUP BY labels.city_label")
+    uniform = select.format(value="LOWER(labels.city_label)")
+    assert table_rows(shop.run_query(uniform)) == [["lakeview"]]
+    mark(shop, customers=Rule("id", 2))
+    assert table_rows(shop.run_query(uniform)) == [["lakeview"]]
+    with pytest.raises(GatewayError, match="The database found more than one value") as refused:
+        shop.run_query(select.format(value="labels.city_label"))
+    assert refused.value.reason == "groups-only"
+
+
+@pytest.mark.parametrize(
+    "output", ["CASE WHEN COUNT(*) > 0 THEN COUNT(*) ELSE CAST(city AS INTEGER) END",
+               "COALESCE(COUNT(*), CAST(city AS INTEGER))"],
+    ids=["case", "coalesce"],
+)
+def test_a_dead_branch_does_not_fail_a_valid_marked_read(shop, output):
+    # VEIL-853: the normal output never casts the city name to a number.
+    mark(shop, customers=Rule("id", 2))
+    sql = f"SELECT {output} AS people FROM customers WHERE city = 'Fairview' GROUP BY city"
+    assert table_rows(shop.run_query(sql)) == [["6"]]
+
+
+@pytest.mark.parametrize("page, rows", [
+    ("LIMIT 1 OFFSET 1", [["Lakeview", "2"]]), ("LIMIT 0", []), ("LIMIT 1 OFFSET 99", []),
+])
+def test_postgres_page_and_guard_read_the_same_evaluated_input(postgres_demo, page, rows):
+    # VEIL-853: the fixture admits the differently spelled customer only on a second read.
+    import psycopg
+
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as owner:
+        owner.execute("CREATE SCHEMA group_fixture")
+        try:
+            owner.execute("CREATE COLLATION group_fixture.ci (provider=icu, locale='und-u-ks-level2', deterministic=false)")
+            owner.execute("CREATE TABLE group_fixture.labels (id integer, city text COLLATE group_fixture.ci)")
+            owner.execute("INSERT INTO group_fixture.labels SELECT id, city FROM public.customers WHERE id IN (1,2,3,10,27)")
+            owner.execute("UPDATE group_fixture.labels SET city = 'LAKEVIEW' WHERE id = 1")
+            owner.execute("""CREATE FUNCTION group_fixture.include(id integer) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+                DECLARE seen integer := COALESCE(NULLIF(current_setting('group_fixture.calls', true), ''), '0')::integer + 1;
+                BEGIN
+                    PERFORM set_config('group_fixture.calls', seen::text, true);
+                    IF seen % 5 = 0 THEN RAISE NOTICE 'group fixture read % rows', seen; END IF;
+                    RETURN seen > 5 OR id <> 1;
+                END
+            $$""")
+            owner.execute("CREATE VIEW group_fixture.signups AS SELECT id, city FROM group_fixture.labels WHERE group_fixture.include(id)")
+            owner.execute(f"GRANT USAGE ON SCHEMA group_fixture TO {READER_ROLE}")
+            owner.execute(f"GRANT SELECT ON group_fixture.signups TO {READER_ROLE}")
+            backend = PostgresBackend(postgres_demo)
+            try:
+                notices = []
+                backend._conn.add_notice_handler(lambda notice: notices.append(notice.message_primary))
+                gateway = Gateway(backend, backend.load_catalog(["group_fixture"]), TokenKey(TEST_KEY.encode()))
+                sql = f"SELECT city, COUNT(*) AS people FROM signups GROUP BY city ORDER BY city {page}"
+                mark(gateway, signups=Rule("id", 2))
+                assert table_rows(gateway.run_query(sql)) == rows
+                assert notices == ["group fixture read 5 rows"]
+            finally:
+                backend.close()
+        finally:
+            owner.execute("DROP SCHEMA group_fixture CASCADE")
+
+
+@pytest.mark.parametrize("inner", [
+    "SELECT o.id FROM orders o WHERE o.id = 1000",
+    "SELECT o.id FROM orders o WHERE o.id = 1000 AND city = c.city AND c.city = 'Lakeview'",
+    "SELECT o.id FROM (SELECT * FROM (SELECT id, 'Fairview' AS city FROM orders) AS labels) AS o "
+    "WHERE o.id = 1000 AND city = 'Fairview' AND c.city = 'Lakeview'",
+], ids=["local", "outer", "shadow"])
+def test_a_moved_aggregate_keeps_its_subquery_bindings(shop, inner):
+    # VEIL-853: the qualified and bare outer references move, but a derived city still shadows the outer city.
+    sql = (f"SELECT c.city, SUM(({inner})) AS total "
+           "FROM customers c WHERE c.id IN (1, 3) GROUP BY c.city")
+    expected = [["Lakeview", "2000"]]
+    assert table_rows(shop.run_query(sql)) == expected
+    mark(shop, customers=Rule("id", 2))
+    assert table_rows(shop.run_query(sql)) == expected
+
+
+@pytest.mark.parametrize("annotation", ["output", "correlation"])
+def test_request_parser_metadata_is_not_a_group_binding(shop, monkeypatch, annotation):
+    # VEIL-853: SQLGlot's parser metadata can contain ordinary strings and booleans from comments.
+    parse = rewrite_module._parse_one
+
+    def parse_annotated(sql, catalog):
+        tree = parse(sql, catalog)
+        if annotation == "output":
+            tree.find(sqlglot.exp.Count).meta["pseudogate_output_occurrence"] = "example_label"
+        else:
+            local = next(column for column in tree.find_all(sqlglot.exp.Column) if column.table == "o")
+            local.meta["pseudogate_outer_column"] = True
+        return tree
+
+    monkeypatch.setattr(rewrite_module, "_parse_one", parse_annotated)
+    mark(shop, customers=Rule("id", 2))
+    sql = ("SELECT c.city, COUNT(*) AS people, SUM((SELECT o.id FROM orders o WHERE o.id = 1000)) AS total "
+           "FROM customers c WHERE c.id IN (1, 3) GROUP BY c.city")
+    assert table_rows(shop.run_query(sql)) == [["Lakeview", "2", "2000"]]
+
+
+@pytest.mark.parametrize("shop_source", ["postgres"], indirect=True)
+@pytest.mark.parametrize("alias, fixture_city", [("CITY", "Fairview"), ('"CITY"', "Lakeview")])
+def test_postgres_correlation_respects_a_derived_columns_quoted_spelling(shop, alias, fixture_city):
+    # VEIL-853: unquoted CITY shadows bare city; quoted "CITY" leaves bare city correlated.
+    sql = (f"SELECT c.city, SUM((SELECT o.id FROM (SELECT id, 'Fairview' AS {alias} FROM orders) o "
+           f"WHERE o.id = 1000 AND city = '{fixture_city}')) AS total "
+           "FROM customers c WHERE c.id IN (1, 3) GROUP BY c.city")
+    expected = [["Lakeview", "2000"]]
+    assert table_rows(shop.run_query(sql)) == expected
+    mark(shop, customers=Rule("id", 2))
+    assert table_rows(shop.run_query(sql)) == expected
+
+
+@pytest.mark.parametrize("shop_source", ["postgres"], indirect=True)
+@pytest.mark.parametrize("subquery, count", [
+    ("SELECT COUNT(c.city)", "6"),
+    ("SELECT COUNT(1) FILTER (WHERE c.city = 'Lakeview')", "6"),
+    ("SELECT COUNT(city) FILTER (WHERE c.city = 'Lakeview') FROM (SELECT 'Fairview' AS city) AS labels", "1"),
+    ("SELECT COUNT(1)", "1"),
+], ids=["outer-argument", "outer-filter", "local-and-outer", "no-references"])
+def test_postgres_preserves_the_owning_level_of_a_subquery_aggregate(shop, subquery, count):
+    # VEIL-853: PostgreSQL moves an aggregate to the closest query that owns its variables.
+    sql = (f"SELECT c.city, ({subquery}) AS people FROM customers c "
+           "WHERE c.city = 'Lakeview' GROUP BY c.city")
+    expected = [["Lakeview", count]]
+    assert table_rows(shop.run_query(sql)) == expected
+    mark(shop, customers=Rule("id", 2))
+    assert table_rows(shop.run_query(sql)) == expected
+
+
+@pytest.mark.parametrize("shop_source", ["postgres"], indirect=True)
+@pytest.mark.parametrize("expression", ["SUM(RANDOM())", "SUM(RANDOM()) + LENGTH(city)"])
+def test_postgres_keeps_independent_volatile_aggregate_occurrences(shop, expression):
+    # VEIL-853: ordering by first reuses its result, but a separately written SUM needs a second draw.
+    sql = (f"SELECT {expression} AS first, {expression} AS second FROM customers "
+           "WHERE id = 1 GROUP BY city ORDER BY first")
+    shop.backend._conn.execute("SELECT setseed(0.5)")
+    expected = table_rows(shop.run_query(sql))
+    assert len(expected) == 1 and expected[0][0] != expected[0][1]
+    shop.backend._conn.execute("SELECT setseed(0.5)")
+    mark(shop, customers=Rule("id", 1))
+    assert table_rows(shop.run_query(sql)) == expected
+
+
+@pytest.mark.parametrize("shop_source", ["postgres"], indirect=True)
+def test_postgres_fetch_with_ties_keeps_the_native_boundary(shop):
+    # VEIL-853: three cities tie on six customers at the cutoff, before any hidden ordering key.
+    sql = "SELECT city, COUNT(*) FROM customers GROUP BY city ORDER BY COUNT(*) DESC FETCH FIRST 2 ROWS WITH TIES"
+    expected = [["Fairview", "6"], ["Lakeview", "6"], ["Milltown", "6"], ["Riverton", "8"]]
+    assert sorted(table_rows(shop.run_query(sql))) == expected
+    mark(shop, customers=Rule("id", 2))
+    assert sorted(table_rows(shop.run_query(sql))) == expected
+
+
+def test_seeded_join_and_alias_shapes_keep_uniform_groups(shop, case_insensitive_collation):
+    # VEIL-446: varying the JOIN and alias spelling must not change which city groups are returned.
+    rng = random.Random(446)
+    joined = [
+        "customers {c} LEFT JOIN orders {o} ON {c}.id = {o}.customer_id",
+        "orders {o} RIGHT JOIN customers {c} ON {o}.customer_id = {c}.id",
+        "customers {c} CROSS JOIN (SELECT 1 AS present) {o}",
+    ]
+    for join in joined:
+        for grouping in ("ordinal", "column", "output"):
+            if grouping == "output" and "SELECT" in join:
+                continue  # A derived relation makes bare names conservatively ambiguous.
+            names = [f"{word}_{rng.randrange(1_000_000)}" for word in ("c", "o", "place")]
+            c, o, label = (
+                sqlglot.exp.to_identifier(alias.upper(), quoted=True).sql(shop.catalog.dialect)
+                if rng.choice((True, False)) else alias
+                for alias in names
+            )
+            group = {"ordinal": "1", "column": f"{c}.city", "output": label}[grouping]
+            sql = (f"SELECT {c}.city AS {label}, count(DISTINCT {c}.id) AS people FROM "
+                   f"{join.format(c=c, o=o)} GROUP BY {group} ORDER BY {label}")
+            mark(shop)
+            assert table_rows(shop.run_query(sql)) == CUSTOMERS_BY_CITY, sql
+            mark(shop, customers=Rule("id", 2))
+            assert table_rows(shop.run_query(sql)) == CUSTOMERS_BY_CITY[1:], sql
+            ungrouped = sql.replace(" AS people FROM ", f" AS people, {c}.signed_up_on FROM ")
+            with pytest.raises(GatewayError) as refusal:
+                shop.run_query(ungrouped)
+            assert refusal.value.reason == "groups-only", ungrouped
+            value = f"(CASE WHEN {c}.id = 1 THEN 'LAKEVIEW' ELSE {c}.city END) COLLATE {case_insensitive_collation}"
+            divergent = sql.replace(f"{c}.city AS {label}", f"{value} AS {label}")
+            if grouping == "column":
+                divergent = divergent.replace(f"GROUP BY {c}.city", f"GROUP BY {value}")
+            with pytest.raises(GatewayError, match="The database found more than one value") as checked:
+                shop.run_query(divergent)
+            assert checked.value.reason == "groups-only", divergent
+
+
+def test_a_volatile_output_is_refused_without_refusing_an_aggregate_over_it(shop):
+    # VEIL-446: a per-row random expression does not have a stable value to check per group.
+    mark(shop, customers=Rule("id", 2))
+    with pytest.raises(GatewayError, match="can change within a group") as refusal:
+        shop.run_query("SELECT RANDOM() AS sample, COUNT(*) FROM customers GROUP BY city")
+    assert refusal.value.reason == "groups-only"
+    assert table_rows(shop.run_query("SELECT COUNT(RANDOM()) FROM customers")) == [[str(CUSTOMER_COUNT)]]
+
+
+@pytest.mark.parametrize(
+    "sql, guidance",
+    [
+        ("SELECT customers.* FROM customers GROUP BY ALL", "Select the grouped columns by name"),
+        ("SELECT STRUCT_PACK(place := city).* FROM customers GROUP BY ALL", "Select the grouped columns by name"),
+        ("SELECT COLUMNS('^city$') FROM customers GROUP BY ALL", "Name the columns explicitly"),
+        ("SELECT #1 FROM customers GROUP BY ALL", "Name the columns explicitly"),
+        ("SELECT city, COUNT(*) FROM customers GROUP BY city QUALIFY COUNT(*) > 1", "Filter the groups with HAVING"),
+    ],
+    ids=["star", "struct-star", "pattern", "position", "qualify"],
+)
+def test_the_guard_requires_explicit_outputs_and_no_client_window_filters(shop_catalog, sql, guidance):
+    # VEIL-446: the guard needs named outputs and its internal window is not available to clients.
+    with pytest.raises(Refused, match=guidance) as refusal:
+        rewrite(sql, shop_catalog, max_rows=100, groups_only=MARKED)
+    assert refusal.value.reason == "groups-only"
+
+
+def test_mysql_uses_strict_grouping_only_for_marked_dispatch(mysql_server):
+    # VEIL-446: observe the actual session value during each dispatch, including after an SQL error.
+    backend = MySQLBackend(mysql_server.url(MYSQL_READER))
+    key = TokenKey(TEST_KEY.encode())
+    try:
+        with backend._conn.cursor() as cursor:
+            cursor.execute("SET SESSION sql_mode = 'STRICT_TRANS_TABLES'")
+        probe = Rewritten(sql="SELECT CONNECTION_ID(), @@SESSION.sql_mode", tables=[], uses_key=False)
+        marked = replace(probe, group_counts=(Count("pseudogate_test.customers", 2, "pseudogate_people_1", -1),))
+        inherited = "STRICT_TRANS_TABLES"
+        expected = {inherited} if backend.mariadb else {inherited, "ONLY_FULL_GROUP_BY"}
+        ((session, mode),) = backend.execute(probe, key, 1).rows
+        assert mode == inherited
+        ((marked_session, marked_mode),) = backend.execute(marked, key, 1).rows
+        assert marked_session == session
+        assert set(marked_mode.split(",")) == expected
+        with pytest.raises(DatabaseError) as error:
+            backend.execute(replace(marked, sql="SELECT no_such_column FROM customers"), key, 1)
+        assert error.value.missing_column.name == "no_such_column"
+        assert backend.execute(probe, key, 1).rows == [(session, inherited)]
+    finally:
+        backend.close()
+
+
+def test_bigquery_rewrite_adds_a_check_for_the_scalar_part_of_an_output(shop_catalog):
+    # VEIL-446: BigQuery's SQL must check a nonaggregate input even when it shares an output with SUM.
+    dataset = "pseudogate_demo"
+    table = replace(shop_catalog.find("customers"), schema=dataset, database="demo_project")
+    catalog = Catalog(dialect="bigquery", tables=[table], search_schemas=[dataset], database="demo_project")
+    sql = "SELECT SUM(id) + LENGTH(city) AS total FROM customers GROUP BY city"
+    original = rewrite(sql, catalog, max_rows=100)
+    guarded = rewrite(sql, catalog, max_rows=100, groups_only={table.display_name: Rule("id", 2)})
+    plain, checked = (sqlglot.parse_one(query.sql, read="bigquery") for query in (original, guarded))
+    label_select = checked.this.this.this
+    assert label_select.expressions[:1] == plain.expressions
+    assert not plain.ctes
+    reads = next(cte for cte in checked.ctes if any(
+        ref.name == table.name and ref.db == dataset for ref in cte.find_all(sqlglot.exp.Table)
+    ))
+    stats = next(cte for cte in checked.ctes if cte.find(sqlglot.exp.Sum))
+    grouped_sum = next(item for item in stats.this.expressions if isinstance(item.this, sqlglot.exp.Sum))
+    outputs = next(cte for cte in checked.ctes if cte.find(sqlglot.exp.Length))
+    mixed = outputs.find(sqlglot.exp.Add)
+    assert mixed.this.name == grouped_sum.alias and isinstance(mixed.expression, sqlglot.exp.Length)
+    assert outputs.find(sqlglot.exp.Unnest) is not None
+    verdict = next(cte for cte in checked.ctes if cte.find(sqlglot.exp.Having))
+    distinct = verdict.find(sqlglot.exp.Distinct)
+    evaluated = (outputs.alias, mixed.parent.alias)
+    assert distinct is not None and {(col.table, col.name) for col in distinct.find_all(sqlglot.exp.Column)} == {evaluated}
+    rendered = checked.this.expression.expressions[0].args["ifs"][0].args["true"]
+    assert (rendered.table, rendered.name) == evaluated
+    assert isinstance(reads.this, sqlglot.exp.Union) and not reads.this.args.get("distinct")
+    tail = reads.this.expression
+    assert tail.args["from_"].this.name == reads.alias and tail.args["where"].this == sqlglot.exp.false()

@@ -12,7 +12,7 @@ import os
 import re
 import threading
 import time
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 
 from sqlglot import exp
@@ -531,7 +531,8 @@ class DuckDBBackend:
 class PostgresBackend:
     dialect = "postgres"
 
-    def __init__(self, dsn: str, timeout: float = DEFAULT_QUERY_TIMEOUT, password: str | None = None, *, reconnect: bool = True):
+    def __init__(self, dsn: str, timeout: float = DEFAULT_QUERY_TIMEOUT, password: str | None = None, *,
+                 reconnect: bool = True, agent_role: str | None = None):
         """``password``, when given, is passed to libpq at each connect, in place of the address's
         or PGPASSWORD's, and never set in os.environ, where programs this process starts would read it."""
         try:
@@ -556,6 +557,7 @@ class PostgresBackend:
         self._conninfo = make_conninfo(dsn, options=options.strip())
         self._password = password
         self._reconnect = reconnect
+        self._agent_role = agent_role
         self._conn, self.pooler = self._connect()
         self._lock = threading.Lock()
         self._hint_conn = None  # opened for schema hints and closed once they are read
@@ -613,7 +615,17 @@ class PostgresBackend:
         )
 
     def _transaction_cursor(self, conn, seconds: float, *, raw: bool = False):
-        # Psycopg starts BEGIN READ ONLY before this statement. Transaction pooling can
+        # The owner selects the effective role. Never accept a role from a tool call.
+        # This is the first statement after BEGIN READ ONLY, also on hint connections,
+        # after a rollback, on a replacement connection and on transaction poolers.
+        if self._agent_role is not None:
+            try:
+                sql = self._psycopg.sql
+                with conn.cursor() as cursor:
+                    cursor.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(self._agent_role)), prepare=False)
+            except self._psycopg.Error:
+                raise PostgresLimitsError("Postgres could not assume postgres_agent_role.") from None
+        # Psycopg starts BEGIN READ ONLY before the first statement. Transaction pooling can
         # assign a different server next time, so no limit can depend on the last transaction.
         conn.execute(
             "SELECT pg_catalog.set_config('statement_timeout', %s, true), "
@@ -621,7 +633,28 @@ class PostgresBackend:
             [str(_milliseconds(seconds))],
             prepare=False,
         )
+        if self._agent_role is not None:
+            self._verify_agent_role(conn, seconds)
         return self._psycopg.RawCursor(conn) if raw else conn.cursor()
+
+    def _verify_agent_role(self, conn, seconds: float) -> None:
+        # SET LOCAL expires at rollback. Recheck before any catalog or data access.
+        # An administrator may change membership while the session is open.
+        with conn.execute(
+            """
+            SELECT current_user, pg_catalog.current_setting('transaction_read_only'),
+                   (SELECT setting::integer FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'),
+                   EXISTS (
+                       SELECT 1 FROM pg_catalog.pg_roles r
+                       WHERE pg_catalog.pg_has_role(current_user, r.oid, 'MEMBER')
+                         AND (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolreplication
+                              OR r.rolname IN ('pg_execute_server_program', 'pg_read_server_files',
+                                               'pg_write_server_files', 'pg_read_all_data', 'pg_write_all_data'))
+                   )
+            """, prepare=False,
+        ) as cursor:
+            if cursor.fetchone() != (self._agent_role, "on", _milliseconds(seconds), False):
+                raise PostgresLimitsError("Postgres could not verify the restricted agent role and read-only limits.")
 
     def _open(self):
         """Reuse the connection or, only for callers that allow it, reconnect after loss.
@@ -654,7 +687,7 @@ class PostgresBackend:
                 ) from None
 
     def refuse_powerful_role(self) -> None:
-        """Stop when the login role can read or write server files or run programs on the server.
+        """Stop when the effective role can access server files or run programs.
 
         A superuser can, and so can members of a superuser role or of the predefined roles that
         grant those powers. The query checks refuse every such call, but a role without them
@@ -1238,23 +1271,56 @@ class MySQLBackend:
                 self._end_transaction()
         _mark_keys(catalog, rows)
 
+    @contextmanager
+    def _marked_grouping(self, marked: bool):
+        if not marked:
+            yield
+            return
+        conn = self._open()
+        if self.mariadb:
+            yield
+            return
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT @@SESSION.sql_mode")
+            (original,) = cursor.fetchone()
+        modes = original.split(",") if original else []
+        if "ONLY_FULL_GROUP_BY" in modes:
+            yield
+            return
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("SET SESSION sql_mode = %s", [",".join([*modes, "ONLY_FULL_GROUP_BY"])])
+            yield
+        finally:
+            if conn.open:
+                try:
+                    with conn.cursor() as cursor:
+                        cursor.execute("SET SESSION sql_mode = %s", [original])
+                except BaseException:
+                    # An ordinary query must never reuse a session whose mode could not be restored.
+                    if conn.open:
+                        conn.close()
+                    raise
+
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         sql, args = bind_mysql(query.sql, key.params() if query.uses_key else [], query.digests)
         with self._lock:
             try:
-                cursor = self._begin()
-                cursor.execute(sql, args)
-                columns = [d[0] for d in cursor.description or ()]
-                # PEP 249's description holds no character set, and only the field's tells
-                # BINARY, VARBINARY and BLOB from CHAR, VARCHAR and TEXT, as PyMySQL itself tells
-                # them apart, so the type is read from its field packets.
-                fields = cursor._result.fields if cursor.description else []
-                types = [mysql_type_name(f.type_code, f.charsetnr) for f in fields]
-                rows = cursor.fetchmany(max_rows + 1)
+                with self._marked_grouping(bool(query.group_counts)):
+                    try:
+                        cursor = self._begin()
+                        cursor.execute(sql, args)
+                        columns = [d[0] for d in cursor.description or ()]
+                        # PEP 249's description holds no character set, and only the field's tells
+                        # BINARY, VARBINARY and BLOB from CHAR, VARCHAR and TEXT, as PyMySQL itself tells
+                        # them apart, so the type is read from its field packets.
+                        fields = cursor._result.fields if cursor.description else []
+                        types = [mysql_type_name(f.type_code, f.charsetnr) for f in fields]
+                        rows = cursor.fetchmany(max_rows + 1)
+                    finally:
+                        self._end_transaction()
             except self._pymysql.MySQLError as error:
                 raise self._error(error) from None
-            finally:
-                self._end_transaction()
         return Result(columns, list(rows[:max_rows]), truncated=len(rows) > max_rows, types=types)
 
     def sample(

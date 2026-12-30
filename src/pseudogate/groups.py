@@ -4,11 +4,12 @@ A marked table names its person column, whose distinct values count the people a
 (orders: customer_id), and a minimum. A query that reads a marked table runs only when its
 outermost SELECT groups that table's rows, read in its own FROM or JOIN, with GROUP BY or with
 aggregates and no GROUP BY, and reads each column outside an aggregate only through what GROUP BY
-names. For each reference to a marked table the rewrite adds count(DISTINCT person) as one of
-the last output columns, so the database counts each group's people and only the counts leave it. The gateway then drops each row whose count is under its
-minimum, before any cleaning or stand-in swap, removes the counts, and says how many groups it
-left out. Dropping rows from the result, rather than adding a HAVING to the SQL, is what lets
-the reply say so, and a row read is refused, since it would return the person a hidden group holds.
+names. For each reference to a marked table, the database counts each group's distinct people.
+It also checks that nonaggregate output values are uniform in each group. The gateway refuses a
+failed check, or drops each row whose people count is too low. It strips the internal counts
+before any cleaning or stand-in swap, and says how many groups it left out. Dropping rows from
+the result rather than in HAVING preserves that number. A row read is refused because it would
+return the person a hidden group holds.
 
 Not stopped here: two answers that each hold enough people can be subtracted to find the group
 they differ by, and an aggregate can pick one person's rows inside a large group, as
@@ -17,7 +18,7 @@ sum(CASE WHEN id = 29 THEN total END) does.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 
 from sqlglot import exp
@@ -31,6 +32,7 @@ from .refusal import Refused
 MIN_PEOPLE = 50
 
 REASON = "groups-only"
+NONUNIFORM_OUTPUT = -1  # A database people count cannot be negative.
 WAY_FORWARD = "Send GROUP BY with count, sum or avg instead."
 
 # Each returns a number computed over the whole group. Every other aggregate is refused: min,
@@ -131,6 +133,9 @@ def check(
         raise refuse(f"SELECT AS {tree.args['kind']} is not run on a table that answers only in groups.")
     if tree.find(exp.Window):
         raise refuse("Window functions (OVER) are not run on a table that answers only in groups.")
+    if tree.args.get("qualify"):
+        # The internal guard window must not make a client's window filter valid.
+        raise refuse("QUALIFY is not run on a table that answers only in groups. Filter the groups with HAVING instead.")
     if tree.find(exp.Rollup, exp.Cube, exp.GroupingSets):
         raise refuse("ROLLUP, CUBE and GROUPING SETS are not run on a table that answers only in groups.")
     if tree.args.get("distinct"):
@@ -155,8 +160,10 @@ def check(
             "count(DISTINCT ...), sum, avg, stddev and variance run there: one such as min, max or string_agg "
             "returns one row's value."
         )
-    if tree.args.get("group") is None and not _aggregates(tree):
+    if tree.args.get("group") is None and not _aggregates([*tree.expressions, tree.args.get("having")]):
         raise refuse("The outermost SELECT reads rows without grouping them.")
+    if tree.find(exp.Columns, exp.PositionalColumn):
+        raise refuse("Name the columns explicitly instead of using COLUMNS or positional column references.")
     selects = list(tree.find_all(exp.Select))
     names = [relation.alias_or_name for select in selects for relation in _from_relations(select)]
     names += [lateral.alias_or_name for select in selects for lateral in select.args.get("laterals") or []]
@@ -192,6 +199,13 @@ def check(
             f"{node.sql(dialect=dialect)} is read outside an aggregate and is not in GROUP BY, so it could "
             "return one row's value."
         )
+    if any(_is_star(item.unalias()) for item in tree.expressions):
+        raise refuse("Select the grouped columns by name so their values can be checked.")
+    for item in tree.expressions:
+        for value in _unaggregated_values(item.unalias()):
+            changing = next((node for node in value.walk() if _volatile(node)), None)
+            if changing is not None:
+                raise refuse(f"{named(changing)}() can change within a group. Use a stable expression in the output.")
     two_way = _read_two_ways(tree, sources)
     if two_way is not None:
         node, place = two_way
@@ -209,16 +223,63 @@ def check(
     return marked
 
 
-def add_counts(tree: exp.Select, marked: list[Marked]) -> tuple[Count, ...]:
-    """Append count(DISTINCT person) for each marked reference to the select list, in order."""
-    counts = []
-    for index, reference in enumerate(marked):
-        name = f"pseudogate_people_{index + 1}"
-        person = exp.Column(this=exp.to_identifier(reference.person.name, quoted=True), table=reference.qualifier.copy())
-        counted = exp.Count(this=exp.Distinct(expressions=[person]))
-        tree.append("expressions", exp.alias_(counted, name, quoted=True))
-        counts.append(Count(reference.table.display_name, reference.rule.minimum, name, index - len(marked)))
-    return tuple(counts)
+def people_counts(marked: list[Marked]) -> tuple[Count, ...]:
+    return tuple(
+        Count(ref.table.display_name, ref.rule.minimum, f"pseudogate_people_{index + 1}", index - len(marked))
+        for index, ref in enumerate(marked)
+    )
+
+
+def _aggregate_value(node: exp.Expression) -> bool:
+    return isinstance(node, (exp.AggFunc, exp.Filter)) or (
+        isinstance(node, exp.Anonymous) and ascii_lower(node.name) in SAME_AGGREGATES
+    )
+
+
+def _unaggregated_values(node: exp.Expression) -> Iterator[exp.Expression]:
+    if _aggregate_value(node):
+        return
+    if _aggregates([node]):
+        for child in node.iter_expressions():
+            yield from _unaggregated_values(child)
+    elif node.find(exp.Column) is not None or any(_volatile(part) for part in node.walk()):
+        yield node
+
+
+def _volatile(node: exp.Expression) -> bool:
+    return isinstance(node, (exp.Rand, exp.Randn, exp.Uuid)) or (
+        isinstance(node, exp.Anonymous)
+        and ascii_lower(node.name) in {"clock_timestamp", "sysdate", "timeofday", "uuid_short", "uuidv4", "uuidv7"}
+    )
+
+
+def _nonuniform(value: exp.Expression, dialect: str) -> exp.Expression:
+    # A group can compare strings equal by collation even when their bytes differ. A tagged
+    # encoding also counts SQL NULL as one of the values, separately from a non-NULL JSON null.
+    if dialect == "mysql":
+        payload = exp.Cast(this=value.copy(), to=exp.DataType.build("BINARY", dialect=dialect))
+    else:
+        function = "TO_JSON_STRING" if dialect == "bigquery" else "TO_JSON"
+        payload = exp.Anonymous(this=function, expressions=[value.copy()])
+        if dialect != "bigquery":
+            payload = exp.Cast(this=payload, to=exp.DataType.build("TEXT", dialect=dialect))
+    tagged = exp.Case(
+        ifs=[exp.If(this=_null_test(value, dialect), true=exp.Literal.string("0"))],
+        default=exp.Anonymous(this="CONCAT", expressions=[exp.Literal.string("1"), payload]),
+    )
+    if dialect == "postgres":
+        binary = exp.Anonymous(this="CONVERT_TO", expressions=[tagged, exp.Literal.string("UTF8")])
+    elif dialect == "duckdb":
+        binary = exp.Anonymous(this="ENCODE", expressions=[tagged])
+    else:
+        binary = exp.Cast(this=tagged, to=exp.DataType.build("BINARY", dialect=dialect))
+    return exp.GT(this=exp.Count(this=exp.Distinct(expressions=[binary])), expression=exp.Literal.number(1))
+
+
+def _null_test(value: exp.Expression, dialect: str) -> exp.Expression:
+    # PostgreSQL also says a non-NULL composite is IS NULL when all of its fields are NULL.
+    comparison = exp.NullSafeEQ if dialect == "postgres" else exp.Is
+    return comparison(this=value.copy(), expression=exp.Null())
 
 
 def left_out(groups: int, counts: tuple[Count, ...]) -> str:
@@ -263,9 +324,8 @@ def _in_own_from(node: exp.Table, select: exp.Select) -> bool:
     return isinstance(node.parent, (exp.From, exp.Join)) and node.parent.parent is select
 
 
-def _aggregates(select: exp.Select) -> bool:
-    """Whether the select list or HAVING of this SELECT itself, outside its subqueries, holds an aggregate."""
-    pending = [*select.expressions, select.args.get("having")]
+def _aggregates(pending: list[exp.Expression | None]) -> bool:
+    """Whether any of the expressions holds an aggregate outside its subqueries."""
     while pending:
         node = pending.pop()
         if node is None or isinstance(node, exp.Query):
@@ -295,7 +355,7 @@ def _ungrouped(
     # expression this check covers too, and all four databases read a name inside a sort
     # expression from the FROM first. A sort key that is a bare name is looked up in the select
     # list first.
-    held = _held_names(select, sources)
+    held = held_names(select, sources)
     # MySQL and MariaDB match names in any case beyond ASCII, as CATÉGORIE and catégorie, and
     # match the Kelvin sign to k, which ascii_lower keeps apart: such a name is never an output name.
     named = frozenset(alias for alias in aliases if held is not None and alias.isascii() and alias not in held)
@@ -419,7 +479,9 @@ def _fold(name: str) -> str:
     return name.replace("\u0130", "i").casefold()
 
 
-def _relations(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> list[frozenset[str] | None]:
+def _relations(
+    select: exp.Select, sources: list[tuple[exp.Table, Table]], fold: Callable[[str], str] = _fold,
+) -> list[frozenset[str] | None]:
     """The column names each relation in this SELECT's own FROM, JOIN and LATERAL can hold, folded;
     None for one that could hold any name, as a subquery, a named parenthesized join, a CTE, a
     table function, a LATERAL or a table renamed with a column list can. A table holds the name of
@@ -434,7 +496,7 @@ def _relations(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> li
             relations.append(None)
         else:
             names = [column.name for column in table.columns] + [column.part_name for column in table.parts]
-            relations.append(frozenset(_fold(name) for name in names))
+            relations.append(frozenset(fold(name) for name in names))
     return relations + [None] * len(select.args.get("laterals") or [])
 
 
@@ -459,15 +521,20 @@ def _from_relations(select: exp.Select) -> list[exp.Expression]:
     return found
 
 
-def _held_names(select: exp.Select, sources: list[tuple[exp.Table, Table]]) -> frozenset[str] | None:
-    """The column names the relations in this SELECT's own FROM, JOIN and LATERAL can hold, folded;
-    None when one could hold any name."""
-    relations = _relations(select, sources)
+def held_names(
+    select: exp.Select, sources: list[tuple[exp.Table, Table]], *, dialect: str | None = None,
+) -> frozenset[str] | None:
+    """The names held by the SELECT's relations, or None if a relation could hold an unknown name."""
+    # PostgreSQL catalog columns already have their resolved spelling, including case preserved by quotes.
+    relations = _relations(select, sources, lambda name: name) if dialect == "postgres" else _relations(select, sources)
     return None if None in relations else frozenset().union(*relations)
 
 
 def _is_star(node: exp.Expression) -> bool:
-    return isinstance(node, exp.Star) or (isinstance(node, exp.Column) and isinstance(node.this, exp.Star))
+    return isinstance(node, exp.Star) or (
+        isinstance(node, exp.Column) and isinstance(node.this, exp.Star)
+        or isinstance(node, exp.Dot) and isinstance(node.expression, exp.Star)
+    )
 
 
 def _same(one: exp.Expression, other: exp.Expression) -> bool:

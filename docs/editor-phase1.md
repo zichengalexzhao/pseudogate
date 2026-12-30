@@ -64,6 +64,13 @@ The installed `pseudogate.editor` module exposes `PHASE1_PROFILE`, `PHASE1_PROFI
 set before resolving the source. Require all six capabilities in the pinned fixture for
 Phase 1. Neither these Python constants alone nor a fixture replay qualifies a package.
 
+A trusted Studio host may set `postgres_agent_role` in its owner-controlled Gateway
+configuration to use an existing login with a restricted effective role. Keep this
+selection out of tool arguments. A role admission failure at open maps to
+`protection_unavailable`. Never retry with the role removed. The host should show
+the configured role separately from the login. A dedicated reader login provides
+stronger isolation. See the [Postgres connection guide](../README.md#postgres).
+
 Pass `open_phase1` the owner-approved Gateway configuration and the required effective
 `ProtectionState`, using the `protection` shape below. The session checks the state for
 an exact match; it does not rewrite settings or lower a floor. The runtime supports
@@ -181,7 +188,9 @@ Each measurement has either `state: available` and a typed `value`, or
 `unsupported` when the backend cannot supply it. Zero, `false`, and an observed empty
 list are not missing data. Accessed tables and columns are vetted references for
 observed accesses, not inferred from SQL that did not run. Record applied protections,
-not requested ones. The runtime reports known references for direct reads; scopes where the
+not requested ones. The runtime reports known references for direct reads and simple
+two-table inner or left joins with qualified inputs and an explicit ON condition.
+An unambiguous output alias may sort a grouped result. Scopes where the
 executed rewrite does not establish catalog access stay `not_reported`. `row_count` counts
 rows delivered in a protected reply, `truncated` describes that reply and `elapsed_ms` is
 elapsed milliseconds for the Gateway operation.

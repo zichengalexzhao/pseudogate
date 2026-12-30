@@ -351,6 +351,11 @@ class Gateway:
             heading = "Sample rows (personal columns already tokenized):"
             if any(c.hidden for c in found.columns):
                 heading = "Sample rows (personal columns already tokenized; columns the owner hid are left out):"
+        # A reload can replace the catalog during the sample. Never combine
+        # key metadata from two snapshots.
+        keys = _table_keys(found, catalog) if self.catalog is catalog else ""
+        if keys:
+            lines += ["", keys]
         lines += ["", heading]
         if entry.stored_text:
             lines.append(STORED_TEXT_NOTE)
@@ -576,7 +581,7 @@ class Gateway:
             if query.group_counts:
                 # First: no cleaner, stand-in or trace of the select list sees a row left out or a
                 # count, and the JSON width below counts the client's columns alone.
-                result = _drop_small_groups(result, query.group_counts, entry)
+                result = _drop_small_groups(result, query.group_counts, entry, query.group_sort_width)
             if query.json_output_width is not None:
                 if len(result.columns) != query.json_output_width:
                     entry.outcome = "withheld"
@@ -1072,6 +1077,38 @@ def search_note(columns: tuple[str, ...], *, phi: bool = False) -> str:
     return f"{names} {verb} matched after cleaning: only common English words and whole {pieces} are searched."
 
 
+def _table_keys(table: Table, catalog: Catalog) -> str:
+    """Show declared key columns without another read or an inferred join.
+
+    The catalog stores column pairs, not constraint names or key order. Do not
+    turn a list of pairs into a join condition or suggest a partial primary key.
+    """
+    def visible(column: Column) -> bool:
+        return not column.hidden and column.change not in phi_rules.HIDDEN
+
+    def name(identifier: str) -> str:
+        if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", identifier):
+            return identifier
+        return '"' + identifier.replace('"', '""').replace("\r", "\\r").replace("\n", "\\n") + '"'
+
+    primary = [column for column in table.columns if column.primary]
+    lines = []
+    if primary and all(visible(column) for column in primary):
+        lines.append("Primary key columns: " + ", ".join(name(column.name) for column in primary))
+    pairs = []
+    for column in table.columns:
+        if not column.references or not visible(column):
+            continue
+        schema, relation, field = column.references
+        target = catalog.find_exact((schema, relation))
+        if target is None or not any(c.name == field and visible(c) for c in target.columns):
+            continue
+        pairs.append(f"{name(column.name)} -> " + ".".join(map(name, column.references)))
+    if pairs:
+        lines.append("Foreign key columns: " + ", ".join(pairs))
+    return "\n".join(lines)
+
+
 def _load_time_note(table: Table) -> str:
     # The pseudo-columns are in no column list, so only this says the table can skip partitions.
     return "partitioned by load time: filter on " + " or ".join(table.pseudo_columns) + " to read fewer partitions"
@@ -1286,16 +1323,22 @@ def _phi_clean_positions(settled: tuple[str | None, ...] | None, columns: list[s
     return frozenset(i for i, name in enumerate(settled) if name is None)
 
 
-def _drop_small_groups(result: Result, counts: tuple[group_rules.Count, ...], entry: Entry) -> Result:
-    """The result without each row whose people count is under its minimum, and without the counts."""
-    width = len(result.columns) - len(counts)
-    if width < 1 or [ascii_lower(str(name)) for name in result.columns[width:]] != [count.name for count in counts]:
+def _drop_small_groups(result: Result, counts: tuple[group_rules.Count, ...], entry: Entry, sort_width: int) -> Result:
+    """Remove small groups and the internal columns, or refuse a failed database verdict."""
+    width = len(result.columns) - len(counts) - sort_width
+    if width < 1 or [ascii_lower(str(name)) for name in result.columns[-len(counts):]] != [count.name for count in counts]:
         entry.outcome = "withheld"
         logger.error("withheld a result whose people counts did not line up")
         raise GatewayError(
             "The result was withheld because pseudogate could not find the people counts it adds to a query on a "
             "table that answers only in groups. Ask the person running pseudogate to check it.",
             editor_code="protection_unavailable",
+        )
+    if any(row[counts[0].position] == group_rules.NONUNIFORM_OUTPUT for row in result.rows):
+        raise Refused(
+            group_rules.REASON,
+            "The database found more than one value for an output in a group. "
+            "Group by an expression that returns the same value for each row, or use an allowed aggregate.",
         )
     rows = [row[:width] for row in result.rows if all(_enough(row[count.position], count.minimum) for count in counts)]
     return replace(

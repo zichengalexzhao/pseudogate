@@ -9,6 +9,8 @@ the version.
 
 import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pseudogate
@@ -47,6 +49,16 @@ def test_every_uses_is_pinned_to_a_full_commit_or_is_a_workflow_of_this_reposito
 
 def test_package_version_is_the_project_version():
     assert pseudogate.__version__ == PROJECT["version"]
+
+
+def test_module_cli_reports_the_project_version():
+    result = subprocess.run(
+        [sys.executable, "-m", "pseudogate", "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == f"pseudogate {PROJECT['version']}"
 
 
 def test_registry_entry_names_the_pypi_package_at_this_version():

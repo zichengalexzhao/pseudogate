@@ -15,7 +15,7 @@ from .parts import KINDS as PART_KINDS
 from .search import owner_word
 from .tokens import check_kind
 
-KNOWN_KEYS = {"schemas", "personal", "parts", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes", "search_words", "search", "search_rows"}
+KNOWN_KEYS = {"postgres_agent_role", "schemas", "personal", "parts", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes", "search_words", "search", "search_rows"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 DEFAULT_MAX_ROWS = 100
 # Seconds: well under the minute after which MCP clients give up on a tool call and leave
@@ -60,6 +60,7 @@ class Settings:
     bigquery_datasets: list[str] = field(default_factory=list)
     bigquery_location: str | None = None
     bigquery_policy_tags: dict[str, str] = field(default_factory=dict)
+    postgres_agent_role: str | None = None
 
 
 class ConfigReadError(OSError):
@@ -121,7 +122,15 @@ def _load_settings(path: str | Path | None) -> Settings:
         audit_log = data.get("audit_log")
         if audit_log is not None and not isinstance(audit_log, str):
             raise ValidationError("audit_log must be a file path")
+        role = data.get("postgres_agent_role")
+        if "postgres_agent_role" in data:
+            if (not isinstance(role, str) or not role.strip() or "\x00" in role
+                    or len(role.encode("utf-8")) > 63 or role.lower() == "none"):
+                raise ValidationError("postgres_agent_role must name an existing PostgreSQL role")
+            if data.get("allow_functions"):
+                raise ValidationError("postgres_agent_role cannot be combined with allow_functions")
         return Settings(
+            postgres_agent_role=role,
             personal={str(k): str(v) for k, v in _mapping(data.get("personal"), "personal").items()},
             parts={str(k): _part(v, k) for k, v in _mapping(data.get("parts"), "parts").items()},
             schemas=_strings(data.get("schemas"), "schemas"),

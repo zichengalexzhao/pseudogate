@@ -991,3 +991,89 @@ def test_phase1_failed_append_cannot_commit_later_and_close_releases_the_file(
     assert row["link"]["action_id"] == recovered_action and row["receipt"] == recovered["receipt"]
     assert broken_action not in audit.read_text()
     print(f"{write_fault}: the original action has no persisted success; the new action does; explicit close released the descriptor.")
+
+
+def test_phase1_follow_up_keeps_june_customers_and_links_both_reads(
+    phase1, phase1_config, phase1_postgres, tmp_path,
+):
+    """A May comparison must keep the June cohort, including customers without May orders."""
+    from decimal import Decimal
+
+    from conftest import table_rows
+
+    phase1_config.write_text(phase1_config.read_text().replace("max_rows: 1", "max_rows: 5"))
+    audit = tmp_path / "revenue.jsonl"
+    june = """
+        SELECT c.email, SUM(o.total) AS revenue
+        FROM customers c JOIN orders o ON c.id = o.customer_id
+        WHERE o.status = 'delivered' AND o.ordered_on >= DATE '2025-06-01'
+          AND o.ordered_on < DATE '2025-07-01'
+        GROUP BY c.email ORDER BY revenue DESC LIMIT 5
+    """
+    with _open_phase1(phase1, receipt_log=audit) as session:
+        turns = [f"trn_{uuid4().hex}" for _ in range(2)]
+        first = session.run_query(june, action_id=_action(), turn_id=turns[0])
+        leaders = table_rows(first["reply"]["text"])
+        assert [row[1] for row in leaders] == ["223.03", "198.54", "169.41", "143.27", "64.89"]
+        labels = [row[0] for row in leaders]
+        assert len(set(labels)) == 5 and all(label.startswith("EMAIL_") for label in labels)
+        cohort = ", ".join(f"'{label}'" for label in labels)
+        may = f"""
+            SELECT c.email, COALESCE(SUM(o.total), 0) AS revenue
+            FROM customers c LEFT JOIN orders o ON c.id = o.customer_id
+              AND o.status = 'delivered' AND o.ordered_on >= DATE '2025-05-01'
+              AND o.ordered_on < DATE '2025-06-01'
+            WHERE c.email IN ({cohort}) GROUP BY c.email
+        """
+        second = session.run_query(may, action_id=_action(), turn_id=turns[1])
+        previous = table_rows(second["reply"]["text"])
+        assert len(previous) == 5 and set(dict(previous)) == set(labels)
+        # PostgreSQL can return the integer fallback of COALESCE as "0" with no fractional digits.
+        by_label = {label: Decimal(amount) for label, amount in previous}
+        assert [by_label[label] for label in labels] == [Decimal("221.18"), 0, 0, 0, 0]
+        assert first["link"]["query_id"] != second["link"]["query_id"]
+        for event, turn in zip((first, second), turns, strict=True):
+            assert event["link"]["session_id"] == session.opened["link"]["session_id"]
+            assert event["link"]["turn_id"] == turn
+            assert event["receipt"]["truncated"] == {"state": "available", "value": False}
+            assert {t["table"] for t in event["receipt"]["accessed_tables"]["value"]} == {"orders", "customers"}
+            assert {(c["table"]["table"], c["column"]) for c in event["receipt"]["accessed_columns"]["value"]} == {
+                ("customers", "id"), ("customers", "email"), ("orders", "customer_id"),
+                ("orders", "status"), ("orders", "ordered_on"), ("orders", "total"),
+            }
+    assert _audit_rows(audit) == [
+        {"kind": "protected_read", "link": e["link"], "receipt": e["receipt"]} for e in (first, second)
+    ]
+    assert "@example." not in audit.read_text()
+
+
+def test_phase1_privileged_login_reads_only_as_the_configured_role(
+    phase1, phase1_config, postgres_demo, monkeypatch,
+):
+    import psycopg
+
+    from conftest import READER_ROLE, table_rows
+
+    monkeypatch.setenv("PSEUDOGATE_SOURCE", POSTGRES_DSN)
+    with pytest.raises(editor.Phase1Failure) as refused, _open_phase1(phase1):
+        pytest.fail("unrestricted administrator session opened")
+    _phase1_failure(phase1, refused, "open", "protection_unavailable")
+    phase1_config.write_text(phase1_config.read_text() + f"postgres_agent_role: {READER_ROLE}\n")
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as admin:
+        admin.execute("CREATE TABLE agent_scope_test (id int, email text)")
+        try:
+            admin.execute("INSERT INTO agent_scope_test SELECT id, email FROM customers WHERE id IN (1, 2)")
+            admin.execute("ALTER TABLE agent_scope_test ENABLE ROW LEVEL SECURITY")
+            admin.execute("CREATE POLICY visible ON agent_scope_test USING (id = 2)")
+            admin.execute("GRANT SELECT ON agent_scope_test TO pseudogate_reader")
+            with _open_phase1(phase1) as session:
+                with pytest.raises(editor.Phase1Failure) as refusal:
+                    session.run_query("DELETE FROM agent_scope_test", action_id=_action())
+                _phase1_failure(phase1, refusal, "read", "read_only")
+                event = session.run_query("SELECT id, email FROM agent_scope_test ORDER BY id", action_id=_action())
+                row, = table_rows(event["reply"]["text"])
+                assert row[0] == "2" and row[1].startswith("EMAIL_")
+                assert event["receipt"]["truncated"]["value"] is False
+            assert admin.execute("SELECT count(*) FROM agent_scope_test").fetchone() == (2,)
+        finally:
+            admin.execute("DROP TABLE agent_scope_test")
