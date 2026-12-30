@@ -13,6 +13,18 @@ class TestScoring(unittest.TestCase):
         rows = [dict(receipt(3, 146), review_pass=False), dict(receipt(4, 39), review_pass=True)]
         self.assertEqual(score(rows, {})["totals"]["analytical"]["fail"], 2)
 
+    def test_rank_needs_verified_population_and_correct_answer(self):
+        token = "EMAIL_000000000000001b"
+        for review, amount, outcome in [
+            (None, "234.48", "review"), (False, "234.48", "fail"), (1, "234.48", "invalid"),
+            (True, "234.47", "fail"), (True, "234.48", "pass"),
+        ]:
+            row = receipt(16, [token, amount])
+            if review is not None:
+                row["review_pass"] = review
+            report = score([row], {"16": {token: 27}})
+            self.assertEqual(report["totals"]["analytical"][outcome], 1)
+
     def test_unknown_usage_does_not_understate_total(self):
         rows = [dict(receipt(3, 146), context_tokens=None), receipt(4, 40)]
         self.assertIsNone(score(rows, {})["context_tokens"])

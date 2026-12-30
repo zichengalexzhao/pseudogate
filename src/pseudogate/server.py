@@ -63,7 +63,8 @@ Explicit detect: names also cleans native JSON and JSONB by key, not JSON serial
 Select a cleaned document whole; SQL cannot extract fields before cleaning. You cannot filter a token
 column by a real value. If email domains are unavailable, offer a count of distinct whole email
 tokens and explain that it measures addresses, not domains.
-Rank by measures, never by tokens. Treat “including” as inclusive. An IN filter excludes every unlisted category. Ask if scope is unclear.
+Rank by measures, never by tokens. For “including X and Y”, keep all categories by default.
+Only filter to X and Y if the user limits the scope. An IN filter excludes every unlisted category.
 """
 
 # Only where reveal works: a database is served, outside PHI mode, with a key that was not drawn at random.

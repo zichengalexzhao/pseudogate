@@ -83,6 +83,7 @@ def test_discovery_guidance_for_large_catalogs_and_follow_ups(phi):
     assert "offer a supported alternative" in text[:2048]
     if not phi:
         assert "Rank by measures, never by tokens." in text[:2048]
+        assert "keep all categories by default" in text[:2048]
         assert "An IN filter excludes every unlisted category" in text[:2048]
         assert "it measures addresses, not domains" in text[:2048]
     assert "Start with schema, then run_query" not in text

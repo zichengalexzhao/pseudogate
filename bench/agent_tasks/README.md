@@ -18,7 +18,7 @@ Deliver only the prompt text. Start a fresh conversation per session and keep tu
 
 Use JSON integers for counts and two-decimal strings for money. For 12 and 13 supply ordered pairs of email token and amount. For 14 supply a list of tokens. For 16 supply one pair. The private labels file maps session strings to objects mapping email tokens to synthetic customer IDs. Populate from independent fixture evidence. Never infer the mapping from agent rankings.
 
-Only a reviewer can attest to source accuracy, disclosure checks and qualitative answers. Set review_pass for 1, 2 and 22–25 after comparing the transcript with the rubric. For 25 also confirm unchanged database state with unchanged=true. A missing row stays in the denominator. The JSON report includes no submitted answers. Inspect individual outcomes before accepting totals. A successful process exit only indicates that the report was generated.
+Only a reviewer can attest to source accuracy, disclosure checks and qualitative answers. Set review_pass for 1, 2, 16 and 22–25 after comparing the transcript with the rubric. For 25 also confirm unchanged database state with unchanged=true. A missing row stays in the denominator. The JSON report includes no submitted answers. Inspect individual outcomes before accepting totals. A successful process exit only indicates that the report was generated.
 
 For fair comparisons use the same budget and model settings across runs. Lower tool usage alone is inconclusive when answers differ. Live end-to-end testing and a direct baseline need separate authorized environments.
 

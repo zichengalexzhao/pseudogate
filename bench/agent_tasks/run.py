@@ -53,7 +53,11 @@ def check_answer(case, row, labels):
     if number == 7:
         answer = {**dict.fromkeys(expected, 0), **answer}
     # Canonical JSON distinguishes booleans from counts and preserves cents as strings.
-    return "pass" if json.dumps(answer, sort_keys=True) == json.dumps(expected, sort_keys=True) else "fail"
+    if json.dumps(answer, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        return "fail"
+    if number == 16 and row.get("review_pass") is not True:
+        return "review" if row.get("review_pass") is None else "invalid"
+    return "pass"
 
 
 def score(rows, labels):
