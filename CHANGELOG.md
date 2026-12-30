@@ -5,11 +5,15 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
 ### Upgrading
 
 - `detect: names` still skips the value scan, but no longer serves unlabelled native JSON as stored. Select the cleaned document instead of extracting fields in SQL. Only list JSON with no personal data under `public:`.
 
 ### Added
+
+- The server instructions tell agents to keep all categories when the user gives inclusive examples and to limit a result only when the user asks for a subset.
 
 - PostgreSQL editor receipts identify the input tables and columns for simple, qualified inner and left joins, including grouped follow-up queries.
 
