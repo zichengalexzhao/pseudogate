@@ -119,3 +119,13 @@ def test_discovery_hint_uses_catalog_width_without_reading_rows(extra, first):
     gateway = Gateway(None, catalog, TokenKey(b"k" * 32))
     assert f"Start with {first}" in build_server(gateway).instructions
     assert columns[-1].name in gateway.schema()
+
+
+def test_mixed_case_duckdb_reference_uses_catalog_folding():
+    from pseudogate.gateway import _table_keys
+
+    target = Table("Main", "Customer", [Column("ID", "INTEGER")])
+    orders = Table("Main", "Orders", [Column("ref", "INTEGER", references=("Main", "Customer", "ID"))])
+    catalog = Catalog("duckdb", [orders, target], ["Main"])
+    assert "ref -> Main.Customer.ID" in _table_keys(orders, catalog)
+    assert Catalog("postgres", [target], ["Main"]).find_exact(("main", "customer")) is None
