@@ -11,6 +11,8 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Added
 
+- PostgreSQL editor receipts identify the input tables and columns for simple, qualified inner and left joins, including grouped follow-up queries.
+
 - `describe_table` shows known primary key columns and foreign key pairs for the selected table, so an agent can look up relationships without requesting the entire schema.
 
 - The Python model resolver can return exact bound dbt relation occurrences and expand supported flat DuckDB models to source-only SQL. It refuses unsupported or ambiguous inputs without executing SQL.

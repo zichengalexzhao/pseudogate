@@ -181,7 +181,9 @@ Each measurement has either `state: available` and a typed `value`, or
 `unsupported` when the backend cannot supply it. Zero, `false`, and an observed empty
 list are not missing data. Accessed tables and columns are vetted references for
 observed accesses, not inferred from SQL that did not run. Record applied protections,
-not requested ones. The runtime reports known references for direct reads; scopes where the
+not requested ones. The runtime reports known references for direct reads and simple
+two-table inner or left joins with qualified inputs and an explicit ON condition.
+An unambiguous output alias may sort a grouped result. Scopes where the
 executed rewrite does not establish catalog access stay `not_reported`. `row_count` counts
 rows delivered in a protected reply, `truncated` describes that reply and `elapsed_ms` is
 elapsed milliseconds for the Gateway operation.

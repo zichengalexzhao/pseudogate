@@ -991,3 +991,57 @@ def test_phase1_failed_append_cannot_commit_later_and_close_releases_the_file(
     assert row["link"]["action_id"] == recovered_action and row["receipt"] == recovered["receipt"]
     assert broken_action not in audit.read_text()
     print(f"{write_fault}: the original action has no persisted success; the new action does; explicit close released the descriptor.")
+
+
+def test_phase1_follow_up_keeps_june_customers_and_links_both_reads(
+    phase1, phase1_config, phase1_postgres, tmp_path,
+):
+    """A May comparison must keep the June cohort, including customers without May orders."""
+    from decimal import Decimal
+
+    from conftest import table_rows
+
+    phase1_config.write_text(phase1_config.read_text().replace("max_rows: 1", "max_rows: 5"))
+    audit = tmp_path / "revenue.jsonl"
+    june = """
+        SELECT c.email, SUM(o.total) AS revenue
+        FROM customers c JOIN orders o ON c.id = o.customer_id
+        WHERE o.status = 'delivered' AND o.ordered_on >= DATE '2025-06-01'
+          AND o.ordered_on < DATE '2025-07-01'
+        GROUP BY c.email ORDER BY revenue DESC LIMIT 5
+    """
+    with _open_phase1(phase1, receipt_log=audit) as session:
+        turns = [f"trn_{uuid4().hex}" for _ in range(2)]
+        first = session.run_query(june, action_id=_action(), turn_id=turns[0])
+        leaders = table_rows(first["reply"]["text"])
+        assert [row[1] for row in leaders] == ["223.03", "198.54", "169.41", "143.27", "64.89"]
+        labels = [row[0] for row in leaders]
+        assert len(set(labels)) == 5 and all(label.startswith("EMAIL_") for label in labels)
+        cohort = ", ".join(f"'{label}'" for label in labels)
+        may = f"""
+            SELECT c.email, COALESCE(SUM(o.total), 0) AS revenue
+            FROM customers c LEFT JOIN orders o ON c.id = o.customer_id
+              AND o.status = 'delivered' AND o.ordered_on >= DATE '2025-05-01'
+              AND o.ordered_on < DATE '2025-06-01'
+            WHERE c.email IN ({cohort}) GROUP BY c.email
+        """
+        second = session.run_query(may, action_id=_action(), turn_id=turns[1])
+        previous = table_rows(second["reply"]["text"])
+        assert len(previous) == 5 and set(dict(previous)) == set(labels)
+        # PostgreSQL can return the integer fallback of COALESCE as "0" with no fractional digits.
+        by_label = {label: Decimal(amount) for label, amount in previous}
+        assert [by_label[label] for label in labels] == [Decimal("221.18"), 0, 0, 0, 0]
+        assert first["link"]["query_id"] != second["link"]["query_id"]
+        for event, turn in zip((first, second), turns, strict=True):
+            assert event["link"]["session_id"] == session.opened["link"]["session_id"]
+            assert event["link"]["turn_id"] == turn
+            assert event["receipt"]["truncated"] == {"state": "available", "value": False}
+            assert {t["table"] for t in event["receipt"]["accessed_tables"]["value"]} == {"orders", "customers"}
+            assert {(c["table"]["table"], c["column"]) for c in event["receipt"]["accessed_columns"]["value"]} == {
+                ("customers", "id"), ("customers", "email"), ("orders", "customer_id"),
+                ("orders", "status"), ("orders", "ordered_on"), ("orders", "total"),
+            }
+    assert _audit_rows(audit) == [
+        {"kind": "protected_read", "link": e["link"], "receipt": e["receipt"]} for e in (first, second)
+    ]
+    assert "@example." not in audit.read_text()

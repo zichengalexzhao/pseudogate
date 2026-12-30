@@ -671,12 +671,60 @@ def _in_join_condition(node: exp.Expression) -> bool:
     return False
 
 
+def _joined_columns(tree: exp.Select, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]] | None:
+    """Resolve only a direct two-table join with explicit, qualified inputs."""
+    (left, first), (right, second) = sources
+    source = tree.args.get("from_")
+    joins = tree.args.get("joins") or []
+    if (source is None or source.this is not left or len(joins) != 1 or joins[0].this is not right
+        or first is second or any(tree.args.get(key) for key in ("distinct", "windows", "having", "qualify"))):
+        return None
+    join = joins[0]
+    if (not join.args.get("on") or join.args.get("using") or join.method
+        or join.side not in ("", "LEFT") or join.kind not in ("", "INNER", "OUTER")):
+        return None
+    visible = {}
+    for node, table in sources:
+        alias = node.args.get("alias")
+        if (alias and alias.args.get("columns")) or any(node.args.get(k) for k in ("joins", "pivots", "laterals")):
+            return None
+        qualifier = normalize(alias.this if alias else node.this, "postgres")
+        if qualifier in visible:
+            return None
+        visible[qualifier] = {c.name for c in table.columns if not c.hidden}
+    aliases = [normalize(item.args["alias"], "postgres") for item in tree.expressions if isinstance(item, exp.Alias)]
+    if len(aliases) != len(set(aliases)) or tree.find(exp.Star):
+        return None
+    picked = set()
+    for column in tree.find_all(exp.Column):
+        if column.args.get("catalog") or column.args.get("db") or not isinstance(column.this, exp.Identifier):
+            return None
+        name = normalize(column.this, "postgres")
+        ref = column.args.get("table")
+        if ref is None:
+            # Only the top-level ORDER BY can use a standalone output alias here.
+            ordered = column.parent
+            if (isinstance(ordered, exp.Ordered) and ordered.parent is tree.args.get("order")
+                and name in aliases and all(name not in names for names in visible.values())):
+                continue
+            return None
+        qualifier = normalize(ref, "postgres")
+        if qualifier not in visible or name not in visible[qualifier]:
+            return None
+        picked.add((qualifier, name))
+    return [(table, c) for qualifier, (_, table) in zip(visible, sources, strict=True)
+            for c in table.columns if (qualifier, c.name) in picked]
+
+
 def _single_scope_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]] | None:
-    # A CTE may never run, and derived relations, joins and aliases can change what a name
-    # means. Leave those observations unknown rather than reporting legacy candidates.
-    if (not isinstance(tree, exp.Select) or len(sources) > 1
-        or any(tree.args.get(key) for key in ("with_", "joins", "group", "having", "laterals"))
+    # A CTE may never run. Do not infer its accesses from the legacy candidates.
+    if (not isinstance(tree, exp.Select) or len(sources) > 2
+        or any(tree.args.get(key) for key in ("with_", "laterals"))
         or any(query is not tree for query in tree.find_all(exp.Query))):
+        return None
+    if len(sources) == 2:
+        return _joined_columns(tree, sources)
+    if any(tree.args.get(key) for key in ("joins", "group", "having")):
         return None
     distinct = tree.args.get("distinct")
     if (tree.args.get("order") or (distinct is not None and distinct.args.get("on"))) and any(
