@@ -5,6 +5,10 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A typed query asking for more rows than the configured limit now respects that limit and reports truncation when more rows exist.
+
 ## [0.5.1] - 2026-12-30
 
 ### Fixed

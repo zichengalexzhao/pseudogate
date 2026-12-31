@@ -461,6 +461,12 @@ class Gateway:
 
         ``max_rows`` 0 asks for the columns only: BigQuery then stops after its dry run.
         """
+        if max_rows is not None:
+            if type(max_rows) is not int or max_rows < 0:
+                raise ValueError("max_rows must be a nonnegative integer")
+            # The rewrite fetches one extra row to detect truncation. It must
+            # never become a result row when the caller requests a larger page.
+            max_rows = min(max_rows, self.max_rows)
         result = self._run(sql, tool, client, max_rows=max_rows, deliver_errors=False)
         pending = [*result.columns, *(value for row in result.rows for value in row)]
         while pending:
