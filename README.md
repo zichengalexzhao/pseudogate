@@ -579,7 +579,11 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   query as a typed value and checked like one, so comparing it with a personal column is
   refused too. That holds on MySQL, MariaDB and BigQuery as well, whose SQL has no `$1`. A parameter
   the client sends without a type takes the type Postgres would give it: the column it is
-  compared with, its cast, or `bigint` in `LIMIT`. A date or timestamp sent with a zone
+  compared with, its cast, or `bigint` in `LIMIT`, `OFFSET` or `FETCH`.
+  If uses of the same untyped parameter imply conflicting types, specify a type or
+  use separate parameters. DuckDB reads offset-free `timestamptz` binds in UTC.
+  Numeric binds that exceed DuckDB's exact decimal precision can be refused.
+  A date or timestamp sent with a zone
   offset, as pgjdbc sends dates, is read as Postgres reads it. On MySQL and MariaDB, which have
   no zoned time, a `timestamptz` parameter is written as its UTC time, a `uuid` or `json`
   one as text, and an array parameter is refused. A `$1` in a query sent without bound

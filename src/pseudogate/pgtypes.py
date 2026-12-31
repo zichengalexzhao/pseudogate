@@ -320,9 +320,11 @@ def _interval_text(value: datetime.timedelta) -> str:
 def _offset_text(value: datetime.datetime | datetime.time) -> str:
     offset = value.utcoffset() or datetime.timedelta(0)
     sign = "-" if offset < datetime.timedelta(0) else "+"
-    minutes = int(abs(offset).total_seconds()) // 60
+    minutes, seconds = divmod(int(abs(offset).total_seconds()), 60)
     text = f"{sign}{minutes // 60:02d}"
-    return text + (f":{minutes % 60:02d}" if minutes % 60 else "")
+    if minutes % 60 or seconds:
+        text += f":{minutes % 60:02d}"
+    return text + (f":{seconds:02d}" if seconds else "")
 
 
 def _datetime_text(value: datetime.datetime, zoned: bool) -> str:
@@ -572,6 +574,12 @@ def _literal(value, oid: int, dialect: str) -> exp.Expression:
         text = value if isinstance(value, str) else (format(value, "f") if isinstance(value, decimal.Decimal) else repr(value))
         text = text.strip()
         if _NUMBER.fullmatch(text):
+            if oid == 1700 and dialect == "duckdb":
+                # Exponent notation is a DOUBLE in DuckDB. A wide integer can
+                # also widen a mixed-scale array to DECIMAL(38, s), losing
+                # fractional digits during equality comparisons.
+                number = _duck_number(text)
+                return exp.Literal.number(format(number, "f"))
             if oid in (700, 701):
                 # A bare 3.5 is a decimal in DuckDB; the client sent a float.
                 return exp.cast(exp.Literal.number(text), "REAL" if oid == 700 else "DOUBLE")
@@ -588,7 +596,7 @@ def _literal(value, oid: int, dialect: str) -> exp.Expression:
             return exp.cast(exp.Literal.string("".join(f"\\x{byte:02X}" for byte in raw)), "BLOB")
         return exp.Unhex(this=exp.Literal.string(raw.hex()))
     if oid in _CAST_TYPES:
-        text = _datetime_input(value, oid) if isinstance(value, str) else text_value(value, oid)
+        text = _datetime_input(value, oid, dialect) if isinstance(value, str) else text_value(value, oid)
         if dialect == "mysql":
             return _mysql_literal(text, oid)
         target = "JSON" if oid == 3802 and dialect != "postgres" else _CAST_TYPES[oid]
@@ -626,7 +634,7 @@ _DATETIME_INPUT = re.compile(
 )
 
 
-def _datetime_input(text: str, oid: int) -> str:
+def _datetime_input(text: str, oid: int, dialect: str) -> str:
     """The value written so DuckDB and BigQuery read it as Postgres does; other text is left as sent.
 
     Postgres reads a date from text with a time or zone after it, and a timestamp without
@@ -638,6 +646,9 @@ def _datetime_input(text: str, oid: int) -> str:
     date, time, zone = match.groups()
     if oid == 1082:
         return date
+    if dialect == "duckdb" and oid == 1184 and zone is None:
+        # Only PostgreSQL Session binds use the UTC zone advertised to clients.
+        zone = "+00:00"
     if zone is not None and time is None:
         time = " 00:00:00"
     if oid == 1114 or zone is None:
@@ -645,7 +656,39 @@ def _datetime_input(text: str, oid: int) -> str:
     return date + time + zone.strip()
 
 
+def _duck_number(text: str) -> decimal.Decimal:
+    try:
+        number = decimal.Decimal(text)
+    except decimal.InvalidOperation:
+        raise BadParameter("invalid numeric input") from None
+    if number.is_zero():
+        return decimal.Decimal(0)
+    if not number.is_finite() or max(0, number.adjusted() + 1) + max(0, -number.as_tuple().exponent) > 38:
+        raise BadParameter("numeric input exceeds DuckDB's exact decimal precision")
+    return number
+
+
+def _duck_numeric_array(items):
+    """Give every element one exact decimal type before DuckDB combines them."""
+    numbers = [_duck_number(str(v)) for v in _flatten(items) if v is not None]
+    scale = max([0] + [-n.as_tuple().exponent for n in numbers])
+    width = max(1, scale + max([0] + [n.adjusted() + 1 for n in numbers]))
+    if width > 38:
+        raise BadParameter("numeric array exceeds DuckDB's exact decimal precision")
+
+    def build(values):
+        return exp.Array(expressions=[
+            build(value) if isinstance(value, list) else
+            exp.cast(exp.Null() if value is None else exp.Literal.string(str(value)), f"DECIMAL({width},{scale})")
+            for value in values
+        ])
+
+    return build(items)
+
+
 def _array_literal(items, element: int, dialect: str) -> exp.Expression:
+    if element == 1700 and dialect == "duckdb" and items:
+        return _duck_numeric_array(items)
     values = [
         _array_literal(item, element, dialect) if isinstance(item, list) else _literal(item, element, dialect)
         for item in items
@@ -765,7 +808,7 @@ def parse_array(text: str):
 def _decode_binary(data: bytes, oid: int):
     try:
         if oid in ARRAYS:
-            return _array_from_binary(data)
+            return _array_from_binary(data, ARRAYS[oid])
         if oid == 16:
             return data != b"\x00"
         if oid == 21:
@@ -784,12 +827,15 @@ def _decode_binary(data: bytes, oid: int):
             return _numeric_from_binary(data)
         if oid == 17:
             return bytes(data)
-        if oid == 1082:
-            return _EPOCH_DATE + datetime.timedelta(days=struct.unpack(">i", data)[0])
-        if oid == 1114:
-            return _EPOCH + datetime.timedelta(microseconds=struct.unpack(">q", data)[0])
-        if oid == 1184:
-            return _EPOCH_UTC + datetime.timedelta(microseconds=struct.unpack(">q", data)[0])
+        if oid in (1082, 1114, 1184):
+            # Check the wire representation before constructing a finite timedelta.
+            for infinity in TemporalInfinity:
+                if data == binary_value(infinity, oid):
+                    return infinity.value
+            if oid == 1082:
+                return _EPOCH_DATE + datetime.timedelta(days=struct.unpack(">i", data)[0])
+            epoch = _EPOCH_UTC if oid == 1184 else _EPOCH
+            return epoch + datetime.timedelta(microseconds=struct.unpack(">q", data)[0])
         if oid == 1083:
             micros = struct.unpack(">q", data)[0]
             return (datetime.datetime.min + datetime.timedelta(microseconds=micros)).time()
@@ -817,21 +863,34 @@ def _numeric_from_binary(data: bytes) -> decimal.Decimal:
         return decimal.Decimal("NaN")
     if sign in (_NUMERIC_PINF, _NUMERIC_NINF):
         return decimal.Decimal("Infinity" if sign == _NUMERIC_PINF else "-Infinity")
-    groups = struct.unpack(f">{count}H", data[8 : 8 + 2 * count])
-    value = decimal.Decimal(0)
-    for i, group in enumerate(groups):
-        value += decimal.Decimal(group).scaleb(4 * (weight - i))
-    if sign == _NUMERIC_NEG:
-        value = -value
-    return value.quantize(decimal.Decimal(1).scaleb(-scale)) if scale >= 0 else value
+    if count < 0 or scale < 0 or sign not in (_NUMERIC_POS, _NUMERIC_NEG) or len(data) != 8 + 2 * count:
+        raise BadParameter("invalid binary numeric")
+    groups = struct.unpack(f">{count}H", data[8:])
+    if any(group >= 10000 for group in groups):
+        raise BadParameter("invalid binary numeric digit")
+    # Build the coefficient directly. Decimal addition and quantize depend
+    # on the caller's precision and can round or reject valid wire values.
+    digits = "".join(f"{group:04d}" for group in groups)
+    padding = 4 * (weight + 1 - count) + scale
+    if padding < 0:
+        if digits[padding:].strip("0"):
+            raise BadParameter("invalid binary numeric scale")
+        digits = digits[:padding]
+    else:
+        digits += "0" * padding
+    return decimal.Decimal((int(sign == _NUMERIC_NEG), tuple(map(int, digits or "0")), -scale))
 
 
-def _array_from_binary(data: bytes):
+def _array_from_binary(data: bytes, expected: int):
     dims, _, element = struct.unpack(">iiI", data[:12])
+    if element != expected or not 0 <= dims <= 6:
+        raise BadParameter("invalid binary array header")
     position = 12
     sizes = []
     for _ in range(dims):
         size, _lower = struct.unpack(">ii", data[position : position + 8])
+        if size < 0:
+            raise BadParameter("invalid binary array dimension")
         sizes.append(size)
         position += 8
     items = []
@@ -841,11 +900,17 @@ def _array_from_binary(data: bytes):
     for _ in range(total if dims else 0):
         (length,) = struct.unpack(">i", data[position : position + 4])
         position += 4
-        if length < 0:
+        if length < -1 or length > len(data) - position:
+            raise BadParameter("invalid binary array element length")
+        if length == -1:
             items.append(None)
         else:
             items.append(_decode_binary(data[position : position + length], element))
             position += length
+    if position != len(data):
+        raise BadParameter("invalid binary array length")
+    if not items:
+        return []
     for size in reversed(sizes[1:]):
         items = [items[i : i + size] for i in range(0, len(items), size)]
     return items

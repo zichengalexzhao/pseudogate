@@ -5,6 +5,11 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `serve-pg` respects bound FETCH counts, resolves nested aliases locally and reports conflicting parameter types. DuckDB numeric binds preserve decimal precision across scientific notation, binary parameters and mixed-scale arrays.
+- `serve-pg` accepts binary date and timestamp infinities, preserves offset seconds in TIMETZ text and interprets offset-free DuckDB TIMESTAMPTZ binds in UTC.
+
 ## [0.7.0] - 2026-12-30
 
 ### Added
