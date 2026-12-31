@@ -245,11 +245,33 @@ class Rewritten:
     group_sort_width: int = 0
     # Older DuckDB releases rename repeated labels on parameterized relations.
     output_names: tuple[str, ...] = ()
+    # Metadata for agent replies only. Never retain the filter values here.
+    aggregate_in_list: bool = False
 
     def params(self, key: TokenKey) -> list | None:
         """The bind parameters for ``sql`` on DuckDB or Postgres, or None when it takes none."""
         params = [*(key.params() if self.uses_key else ()), *(list(found) for found in self.digests)]
         return params or None
+
+
+def _aggregate_in_list(tree: exp.Expression) -> bool:
+    """A positive WHERE conjunct limits this aggregate to listed text values."""
+    if not isinstance(tree, exp.Select) or not (where := tree.args.get("where")):
+        return False
+    pending = [where.this]
+    while pending:
+        term = pending.pop().unnest()
+        if isinstance(term, exp.And):
+            pending.extend((term.this, term.expression))
+        elif (isinstance(term, exp.In) and isinstance(term.this, exp.Column)
+              and len(term.expressions) >= 2
+              and all(isinstance(v, exp.Literal) and v.is_string and not TOKEN_PATTERN.fullmatch(v.this)
+                      for v in term.expressions)):
+            # Ignore aggregates inside nested queries. The outer filter need
+            # not limit the input rows of those aggregates.
+            return any(isinstance(node, exp.AggFunc) for item in tree.expressions
+                       for node in item.walk(prune=lambda n: isinstance(n, exp.Query)))
+    return False
 
 
 def digest_parameter(index: int) -> str:
@@ -283,6 +305,7 @@ def rewrite(
     words = _strictest_search_words() if search_words is None else search_words
     tree = _parse_one(sql, catalog)
     _check_nodes(tree, catalog, DEFAULT_ALLOWED_FUNCTIONS[dialect] | allow_functions)
+    aggregate_in_list = not phi and _aggregate_in_list(tree)
 
     sources: list[tuple[exp.Table, Table]] = []
     for node in list(tree.find_all(exp.Table)):
@@ -445,6 +468,7 @@ def rewrite(
         )
     return Rewritten(
         sql=grouped_sql()[0] if swaps else log_sql,
+        aggregate_in_list=aggregate_in_list,
         output_names=tuple(c.alias or (c.name if isinstance(c, exp.Column) else "") for c in tree.selects)
         if dialect == "duckdb" and (uses_key or searches) and not marked else (),
         tables=unique,

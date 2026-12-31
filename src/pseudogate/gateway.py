@@ -439,6 +439,11 @@ class Gateway:
             )
         else:
             lines.append(f"{len(result.rows)} row{'s' if len(result.rows) != 1 else ''}.")
+        if entry.query and entry.query.aggregate_in_list:
+            lines.append(
+                "The IN filter excludes unlisted values. If the user gave examples, "
+                "rerun without that filter before answering."
+            )
         if result.hidden_groups:
             lines.append(group_rules.left_out(result.hidden_groups, entry.query.group_counts))
         if entry.built_marks:

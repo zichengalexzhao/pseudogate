@@ -568,3 +568,38 @@ def test_same_cohort_and_zero_activity_over_editor_and_stdio(shop):
     entries = [json.loads(line) for line in shop.with_name("audit.jsonl").read_text().splitlines()]
     assert [e["sql"].strip() for e in entries] == [june.strip(), may.strip()] * 2
     assert all(e["rewritten_sql"] and TEST_KEY not in str(e) for e in entries)
+
+
+def test_aggregate_scope_note_is_the_same_in_editor_and_mcp(shop):
+    from conftest import table_rows
+
+    # The wrong population happens to give the same winner and amount.
+    base = """SELECT customer_id, SUM(total) AS amount FROM orders
+              WHERE ordered_on >= DATE '2025-06-01' AND ordered_on < DATE '2025-07-01'"""
+    rank = " GROUP BY customer_id ORDER BY amount DESC LIMIT 1"
+    limited = base + " AND (status IN ('shipped', 'returned'))" + rank
+    queries = [limited, base + rank]
+    with editor.open_gateway() as gateway:
+        replies = [gateway.run_query(sql)["text"] for sql in queries]
+    _, results = asyncio.run(_mcp(shop, [("run_query", {"sql": sql}) for sql in queries]))
+    assert replies == [r.content[0].text for r in results]
+    assert table_rows(replies[0]) == table_rows(replies[1]) == [["27", "234.48"]]
+    assert "IN filter excludes unlisted values" in replies[0]
+    assert "shipped" not in replies[0] and "returned" not in replies[0]
+    assert "IN filter" not in replies[1]
+    assert len(shop.with_name("audit.jsonl").read_text().splitlines()) == 4
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT COUNT(*) FROM orders WHERE status NOT IN ('a','b')",
+    "SELECT COUNT(*) FROM orders WHERE status IN ('a','b') OR id = 1000",
+    "SELECT COUNT(*) FROM orders WHERE id IN (1000,1001)",
+    "SELECT COUNT(*) FROM orders WHERE status IN (SELECT status FROM orders)",
+    "SELECT status FROM orders WHERE status IN ('a','b')",
+    "SELECT (SELECT COUNT(*) FROM orders) FROM orders WHERE status IN ('a','b')",
+    "SELECT COUNT(*) FROM customers WHERE email IN ('EMAIL_0000000000000001','EMAIL_0000000000000002')",
+])
+def test_scope_note_skips_other_filters_and_protected_cohorts(shop, sql):
+    with editor.open_gateway() as gateway:
+        result = gateway.run_query(sql)
+    assert result["ok"] and "IN filter" not in result["text"]
