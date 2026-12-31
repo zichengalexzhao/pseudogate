@@ -276,7 +276,7 @@ def test_schema_lists_the_shop_from_information_schema(mysql_server, gateway):
     assert lines[0].startswith(
         f'{db}.customers(id int pk "Customer number, used by orders.customer_id.", '
         'full_name varchar token:PERSON "First and last name.", '
-        'email varchar token:EMAIL "Email address the customer signed up with.", '
+        'email varchar token:EMAIL part-off:email_domain "Email address the customer signed up with.", '
         'phone varchar token:PHONE "Phone number.", birth_date date token:DATE part-off:birth_date_year "Date of birth.", '
         'city varchar "City from the shipping address, as the shopper typed it.", '
         'signed_up_on date "Day the shopper created an account.")'

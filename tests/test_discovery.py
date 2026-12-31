@@ -245,3 +245,20 @@ def test_host_restarts_if_access_changes_after_initial_page(monkeypatch):
             assert (await discovery.load_catalog(client))["columns"] == [[0, "id", "INT", "stored"]]
 
     anyio.run(run)
+
+
+@pytest.mark.parametrize(("dialect", "native"), [
+    ("bigquery", "STRING"), ("postgres", "text"), ("mysql", "varchar"), ("duckdb", "VARCHAR"),
+])
+def test_domain_catalog_tracks_native_type_and_owner_threshold(dialect, native):
+    email = Column("email", native, kind="EMAIL")
+    table = Table("shop", "customers", [email])
+    gateway = Gateway(None, Catalog(dialect, [table], ["shop"]), TokenKey(b"k" * 32))
+    assert first(gateway)["fields"] == 1
+    email.part = "domain"
+    enabled = first(gateway)
+    assert enabled["columns"] == [[0, "email", native, "token:EMAIL"], [0, "email_domain", native, "domain"]]
+    email.part_min_rows += 1
+    assert first(gateway)["version"] != enabled["version"]
+    email.kind = None
+    assert first(gateway)["fields"] == 1

@@ -301,7 +301,7 @@ class Gateway:
         # here, not only in the refusal a query on the token would get.
         off = [(t, c) for t in catalog.tables for c in t.columns if part_rules.unlisted(t, c)]
         if off:
-            lines.append(part_rules.off_note(off))
+            lines.append(part_rules.off_note(off, catalog.tables))
         logger.info("schema ok tables=%d", len(catalog.tables))
         return self._reply("\n".join(lines), shown)
 
@@ -587,6 +587,7 @@ class Gateway:
                         searchable=self.searchable,
                         observe_access=entry.executions is not None,
                         groups_only=self.groups_only,
+                        check_domains=max_rows > 0,
                     )
                 except Refused as refusal:
                     if refusal.reason in ("unknown-table", "unknown-column") and on_demand.reloaded(catalog):
@@ -624,6 +625,7 @@ class Gateway:
                 query, read_bytes = self._match_searches(query, catalog, entry, max_rows)
                 entry.query = query
             result = self._execute(entry, query, max_rows)
+            result = self._domain_result(result, query)
             if query.group_counts:
                 # First: no cleaner, stand-in or trace of the select list sees a row left out or a
                 # count, and the JSON width below counts the client's columns alone.
@@ -685,12 +687,13 @@ class Gateway:
                 # The database's own error would quote the rewritten SQL and suggest a cast,
                 # which fails on a token too.
                 raise GatewayError(
-                    self._checked(token_type_error(entry.query.typed_tokens, entry.query.tables)),
+                    self._checked(token_type_error(entry.query.typed_tokens, entry.query.tables, catalog.tables)),
                     sqlstate=error.sqlstate,
                 ) from None
             if error.missing_column and entry.query is not None:
                 answer = missing_column_answer(
-                    error.missing_column, entry.query, phi=self.phi is not None, refresh=self.refresh is not None
+                    error.missing_column, entry.query, phi=self.phi is not None, refresh=self.refresh is not None,
+                    catalog_tables=catalog.tables,
                 )
                 if answer:
                     raise GatewayError(self._checked(answer), sqlstate=error.sqlstate) from None
@@ -739,6 +742,23 @@ class Gateway:
                     f"{search.name} is text that {rules.who} cleans after the query runs, and the person running "
                     f"pseudogate turned keyword search off for it. {phi_rules.TEXT_USES}",
                 )
+
+    @staticmethod
+    def _domain_result(result: Result, query: Rewritten) -> Result:
+        if not query.domain_tail:
+            return result
+        if not result.rows:
+            raise DatabaseError("The database did not return the email domain check.")
+        present, failure = result.rows[0][-2:]
+        if failure is not None:
+            raise Refused("small-domain", query.domain_refusals[failure])
+        keep = -query.domain_tail
+        labels = [query.domain_labels.get(name, name) for name in result.columns[:keep]]
+        return replace(
+            result, columns=[result.columns[label] if isinstance(label, int) else label for label in labels],
+            rows=[row[:keep] for row in result.rows] if present else [],
+            types=result.types[:keep] if result.types is not None else None,
+        )
 
     def _match_searches(
         self, query: Rewritten, catalog: Catalog, entry: Entry, max_rows: int
@@ -1259,7 +1279,7 @@ def _schema_column(
     return " ".join(parts)
 
 
-def token_type_error(columns: list[Column], tables: list[Table] = ()) -> str:
+def token_type_error(columns: list[Column], tables: list[Table] = (), catalog_tables: list[Table] = ()) -> str:
     """The answer when the database rejects a query that needs a token column's stored type.
     ``tables`` are the query's, which say which part, if any, each column serves."""
     names = " and ".join(c.name for c in columns)
@@ -1283,7 +1303,7 @@ def token_type_error(columns: list[Column], tables: list[Table] = ()) -> str:
             f"returns {names} only as tokens."
         )
     hints = "".join(
-        part_rules.refusal_hint(next((t for t in tables if any(c is column for c in t.columns)), None), column)
+        part_rules.refusal_hint(next((t for t in tables if any(c is column for c in t.columns)), None), column, catalog_tables)
         for column in columns
     )
     return f"The database rejected the query. {facts}{hints}"
@@ -1307,7 +1327,9 @@ def without_quoted_sql(message: str) -> str:
     return "\n".join(line for line in lines if line.strip())
 
 
-def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool, refresh: bool = False) -> str | None:
+def missing_column_answer(
+    missing: MissingColumn, query: Rewritten, *, phi: bool, refresh: bool = False, catalog_tables: list[Table] = (),
+) -> str | None:
     """The answer when the database reports a column that does not exist: which table lacks it,
     that table's columns, and the database's own close matches, or when it names none, the
     columns spelled most like the name.
@@ -1356,7 +1378,7 @@ def missing_column_answer(missing: MissingColumn, query: Rewritten, *, phi: bool
         # DuckDB names no candidate for a column after the name of a subquery, as in o.totl, and
         # every table is read through one.
         answer += " The closest matches: " + ", ".join(near) + "."
-    return answer + ("" if phi else part_rules.unserved_hint(name, tables))
+    return answer + ("" if phi else part_rules.unserved_hint(name, tables, catalog_tables))
 
 
 def _changed_table_answer(name: str, query: Rewritten, *, phi: bool, refresh: bool) -> str | None:
