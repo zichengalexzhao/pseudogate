@@ -104,7 +104,7 @@ def test_setup_and_protected_terminal(shop, monkeypatch):
     assert terminal("init")[1][0]["verify"][-2:] == ["--demo", "shop"]
     assert terminal("doctor", *options)[0] == 0
     monkeypatch.setenv("PSEUDOGATE_SOURCE", "sqlite:" + str(db))
-    code, replies = terminal("session", data='''bad
+    code, replies = terminal("session", "--detected-file", str(db.with_suffix(".detected")), data='''bad
 {"op":"query","sql":"DELETE FROM customers"}
 {"op":"query","sql":"SELECT email FROM customers ORDER BY id LIMIT 1"}
 {"op":"query","sql":"SELECT email FROM customers ORDER BY id LIMIT 1"}
@@ -158,3 +158,76 @@ def test_sqlite_spread_is_repeatable(shop):
         assert len(first) == 5 and first == backend.sample(table, ["email"], 5, spread=True)
     finally:
         backend.close()
+
+
+def test_dynamic_sampling_preserves_numeric_storage_and_checks_text(shop):
+    db, _ = shop
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE measures(amount NUMERIC)")
+        con.executemany("INSERT INTO measures VALUES (?)", [(234.48,), ("user1@example.org",)])
+        con.commit()
+    backend = SQLiteBackend(str(db))
+    try:
+        table = next(t for t in backend.load_catalog([]).tables if t.name == "measures")
+        assert backend.sample(table, ["amount"], 2, cell_chars=50) == [(234.48,), ("user1@example.org",)]
+    finally:
+        backend.close()
+
+
+def test_sqlite_phi_year_zip_join_and_dynamic_values(shop):
+    db, options = shop
+    with closing(sqlite3.connect(db)) as con:
+        con.executescript("""
+            CREATE TABLE visits(id INTEGER PRIMARY KEY, patient INTEGER REFERENCES customers(id),
+                                birth_date DATE, zip TEXT, charge REAL);
+            INSERT INTO visits VALUES(1,1,'1990-05-11','97401',235);
+            INSERT INTO visits VALUES(2,2,'1991-06-18','97403','user1@example.org');
+        """)
+    args = parse_args([*options, "--phi"])
+    apply_source(args, {})
+    g = build_gateway(args, value_hints=False)
+    try:
+        assert g.query("SELECT count(*) FROM visits JOIN customers ON patient=customers.id", "run_query").rows == [(2,)]
+        assert g.query("SELECT birth_date, zip FROM visits ORDER BY birth_date", "run_query").rows == [
+            ("1990", "974"), ("1991", "974")]
+        with pytest.raises(GatewayError) as error:
+            g.query("SELECT charge FROM visits", "run_query")
+        assert "user1@" not in str(error.value)
+        assert "email_domain" not in g.schema(catalog=True)
+    finally:
+        _close(g, drain_workers=True)
+
+
+def test_json_catalog_revalidation_and_errors(gateway):
+    from pseudogate.agent_cli import request
+
+    first = request(gateway, {"op": "catalog"})["catalog"]
+    known = request(gateway, {"op": "catalog", "version": first["version"]})["catalog"]
+    assert known["unchanged"] and "columns" not in known
+    assert not request(gateway, {"op": "catalog", "offset": 10, "version": "old"})["ok"]
+    assert not request(gateway, {"op": "query", "sql": "SELECT 1", "config": "other"})["ok"]
+    assert request(gateway, {"op": "query", "sql": "SELECT 1"})["rows"] == [(1,)]
+
+
+def test_strict_sqlite_checks_non_text_and_boolean_named_secrets(shop):
+    db, options = shop
+    with closing(sqlite3.connect(db)) as con:
+        con.executescript("""
+            CREATE TABLE attributes(counter INTEGER, password BOOLEAN);
+            INSERT INTO attributes VALUES(42,'test-secret');
+        """)
+    with open(options[-1], "w", encoding="utf-8") as config:
+        config.write("detect: names\nstrict: true\n")
+    code, replies = terminal("query", *options, data="SELECT * FROM attributes")
+    assert code == 0 and replies[0]["columns"] == ["counter"]
+    assert replies[0]["rows"][0][0].startswith("TEXT_")
+
+
+def test_sqlite_scan_scope_is_per_file(shop, tmp_path, monkeypatch):
+    from pseudogate import cli
+
+    monkeypatch.setattr(cli, "_cache_folder", lambda: tmp_path / "cache")
+    first = parse_args(shop[1])
+    second = parse_args(["--sqlite", str(tmp_path / "other.sqlite")])
+    assert cli._detected_path(first) != cli._detected_path(second)
+    assert cli._reveal_detected_file(second) == cli._detected_path(second)

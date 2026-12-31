@@ -138,7 +138,7 @@ def sql(
     """The part, computed in the database from the stored value: a whole-number year, the first 3
     ZIP digits as text, 000 for a small area, or the email domain as text, other for a small one."""
     if column.part == YEAR:
-        return exp.Cast(this=phi_rules.year_of(value), to=exp.DataType.build("INT"))
+        return exp.Cast(this=phi_rules.year_of(value, dialect), to=exp.DataType.build("INT"))
     if column.part == DOMAIN:
         if sampled_from is not None:
             domain = domain_of(value, dialect)

@@ -490,3 +490,30 @@ def test_the_mysql_password_step_when_check_runs_without_the_shells_mysql_pwd(ho
     assert args["password"] not in out + err + (home / ".gemini" / "settings.json").read_text(encoding="utf-8")
     assert os.environ["MYSQL_PWD"] == args["password"]
     assert code == 1
+
+
+@pytest.mark.parametrize("client", ["claude-code", "codex", "gemini"])
+def test_json_install_sqlite_verifies_user_entry_without_values(home, capsys, client):
+    import sqlite3
+    from contextlib import closing
+
+    database = home / "synthetic.sqlite"
+    with closing(sqlite3.connect(database)) as con:
+        con.execute("CREATE TABLE shop(id INTEGER PRIMARY KEY, email TEXT)")
+    code, out, err = install(capsys, "--json", "--client", client, "--sqlite", str(database))
+    result = json.loads(out)
+    assert code == 0 and result["installed"] and result["ok"]
+    assert result["client"] == client and result["server"] == "pseudogate-sqlite"
+    assert "new session" in result["next"]
+    saved = server(home, client, result["server"])
+    assert saved["args"][-2:] == ["--sqlite", str(database)]
+    assert saved["env"]["PSEUDOGATE_TOKEN_KEY"] not in out + err
+    assert str(database) not in out
+
+
+def test_json_install_omits_invalid_arguments_and_passwords(home, capsys):
+    for args in (["--unknown=" + PASSWORD], ["--postgres", f"postgresql://u:{PASSWORD}@localhost/shop"]):
+        code, out, err = install(capsys, "--json", "--client", "codex", *args)
+        assert code == 2 and json.loads(out)["error"]["code"] == "install"
+        assert PASSWORD not in out + err
+    assert not (home / CLIENT_FILES["codex"]).exists()

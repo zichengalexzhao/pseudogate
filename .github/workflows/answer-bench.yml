@@ -21,7 +21,7 @@ jobs:
         env:
           TLDEXTRACT_PUBLIC_SUFFIX_LIST_URLS: ""
         run: uv run pytest -q bench/agent_tasks
-      - name: Run the bench on DuckDB against the committed baseline
+      - name: Run the bench on DuckDB and SQLite against the committed baseline
         run: uv run python -m bench.answers --databases duckdb sqlite --baseline bench/answers/baseline.json --out bench-results
       - name: Add the report to the job summary
         if: always() && hashFiles('bench-results/answer-bench.md') != ''

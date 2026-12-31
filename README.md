@@ -130,6 +130,7 @@ code --add-mcp '{"name":"pseudogate","command":"uvx","args":["--python","3.12","
 Cursor: [add pseudogate](https://cursor.com/en/install-mcp?name=pseudogate&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyItLXB5dGhvbiIsIjMuMTIiLCJwc2V1ZG9nYXRlIiwiLS1kZW1vIl19), or put this in `~/.cursor/mcp.json` or Claude Desktop's `claude_desktop_config.json` (restart the app): `{"mcpServers":{"pseudogate":{"command":"uvx","args":["--python","3.12","pseudogate","--demo"]}}}`
 
 - **One install command.** `pseudogate install --client claude-code`, `codex` or `gemini`, with `--demo`, `--sqlite PATH`, `--duckdb PATH`, `--postgres DSN` or `--mysql URL`, writes that client's user-level entry. Without a `pseudogate` on the path, run it as `uvx --python 3.12 pseudogate install ...`, for Postgres as `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate install ...` and for MySQL or MariaDB as `uvx --python 3.12 --from 'pseudogate[mysql]' pseudogate install ...`, so the check can open the database. Saved paths are absolute. Every `uvx` command here passes `--python 3.12`: without it, a default uv Python older than 3.11 silently runs pseudogate 0.2.1, which has no `install`, and `uvx --python 3.12 pseudogate --version` shows which version runs. The token key is written into the entry and is not printed. A database password is not written into the entry or the shell.
+- **Automated installation.** Append `--json` to `pseudogate install` to report the written entry, readiness, problem categories and next step. An entry can be installed while its connection still needs attention. Only run this command with permission to update the user’s client settings.
 - **A new session is required.** A client does not load a server added during the session that added it. Start a new session.
 - **Before adding it,** run `uvx --python 3.12 pseudogate check --demo` (for a real database, the same options or `PSEUDOGATE_SOURCE`). It lists what would be served and which columns become tokens, prints no value or secret, and exits 0 when ready.
 - **Secrets for a manually added server.** Give it the database address and `--connection NAME`. Ask the user to save the token key and, for a database that needs one, its password in their own terminal with `pseudogate secret set`. See [Secret store](#secret-store). BigQuery still uses `GOOGLE_APPLICATION_CREDENTIALS` or application-default credentials. Where there is no secret store, use the server's environment or the client's secret settings. Never put a password in chat or a project file.
@@ -475,7 +476,9 @@ The Python SQLite driver opens the file read-only. Query-only mode and a stateme
 authorizer restrict execution. Regular tables and views in `main` are available,
 including generated columns and declared keys. Virtual tables, shadow tables,
 extensions and attached databases are outside this scope. Reconnect after a schema
-change. Keep the file outside the agent workspace.
+change. Keep the file outside the agent workspace. SQLite scan decisions default to
+a per-file path in the user cache. Use `--rescan` after replacing a file or changing
+its contents and `--detected-file` for a specific owner-controlled path.
 
 SQLite computes tokens through a connection-local function inside the Gateway process.
 A SQLite declared type does not ensure a particular storage type. Value scans also
@@ -2122,7 +2125,7 @@ pseudogate check <same options as the server> [--json]
 pseudogate setup <same options as the server> [--no-browser]
 pseudogate reveal TOKEN [TOKEN ...] <same options as the server>
 pseudogate token KIND [VALUE ...] <same options as the server>
-pseudogate install --client claude-code|codex|gemini
+pseudogate install --client claude-code|codex|gemini [--json]
         (--demo | --duckdb PATH | --sqlite PATH | --postgres DSN | --mysql URL) [--name NAME] [--config FILE]
 pseudogate suggest <same source options> [--rows N]
 pseudogate check-env [--duckdb PATH | --sqlite PATH | --postgres DSN | --mysql URL | --bigquery PROJECT] [--folder DIR]

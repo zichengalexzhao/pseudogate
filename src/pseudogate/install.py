@@ -61,14 +61,22 @@ class InstallError(Exception):
     """A usage error. The message never quotes a connection string: it may hold a password."""
 
 
+class _MachineParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise InstallError("Invalid arguments. Run pseudogate install --help.")
+
+
 def parse_install_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
+    parser_type = _MachineParser if "--json" in argv else argparse.ArgumentParser
+    parser = parser_type(
+        allow_abbrev="--json" not in argv,
         prog="pseudogate install",
         description="Write a user-level MCP entry for Claude Code, Codex or Gemini CLI, run check, and print the "
         "one next step. Paths are saved absolute. A token key is written into the entry and not printed. A database "
         "password is not written into the entry or the shell. "
         + NEW_SESSION,
     )
+    parser.add_argument("--json", action="store_true", help="report installation and readiness as JSON")
     parser.add_argument("--client", required=True, choices=CLIENTS, help="which client's user-level entry to write")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--demo", nargs="?", const="shop", choices=["shop"], help="the made-up demo shop")
@@ -108,12 +116,21 @@ def run_install(args: argparse.Namespace, environ: dict[str, str], cwd: Path, ho
     kept_env = _kept_env(earlier) if same_database else {}
     _write_entry(path, args.client, name, uvx, launch, key, kept_env)
     replaced = " (replaced an entry for another database; its extra settings were not kept)" if earlier is not None and not same_database else ""
-    print(f"wrote: {_WROTE[args.client]}, server {name}{replaced}")
+    if not args.json:
+        print(f"wrote: {_WROTE[args.client]}, server {name}{replaced}")
     report = _print_check(args, kind, target, config, key, environ, cwd, home)
     sign_in_asked = kind in _SIGN_IN_ENV and not report.ready and any(
         line.status == "problem" and line.item == "database" and "password" in line.text for line in report.lines
     )
-    print(next_step(args.client, sign_in_asked, name, _SIGN_IN_ENV.get(kind, "")))
+    step = next_step(args.client, sign_in_asked, name, _SIGN_IN_ENV.get(kind, ""))
+    if args.json:
+        problems = sorted({line.item for line in report.lines if line.status == "problem"})
+        if problems and not sign_in_asked:
+            step = "Run pseudogate check --json with the same options in the owner's terminal."
+        print(json.dumps(dict(ok=report.ready, installed=True, client=args.client, server=name,
+                              replaced=bool(replaced), problems=problems, next=step.removeprefix("next: "))))
+    else:
+        print(step)
     return 0 if report.ready else 1
 
 
@@ -377,5 +394,6 @@ def _print_check(args, kind: str, target: str, config: Path | None, key: str, en
     text = report.text()
     if key in text:
         raise InstallError("check printed the token key; nothing further was printed")
-    print(text, end="" if text.endswith("\n") else "\n")
+    if not args.json:
+        print(text, end="" if text.endswith("\n") else "\n")
     return report

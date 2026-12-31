@@ -1414,6 +1414,15 @@ def _detected_path(args: argparse.Namespace) -> Path:
         return Path(args.detected_file)
     if args.demo:
         return Path(args.duckdb).parent / SAVED_FILE  # the demo's scratch folder, removed at exit
+    if getattr(args, "sqlite", None) is not None:
+        # Two databases in one working directory can have identical column
+        # names and completely different values. Keep scan decisions separate.
+        cached = _cached_detected_file(args)
+        try:
+            cached.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass  # ValueScan can still run without a writable cache.
+        return cached
     return Path(args.config).parent / SAVED_FILE if args.config else _default_detected_file(args)
 
 
@@ -1461,7 +1470,7 @@ def _reveal_detected_file(args: argparse.Namespace) -> Path:
     server started in an unwritable folder, as Claude Desktop starts it in /, saved to the cache
     folder; so reveal reads the cache folder's file when its own folder has none.
     """
-    if args.detected_file or args.demo or args.config:
+    if args.detected_file or args.demo or args.config or getattr(args, "sqlite", None) is not None:
         return _detected_path(args)
     here = Path.cwd() / SAVED_FILE
     if here.exists():
@@ -1892,6 +1901,12 @@ def main(argv: list[str] | None = None) -> None:
         try:
             code = run_install(parse_install_args(argv[1:]), os.environ, Path.cwd(), Path.home())
         except InstallError as error:
+            if "--json" in argv:
+                import json
+
+                print(json.dumps({"ok": False, "error": {"code": "install", "message": str(error),
+                                                         "next": "Run pseudogate install --help."}}))
+                raise SystemExit(2) from None
             logger.error("%s", error)
             raise SystemExit(2) from None
         raise SystemExit(code)

@@ -387,7 +387,7 @@ def classify(
         for column in table.columns:
             column.change, column.why, column.hidden = "", "", ""
             listed_public = any(label.matches(table, column.name) for label in public)
-            secret = not is_boolean_type(column.type) and is_secret_name(column.name)
+            secret = (column.dynamic or not is_boolean_type(column.type)) and is_secret_name(column.name)
             if column.labelled in LABELS and column.kind:
                 column.change, column.why, column.kind = _change_for_label(column)
             elif listed_public:
@@ -640,7 +640,9 @@ def _text(value: exp.Expression) -> exp.Expression:
     return _cast(value, "TEXT")
 
 
-def year_of(value: exp.Expression) -> exp.Expression:
+def year_of(value: exp.Expression, dialect: str = "") -> exp.Expression:
+    if dialect == "sqlite":
+        return _cast(_fn("strftime", exp.Literal.string("%Y"), value), "INT")
     return exp.Extract(this=exp.var("YEAR"), expression=value)
 
 
@@ -671,20 +673,25 @@ def zip3_of(value: exp.Expression, numeric: bool) -> exp.Expression:
     )
 
 
-def column_sql(column: Column, value: exp.Expression, cutoff: int) -> exp.Expression | None:
+def column_sql(column: Column, value: exp.Expression, cutoff: int, dialect: str = "") -> exp.Expression | None:
     """The changed value for a column that is not a stand-in; None when it is removed or withheld."""
     change = column.change
     if change in HIDDEN:
         return None
+    if dialect == "sqlite" and change not in (PUBLIC, CLEAN) and type_class(column.type) in (
+        "number", "year", "boolean", "interval",
+    ):
+        # A declared numeric type alone does not prevent a stored string.
+        value = _fn("pseudogate_number", value)
     if change in (VALUE, PUBLIC, CLEAN):
         return value
     numeric = type_class(column.type) == "number"
     if type_class(column.type) == "year" and change in (YEAR, BIRTH_YEAR):
         return _grouped(value, cutoff)
     if change == YEAR:
-        return _grouped(year_of(value), cutoff)
+        return _grouped(year_of(value, dialect), cutoff)
     if change == BIRTH_YEAR:
-        year = _fn("LEAST", value, exp.Literal.number(9999)) if numeric else year_of(value)
+        year = _fn("LEAST", value, exp.Literal.number(9999)) if numeric else year_of(value, dialect)
         return _grouped(year, cutoff)
     if change == AGE:
         return (

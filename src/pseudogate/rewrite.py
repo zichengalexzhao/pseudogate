@@ -1346,7 +1346,7 @@ def _token_subquery(
             continue
         ref = exp.column(column.name, quoted=True)
         if birth_cutoff is not None and column.change != phi_rules.FAKE:
-            changed = phi_rules.column_sql(column, ref, birth_cutoff)
+            changed = phi_rules.column_sql(column, ref, birth_cutoff, dialect)
             if changed is not None:
                 projection.append(changed if changed is ref else exp.alias_(changed, column.name, quoted=True))
         elif column.kind:

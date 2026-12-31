@@ -53,7 +53,7 @@ class Place:
 
 
 def available(environ=os.environ) -> list[str]:
-    """DuckDB, and each other database whose test variable is set."""
+    """DuckDB, SQLite and each other database whose test variable is set."""
     return ["duckdb", "sqlite", *(name for name, variable in VARIABLES.items() if environ.get(variable))]
 
 

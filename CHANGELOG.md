@@ -8,7 +8,7 @@ All notable changes to pseudogate are listed here. The format follows
 ### Added
 
 - Terminal agents can plan setup, check a connection, read the authorized catalog and run protected SQL using `pseudogate agent`. Sessions send the catalog first and accept JSON lines.
-- `--sqlite PATH` and `PSEUDOGATE_SOURCE=sqlite:PATH` open an existing SQLite database read-only. The supported client installers also accept SQLite files.
+- `--sqlite PATH` and `PSEUDOGATE_SOURCE=sqlite:PATH` open an existing SQLite database read-only. The supported client installers also accept SQLite files and report readiness with `install --json`.
 
 ### Fixed
 

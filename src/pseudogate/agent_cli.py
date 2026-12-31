@@ -73,8 +73,14 @@ def run(argv, stdin, stdout):
             gateway.show_stand_ins(set(shown_tokens(reply)))
         return 0 if reply["ok"] else 1
 
-    parser = Parser(prog="pseudogate agent", allow_abbrev=False,
-                    description="JSON terminal access. Query reads SQL from stdin. Session reads JSON lines.")
+    parser = Parser(
+        prog="pseudogate agent", allow_abbrev=False,
+        description="JSON terminal access. Use init for a host launch plan, doctor to check settings, "
+                    "catalog to retrieve all fields or query to submit one SELECT on stdin.",
+        epilog='Session gives the catalog first. Send one JSON line per request, for example '
+               '{"op":"query","sql":"SELECT 1"} or {"op":"catalog","version":"V","offset":N}. '
+               'Use next for N until it is null. Close stdin to finish.',
+    )
     parser.add_argument("action", choices=["init", "doctor", "catalog", "query", "session"])
     _add_gateway_options(parser)
     try:

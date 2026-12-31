@@ -31,6 +31,12 @@ def _domain(value):
     return domain.lower()
 
 
+def _number(value):
+    if value is None or isinstance(value, (int, float)):
+        return value
+    raise ValueError("Expected numeric SQLite storage")
+
+
 def _digest(value):
     if value is None:
         return None
@@ -63,13 +69,14 @@ class SQLiteBackend:
                 raise sqlite3.OperationalError("SQLite settings unavailable")
             if hasattr(sqlite3, "SQLITE_DBCONFIG_DQS_DML"):
                 con.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DML, False)
+            con.create_function("pseudogate_number", 1, _number)
             con.create_function("pseudogate_token", 2, self._token)
             con.create_function("pseudogate_sample", -1, lambda *items: hashlib.sha256(repr(items).encode()).digest())
             con.create_function("pseudogate_domain", 1, _domain)
             con.create_function("md5", 1, _digest)
             con.create_function("pseudogate_match", 2, lambda d, i: None if d is None else d in self._matches[i])
-            con.create_function("least", 2, min)
-            con.create_function("greatest", 2, max)
+            con.create_function("least", 2, lambda a, b: None if a is None or b is None else min(a, b))
+            con.create_function("greatest", 2, lambda a, b: None if a is None or b is None else max(a, b))
             con.create_function("lpad", 3, lambda s, n, pad: str(s).rjust(n, pad))
         except BaseException:
             con.close()
