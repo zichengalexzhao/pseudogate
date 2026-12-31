@@ -147,9 +147,10 @@ SCHEMA_ROUTES = (
     "Search shows up to 8 matches per page with 10 visible fields each and declared keys. No notes or values."
 )
 FOLLOW_UP = (
-    "Reuse current schema details. Keep the requested cohort. Clarify ambiguous metrics or state filters. "
-    "Ask before choosing a business definition. If blocked, offer a supported alternative. "
-    "For zero activity, LEFT JOIN from the original cohort, put activity filters in ON and use COALESCE for sums."
+    "Reuse current schema details. For a known topic, use schema(search='order') with a relevant name. "
+    "For ambiguous metrics, ask which definition to use or state the filters with the answer. "
+    "For example, say which statuses count toward revenue. If blocked, offer a supported alternative. "
+    "Keep the requested cohort. For zero activity use LEFT JOIN, activity filters in ON and COALESCE for sums."
 )
 DESCRIBE_TABLE_ROUTES = (
     "Includes known primary and foreign key columns. Use run_query for joins and counts."

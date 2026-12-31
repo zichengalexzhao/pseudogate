@@ -69,6 +69,8 @@ def test_instructions_tell_the_agent_to_start_with_schema():
 
     assert shop.startswith("pseudogate gives read-only SQL access to its demo shop on DuckDB. The data is made up. Start with schema.")
     assert "Start with schema." in shop[:SELF_CONTAINED_CHARS]
+    assert "schema(search='order')" in shop[:1024]
+    assert "which statuses count toward revenue" in shop[:1024]
     assert "Start with schema." in clinic[:SELF_CONTAINED_CHARS]
 
 
@@ -79,9 +81,10 @@ def test_discovery_guidance_for_large_catalogs_and_follow_ups(phi):
     assert 'You can tell the user: "' in text[:SELF_CONTAINED_CHARS]
     assert len(text.split("\n\n")[0]) <= SELF_CONTAINED_CHARS
     assert "Reuse current schema details" in text
-    assert "Clarify ambiguous metrics or state filters" in text[:2048]
+    assert "ask which definition to use or state the filters with the answer" in text[:2048]
+    assert "which statuses count toward revenue" in text[:2048]
     assert "offer a supported alternative" in text[:2048]
-    assert "Ask before choosing a business definition" in text[:2048]
+    assert "schema(search='order')" in text[:2048]
     assert "LEFT JOIN" in text[:2048] and "filters in ON" in text[:2048]
     if not phi:
         assert "Rank by measures, never by tokens." in text[:2048]

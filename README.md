@@ -488,7 +488,7 @@ set (a token is counted as 4 characters):
 - 4 tools, all read-only.
 - About 774 tokens of tool definitions from 3,095 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
-- About 2112 characters of server instructions.
+- About 2206 characters of server instructions.
 
 A test recomputes these from the server and fails when this list drifts from them.
 
