@@ -165,3 +165,37 @@ def test_whole_minute_offsets():
     for seconds, suffix in [(0, "+00"), (20700, "+05:45"), (-10807, "-03:00:07")]:
         time = datetime.time(1, 2, 3, tzinfo=datetime.timezone(datetime.timedelta(seconds=seconds)))
         assert pgtypes.text_value(time, 1266) == "01:02:03" + suffix
+
+
+def test_protocol_reuse_and_binary_results(session):
+    """Use libpq to send actual Parse, Describe, Bind and Execute messages."""
+    from test_pg_endpoint import serve
+    from psycopg import generators
+    from psycopg.pq import ExecStatus
+
+    endpoint = serve(session.gateway)
+    try:
+        with endpoint.connect() as connection:
+            client = connection.pgconn
+            def send(method, *args):
+                # Non-blocking libpq calls let the local server thread run.
+                method(*args)
+                result, = connection.wait(generators.execute(client))
+                return result
+
+            sql = b"SELECT id FROM periods WHERE d = $1"
+            assert send(client.send_prepare, b"by_date", sql, [1082]).status == ExecStatus.COMMAND_OK
+            assert send(client.send_describe_prepared, b"by_date").ftype(0) == 23
+            for wire_value, expected in [(-2147483648, b"1"), (-1, b"2"), (1, b"4"), (2147483647, b"5")]:
+                result = send(client.send_query_prepared, b"by_date", [struct.pack(">i", wire_value)], [1])
+                assert result.status == ExecStatus.TUPLES_OK
+                assert result.ntuples == 1 and result.get_value(0, 0) == expected
+            page = send(client.send_query_params,
+                b"SELECT id FROM periods ORDER BY id OFFSET $1 ROWS FETCH FIRST $2 ROWS ONLY",
+                [b"2", b"2"], [0, 0],
+            )
+            assert [page.get_value(i, 0) for i in range(page.ntuples)] == [b"3", b"4"]
+            result = send(client.send_query_params, b"SELECT slot FROM spans WHERE id = 1", [])
+            assert result.ftype(0) == 1266 and result.get_value(0, 0) == b"12:34:56.123456+05:45:17"
+    finally:
+        endpoint.server.close()
