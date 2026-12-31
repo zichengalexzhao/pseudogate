@@ -70,6 +70,7 @@ def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop, monkeypatch
         ("run_query", {"sql": expected["refusal"]["sql"]}),
         ("run_query", {"sql": TOTAL_SQL}),
         ("schema", {"search": "customer"}),
+        ("schema", {"search": ["order", "customer"]}),
     ]
     mcp_tools, mcp_replies = asyncio.run(_mcp(shop, requests))
     engine_calls = []
@@ -93,6 +94,9 @@ def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop, monkeypatch
             replies.append(gateway.run_query(expected["refusal"]["sql"]))
         replies.append(gateway.run_query(TOTAL_SQL))
         replies.append(gateway.schema(search="customer"))
+        replies.append(gateway.schema(search=["order", "customer"]))
+        assert "full_name" in replies[-1]["text"] and "ordered_on" in replies[-1]["text"]
+        assert replies[-1]["text"].count("main.orders(") == 1
     assert engine_calls == []
     assert searchable_tools == mcp_tools
     assert tools[1:] == mcp_tools[1:]

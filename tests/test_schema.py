@@ -71,7 +71,7 @@ def test_instructions_tell_the_agent_to_start_with_schema():
     assert "Start with schema." in shop[:SELF_CONTAINED_CHARS]
     assert "schema(search='order')" in shop[:1024]
     assert "which statuses count toward revenue" in shop[:1024]
-    assert "one schema() for joins" in shop[:1024]
+    assert "schema(search=['order','customer'])" in shop[:1024]
     assert "group by category to check them" in shop[:1024]
     assert "Start with schema." in clinic[:SELF_CONTAINED_CHARS]
 
@@ -80,7 +80,7 @@ def test_instructions_tell_the_agent_to_start_with_schema():
 def test_discovery_guidance_for_large_catalogs_and_follow_ups(phi):
     text = instructions("postgres", phi=phi, large_catalog=True)
     assert "Start with schema(search=" in text[:SELF_CONTAINED_CHARS]
-    assert "one schema() for joins" not in text
+    assert "schema(search=['order','customer'])" in text[:1024]
     assert 'You can tell the user: "' in text[:SELF_CONTAINED_CHARS]
     assert len(text.split("\n\n")[0]) <= SELF_CONTAINED_CHARS
     assert "Reuse current schema details" in text

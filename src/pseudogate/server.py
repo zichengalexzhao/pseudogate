@@ -147,7 +147,7 @@ SCHEMA_ROUTES = (
     "Search shows up to 8 matches per page with 10 visible fields each and declared keys. No notes or values."
 )
 FOLLOW_UP = (
-    "Reuse current schema details. For one topic try schema(search='order'). "
+    "Reuse current schema details. Try schema(search='order') or schema(search=['order','customer']) for joins. "
     "For ambiguous metrics, ask which definition to use or state the filters with the answer. "
     "Say which statuses count toward revenue. If categories are unknown, group by category to check them. "
     "If blocked, offer a supported alternative. "
@@ -341,8 +341,6 @@ def instructions(
         route = "Start with schema(search=...) by name."
     text = f"{opening} {route} {rules}\n\n"
     if not failed and (dialect or demo):
-        if not large_catalog:
-            text += "Use one schema() for joins across topics. "
         text += f"{FOLLOW_UP}\n"
     text += usage
     if not names_in_text and not phi:
@@ -465,7 +463,10 @@ def _gateway_tools(serving: Serving, *, http: bool = False) -> list[Tool]:
     descriptions = tool_descriptions(serving.gateway, http=http)
 
     def schema(
-        search: Annotated[str, Field(description="Literal part of a table or column name, e.g. customer.")] = "",
+        search: Annotated[
+            str | list[str],
+            Field(description="One to four literal table or column name fragments. Match any, e.g. ['order','customer']."),
+        ] = "",
         offset: Annotated[int, Field(strict=True, description="Next offset for the same search.")] = 0,
     ) -> str:
         return _call(serving, "schema", search, offset)

@@ -153,6 +153,10 @@ def test_schema_search_matches_declared_keys_without_reads(monkeypatch):
             assert "customer_id -> main.customers.id" in text and "email varchar token:EMAIL" in text
             assert "archive" not in text and "note" not in text and "Sample rows" not in text
             assert len(text) < len(full) / 10
+            pair = gateway.schema(["orders", "customer"])
+            assert pair.count("main.orders(") == pair.count("main.customers(") == 1
+            assert "customer_id -> main.customers.id" in pair and "archive" not in pair
+            assert "note" not in pair and "Sample rows" not in pair
             print(f"102 tables, reply characters: schema={len(full)}, search={len(text)}")
             assert (await client.call_tool("schema", {"offset": 1})).is_error
 
@@ -170,7 +174,11 @@ def test_search_pages_are_stable_and_wide_tables_are_marked():
     for i in range(10):
         assert (f"main.orders_{i}(" in first) == (i < 8)
         assert (f"main.orders_{i}(" in last) == (i >= 8)
+    assert gateway.schema(["orders", "ORDERS", "field_1"]) == first
+    assert gateway.schema(["field_1", "orders"], 8) == last
     assert "No more matches" in gateway.schema("orders", 10)
+    for terms in ([], ["orders", " "], ["orders", 1], ["x"] * 5, ["x" * 129]):
+        assert not EditorGateway(gateway).schema(search=terms)["ok"]
     assert "No matching" in gateway.schema(".*")
     assert "No matching" in gateway.schema("unseen") and "unseen" not in gateway.schema("unseen")
     for args in [("   ",), ("x" * 129,), ("orders", -1), ("orders", True)]:

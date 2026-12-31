@@ -81,7 +81,7 @@ class EditorGateway:
     def list_tables(self) -> ToolReply:
         return self._call("list_tables")
 
-    def schema(self, search: str = "", offset: int = 0) -> ToolReply:
+    def schema(self, search: str | list[str] = "", offset: int = 0) -> ToolReply:
         return self._call("schema", search, offset)
 
     def describe_table(self, table: str) -> ToolReply:

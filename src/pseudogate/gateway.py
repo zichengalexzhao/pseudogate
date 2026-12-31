@@ -268,7 +268,7 @@ class Gateway:
         logger.info("list_tables ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
-    def schema(self, search: str = "", offset: int = 0, *, clean_table_notes: bool = False) -> str:
+    def schema(self, search: str | list[str] = "", offset: int = 0, *, clean_table_notes: bool = False) -> str:
         catalog = self.catalog
         if search != "" or offset != 0 or type(offset) is not int:
             return self._checked(_schema_matches(self, catalog, search, offset))
@@ -1100,13 +1100,16 @@ def _visible(column: Column) -> bool:
     return not column.hidden and column.change not in phi_rules.HIDDEN
 
 
-def _schema_matches(gateway: Gateway, catalog: Catalog, search: str, offset: int) -> str:
+def _schema_matches(gateway: Gateway, catalog: Catalog, search: str | list[str], offset: int) -> str:
     """Search served identifiers only. No hints, descriptions, sampling or SQL."""
-    if not isinstance(search, str) or not search.strip() or len(search) > 128:
-        raise GatewayError("Use a table or column name of 1 to 128 characters for search.")
+    terms = search if isinstance(search, list) else [search]
+    if not 1 <= len(terms) <= 4 or any(
+        not isinstance(term, str) or not term.strip() or len(term) > 128 for term in terms
+    ):
+        raise GatewayError("Search for one to four table or column names of 1 to 128 characters each.")
     if type(offset) is not int or offset < 0:
         raise GatewayError("Use a nonnegative integer offset with the same search.")
-    needle = search.strip().casefold()
+    needles = {term.strip().casefold() for term in terms}
     matches = []
     for table in catalog.tables:
         label = catalog.discovery_name(table)
@@ -1114,16 +1117,16 @@ def _schema_matches(gateway: Gateway, catalog: Catalog, search: str, offset: int
         if not visible:
             continue
         names = (table.name.casefold(), label.casefold())
-        columns = [c for c in visible if needle in c.name.casefold()]
-        if needle in names:
-            rank = 0
-        elif any(needle in name for name in names):
-            rank = 1
-        elif columns:
-            rank = 2
+        if needles.intersection(names):
+            rank, columns = 0, visible
+        elif any(needle in name for name in names for needle in needles):
+            rank, columns = 1, visible
         else:
-            continue
-        matches.append((rank, label, table, visible if rank < 2 else columns))
+            rank = 2
+            columns = [c for c in visible if any(needle in c.name.casefold() for needle in needles)]
+            if not columns:
+                continue
+        matches.append((rank, label, table, columns))
     if not matches:
         return "No matching table or visible column. Try a shorter name or call list_tables."
     if offset >= len(matches):
