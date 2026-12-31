@@ -101,7 +101,7 @@ def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop, monkeypatch
     assert searchable_tools == mcp_tools
     assert tools[1:] == mcp_tools[1:]
     assert "Without search" not in tools[0]["description"]
-    assert set(searchable_tools[0]["inputSchema"]["properties"]) == {"search", "offset"}
+    assert set(searchable_tools[0]["inputSchema"]["properties"]) == {"search", "offset", "catalog", "version"}
     assert [{"name": tool["name"], "inputSchema": tool["inputSchema"]} for tool in tools] == expected["tools"]
     assert "customers" in replies[0]["text"]
     assert "token:EMAIL" in replies[1]["text"]

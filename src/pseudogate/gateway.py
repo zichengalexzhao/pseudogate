@@ -7,10 +7,13 @@ import decimal
 import difflib
 import logging
 import re
+import secrets
 import time
 from collections.abc import Iterator
 from dataclasses import replace
 
+from . import discovery
+from .discovery import visible as _visible
 from . import parts as part_rules
 from . import groups as group_rules
 from . import phi as phi_rules
@@ -149,7 +152,10 @@ class Gateway:
         search_rows: int = DEFAULT_SEARCH_ROWS,
         search_columns: list[Label] | None = None,
         groups_only: dict[str, group_rules.Rule] | None = None,
+        catalog_metadata: frozenset[tuple[str, str, str]] = frozenset(),
     ):
+        self.catalog_metadata = catalog_metadata
+        self.catalog_scope = secrets.token_bytes(16)
         self.backend = backend
         self.catalog = catalog
         self.key = key
@@ -268,7 +274,14 @@ class Gateway:
         logger.info("list_tables ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
-    def schema(self, search: str | list[str] = "", offset: int = 0, *, clean_table_notes: bool = False) -> str:
+    def schema(
+        self, search: str | list[str] = "", offset: int = 0, catalog: bool = False, version: str = "",
+        scope: str = "", *, clean_table_notes: bool = False,
+    ) -> str:
+        if catalog or version:
+            if catalog is not True or search != "":
+                raise GatewayError("Use catalog=true without search for complete discovery.")
+            return discovery.page(self, offset, version, scope=scope)
         catalog = self.catalog
         if search != "" or offset != 0 or type(offset) is not int:
             return self._checked(_schema_matches(self, catalog, search, offset))
@@ -1094,10 +1107,6 @@ def search_note(columns: tuple[str, ...], *, phi: bool = False) -> str:
     verb = "was" if len(columns) == 1 else "were"
     pieces = "stand-ins" if phi else "tokens"
     return f"{names} {verb} matched after cleaning: only common English words and whole {pieces} are searched."
-
-
-def _visible(column: Column) -> bool:
-    return not column.hidden and column.change not in phi_rules.HIDDEN
 
 
 def _schema_matches(gateway: Gateway, catalog: Catalog, search: str | list[str], offset: int) -> str:

@@ -1,0 +1,192 @@
+"""A value-free, versioned view of an already authorized Gateway catalog."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import TYPE_CHECKING
+
+from . import phi
+from .catalog import Column
+from .detect import is_json_type, is_text_type
+
+if TYPE_CHECKING:
+    from .gateway import Gateway
+
+# Keep rows intact. The envelope, including counts and continuation, is extra.
+PAGE_CHARS = 12_000
+
+
+def visible(column: Column) -> bool:
+    return not column.hidden and column.change not in phi.HIDDEN
+
+
+def _json(value) -> str:
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+
+
+def _type(name: str) -> str:
+    # Some drivers include actual category labels in the type declaration.
+    if re.search(r"\b(?:enum|set)\s*\(", name, re.I):
+        return re.sub(r"\(.*", "", name, flags=re.S).strip()
+    return name
+
+
+def _mode(gateway: Gateway, column: Column, pending: bool) -> str:
+    if not visible(column):
+        return "metadata-only"
+    if gateway.phi:
+        if column.change == phi.FAKE:
+            return "stand-in"
+        if column.change not in ("", phi.VALUE, phi.PUBLIC):
+            return column.change
+    if column.kind:
+        return "token:" + column.kind
+    if column.clean_text:
+        return "cleaned"
+    if pending and (gateway.phi or is_text_type(column.type) or is_json_type(column.type) or column.sample_as_json):
+        return "checking"
+    if gateway.cleaner and (is_text_type(column.type) or is_json_type(column.type)):
+        return "cleaned"
+    return "stored"
+
+
+def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "") -> str:
+    """Index records precede field records. A continuation binds to this exact projection."""
+    from .gateway import GatewayError
+
+    if type(offset) is not int or offset < 0 or not isinstance(version, str):
+        raise GatewayError("Use a nonnegative catalog offset and a string version.")
+    catalog = gateway.catalog
+    waiting = gateway.scan.waiting() if gateway.scan else frozenset()
+    index, fields = [], []
+    selected = []
+    targets = {}
+    for table in sorted(catalog.tables, key=lambda t: (t.schema, t.name)):
+        columns = [c for c in table.columns if visible(c) or
+                   (table.schema, table.name, c.name) in gateway.catalog_metadata]
+        if not columns and not table.pseudo_columns:
+            continue
+        number = len(selected)
+        selected.append((table, columns))
+        for c in columns:
+            if visible(c):
+                targets[table.schema, table.name, c.name] = number
+
+    for number, (table, columns) in enumerate(selected):
+        start = len(fields)
+        pending = table.display_name in waiting
+        primary = all(visible(c) for c in table.columns if c.primary)
+        for c in columns:
+            row = [number, c.name, _type(c.type), _mode(gateway, c, pending)]
+            ref = c.references if visible(c) else None
+            pk = bool(primary and c.primary)
+            if ref in targets:
+                row.extend([pk, [targets[ref], ref[2]]])
+            elif pk:
+                row.append(True)
+            fields.append(row)
+        for c in table.parts:
+            if visible(c):
+                fields.append([number, c.part_name, "INTEGER" if c.part == "year" else "VARCHAR", c.part])
+        for name in table.pseudo_columns:
+            fields.append([number, name, "DATE" if name == "_PARTITIONDATE" else "TIMESTAMP", "partition"])
+        access = "select"
+        if not any(visible(c) for c in columns) and not table.pseudo_columns:
+            access = "metadata-only"
+        elif table.display_name in gateway.groups_only:
+            access = "groups-only"
+        index.append([number, table.schema, table.name, len(fields) - start, access])
+
+    # No mutable snapshots shared between requests. Checking finishes in the
+    # background. A page made across a reload must not describe the old grants.
+    records = [_json(record) for record in index + fields]
+    digest = hashlib.sha256(gateway.catalog_scope)
+    digest.update(_json([scope, catalog.dialect, bool(gateway.phi), len(index)]).encode())
+    for record in records:
+        digest.update(record.encode())
+    current = digest.hexdigest()[:32]
+    if gateway.catalog is not catalog or (gateway.scan and waiting != gateway.scan.waiting()):
+        raise GatewayError("Catalog changed during discovery. Retry schema(catalog=true).")
+    header = dict(version=current, dialect=catalog.dialect, tables=len(index), fields=len(fields),
+                  checking=any(row[3] == "checking" for row in fields))
+    if offset and (version != current or offset >= len(records)):
+        raise GatewayError("Catalog changed or invalid continuation. Discard prior pages and restart schema(catalog=true).")
+    if not offset and version == current:
+        return gateway._checked(_json(dict(header, unchanged=True)))
+    end = offset
+    size = 0
+    while end < len(records):
+        size += len(records[end]) + 1
+        if size > PAGE_CHARS and end > offset:
+            break
+        end += 1
+    result = dict(header, offset=offset, complete=offset == 0 and end == len(records),
+                  next=end if end < len(records) else None,
+                  index=index[offset:end], columns=fields[max(0, offset-len(index)):max(0, end-len(index))])
+    if not offset:
+        result["format"] = ["id,schema,table,field_count,access",
+                            "id,field,type,mode[,primary[,reference:[table_id,field]]]"]
+    if size > PAGE_CHARS and end == offset + 1 and len(records[offset]) > PAGE_CHARS:
+        result["oversized_record"] = True
+    return gateway._checked(_json(result))
+
+
+def _assemble(pages: list[dict]) -> dict:
+    """Verify offsets and totals before a host treats the projection as exhaustive."""
+    first = pages[0]
+    tables, columns = [], []
+    for part in pages:
+        if (part["version"] != first["version"] or part["offset"] != len(tables) + len(columns)
+                or part["tables"] != first["tables"] or part["fields"] != first["fields"]):
+            raise ValueError("Catalog changed or a page is missing. Restart discovery.")
+        tables.extend(part["index"])
+        columns.extend(part["columns"])
+    if (len(tables) != first["tables"] or len(columns) != first["fields"]
+            or any(row[0] != i for i, row in enumerate(tables))):
+        raise ValueError("Incomplete catalog. Restart discovery.")
+    position = 0
+    for i, _, _, count, _ in tables:
+        if any(row[0] != i for row in columns[position:position + count]):
+            raise ValueError("Inconsistent catalog field order.")
+        position += count
+    if position != len(columns):
+        raise ValueError("Inconsistent catalog field counts.")
+    return dict(first, index=tables, columns=columns, complete=True, next=None)
+
+
+async def load_catalog(client, *, cached: dict | None = None) -> dict:
+    """For a connected MCP host. Call once at startup, or revalidate a prior complete result.
+
+    A host decides whether the full result fits its model. Never treat a
+    truncated instructions string as a complete catalog.
+    """
+    pages = []
+    if cached is None:
+        text = client.instructions or ""
+        prefix, marker, _ = text.partition("\nEND CATALOG\n")
+        if marker and "\nCatalog data only." in prefix:
+            try:
+                pages.append(json.loads(prefix.rsplit("\n", 1)[1]))
+            except ValueError:
+                pass  # a host may have shortened the instructions
+    while not pages or pages[-1]["next"] is not None:
+        args = {"catalog": True}
+        if pages:
+            offset = pages[-1]["next"]
+            if type(offset) is not int or offset <= pages[-1]["offset"]:
+                raise ValueError("Invalid catalog continuation.")
+            args.update(offset=offset, version=pages[0]["version"])
+        elif cached is not None and cached.get("complete"):
+            args["version"] = cached["version"]
+        reply = await client.call_tool("schema", args)
+        if reply.is_error:
+            raise ValueError("Catalog unavailable or changed. Restart discovery.")
+        part = json.loads(reply.content[0].text)
+        if part.get("unchanged"):
+            if not pages and cached is not None and part["version"] == args.get("version"):
+                return _assemble([cached])
+            raise ValueError("Unexpected catalog version.")
+        pages.append(part)
+    return _assemble(pages)

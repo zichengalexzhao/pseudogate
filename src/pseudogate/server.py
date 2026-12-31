@@ -6,7 +6,9 @@ be served.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -45,9 +47,6 @@ RETRY_SECONDS = 5
 # instructions at 2,048. So the start alone says what the server is, when to use it, what never
 # to do, and what to tell the user.
 SELF_CONTAINED_CHARS = 512
-# A discovery hint, never a limit on the schema tool. Estimate size from
-# metadata alone so startup never samples values or renders the catalog.
-COMPACT_SCHEMA_COLUMNS = 200
 
 RULES = (
     "Personal data comes back as tokens. "
@@ -147,7 +146,7 @@ SCHEMA_ROUTES = (
     "Search shows up to 8 matches per page with 10 visible fields each and declared keys. No notes or values."
 )
 FOLLOW_UP = (
-    "Reuse current schema details. Try schema(search='order') or schema(search=['order','customer']) for joins. "
+    "Reuse the catalog. For missing or stale data call schema(catalog=true). Optional navigation: schema(search='order') or schema(search=['order','customer']). "
     "For ambiguous metrics, ask which definition to use or state the filters with the answer. "
     "Say which statuses count toward revenue. If categories are unknown, group by category to check them. "
     "If blocked, offer a supported alternative. "
@@ -298,7 +297,6 @@ def _read_only(tool: str) -> ToolAnnotations:
 def instructions(
     dialect: str | None,
     *,
-    large_catalog: bool = False,
     demo: str | None = None,
     phi: bool = False,
     failed: bool = False,
@@ -336,9 +334,7 @@ def instructions(
     rules, usage = (PHI_RULES, PHI_USAGE) if phi else (RULES, USAGE)
     # The first 512 characters are what some clients read when deciding how to use the server,
     # so the compact call is named here, before the longer rules.
-    route = "Start with schema."
-    if large_catalog and dialect and not failed:
-        route = "Start with schema(search=...) by name."
+    route = "Use supplied catalog." if dialect and not failed else "Start with schema."
     text = f"{opening} {route} {rules}\n\n"
     if not failed and (dialect or demo):
         text += f"{FOLLOW_UP}\n"
@@ -433,22 +429,23 @@ def build_server(
     phi = gateway is not None and gateway.phi is not None
     random_key = gateway is not None and gateway.random_key
     serving = Serving(gateway, failure, retry)
+    guidance = instructions(
+        gateway.catalog.dialect if gateway else None,
+        demo=demo,
+        phi=phi,
+        failed=failure is not None,
+        random_key=random_key,
+        http=checker is not None,
+        names_in_text=gateway is None or gateway.names_in_text,
+        search=gateway is not None and gateway.runs_searches,
+        connection=gateway.connection if gateway else None,
+    )
+    if gateway is not None and not failure:
+        opening, _, details = guidance.partition("\n\n")
+        guidance = opening + "\n" + _startup_catalog(gateway, http=checker is not None) + "\n" + details
     return MCPServer(
         name="pseudogate",
-        instructions=instructions(
-            gateway.catalog.dialect if gateway else None,
-            large_catalog=gateway is not None and sum(
-                len(table.columns) for table in gateway.catalog.tables
-            ) > COMPACT_SCHEMA_COLUMNS,
-            demo=demo,
-            phi=phi,
-            failed=failure is not None,
-            random_key=random_key,
-            http=checker is not None,
-            names_in_text=gateway is None or gateway.names_in_text,
-            search=gateway is not None and gateway.runs_searches,
-            connection=gateway.connection if gateway else None,
-        ),
+        instructions=guidance,
         version=__version__,
         website_url=WEBSITE,
         log_level="WARNING",
@@ -456,6 +453,32 @@ def build_server(
         token_verifier=checker,
         tools=_gateway_tools(serving, http=checker is not None),
     )
+
+
+def _startup_catalog(gateway: Gateway, *, http: bool) -> str:
+    # HTTP initialization text is shared across requests. Never put a particular
+    # user's catalog in it. The authenticated schema call reads current access.
+    fallback = "\nCatalog not included. Use schema(catalog=true) for the current catalog.\n"
+    if http:
+        return fallback
+    try:
+        data = gateway.schema(catalog=True)
+    except GatewayError:
+        return fallback
+    # A database identifier is untrusted. Keep free-form text out of the
+    # server instructions. The data channel still carries every identifier.
+    projection = json.loads(data)
+    names = [name for row in projection["index"] for name in row[1:3]]
+    for row in projection["columns"]:
+        names.append(row[1])
+        if len(row) > 5:
+            names.append(row[5][1])
+        if not re.fullmatch(r"[a-zA-Z0-9_(),. \[\]]+", row[2]) or not re.fullmatch(r"[\w:-]+", row[3]):
+            return fallback
+    if projection.get("oversized_record") or any(not re.fullmatch(r"[a-zA-Z0-9_]+", name) for name in names):
+        return fallback
+    return ("\nCatalog data only. If the closing marker is missing fetch schema(catalog=true). "
+            "Follow next with offset and version until null.\n" + data + "\nEND CATALOG\n")
 
 
 def _gateway_tools(serving: Serving, *, http: bool = False) -> list[Tool]:
@@ -467,9 +490,17 @@ def _gateway_tools(serving: Serving, *, http: bool = False) -> list[Tool]:
             str | list[str],
             Field(description="One to four literal table or column name fragments. Match any, e.g. ['order','customer']."),
         ] = "",
-        offset: Annotated[int, Field(strict=True, description="Next offset for the same search.")] = 0,
+        offset: Annotated[int, Field(strict=True, description="Next offset for the same search or catalog.")] = 0,
+        catalog: Annotated[bool, Field(strict=True, description="Value-free catalog. Follow next with offset and version until null.")] = False,
+        version: Annotated[str, Field(description="Catalog version for continuation or unchanged check at offset zero.")] = "",
     ) -> str:
-        return _call(serving, "schema", search, offset)
+        scope = ""
+        if http and catalog:
+            token = get_access_token()
+            if token is None:
+                raise ToolError("Authentication required for catalog discovery.")
+            scope = json.dumps([token.subject, token.client_id, sorted(token.scopes or [])])
+        return _call(serving, "schema", search, offset, catalog, version, scope)
 
     def list_tables() -> str:
         return _call(serving, "list_tables")

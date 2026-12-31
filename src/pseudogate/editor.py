@@ -81,8 +81,10 @@ class EditorGateway:
     def list_tables(self) -> ToolReply:
         return self._call("list_tables")
 
-    def schema(self, search: str | list[str] = "", offset: int = 0) -> ToolReply:
-        return self._call("schema", search, offset)
+    def schema(
+        self, search: str | list[str] = "", offset: int = 0, *, catalog: bool = False, version: str = "",
+    ) -> ToolReply:
+        return self._call("schema", search, offset, catalog, version)
 
     def describe_table(self, table: str) -> ToolReply:
         return self._call("describe_table", table)
@@ -90,7 +92,7 @@ class EditorGateway:
     def run_query(self, sql: str) -> ToolReply:
         return self._call("run_query", sql)
 
-    def _call(self, tool: str, *args: str | int) -> ToolReply:
+    def _call(self, tool: str, *args: str | list[str] | int) -> ToolReply:
         if self.__gateway is None:
             return {"ok": False, "reason": None, "message": "The editor gateway is closed."}
         try:

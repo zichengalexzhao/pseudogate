@@ -2,7 +2,7 @@
 
 Intent: schema-one-call. One call returns table names, column names and types, token
 kinds, primary keys and foreign keys, and any table note, with no sample rows.
-The server instructions tell the agent to start with that call. A result that omits
+The server supplies a separate value-free catalog at startup. A result that omits
 a foreign key the catalog holds fails.
 """
 
@@ -63,27 +63,27 @@ def test_demo_shop_schema_has_keys_and_notes_and_no_sample_rows(demo_duckdb, mon
     gateway.backend.close()
 
 
-def test_instructions_tell_the_agent_to_start_with_schema():
+def test_instructions_start_with_the_supplied_catalog():
     shop = instructions("duckdb", demo="shop")
     clinic = instructions("duckdb", demo="clinic", phi=True)
 
-    assert shop.startswith("pseudogate gives read-only SQL access to its demo shop on DuckDB. The data is made up. Start with schema.")
-    assert "Start with schema." in shop[:SELF_CONTAINED_CHARS]
+    assert shop.startswith("pseudogate gives read-only SQL access to its demo shop on DuckDB. The data is made up. Use supplied catalog.")
+    assert "Use supplied catalog." in shop[:SELF_CONTAINED_CHARS]
     assert "schema(search='order')" in shop[:1024]
     assert "which statuses count toward revenue" in shop[:1024]
     assert "schema(search=['order','customer'])" in shop[:1024]
     assert "group by category to check them" in shop[:1024]
-    assert "Start with schema." in clinic[:SELF_CONTAINED_CHARS]
+    assert "Use supplied catalog." in clinic[:SELF_CONTAINED_CHARS]
 
 
 @pytest.mark.parametrize("phi", [False, True])
 def test_discovery_guidance_for_large_catalogs_and_follow_ups(phi):
-    text = instructions("postgres", phi=phi, large_catalog=True)
-    assert "Start with schema(search=" in text[:SELF_CONTAINED_CHARS]
+    text = instructions("postgres", phi=phi)
+    assert "Use supplied catalog." in text[:SELF_CONTAINED_CHARS]
     assert "schema(search=['order','customer'])" in text[:1024]
     assert 'You can tell the user: "' in text[:SELF_CONTAINED_CHARS]
     assert len(text.split("\n\n")[0]) <= SELF_CONTAINED_CHARS
-    assert "Reuse current schema details" in text
+    assert "Reuse the catalog" in text and "schema(catalog=true)" in text
     assert "ask which definition to use or state the filters with the answer" in text[:2048]
     assert "which statuses count toward revenue" in text[:2048]
     assert "offer a supported alternative" in text[:2048]
