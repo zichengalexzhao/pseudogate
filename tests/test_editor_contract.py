@@ -69,11 +69,13 @@ def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop, monkeypatch
         ("run_query", {"sql": expected["success"]["sql"]}),
         ("run_query", {"sql": expected["refusal"]["sql"]}),
         ("run_query", {"sql": TOTAL_SQL}),
+        ("schema", {"search": "customer"}),
     ]
     mcp_tools, mcp_replies = asyncio.run(_mcp(shop, requests))
     engine_calls = []
     with editor.open_gateway() as gateway:
         tools = asyncio.run(gateway.tool_specs())
+        searchable_tools = asyncio.run(gateway.tool_specs(schema_search=True))
         replies = [getattr(gateway, name)(**args) for name, args in requests[:4]]
 
         def observe(call):
@@ -90,13 +92,21 @@ def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop, monkeypatch
                 probe.setattr(connection, name, observe(getattr(connection, name)))
             replies.append(gateway.run_query(expected["refusal"]["sql"]))
         replies.append(gateway.run_query(TOTAL_SQL))
+        replies.append(gateway.schema(search="customer"))
     assert engine_calls == []
-    assert tools == mcp_tools
+    assert searchable_tools == mcp_tools
+    assert tools[1:] == mcp_tools[1:]
+    assert "Without search" not in tools[0]["description"]
+    assert set(searchable_tools[0]["inputSchema"]["properties"]) == {"search", "offset"}
     assert [{"name": tool["name"], "inputSchema": tool["inputSchema"]} for tool in tools] == expected["tools"]
     assert "customers" in replies[0]["text"]
     assert "token:EMAIL" in replies[1]["text"]
     assert "Sample rows" in replies[2]["text"]
-    assert replies[3:5] == [expected["success"]["reply"], expected["refusal"]["reply"]]
+    assert replies[3] == expected["success"]["reply"]
+    original = expected["refusal"]["reply"]
+    alternative = (' If a different metric helps, this counts distinct whole email addresses across the table: '
+                   'SELECT COUNT(DISTINCT "email") FROM "main"."customers"')
+    assert replies[4] == {**original, "message": original["message"] + alternative}
     assert replies[5] == {"ok": True, "text": "| orders | total |\n| --- | --- |\n| 5 | 737.43 |\n1 row."}
     for (name, _), reply, mcp_reply in zip(requests, replies, mcp_replies, strict=True):
         assert reply["ok"] != bool(mcp_reply.is_error)
@@ -520,3 +530,41 @@ def test_cli_still_requires_a_terminal(shop, command, args):
     assert "runs only when its input and output are a terminal" in result.stderr
     assert not shop.with_name("audit.jsonl").exists()
     print(f"{command}: exit {result.returncode}, empty stdout, terminal-only refusal.")
+
+
+def test_same_cohort_and_zero_activity_over_editor_and_stdio(shop):
+    from conftest import table_rows
+
+    shop.write_text(shop.read_text().replace("max_rows: 2", "max_rows: 10"))
+    june = """
+        SELECT c.email, SUM(o.total) AS revenue
+        FROM customers c JOIN orders o ON c.id = o.customer_id
+        WHERE o.status = 'delivered' AND o.ordered_on >= DATE '2025-06-01'
+          AND o.ordered_on < DATE '2025-07-01'
+        GROUP BY c.email ORDER BY revenue DESC LIMIT 5
+    """
+    with editor.open_gateway() as gateway:
+        first = gateway.run_query(june)["text"]
+        ranked = table_rows(first)
+        assert [amount for _, amount in ranked] == ["223.03", "198.54", "169.41", "143.27", "64.89"]
+        labels = [label for label, _ in ranked]
+        assert len(set(labels)) == 5 and all(label.startswith("EMAIL_") for label in labels)
+        cohort = ", ".join(f"'{label}'" for label in labels)
+        may = f"""
+            SELECT c.email, COALESCE(SUM(o.total), 0) AS revenue
+            FROM customers c LEFT JOIN orders o ON c.id = o.customer_id
+              AND o.status = 'delivered' AND o.ordered_on >= DATE '2025-05-01'
+              AND o.ordered_on < DATE '2025-06-01'
+            WHERE c.email IN ({cohort}) GROUP BY c.email
+        """
+        second = gateway.run_query(may)["text"]
+    _, results = asyncio.run(_mcp(shop, [("run_query", {"sql": sql}) for sql in (june, may)]))
+    assert all(not result.is_error for result in results)
+    assert table_rows(results[0].content[0].text) == ranked
+    for reply in (second, results[1].content[0].text):
+        rows = table_rows(reply)
+        assert len(rows) == 5 and set(dict(rows)) == set(labels)
+        assert [dict(rows)[label] for label in labels] == ["221.18", "0.00", "0.00", "0.00", "0.00"]
+    entries = [json.loads(line) for line in shop.with_name("audit.jsonl").read_text().splitlines()]
+    assert [e["sql"].strip() for e in entries] == [june.strip(), may.strip()] * 2
+    assert all(e["rewritten_sql"] and TEST_KEY not in str(e) for e in entries)

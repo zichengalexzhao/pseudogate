@@ -72,17 +72,17 @@ class EditorGateway:
     def __init__(self, gateway: _Gateway):
         self.__gateway: _Gateway | None = gateway
 
-    async def tool_specs(self) -> list[dict]:
-        """The JSON tool definitions from the same server that supplies MCP tools/list."""
+    async def tool_specs(self, *, schema_search: bool = False) -> list[dict]:
+        """Keep the v1 argument list unless the client supports optional schema search."""
         if self.__gateway is None:
             raise RuntimeError("The editor gateway is closed.")
-        return _editor_tool_specs(self.__gateway)
+        return _editor_tool_specs(self.__gateway, schema_search=schema_search)
 
     def list_tables(self) -> ToolReply:
         return self._call("list_tables")
 
-    def schema(self) -> ToolReply:
-        return self._call("schema")
+    def schema(self, search: str = "", offset: int = 0) -> ToolReply:
+        return self._call("schema", search, offset)
 
     def describe_table(self, table: str) -> ToolReply:
         return self._call("describe_table", table)
@@ -90,7 +90,7 @@ class EditorGateway:
     def run_query(self, sql: str) -> ToolReply:
         return self._call("run_query", sql)
 
-    def _call(self, tool: str, *args: str) -> ToolReply:
+    def _call(self, tool: str, *args: str | int) -> ToolReply:
         if self.__gateway is None:
             return {"ok": False, "reason": None, "message": "The editor gateway is closed."}
         try:

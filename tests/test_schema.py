@@ -75,12 +75,14 @@ def test_instructions_tell_the_agent_to_start_with_schema():
 @pytest.mark.parametrize("phi", [False, True])
 def test_discovery_guidance_for_large_catalogs_and_follow_ups(phi):
     text = instructions("postgres", phi=phi, large_catalog=True)
-    assert "Start with list_tables, then describe_table." in text[:SELF_CONTAINED_CHARS]
+    assert "Start with schema(search=" in text[:SELF_CONTAINED_CHARS]
     assert 'You can tell the user: "' in text[:SELF_CONTAINED_CHARS]
     assert len(text.split("\n\n")[0]) <= SELF_CONTAINED_CHARS
     assert "Reuse current schema details" in text
     assert "Clarify ambiguous metrics or state filters" in text[:2048]
     assert "offer a supported alternative" in text[:2048]
+    assert "Ask before choosing a business definition" in text[:2048]
+    assert "LEFT JOIN" in text[:2048] and "filters in ON" in text[:2048]
     if not phi:
         assert "Rank by measures, never by tokens." in text[:2048]
         assert "keep all categories by default" in text[:2048]

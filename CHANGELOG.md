@@ -5,6 +5,12 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Agents can search table and column names with `schema(search="customer")` over MCP and the editor gateway. Results include declared keys and omit samples and value hints.
+
+- When a simple preview of a token is refused, the reply can offer a separate query counting distinct whole tokens. The agent decides whether the different metric helps. Follow-up guidance covers ambiguous definitions and people with zero activity.
+
 ### Fixed
 
 - A typed query asking for more rows than the configured limit now respects that limit and reports truncation when more rows exist.

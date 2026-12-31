@@ -456,7 +456,7 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 
 | Tool | What it does |
 | --- | --- |
-| `schema` | Every table in one reply: names, column names and types, token kinds, each part the owner serves beside a token, primary keys, foreign keys, any table note and each column's note cut at 120 characters. A column that comes back as stored also shows its few short values or a date's first and last (see below). No sample rows. At startup the server suggests this tool for up to 200 columns across the catalog. For larger catalogs it suggests `list_tables` followed by `describe_table` |
+| `schema` | Every table in one reply: names, column names and types, token kinds, each part the owner serves beside a token, primary keys, foreign keys, any table note and each column's note cut at 120 characters. A column that comes back as stored also shows its few short values or a date's first and last (see below). No sample rows. At startup the server suggests this tool for up to 200 columns across the catalog. For larger catalogs use `schema(search="customer")` to match a literal part of a table or visible column name, ignoring case. Each page shows up to eight tables, ten columns per table and declared key columns. Use the returned `offset` with the same search. Search reads no sample rows, notes or value hints. Confirm all columns of a composite join |
 | `list_tables` | Tables the agent can read, their descriptions, which columns come back as tokens, which the owner hid, and any part served beside a token (in PHI mode, what each column becomes) |
 | `describe_table` | Columns, types, descriptions, known primary and foreign key columns and three protected sample rows |
 | `run_query` | One read-only `SELECT`, returned as a short table, cut at the row cap with a note |
@@ -486,9 +486,9 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 785 tokens of tool definitions: 3,140 characters of tool names, parameter names and
+- About 774 tokens of tool definitions from 3,095 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
-- About 1960 characters of server instructions.
+- About 2112 characters of server instructions.
 
 A test recomputes these from the server and fails when this list drifts from them.
 
@@ -1792,7 +1792,9 @@ copied without a label on the way in. Label the columns at the source.
 wire. It uses `PSEUDOGATE_SOURCE`, `PSEUDOGATE_CONFIG`, and the same token and database
 settings as the server. An explicit `config=` takes the place of `PSEUDOGATE_CONFIG`.
 No MCP transport starts. Load `await gateway.tool_specs()` inside the context to get
-exactly the four MCP definitions, including their input schemas.
+the four definitions with the original editor v1 arguments. Clients that support
+optional parameters can use `await gateway.tool_specs(schema_search=True)` to
+get the current MCP definitions and call `gateway.schema(search="customer")`.
 
 ```python
 from pseudogate.editor import API_VERSION, CAPABILITIES, open_gateway

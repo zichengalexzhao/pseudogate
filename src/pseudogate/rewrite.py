@@ -321,7 +321,10 @@ def rewrite(
         # A whole row read as one value, as in to_json(c), gets no part: its refusal names the row.
         if not isinstance(found, Column):
             return ""
-        return part_rules.refusal_hint(owners.get(id(found)), found)
+        part = part_rules.refusal_hint(owners.get(id(found)), found)
+        if part or marked or len(sources) != 1:
+            return part
+        return _count_alternative(tree, sources[0], found, catalog)
 
     swaps: list[tuple[exp.Literal, str]] = []
     typed_tokens: list[Column] = []
@@ -1953,6 +1956,31 @@ def _operation(node: exp.Expression, sql: str, dialect: str) -> str:
 
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+
+
+def _count_alternative(tree, source, column: Column, catalog: Catalog) -> str:
+    """Offer a separate metric only for an unfiltered, single-column preview."""
+    node, table = source
+    if not isinstance(tree, exp.Select) or len(tree.expressions) != 1:
+        return ""
+    if any(value and key not in {"expressions", "from_", "from", "distinct"} for key, value in tree.args.items()):
+        return ""
+    if node.parent is None or not isinstance(node.parent, exp.From) or node.parent.parent is not tree:
+        return ""
+    if any(value and key not in {"this", "db", "catalog", "alias"} for key, value in node.args.items()):
+        return ""
+    projection = tree.expressions[0].unalias()
+    if not isinstance(projection, (exp.Substring, exp.Left, exp.Right, exp.SplitPart)):
+        return ""
+    if len(list(projection.find_all(exp.Column))) != 1 or projection.find(exp.Query):
+        return ""
+    # Construct the suggestion from the served identifiers only. No user SQL,
+    # literals or comments are copied into the proposed query.
+    field = exp.column(column.name, quoted=True)
+    count = exp.Count(this=exp.Distinct(expressions=[field]))
+    alternative = exp.select(count).from_(catalog.table_ref(table)).sql(dialect=catalog.dialect)
+    meaning = "whole email addresses" if column.kind == "EMAIL" else "whole protected values"
+    return f" If a different metric helps, this counts distinct {meaning} across the table: {alternative}"
 
 
 def _token_math_message(found: Column | _Row, operation: str) -> str:
