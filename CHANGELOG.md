@@ -5,6 +5,8 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-31
+
 ### Added
 
 - Terminal agents can plan setup, check a connection, read the authorized catalog and run protected SQL using `pseudogate agent`. Sessions send the catalog first and accept JSON lines.

@@ -13,7 +13,8 @@ from pathlib import Path
 
 from . import __version__, discovery
 from .fakes import shown_tokens
-from .gateway import GatewayError
+from .audit import Entry
+from .gateway import GatewayError, STORED_TEXT_NOTE
 
 
 class Parser(argparse.ArgumentParser):
@@ -49,9 +50,12 @@ def request(gateway, item):
             page = gateway.schema(catalog=True, offset=item.get("offset", 0), version=item.get("version", ""))
             return {"ok": True, "catalog": json.loads(page)}
         if op == "query" and item.keys() == {"op", "sql"} and isinstance(item["sql"], str) and item["sql"].strip():
-            result = gateway.query(item["sql"], "run_query", client="terminal")
+            entry = Entry("run_query", item["sql"], "terminal", phi=gateway.phi is not None)
+            result = gateway.query(item["sql"], entry.tool, client=entry.client, entry=entry)
+            notes = [STORED_TEXT_NOTE] if entry.stored_text else []
+            notes.extend(gateway.result_notes(entry, result))
             return dict(ok=True, columns=result.columns, rows=result.rows, truncated=result.truncated,
-                        hidden_groups=result.hidden_groups, bytes_scanned=result.bytes_scanned)
+                        hidden_groups=result.hidden_groups, bytes_scanned=result.bytes_scanned, notes=notes)
     except GatewayError as exc:
         code = exc.reason or ("catalog" if op == "catalog" else "query")
         step = {
@@ -132,7 +136,11 @@ def run(argv, stdin, stdout):
             gateway = build_gateway(args, value_hints=False, demo_folder=Path(folder))
             try:
                 if args.action == "query":
-                    return send(request(gateway, dict(op="query", sql=stdin.read())))
+                    sql = stdin.read()
+                    if not sql.strip():
+                        return send(_error("empty-sql", "Query reads one SELECT as plain SQL on stdin.",
+                                           "Pipe SQL to pseudogate agent query. Use session for JSON lines."))
+                    return send(request(gateway, dict(op="query", sql=sql)))
                 first = request(gateway, dict(op="catalog"))
                 if not first["ok"]:
                     return send(first)

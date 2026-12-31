@@ -106,7 +106,8 @@ The first line contains the authorized catalog. When `complete` is false, reques
 without an offset. The response can say `unchanged`, supply a fresh page or include an
 `update` with a replacement or indexed protection-mode changes for the given base version.
 Reuse a snapshot only within its session. A query returns `columns`, `rows`, `truncated`
-and `hidden_groups`. Decimals, dates and nonfinite floats are strings, binary cells are
+and `hidden_groups`. Read `notes` for qualifications such as the difference between an
+email token and a shared domain. Decimals, dates and nonfinite floats are strings, binary cells are
 base64 objects. Errors include a code, message and next step. The session accepts another
 request after a refusal. Close stdin to finish.
 

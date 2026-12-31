@@ -231,3 +231,13 @@ def test_sqlite_scan_scope_is_per_file(shop, tmp_path, monkeypatch):
     second = parse_args(["--sqlite", str(tmp_path / "other.sqlite")])
     assert cli._detected_path(first) != cli._detected_path(second)
     assert cli._reveal_detected_file(second) == cli._detected_path(second)
+
+
+def test_domain_guidance_distinguishes_labels_and_preserves_other_answers(shop, gateway):
+    note = discovery.DOMAIN_GUIDANCE
+    assert json.loads(gateway.schema(catalog=True))["domain_usage"] == note
+    sql = "SELECT email_domain, count(*) FROM customers GROUP BY email_domain"
+    assert note in gateway.run_query(sql)
+    assert note in terminal("query", *shop[1], data=sql)[1][0]["notes"]
+    assert note not in gateway.run_query("SELECT email FROM customers LIMIT 1")
+    assert terminal("query", *shop[1])[1][0]["error"]["code"] == "empty-sql"
