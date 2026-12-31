@@ -210,10 +210,18 @@ reads a random sample of each column's rows at each start, so which columns it l
 which queries are refused, moves between runs on the same data. Across five runs, same ranged
 from 146 to 167 on DuckDB and from 180 to 221 on Postgres, and refused with a way forward from
 200 to 220 and from 246 to 287; 57 questions on DuckDB and 112 on Postgres took more than one
-class. The baseline holds question 97, which came back changed on Postgres in every run, so
-the run reports it and does not fail on it. The `answer-bench-public` workflow runs it on
-DuckDB and Postgres each week and when started by hand, and keeps the reports as an artifact. A new revision of BIRD
-Mini-Dev needs new pins in `bird.py` and a new baseline.
+class.
+
+Question 97 (`card_games`) came back changed in all five Postgres runs. In [cleaned free
+text](../../README.md#free-text), a lone first or last name intentionally shares its full
+name's token when it matches just one full name in the same cell. That keeps both mentions
+linked, but the bench requires each token to match one exact value. The two spellings alone
+are enough for a changed verdict. Question 97 stays in the run and is reported as changed;
+its existing baseline entry means the run does not fail on it.
+
+The `answer-bench-public` workflow runs the bench on DuckDB and Postgres each week and when
+started by hand, and keeps the reports as an artifact. A new revision of BIRD Mini-Dev needs
+new pins in `bird.py` and a new baseline.
 
 ### What these numbers do not say
 

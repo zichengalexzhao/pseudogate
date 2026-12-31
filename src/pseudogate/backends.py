@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+import zlib
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 
@@ -26,6 +27,7 @@ from .diagnostics import ValidationError
 from .detect import is_json_type
 from .extras import MissingExtra
 from .labels import GENERIC_KIND
+from .pg_grouping import confirm_group_key, group_additions, with_group_additions
 from .refusal import Refused
 from .rewrite import Rewritten, digest_parameter
 from .temporal import TemporalInfinity
@@ -75,7 +77,7 @@ class UnsafeRoleError(RuntimeError):
 
 
 class DatabaseError(Exception):
-    """The database rejected a query; the message is the database's own, except a QueryTimeout's.
+    """A failed database operation, with a message from the database or pseudogate.
 
     ``type_error`` is True when the database could not apply a function, operator,
     comparison or cast to a value of the type it was given, such as year() on text.
@@ -96,6 +98,10 @@ class DatabaseError(Exception):
         self.type_error = type_error
         self.missing_column = missing_column
         self.editor_code = editor_code
+
+
+class RewordedDatabaseError(DatabaseError):
+    """Fixed wording from pseudogate that contains no part of the database's message text."""
 
 
 class PostgresLimitsError(DatabaseError):
@@ -293,10 +299,14 @@ def _sample_sql(
         cells.append(cell)
     if cell_chars:
         cells = [exp.Substring(this=c, start=exp.Literal.number(1), length=exp.Literal.number(cell_chars)) for c in cells]
+    seed = zlib.crc32(f"{table.schema}\0{table.name}".encode()) if spread and not newest else None
     query = exp.select(*cells)
     ref = exp.Table(this=exp.to_identifier(table.name, quoted=True), db=exp.to_identifier(table.schema, quoted=True))
     if percent is not None:
-        ref.set("sample", exp.TableSample(method=exp.var("SYSTEM"), percent=exp.Literal.number(repr(percent))))
+        ref.set("sample", exp.TableSample(
+            method=exp.var("SYSTEM"), percent=exp.Literal.number(repr(percent)),
+            seed=exp.Literal.number(seed) if seed is not None else None,
+        ))
     query = query.from_(ref)
     key = _row_key(table)
     if newest and key:
@@ -306,15 +316,34 @@ def _sample_sql(
         # order is NULLS FIRST, and Postgres then sorts every row instead.
         ordered = exp.Ordered(this=exp.column(key, quoted=True), desc=True, nulls_first=dialect == "postgres")
         return query.order_by(ordered).limit(rows).sql(dialect=dialect)
-    if spread and dialect in ("postgres", "mysql"):
-        # MySQL has no TABLESAMPLE, so its spread sample sorts by a random number, as a Postgres
-        # view's does.
-        query = query.order_by(exp.Rand()).limit(rows)
-        return query.sql(dialect=dialect)
-    sql = query.sql(dialect=dialect)
+    if seed is not None:
+        return _spread_sample_sql(query, rows, dialect, seed)
     if spread:
-        return f"{sql} USING SAMPLE reservoir({int(rows)} ROWS)"
+        return query.order_by(exp.Rand()).limit(rows).sql(dialect=dialect)
     return query.limit(rows).sql(dialect=dialect)
+
+
+def _spread_sample_sql(query: exp.Select, rows: int, dialect: str, seed: int) -> str:
+    # A seeded RNG still assigns different draws when a plan reads rows in a different order.
+    # Number only identical sampled tuples together, so each copy gets its own chance without
+    # needing a row ID (which a view may not have) or reading any extra columns.
+    names = [f"cell_{i}" for i in range(len(query.expressions))]
+    query.set("expressions", [exp.alias_(cell, name) for cell, name in zip(query.expressions, names)])
+    cells = ", ".join(names)
+    if dialect == "postgres":
+        key = f'CAST(ROW({cells}) AS TEXT) COLLATE "C"'
+        priority = f"pg_catalog.hashtextextended(sample_key || ':' || occurrence, {seed})"
+    elif dialect == "mysql":
+        # A fixed-width key avoids collation or long-sort-key limits on the sampled cells.
+        key = f"SHA2(JSON_ARRAY({cells}), 256)"
+        priority = f"SHA2(CONCAT(sample_key, ':', occurrence, ':{seed}'), 256)"
+    else:
+        key = f"CAST(to_json(ROW({cells})) AS VARCHAR)"
+        priority = f"hash(sample_key, occurrence, {seed})"
+    return f"""SELECT {cells} FROM (
+    SELECT {cells}, sample_key, ROW_NUMBER() OVER (PARTITION BY sample_key) AS occurrence
+    FROM (SELECT {cells}, {key} AS sample_key FROM ({query.sql(dialect=dialect)}) AS sample_cells) AS sample_keys
+) AS sample_rows ORDER BY {priority}, sample_key, occurrence LIMIT {int(rows)}"""
 
 
 class _Deadline:
@@ -820,10 +849,34 @@ class PostgresBackend:
         with self._lock:
             started = time.monotonic()
             try:
+                conn = self._open()
                 # RawCursor sends the SQL with $1 placeholders as is and the pads, and a keyword
                 # search's digests, as bind parameters, so the SQL text never carries them.
-                with self._transaction_cursor(self._open(), self.timeout, raw=True) as cursor:
-                    cursor.execute(query.sql, params)
+                with self._transaction_cursor(conn, self.timeout, raw=True) as cursor:
+                    sql = query.sql
+                    probed = False
+
+                    def confirm(table: Table, keys: list[str], dependent: str) -> str | None:
+                        nonlocal probed
+                        probed = True
+                        errors = self._psycopg.errors
+                        try:
+                            # A proof error must not abort the original query's transaction.
+                            with conn.transaction():
+                                self._set_query_budget(conn, started)
+                                return confirm_group_key(cursor, table, keys, dependent)
+                        except (errors.GroupingError, errors.UndefinedTable, errors.UndefinedColumn,
+                                errors.InsufficientPrivilege):
+                            return None
+
+                    additions = group_additions(sql, query.tables, confirm)
+                    if additions:
+                        sql = with_group_additions(sql, additions)
+                        logged = query.log_sql or query.sql
+                        query.log_sql = sql if logged == query.sql else with_group_additions(logged, additions)
+                    if probed:
+                        self._set_query_budget(conn, started)
+                    cursor.execute(sql, params)
                     columns = [d.name for d in cursor.description]
                     types = [d.type_code for d in cursor.description]
                     if query.json_key_columns:
@@ -886,13 +939,12 @@ class PostgresBackend:
         """Rows of the given columns, raw: the first ones, with ``spread`` ones from across the
         table, or with ``newest`` the last ones by primary key.
 
-        A spread sample of a table reads about SAMPLE_PAGES_PER_ROW pages per row asked, picked
-        at random with TABLESAMPLE SYSTEM, and takes its rows at random from those pages. A
-        view cannot take TABLESAMPLE, and pages of deleted rows can leave the sample short,
-        so then every row is sorted by a random number instead, which reads the whole table.
-        A newest sample never does: a table without a one-column integer primary key gives the
-        rows of its TABLESAMPLE pages, however few, and a view its first rows. ``capped_query``
-        matters only on BigQuery.
+        A spread sample reads about SAMPLE_PAGES_PER_ROW pages per row asked, picked with
+        repeatable TABLESAMPLE SYSTEM, then ranks rows at a stable pseudorandom priority.
+        A view cannot take TABLESAMPLE, and pages of deleted rows can leave the sample short,
+        so those cases rank every row instead. A newest sample never does: a table without a
+        one-column integer primary key gives rows from randomly selected pages, however few,
+        and a view its first rows. ``capped_query`` matters only on BigQuery.
         """
         keyed = newest and _row_key(table) is not None
         with self._lock:
@@ -902,7 +954,10 @@ class PostgresBackend:
                     percent = self._sample_percent(cursor, table, rows) if (spread or newest) and not keyed else None
                     if percent is not None:
                         cursor.execute(
-                            _sample_sql(table, columns, rows, self.dialect, spread=True, cell_chars=cell_chars, percent=percent)
+                            _sample_sql(
+                                table, columns, rows, self.dialect, spread=True, newest=newest,
+                                cell_chars=cell_chars, percent=percent,
+                            )
                         )
                         found = cursor.fetchall()
                         if newest or len(found) >= rows or percent >= 100:
@@ -917,6 +972,13 @@ class PostgresBackend:
                 raise DatabaseError(str(error).strip()) from None
             finally:
                 self._end_transaction()
+
+    def _set_query_budget(self, conn, started: float) -> None:
+        remaining = self.timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            raise QueryTimeout(self.timeout)
+        conn.execute("SELECT pg_catalog.set_config('statement_timeout', %s, true)",
+                     [str(_milliseconds(remaining))], prepare=False)
 
     def _timed_out(self, error, started: float) -> bool:
         # An administrator's cancel gives 57014 too, so only a statement that ran the whole
@@ -1414,13 +1476,17 @@ class MySQLBackend:
             missing = MissingColumn(found["name"], found["qualifier"])
         message = MYSQL_QUOTED_SQL.sub("", message).strip()
         if MYSQL_PAD_TEXT.search(message):
-            message = (
-                f"{self.product} error {code} (details withheld because they quote the SQL that computes "
-                "tokens). Token columns hold text, so a cast or arithmetic on one is a likely cause."
+            notice = (
+                "(details withheld because they quote the SQL that computes tokens). "
+                "Token columns hold text, so a cast or arithmetic on one is a likely cause."
             )
         elif MYSQL_DIGEST_TEXT.search(message):
-            message = f"{self.product} error {code} (details withheld because they quote the SQL of a keyword search)."
-        return DatabaseError(message, missing_column=missing)
+            notice = "(details withheld because they quote the SQL of a keyword search)."
+        else:
+            return DatabaseError(message, missing_column=missing)
+        # A driver error with no numeric code can have message text as its first argument.
+        number = f" {code}" if type(code) is int else ""
+        return RewordedDatabaseError(f"{self.product} error{number} {notice}", missing_column=missing)
 
     def close(self) -> None:
         self.end_hints()

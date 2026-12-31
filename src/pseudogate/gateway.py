@@ -18,7 +18,7 @@ from . import parts as part_rules
 from . import groups as group_rules
 from . import phi as phi_rules
 from .audit import AuditLog, Entry, token_kinds
-from .backends import QUERY_CANCELED, DatabaseError, MissingColumn, QueryTimeout, Result, human_bytes
+from .backends import QUERY_CANCELED, DatabaseError, MissingColumn, QueryTimeout, Result, RewordedDatabaseError, human_bytes
 from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table, ascii_lower
 from .config import DEFAULT_MAX_ROWS, DEFAULT_SEARCH_ROWS
 from .detect import JSON_KEYS, is_nested_type, is_text_type
@@ -694,17 +694,19 @@ class Gateway:
                 )
                 if answer:
                     raise GatewayError(self._checked(answer), sqlstate=error.sqlstate) from None
-            message = without_quoted_sql(str(error))
-            if self.phi:
-                # The database can quote the SQL it ran, which holds keyed tokens, or a text cell.
-                if self.phi_cleaner:
-                    try:
-                        message = self.phi_cleaner.clean_text(message, PERSONAL_MARK)
-                    except Exception:
-                        message = "(details withheld because pseudogate could not clean the free text in them)"
-                message = self.phi.fakes.swap_text(message)
-            else:
-                message = self._clean_error(message, cleaner)
+            message = str(error)
+            if not isinstance(error, RewordedDatabaseError):
+                message = without_quoted_sql(message)
+                if self.phi:
+                    # The database can quote the SQL it ran, which holds keyed tokens, or a text cell.
+                    if self.phi_cleaner:
+                        try:
+                            message = self.phi_cleaner.clean_text(message, PERSONAL_MARK)
+                        except Exception:
+                            message = "(details withheld because pseudogate could not clean the free text in them)"
+                    message = self.phi.fakes.swap_text(message)
+                else:
+                    message = self._clean_error(message, cleaner)
             failure = GatewayError(
                 self._checked(f"The database rejected the query: {message}"),
                 sqlstate=error.sqlstate, editor_code=error.editor_code,

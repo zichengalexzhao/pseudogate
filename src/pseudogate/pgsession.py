@@ -24,6 +24,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import ParseError, TokenError
+from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.tokens import TokenType
 
 from .audit import Entry
@@ -361,7 +362,7 @@ class Session:
         """The type Postgres would give each parameter the client left untyped, where it can be told.
 
         A parameter compared with a served column takes the column's type, one in a cast the
-        cast's type, one in LIMIT or OFFSET bigint. pgjdbc sends a date with no type and its
+        cast's type, one in LIMIT, OFFSET or FETCH bigint. pgjdbc sends a date with no type and its
         zone offset, which DuckDB refuses as text but reads as a date.
         """
         dialect = self._dialect(prepared)
@@ -369,20 +370,33 @@ class Session:
         if tree is None:
             return {}
         catalog = self.gateway.catalog
-        tables = {}
-        for node in tree.find_all(exp.Table):
-            table = catalog.resolve(node)
-            if table is not None:
-                tables[normalize(node.args["alias"].this if node.alias else node.this, dialect)] = table
+        # Resolve each SELECT independently. An alias or CTE in the inner
+        # query must not overwrite the outer query's source with the same name.
+        scopes = {id(scope.expression): scope for scope in traverse_scope(tree)}
 
         def column_type(column: exp.Column) -> int | None:
             if not isinstance(column.this, exp.Identifier):
                 return None
-            if column.table:
-                table = tables.get(normalize(column.args["table"], dialect))
-                candidates = [table] if table is not None else []
-            else:
-                candidates = list({id(t): t for t in tables.values()}.values())
+            scope = scopes.get(id(column.find_ancestor(exp.Select)))
+            qualifier = normalize(column.args["table"], dialect) if column.table else None
+            candidates = []
+            while scope is not None:
+                for alias, source in scope.sources.items():
+                    if qualifier and normalize(alias, dialect) != qualifier:
+                        continue
+                    if not isinstance(source, exp.Table):
+                        # Derived columns may have different types from their inputs.
+                        if qualifier:
+                            return None
+                        continue
+                    table = catalog.resolve(source)
+                    if table is None and qualifier:
+                        return None
+                    if table is not None:
+                        candidates.append(table)
+                if candidates or not qualifier:
+                    break
+                scope = scope.parent
             name = normalize(column.this, dialect)
             oids = {
                 served_column_oid(catalog.dialect, c)
@@ -399,15 +413,16 @@ class Session:
             oid = None
             if isinstance(parent, exp.Cast):
                 oid = _CAST_OIDS.get(parent.to.this)
-            elif isinstance(parent, (exp.Limit, exp.Offset)):
+            elif isinstance(parent, (exp.Limit, exp.Offset, exp.Fetch)):
                 oid = 20
             elif isinstance(parent, _COMPARISONS):
                 other = parent.expression if parent.this is node else parent.this
                 oid = column_type(other) if isinstance(other, exp.Column) else None
             elif isinstance(parent, (exp.Between, exp.In)) and parent.this is not node and isinstance(parent.this, exp.Column):
                 oid = column_type(parent.this)
-            if oid is not None:
-                found.setdefault(number, oid)
+            if oid is not None and 1 <= number <= len(prepared.param_oids) and not prepared.param_oids[number - 1]:
+                if found.setdefault(number, oid) != oid:
+                    raise PgError("42P08", f"inconsistent types deduced for parameter ${number}; specify its type")
         return found
 
     def _parameter_count(self, prepared: Prepared) -> int:

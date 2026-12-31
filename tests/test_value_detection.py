@@ -17,8 +17,8 @@ Intent (the approved plan's part "check on demand"): a run_query or describe_tab
 table not yet checked moves it to the front of the scan and waits up to 15 seconds for its
 check, and only then is refused, saying how many tables are left and roughly how long. Nothing
 is served before its check, and a table whose check fails stays closed. On Postgres a table is
-sampled with TABLESAMPLE SYSTEM, and a view, or a sample that comes back short, by sorting every
-row by a random number.
+sampled with TABLESAMPLE SYSTEM, and a view, or a sample that comes back short, by ranking every
+row.
 
 Intent (a reported crash): a server whose MCP client closes the session while the value scan is
 still running exits cleanly, without "libblis: Aborting." or an abort signal. Closing stops the
@@ -888,23 +888,28 @@ def _sampled_table(backend, name: str):
 
 def test_postgres_samples_a_table_with_tablesample_from_a_small_share_of_its_pages(sampled_schema):
     backend, pages, _, recorded = sampled_schema
-    rows = backend.sample(_sampled_table(backend, "events"), ["contact"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS)
+    table = _sampled_table(backend, "events")
+    rows = backend.sample(table, ["id", "contact"], SAMPLE_ROWS, spread=True)
     [(query, blocks)] = recorded("events")
     assert "TABLESAMPLE SYSTEM" in query
     assert blocks < pages / 4  # about 100 of the table's pages, not all of them
-    assert len(rows) == SAMPLE_ROWS and all("@example." in contact for (contact,) in rows)
+    assert len(rows) == SAMPLE_ROWS and all("@example." in contact for _, contact in rows)
+    assert rows == backend.sample(table, ["id", "contact"], SAMPLE_ROWS, spread=True)
+    print(f"Postgres page sample: read {blocks} of {pages} blocks; the same 20 row IDs replayed in order")
 
 
 def test_postgres_samples_a_view_and_a_short_sample_by_sorting_every_row(sampled_schema):
     backend, pages, first_ten, recorded = sampled_schema
     rows = backend.sample(_sampled_table(backend, "events_view"), ["contact"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS)
     [(query, blocks)] = recorded("events_view")
-    assert "TABLESAMPLE" not in query and "ORDER BY RANDOM()" in query
-    assert blocks >= pages  # the random sort reads the whole table under the view
+    assert "TABLESAMPLE" not in query
+    assert blocks >= pages
     assert len(rows) == SAMPLE_ROWS
+    assert rows == backend.sample(_sampled_table(backend, "events_view"), ["contact"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS)
     rows = backend.sample(_sampled_table(backend, "sparse"), ["contact"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS)
     assert sorted("TABLESAMPLE" in query for query, _ in recorded("sparse")) == [False, True]
     assert sorted(contact for (contact,) in rows) == first_ten
+    assert rows == backend.sample(_sampled_table(backend, "sparse"), ["contact"], SAMPLE_ROWS, spread=True, cell_chars=CELL_CHARS)
 
 
 def test_postgres_samples_the_newest_rows_by_primary_key_and_never_sorts_a_whole_table(sampled_schema):

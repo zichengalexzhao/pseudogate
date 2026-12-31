@@ -170,7 +170,8 @@ def make_receipt(entry: Entry, *, catalog: bool, code: str | None, cleans_all_te
         for key in ("accessed_tables", "accessed_columns", "protections"):
             receipt[key] = _available([])
     elif all(completed for _, completed in entry.executions):
-        executed = [_sql_shape(query.sql) for query, _ in entry.executions]
+        # Postgres records grouping additions in log_sql, whose literal substitutions preserve SQL shape.
+        executed = [_sql_shape(query.log_sql or query.sql) for query, _ in entry.executions]
         receipt["executed_sql"] = _available(executed) if all(executed) else _unavailable("withheld")
         if len(entry.executions) == 1:
             query = entry.executions[0][0]

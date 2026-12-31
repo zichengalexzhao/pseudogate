@@ -579,7 +579,11 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   query as a typed value and checked like one, so comparing it with a personal column is
   refused too. That holds on MySQL, MariaDB and BigQuery as well, whose SQL has no `$1`. A parameter
   the client sends without a type takes the type Postgres would give it: the column it is
-  compared with, its cast, or `bigint` in `LIMIT`. A date or timestamp sent with a zone
+  compared with, its cast, or `bigint` in `LIMIT`, `OFFSET` or `FETCH`.
+  If uses of the same untyped parameter imply conflicting types, specify a type or
+  use separate parameters. DuckDB reads offset-free `timestamptz` binds in UTC.
+  Numeric binds that exceed DuckDB's exact decimal precision can be refused.
+  A date or timestamp sent with a zone
   offset, as pgjdbc sends dates, is read as Postgres reads it. On MySQL and MariaDB, which have
   no zoned time, a `timestamptz` parameter is written as its UTC time, a `uuid` or `json`
   one as text, and an array parameter is refused. A `$1` in a query sent without bound
@@ -889,12 +893,12 @@ addresses and phone numbers by the fixed patterns listed under Free text, and no
 `detect: values` without them keeps pseudogate from serving the database, and it says what
 to install. To skip the startup value scan, set `detect: names`.
 
-For each table it samples 20 rows into memory, spread through the table. On DuckDB it uses
-`USING SAMPLE`. On Postgres it picks about 100 pages of a table with `TABLESAMPLE SYSTEM`
-and takes 20 rows from them at random; a view, or a table whose sample comes back short
-because most of its rows were deleted, is sampled with `ORDER BY random() LIMIT 20`, which
-reads all of it. MySQL and MariaDB have no `TABLESAMPLE`, so there every table is sampled
-with `ORDER BY RAND() LIMIT 20`, which also reads all of it. On BigQuery it reads the first
+For each table it samples 20 rows into memory, spread through the table. DuckDB, Postgres,
+MySQL and MariaDB rank rows with a repeatable pseudorandom order, so a fresh scan of unchanged
+rows picks the same sample. On Postgres the scan first picks about 100 pages of a table with
+`TABLESAMPLE SYSTEM REPEATABLE`; it ranks every row for a view or when the page sample comes
+back short. A change to a Postgres table's storage layout can change which pages are picked.
+DuckDB, MySQL and MariaDB rank rows across the whole table. On BigQuery it reads the first
 10 rows and the last 10 through the table data API, which bills no bytes; rows added later
 usually sit at the end. A table whose rows cannot be read, such as a BigQuery view, is
 skipped and logged. It checks only unlabelled text and JSON columns that you have not listed
@@ -987,11 +991,10 @@ text columns and 1,000 rows each is ready to serve in 0.9 seconds and fully chec
 29; the second start takes 1.6. Without the extra there is no model to load, and the fixed
 patterns are quick: the demo shop is ready in 0.2 seconds, as with no scan, and fully checked
 0.03 seconds later, and the 200 tables are fully checked in 0.6 seconds. On Postgres, a
-table's sample reads about 100 pages (800 kB) whatever its size: on a made-up table of 3
-million rows (317 MB, 40,576 pages) it took under 20 milliseconds, where sorting the whole
-table by `random()` read every page and took about 1 second. A Postgres view is still read whole, and on DuckDB the spread sample
-reads each whole table, so a view over a large join or a very large DuckDB table can hit
-`query_timeout` (30 seconds by default). The scan then checks the table's first rows instead,
+table's spread sample reads about 100 pages (800 kB) unless it comes back short. A Postgres
+view is read whole, as is each table on DuckDB, MySQL and MariaDB. A spread sample over a
+large join or a very large table can hit `query_timeout` (30 seconds by default). The scan
+then checks the table's first rows instead,
 and skips the table only when those also take longer, as for a view that aggregates a large
 join; label its columns, or list them under `public:`.
 
@@ -2764,7 +2767,8 @@ those are installed, and skip those checks when not. Optional suites:
   load the demo clinic into a `clinic` schema there and drop it when they end. The answer
   bench's public-run tests load a made-up pottery club into an `answer_bench_bird` schema
   there, read by a role `pseudogate_answer_bench_bird` with a password made for the run, and
-  drop both when they end. The catalog
+  drop both when they end. The primary-key grouping tests create and drop a
+  `pk_group_repro` schema for a made-up stockroom. The catalog
   reload tests create and drop the tables `refunds`, `gift_cards`, `gift_card_uses` and
   `gift_wraps` in the default schema and `charts`, `chart_visits`, `chart_scans` and
   `chart_requests` in `clinic`, add, rename and drop columns of `orders` and
@@ -2787,10 +2791,11 @@ those are installed, and skip those checks when not. Optional suites:
   works). The tests load the demo tables, and two copies of `orders` partitioned by
   `customer_id` ranges and by load day, into `PSEUDOGATE_TEST_BIGQUERY_DATASET`
   (default `pseudogate_demo`), create a view `order_tickets` over `orders` there, and leave
-  the dataset in place for the next run. They use
+  the dataset in place for the next run. The token-preview test uses a fresh dataset for just
+  `customers` and `orders`, then deletes it and checks that it is gone. The tests use
   Application Default Credentials, or an access token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
 
-The leak fuzzer, `tests/test_leak_fuzz.py`, generates SELECT statements over the demo shop and clinic from a grammar and runs them through the gateway in four setups (name rules only, value detection, strict and PHI mode). It fails on a raw value of a column the setup tokenizes or withholds, on anything but a refusal raised by the gateway, and on a refusal with no reason code, and prints the seed and a minimized statement. The default run uses a fixed seed and 2,000 statements on DuckDB. Set `PSEUDOGATE_FUZZ_SEED`, `PSEUDOGATE_FUZZ_COUNT` and `PSEUDOGATE_FUZZ_BACKENDS` (`duckdb`, `postgres`, `mysql`, comma-separated) to run another seed or database; the weekly `leak-fuzz` workflow draws a fresh seed and prints it in its log.
+The leak fuzzer, `tests/test_leak_fuzz.py`, generates SELECT statements over the demo shop and clinic from a grammar and runs them through the gateway in four setups (name rules only, value detection, strict and PHI mode). It fails on a raw value of a column the setup tokenizes or withholds, on anything but a refusal raised by the gateway, and on a refusal with no reason code, and prints the seed and a minimized statement. A separate seeded stream checks exact whole-token answers and public cells for the shop previews, refusals before database calls, and names or email fragments in replies, errors and audit lines. The default run uses a fixed seed and 2,000 grammar statements on DuckDB. Set `PSEUDOGATE_FUZZ_SEED`, `PSEUDOGATE_FUZZ_COUNT` and `PSEUDOGATE_FUZZ_BACKENDS` (`duckdb`, `postgres`, `mysql`, `mariadb`, comma-separated) to run another seed or database; the weekly `leak-fuzz` workflow draws a fresh seed and prints it in its log.
 
 The PHI accuracy bench measures, for each of the 18 Safe Harbor identifier kinds, how many
 identifiers free-text cleaning leaves raw in text and JSON, on public synthetic health records
