@@ -5,6 +5,8 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-30
+
 ### Fixed
 
 - DuckDB DATE and TIMESTAMP infinities remain distinct from finite dates and NULL in query results, schema ranges, MCP replies and PostgreSQL text and binary results.
