@@ -104,9 +104,46 @@ data loss, extra rows and incorrect amounts. Move a confirmed agent-facing
 regression into a patch as soon as it is understood. The feature release can
 proceed while unrelated client compatibility work continues.
 
+## 0.7.1 — Shipped
+
+Repeatable detection, database and parameter fixes, clearer refusals and owner-enabled
+email domains shipped in 0.7.1.
+
+## 0.8.0 — An agent can get to a correct answer on its own
+
+After the owner grants access, an agent should be able to find, install, configure
+and verify Gateway, understand the authorized schema and answer a question. Test
+whether agents choose this path even when the question never mentions privacy.
+
+### P0 — Setup and querying
+
+- Provide machine-readable setup, connection checks and next steps. Keep credentials
+  and access decisions with the owner. Never request secrets in chat.
+- Give terminal agents structured results and errors and a persistent session.
+  Keep existing MCP clients working. Deliver the complete authorized catalog at
+  startup, with exhaustive paging and explicit status when it cannot fit.
+- Add a native SQLite file source with read-only execution, keys, tokenization,
+  protected values and the same discovery contract. Document unsupported features.
+
+### P1 — Recovery and measurement
+
+- Explain SQL and policy failures with factual retry steps and authorized fields.
+  Point to enabled parts where applicable. Preserve the question and policy.
+- Reuse versioned catalogs, measure compact updates and invalidate on schema or
+  access changes. Avoid repeated discovery and sampling. The owner defines business
+  terms and the agent picks tables and joins.
+- Compare fresh agents with direct SQL across industries, schemas and engines.
+  Measure voluntary choice, installation, connection, first correct protected answer
+  in under five minutes, recovery, accuracy, policy checks, calls and actual context
+  tokens. Keep the 0.7 validation targets above and report missing measurements.
+
+### P2 — Client coverage
+
+Evaluate Codex, Claude Code, Cursor, Gemini CLI and terminal-only installs by
+demand. Defer dedicated trace connectors, dashboards and semantic inference.
+
 ## Later releases
 
-- **0.8** — Add SQLite and more agent client installs, guided by user demand.
 - **0.9** — Test recovery, performance and policy behavior under sustained use.
 - **1.0** — Stabilize the MCP contract, configuration keys, token format and
   refusal reasons.
