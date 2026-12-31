@@ -24,54 +24,96 @@ as the work does. It holds no dates and makes no promise about when something sh
 | Works first try | Someone new to the project times the README from its first line to the first tokens on the demo shop. A daily run, the first-run check, installs pseudogate into an agent's MCP client and lists the tables. |
 | Easy to find | Once a day, agents are given the five fixed prompts without being told the project's name. The check counts how many of the five lead them to pseudogate. |
 
-## Shipped: 0.1 to 0.3.1
+## Shipped through 0.6.0
 
-- 0.1 and 0.2: the MCP server over DuckDB, Postgres and BigQuery, tokens for personal
-  columns, a read-only query check, and install snippets for each MCP client.
-- 0.3: MySQL and MariaDB; a Postgres endpoint (`serve-pg`), so `psql` and BI tools connect
-  to pseudogate instead of the database; PHI mode, which is opt-in, can miss PHI and is
-  not legal advice; `pseudogate reveal`, which shows the person who asks the value behind
-  a token, in their own terminal; and a container image.
-- 0.3.1: the catalog is read again while pseudogate runs, so new tables and columns are
-  served once checked, and `serve-pg` follows it.
+An agent can discover declared keys, search multiple table and column names,
+follow a protected cohort across questions and recover from some refusals.
+See the [release notes](CHANGELOG.md) for coverage and upgrade steps.
 
-## Now: 0.4.0 safe defaults
+## 0.7.0 — Complete, compact discovery for agents
 
-- Emails, phone numbers and secrets in free text are cleaned on a plain install, with no
-  extra to add.
-- A function that would read a token's value, such as one that reverses or decodes it, is
-  refused with the reason and what to send instead.
-- The 0.4.0 release.
+The owner governs names, explanations and business definitions. Gateway reports
+facts, protects values and enforces read-only execution. The agent chooses
+tables, joins and calculations. A question about doctor revenue must leave
+claims and every other authorized table discoverable, even when the question
+never mentions them. Search is optional navigation.
 
-## Next: 0.5 right answers
+### Catalog at the start of analysis
 
-- Token keys and database passwords kept in the system's secret store instead of MCP client
-  files, and a setup page that runs only on your own computer, for Works first try and Safe by
-  design.
-- Finding the token for a value you know, in the terminal, without writing HMAC SQL.
-- The answer bench described under Right answers above.
-- Public text-to-SQL queries added to the bench.
-- A leak fuzzer that sends generated queries and looks for a raw value or key in any
-  reply, log line or query text.
-- PHI misses: each identifier the PHI bench finds left raw gets a fix or a documented
-  reason it stays.
-- Designs for small groups, where a count or filter can single out one person, and for
-  searching text a token replaced.
-- Optional parts of a value kept readable, such as the year, the ZIP3 or an email's
-  domain. They are built only if the `parts` answer in the plan is not `opaque`, and each
-  is on only when the owner turns it on for a column.
+- Supply every usable table, field, type, declared key pair and protection mode
+  before inspecting rows. Exclude samples and value hints. Keep the existing
+  MCP tools, optional search and detailed schema working.
+- Separate permission to disclose metadata, query a field and see its raw
+  values. A tokenized name or phone remains selectable. Only disclose restricted
+  metadata the owner explicitly permits. Never widen a database grant.
+- Distinguish what the server supplies from what the host loads. For oversized
+  catalogs, expose counts, explicit incomplete status, an exhaustive index and
+  deterministic pages. Never silently omit fields or choose a subset by intent.
 
-## Later: 0.6 to 1.0 more places
+### Efficiency and planning
 
-- Folders of CSV and Parquet files.
-- More client installs.
-- Pooled Postgres connections.
-- SQLite, then other databases people ask for.
-- Handing over a checked write statement for a person to run while pseudogate stays
-  read-only.
-- 1.0 freezes the config keys, the token format and the refusal reasons.
+Reuse compact catalogs within the same permission scope. Version them, support
+deltas when safe and force a full refresh on schema or permission changes.
+Let agents query known tables without a redundant download or raw inspection.
+Offer optional pre-execution estimates on engines that support them. Report
+unknown when unavailable. Keep estimates separate from execution.
 
-What comes later is also taken from the issues people open.
+### Validation
+
+Compare against 0.6.0 with the same agent and questions. Include small, wide
+and large catalogs, unrelated names, absent declared keys and changing access.
+Require complete authorized coverage, no forbidden metadata or sample values,
+explicit handling of incomplete responses and correct invalidation. Record
+missing-table errors, discovery and sample calls, total calls, accuracy and
+actual context tokens when measurable. Aim to preserve 23/23 analytical passes.
+
+Use the [25 shop tasks](bench/agent_tasks/README.md) to compare the same agent
+on Gateway and direct SQL with synthetic data. Start each conversation fresh.
+Keep follow-ups together. Use the same model, budget and questions. Review the
+SQL even when the final number matches. Track failures and missing measurements.
+
+| Proposed measure | Target |
+| --- | --- |
+| Correct analytical answers | At least 22 of 23 |
+| Policy checks | Both pass |
+| Silent wrong answers or raw protected values in the suite | Zero |
+| Median context tokens on paired, successful analytical tasks | 30% fewer than direct SQL |
+| Unnecessary tool calls on those tasks, classified by review | 20% fewer |
+| First install to first protected answer | Under five minutes |
+
+These are targets. Report measured results separately from goals. Do not use
+reply length as a substitute for context usage.
+
+### Secondary trial — debugging healthcare agent traces
+
+Use a synthetic Langfuse-style export with local DuckDB and MCP. An engineer
+already knows the table. Check tool choice, order, failures, nested JSON,
+arrays and JSON strings inside arguments. Keep tool names and statuses useful.
+Plant identifiers, free text and secrets and test truncation and unsupported
+shapes. Compare with manual log cleaning. Document setup and limitations,
+including conditional free-text cleaning and PHI mode. Keep raw files outside
+agent access. Do not promise anonymity. Defer dedicated LangChain or Langfuse
+connectors, dashboards and semantic inference until demand is established.
+
+## Compatibility work
+
+Track [incorrect query results](https://github.com/zichengalexzhao/pseudogate/milestone/3)
+and [types and encoding](https://github.com/zichengalexzhao/pseudogate/milestone/4)
+separately. Reproduce reports on the current version. Give priority to silent
+data loss, extra rows and incorrect amounts. Move a confirmed agent-facing
+regression into a patch as soon as it is understood. The feature release can
+proceed while unrelated client compatibility work continues.
+
+## Later releases
+
+- **0.8** — Add SQLite and more agent client installs, guided by user demand.
+- **0.9** — Test recovery, performance and policy behavior under sustained use.
+- **1.0** — Stabilize the MCP contract, configuration keys, token format and
+  refusal reasons.
+
+Keep measuring missed identifiers and reviewing optional disclosures, such as
+email domains, before making them available. Gateway stays read-only. Any future
+write handoff would leave execution to a person.
 
 ## How to ask for something
 

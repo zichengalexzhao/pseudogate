@@ -1,11 +1,10 @@
 """Find personal data in free text and replace it with tokens.
 
 The gateway uses it to give each name, email address and phone number the token the same
-value gets in a labeled column, and to tokenize street addresses, card numbers, IP addresses
-and secrets as well. ``pseudogate suggest`` and value detection use its name, email and phone
-finder. Presidio runs in this process on rows already read, so no text goes to a service.
-Without the presidio extra, PatternDetector finds email addresses, phone numbers, card
-numbers and IP addresses by fixed patterns instead, and no names.
+value gets in a labeled column. It also tokenizes street addresses, card numbers, IP addresses,
+secrets, and birth dates and IDs with explicit cues. ``pseudogate suggest`` and value detection
+use its name, email and phone finder. Presidio runs on rows already read, so no text goes to a
+service. Without the presidio extra, the cleaner uses only fixed patterns and finds no names.
 """
 
 from __future__ import annotations
@@ -18,12 +17,14 @@ import json
 import re
 import threading
 from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass
+from decimal import Decimal
 
 from .backends import Result
-from .detect import SECRET_FIELDS
+from .detect import SECRET_FIELDS, kind_for_name
 from .extras import NLP_MODEL, MissingExtra
-from .tokens import TOKEN_IN_TEXT, TokenKey
+from .tokens import TOKEN_IN_TEXT, TOKEN_PATTERN, TokenKey
 
 # Presidio entity name -> token kind: what suggest and value detection look for.
 ENTITY_KINDS = {"PERSON": "PERSON", "EMAIL_ADDRESS": "EMAIL", "PHONE_NUMBER": "PHONE"}
@@ -47,17 +48,26 @@ MAX_CELL_CHARS = 200_000
 WITHHELD = "[withheld: text too long to clean]"
 # Texts whose spans are kept, by hash, so text repeated across rows, such as a system prompt, is read once.
 CACHE_ENTRIES = 4096
-# What cleaning replaces without the presidio extra: PatternDetector's kinds and the _PATTERNS below.
-PATTERN_FINDS = "email addresses, phone numbers, card numbers, IP addresses, street addresses and secrets"
+PATTERN_FINDS = (
+    "email addresses, phone numbers, card numbers, IP addresses, street addresses, secrets, "
+    "and birth dates and IDs with explicit cues"
+)
 # What the agent and the owner are told when PatternDetector cleans text.
 NAMES_NEED_PRESIDIO = (
-    "Names inside text are found only with the presidio extra, which this server runs without, so a name in "
-    f"cleaned text comes back as stored; {PATTERN_FINDS} there come back as tokens."
+    "Names inside text are found only with the presidio extra, which this server runs without. A name not "
+    f"protected by a JSON key comes back as stored; {PATTERN_FINDS} in cleaned text come back as tokens."
 )
 
 
 class DetectionError(RuntimeError):
-    """Presidio failed on a text; the message never quotes the text."""
+    """Presidio failed without exposing the text or arbitrary exception detail."""
+
+    def __init__(self, error: Exception):
+        self.kind = type(error) if type(error) in (ValueError, TypeError, RuntimeError, OSError) else None
+        super().__init__(self.diagnostic())
+
+    def diagnostic(self) -> str:
+        return f"Presidio failed with {self.kind.__name__}" if self.kind else "Presidio failed; check the detector configuration"
 
 
 @dataclass(frozen=True)
@@ -94,18 +104,41 @@ def finds_names(finder) -> bool:
     return getattr(finder, "finds_names", True)
 
 
+_LAP_TIME = re.compile(
+    r"\b(?:(?P<phone>phone|telephone|tel\.?|mobile|cell(?:phone)?|fax)"
+    r"(?:[ \t]+(?:number|no\.?))?[ \t]+(?:#[ \t]*)?)?"
+    r"\d+:(?P<seconds>[0-5]\d\.\d{3})(?!\w|\.\d)",
+    re.IGNORECASE,
+)
+
+
+def _without_lap_phones(text: str, spans: list[Span]) -> list[Span]:
+    if ":" not in text or not any(span.kind == "PHONE" for span in spans):
+        return spans
+    # The regional recognizer can read the same decimal as a phone after a numbered label.
+    lap_seconds = {m.span("seconds") for m in _LAP_TIME.finditer(text) if not m["phone"]}
+    return [s for s in spans if s.kind != "PHONE" or (s.start, s.end) not in lap_seconds]
+
+
 class Detector(_Finder):
     def __init__(self, analyzer=None):
         self._analyzer = analyzer or _load_analyzer()
 
     def spans(self, text: str, entities: dict[str, str] = ENTITY_KINDS) -> list[Span]:
-        """Every span Presidio finds of the given entities, in token kinds, overlapping ones included."""
+        """Presidio spans in token kinds, excluding lap-time phone hits and retaining overlaps."""
+        return _without_lap_phones(text, self._analyze(text, entities))
+
+    def _cleaning_spans(self, text: str) -> list[Span]:
+        # A chunk can start after a lap time's colon, leaving its suffix without context.
+        return _without_lap_phones(text, _chunked_spans(text, self._analyze))
+
+    def _analyze(self, text: str, entities: dict[str, str]) -> list[Span]:
         try:
             found = self._analyzer.analyze(
                 text=text, language="en", entities=list(entities), score_threshold=MIN_SCORE
             )
         except Exception as error:
-            raise DetectionError(f"Presidio failed with {type(error).__name__}") from None
+            raise DetectionError(error) from None
         return [Span(r.start, r.end, entities[r.entity_type]) for r in found if r.entity_type in entities]
 
 
@@ -290,10 +323,53 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
         ),
     ),
 ]
-CLEANING_KINDS = frozenset(CLEANING_ENTITY_KINDS.values()) | frozenset(kind for kind, _ in _PATTERNS)
+_MONTH = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?"
+    r"|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+# Allow a soft wrap inside a label, but not a paragraph break or a value on the next line.
+_HSPACE = r"[^\S\r\n\v\f\x1c-\x1e\x85\u2028\u2029]"
+_LABEL_SPACE = rf"(?:{_HSPACE}*+\r?\n{_HSPACE}*+|{_HSPACE}++)"
+_AFTER_CUE = rf"(?:{_HSPACE}+(?:is|was)\b)?(?:{_HSPACE}*+[:=#]{_HSPACE}*+|{_HSPACE}++)(?:[#(]{_HSPACE}*+)?[\"'`]?"
+_BIRTH_CUE = rf"(?:DOB|birth(?:{_LABEL_SPACE})?date|date{_LABEL_SPACE}of{_LABEL_SPACE}birth|born(?:{_HSPACE}+on)?)\b"
+_BIRTH_DATE = (
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"|[0-9]{1,2}(?P<sep>[-/.])[0-9]{1,2}(?P=sep)[0-9]{4}"
+    rf"|{_MONTH}\.?[ \t]+[0-9]{{1,2}}(?:st|nd|rd|th)?,?[ \t]+[0-9]{{4}}"
+    rf"|[0-9]{{1,2}}(?:st|nd|rd|th)?[ \t]+{_MONTH}\.?[ \t]+[0-9]{{4}}"
+)
+_ID_LABEL = rf"{_LABEL_SPACE}(?:ID|number|no\.?)(?!\w)"
+_ID_CUE = rf"(?:member{_ID_LABEL}|medical{_LABEL_SPACE}record{_ID_LABEL}|MRN\b|insurance(?:{_LABEL_SPACE}policy)?{_ID_LABEL})"
+# A bounded code with at least one digit keeps prose such as “member ID pending” out.
+_ID_VALUE = r"(?a:(?=[A-Z0-9-]{5,24}(?![A-Z0-9-]))(?=[A-Z0-9-]*[0-9])[A-Z0-9]+(?:-[A-Z0-9]+)*)"
+# Use one scan so the full cue-and-value ranges are ordered and never overlap.
+_CONTEXTUAL = re.compile(
+    rf"\b(?:{_BIRTH_CUE}{_AFTER_CUE}(?P<DATE>{_BIRTH_DATE})|{_ID_CUE}{_AFTER_CUE}(?P<ID>{_ID_VALUE}))"
+    r"(?![\w@/-]|[.:+]\w)",
+    re.IGNORECASE,
+)
+CLEANING_KINDS = frozenset(CLEANING_ENTITY_KINDS.values()) | frozenset(kind for kind, _ in _PATTERNS) | {"DATE", "ID"}
 
-# A JSON object key that looks like a field name, such as role, content or tool_calls, is kept as it
-# is. Any other key, such as a person's name used as a key, is cleaned like a value.
+
+def contextual_spans(text: str, *, emails: Iterable[Span] = ()) -> list[tuple[tuple[int, int], Span]]:
+    """Return each cue-and-value range and its value span, excluding cues inside recognized emails."""
+    matches = list(_CONTEXTUAL.finditer(text))
+    if not matches:
+        return []
+    addresses = sorted(((span.start, span.end) for span in emails), reverse=True)
+    email_end = 0
+    found = []
+    for match in matches:
+        while addresses and addresses[-1][0] <= match.start():
+            _, end = addresses.pop()
+            email_end = max(email_end, end)
+        if match.end() > email_end:
+            kind = "DATE" if match["DATE"] is not None else "ID"
+            found.append((match.span(), Span(*match.span(kind), kind)))
+    return found
+
+
+# When the walker does not inspect every key, field-shaped JSON keys are kept; other keys are cleaned.
 _FIELD_NAME = re.compile(r"[@$]?[A-Za-z_][A-Za-z0-9_.:-]{0,63}")
 
 # Words of a person's name: letters, with apostrophes and hyphens inside (O'Neil, Weber-Ruiz).
@@ -332,6 +408,14 @@ def chunks(text: str) -> list[tuple[int, int]]:
     return pieces
 
 
+def _chunked_spans(text: str, find_spans) -> list[Span]:
+    return [
+        Span(start + span.start, start + span.end, span.kind)
+        for start, end in chunks(text)
+        for span in find_spans(text[start:end], CLEANING_ENTITY_KINDS)
+    ]
+
+
 def outside_tokens(spans, text: str) -> list:
     """The spans with every token already in text cut out of them.
 
@@ -341,14 +425,17 @@ def outside_tokens(spans, text: str) -> list:
     a span of its own, without the spaces and punctuation between them. A part with fewer than
     two letters or digits, such as the s of "PERSON_0123456789abcdef's", is no value.
     """
-    tokens = [m.span() for m in TOKEN_IN_TEXT.finditer(text)]
-    ends = [end for _, end in tokens]
+    return _outside_ranges(spans, text, [m.span() for m in TOKEN_IN_TEXT.finditer(text)])
+
+
+def _outside_ranges(spans, text: str, ranges: list[tuple[int, int]]) -> list:
+    ends = [end for _, end in ranges]
     out = []
     for span in spans:
         edges = [span.start]
         i = bisect.bisect_right(ends, span.start)
-        while i < len(tokens) and tokens[i][0] < span.end:
-            edges += [max(tokens[i][0], span.start), min(tokens[i][1], span.end)]
+        while i < len(ranges) and ranges[i][0] < span.end:
+            edges += [max(ranges[i][0], span.start), min(ranges[i][1], span.end)]
             i += 1
         if len(edges) == 1:
             out.append(span)
@@ -444,16 +531,62 @@ class _Names:
         return [Span(m.start(), m.end(), "PERSON") for m in self._pattern.finditer(text)]
 
 
-def _json_container(text: str):
-    """The object or array a text holds as JSON, or None."""
+@dataclass(frozen=True)
+class _JsonNumber:
+    literal: str
+
+
+def _not_json(_constant: str):
+    raise ValueError("not a JSON number")
+
+
+class _DuplicateJson(Exception):
+    pass
+
+
+def _load_native_json(text: str, *, reject_duplicates: bool = False):
+    # Let the decoder validate each number's spelling, then keep that spelling rather than a float.
+    duplicate = False
+
+    def pairs(items):
+        nonlocal duplicate
+        result = dict(items)
+        duplicate |= len(result) != len(items)
+        return result
+
+    value = json.loads(
+        text, parse_int=_JsonNumber, parse_float=_JsonNumber, parse_constant=_not_json,
+        object_pairs_hook=pairs if reject_duplicates else None,
+    )
+    if duplicate:
+        raise _DuplicateJson
+    return value
+
+
+def _dump_native_json(value) -> str:
+    if isinstance(value, _JsonNumber):
+        return value.literal
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{_dump_native_json(k)}: {_dump_native_json(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(_dump_native_json, value)) + "]"
+    return json.dumps(value, ensure_ascii=False)
+
+
+JSON_WITHHELD = json.dumps("[withheld: could not clean the native JSON document]")
+CELL_WITHHELD = "[withheld: unsupported or unreadable cell]"
+
+
+def _json_container(text: str, *, exact: bool = False, reject_duplicates: bool = False, quoted: bool = False):
+    """The object, array or allowed quoted string a text holds as JSON, or None."""
     stripped = text.lstrip()
-    if not stripped.startswith(("{", "[")):
+    if not stripped.startswith(("{", "[", '"') if quoted else ("{", "[")):
         return None
     try:
-        parsed = json.loads(text)
+        parsed = _load_native_json(text, reject_duplicates=reject_duplicates) if exact else json.loads(text)
     except ValueError:
         return None
-    return parsed if isinstance(parsed, (dict, list)) else None
+    return parsed if isinstance(parsed, (dict, list)) or (quoted and isinstance(parsed, str)) else None
 
 
 def _is_secret_field(key) -> bool:
@@ -475,7 +608,7 @@ def _text_size(value) -> int:
 WALK_ON = object()
 
 
-def walk(value, clean, keyed=None, *, every_key: bool = False, keep_key=None):
+def walk(value, clean, keyed=None, *, every_key: bool = False, keep_key=None, dump=None, suffix=None):
     """``value`` with each string in it passed through ``clean(text, secret)``.
 
     Lists, tuples and dicts are walked, and a string that holds a JSON object or array is
@@ -485,9 +618,11 @@ def walk(value, clean, keyed=None, *, every_key: bool = False, keep_key=None):
     key ``keep_key(key)`` accepts is kept in either case, in a dict cell too. A key that cleans
     to the same text as another is numbered rather than dropped. A secret field's whole string
     value is cleaned as a secret. ``keyed(key, value)``, when given, sees each field first, by
-    its stored key, and returns its value, or WALK_ON.
+    its stored key, and returns its value, or WALK_ON. ``dump`` and ``suffix`` can preserve
+    span information when JSON is written or a colliding key is numbered.
     """
-    return _Walk(clean, keyed, every_key, keep_key).cell(value)
+    hook = None if keyed is None else lambda key, value, walk_value: keyed(key, value)
+    return _Walk(clean, hook, every_key, keep_key, False, dump, suffix).cell(value)
 
 
 _JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
@@ -530,22 +665,26 @@ def json_texts(text: str) -> tuple[list[str], bool]:
     return texts, secret
 
 
-def _entries(pairs) -> dict:
+def _entries(pairs, suffix) -> dict:
     out: dict = {}
     for key, value in pairs:
         unique, number = key, 2
         while unique in out:
-            unique, number = f"{key} ({number})", number + 1
+            unique, number = suffix(key, f" ({number})"), number + 1
         out[unique] = value
     return out
 
 
 class _Walk:
-    def __init__(self, clean, keyed, every_key: bool = False, keep_key=None):
+    def __init__(self, clean, keyed, every_key: bool, keep_key, normalize_json: bool, dump=None, suffix=None, *, preserve_json=False):
         self.clean = clean
         self.keyed = keyed
         self.every_key = every_key
         self.keep_key = keep_key
+        self.normalize_json = normalize_json
+        self.preserve_json = preserve_json
+        self.dump = dump or (lambda value: json.dumps(value, ensure_ascii=False))
+        self.suffix = suffix or (lambda key, tail: f"{key}{tail}")
 
     def kept(self, key) -> bool:
         return self.keep_key is not None and isinstance(key, str) and bool(self.keep_key(key))
@@ -556,16 +695,25 @@ class _Walk:
         if isinstance(value, (list, tuple)):
             return type(value)(self.cell(v) for v in value)
         if isinstance(value, dict):
-            return _entries((k if self.kept(k) else self.cell(k), self.field(k, v, self.cell)) for k, v in value.items())
+            return _entries(
+                ((k if self.kept(k) else self.cell(k), self.field(k, v, self.cell)) for k, v in value.items()), self.suffix
+            )
         return value
 
     def text(self, text: str) -> str:
-        parsed = _json_container(text)
+        parsed = _json_container(text, exact=self.normalize_json, reject_duplicates=self.preserve_json, quoted=self.preserve_json)
         if parsed is None:
             return self.clean(text, False)
-        cleaned = self.parsed(parsed)
+        return self.finish_json(text, parsed, self.parsed(parsed))
+
+    def finish_json(self, text, parsed, cleaned):
+        if self.normalize_json:
+            rendered = _dump_native_json(cleaned)
+            if self.preserve_json:
+                rendered.encode("utf-8")
+            return text if self.preserve_json and cleaned == parsed else rendered
         # Unchanged JSON keeps its own spacing; changed JSON is written again, still valid JSON.
-        return text if cleaned == parsed else json.dumps(cleaned, ensure_ascii=False)
+        return text if cleaned == parsed else self.dump(cleaned)
 
     def parsed(self, value):
         if isinstance(value, str):
@@ -575,16 +723,20 @@ class _Walk:
         if isinstance(value, dict):
             return _entries(
                 (
-                    k if (not self.every_key and _FIELD_NAME.fullmatch(k)) or self.kept(k) else self.clean(k, False),
-                    self.field(k, v, self.parsed),
-                )
-                for k, v in value.items()
+                    (
+                        k if (not self.every_key and _FIELD_NAME.fullmatch(k)) or self.kept(k)
+                        else self.text(k) if self.preserve_json else self.clean(k, False),
+                        self.field(k, v, self.parsed),
+                    )
+                    for k, v in value.items()
+                ),
+                self.suffix,
             )
         return value
 
     def field(self, key, value, walk_value):
         if self.keyed is not None:
-            found = self.keyed(key, value)
+            found = self.keyed(key, value, walk_value)
             if found is not WALK_ON:
                 return found
         if _is_secret_field(key) and isinstance(value, str) and value.strip():
@@ -609,15 +761,55 @@ class Cleaner:
     def clean_text(self, text: str, mark: str | None = None) -> str:
         return self.clean_value(text, mark)
 
-    def clean_value(self, value, mark: str | None = None):
+    def clean_value(self, value, mark: str | None = None, *, json_keys: bool = False, content_policy: bool = False):
         """A cell with its text, nested text and JSON cleaned; a cell over MAX_CELL_CHARS is withheld whole.
 
         The cell is read twice: first to find every full name in it, then to replace, so a lone
         first or last name anywhere in the cell takes the token of its full name. With ``mark``,
         each value found becomes the mark instead of its token.
         """
-        if _text_size(value) > MAX_CELL_CHARS:
-            return WITHHELD
+        def supported(item):
+            if item is None or isinstance(item, (str, bool, int, float, Decimal, _JsonNumber)):
+                return True
+            if isinstance(item, (list, tuple)):
+                return all(supported(v) for v in item)
+            if isinstance(item, dict):
+                return all(isinstance(k, str) and supported(v) for k, v in item.items())
+            return False
+
+        def check_encoding(item):
+            if isinstance(item, str):
+                item.encode("utf-8")
+            elif isinstance(item, (list, tuple)):
+                for child in item:
+                    check_encoding(child)
+            elif isinstance(item, dict):
+                for key, child in item.items():
+                    check_encoding(key)
+                    check_encoding(child)
+
+        try:
+            if content_policy and not json_keys and not supported(value):
+                return CELL_WITHHELD
+            if _text_size(value) > MAX_CELL_CHARS:
+                return json.dumps(WITHHELD) if json_keys else WITHHELD
+        except RecursionError:
+            if not content_policy:
+                raise
+            return JSON_WITHHELD if json_keys else CELL_WITHHELD
+        if json_keys:
+            if value is None:  # SQL NULL, distinct from a native JSON null
+                return None
+            try:
+                if isinstance(value, bytes):
+                    value = value.decode("utf-8")
+                    if len(value) > MAX_CELL_CHARS:
+                        return json.dumps(WITHHELD)
+                if not isinstance(value, str):
+                    return JSON_WITHHELD
+                value = _load_native_json(value, reject_duplicates=content_policy)
+            except (ValueError, RecursionError, _DuplicateJson):
+                return JSON_WITHHELD
         names = _Names()
         found: dict[str, tuple[Span, ...]] = {}
 
@@ -634,8 +826,46 @@ class Cleaner:
                 return self.key.token("SECRET", text) if mark is None else mark
             return self._replace(text, found[text], names, mark)
 
-        walk(value, collect)
-        return walk(value, replace)
+        def named_value(value, kind: str, walk_value):
+            if isinstance(value, (list, tuple)):
+                return type(value)(named_value(item, kind, walk_value) for item in value)
+            if isinstance(value, dict):
+                return walk_value(value)
+            if value is None or isinstance(value, bool):
+                return value
+            if content_policy and isinstance(value, str):
+                parsed = _json_container(value, exact=True, reject_duplicates=True, quoted=True)
+                if isinstance(parsed, (list, str)):
+                    cleaned = named_value(parsed, kind, replacement.parsed)
+                    return replacement.finish_json(value, parsed, cleaned)
+                if parsed is not None:
+                    return replacement.finish_json(value, parsed, replacement.parsed(parsed))
+            text = value.literal if isinstance(value, _JsonNumber) else str(value)
+            if not text.strip() or TOKEN_PATTERN.fullmatch(text):
+                return value
+            return self.key.token(kind, text) if mark is None else mark
+
+        def keyed(key, value, walk_value):
+            kind = kind_for_name(key) if isinstance(key, str) else None
+            return named_value(value, kind, walk_value) if kind and not isinstance(value, dict) else WALK_ON
+
+        if not json_keys and not content_policy:
+            walk(value, collect)
+            return walk(value, replace)
+        try:
+            collector = _Walk(collect, None, content_policy, None, True, preserve_json=content_policy)
+            replacement = _Walk(replace, keyed, content_policy, None, True, preserve_json=content_policy)
+            if not json_keys:
+                collector.cell(value)
+                cleaned = replacement.cell(value)
+                check_encoding(cleaned)
+                return cleaned
+            collector.parsed(value)
+            cleaned = _dump_native_json(replacement.parsed(value))
+            cleaned.encode("utf-8")  # A database may store an unpaired surrogate in a JSON escape.
+            return cleaned
+        except (UnicodeError, RecursionError, _DuplicateJson):
+            return JSON_WITHHELD if json_keys else CELL_WITHHELD
 
     def clean(
         self,
@@ -644,12 +874,18 @@ class Cleaner:
         *,
         mark: str | None = None,
         mark_at: frozenset[int] | None = frozenset(),
+        json_keys_at: frozenset[int] = frozenset(),
+        content_policy: bool = False,
     ) -> Result:
         """Clean every column, or only the columns at the positions in ``only``. At the positions
-        in ``mark_at``, all of them when it is None, each value found becomes ``mark``."""
+        in ``mark_at``, each value found becomes ``mark``. At the positions in ``json_keys_at``,
+        native JSON fields also follow the column name rules."""
         rows = [
             tuple(
-                self.clean_value(v, mark if mark_at is None or i in mark_at else None) if only is None or i in only else v
+                self.clean_value(
+                    v, mark if mark_at is None or i in mark_at else None, json_keys=i in json_keys_at,
+                    content_policy=content_policy,
+                ) if only is None or i in only else v
                 for i, v in enumerate(row)
             )
             for row in result.rows
@@ -678,9 +914,18 @@ class Cleaner:
             for match in pattern.finditer(text):
                 start, end = match.span("v") if "v" in pattern.groupindex else match.span()
                 found.append(Span(start, end, kind))
-        for start, end in chunks(text):
-            for span in self.detector.spans(text[start:end], CLEANING_ENTITY_KINDS):
-                found.append(Span(start + span.start, start + span.end, span.kind))
+        if isinstance(self.detector, Detector):
+            found.extend(self.detector._cleaning_spans(text))
+        else:
+            found.extend(_chunked_spans(text, self.detector.spans))
+        contextual = contextual_spans(text, emails=(span for span in found if span.kind == "EMAIL"))
+        if contextual:
+            # A wide hit can sweep up a cue, as when an address recognizer treats an MRN as a ZIP.
+            # Keep secrets whole even when a cue looks like part of one.
+            found = [span for span in found if span.kind == "SECRET"] + _outside_ranges(
+                (span for span in found if span.kind != "SECRET"), text, [cue for cue, _ in contextual]
+            )
+            found.extend(span for _, span in contextual)
         return _merge(found, text)
 
     def _replace(self, text: str, spans: tuple[Span, ...], names: _Names, mark: str | None = None) -> str:

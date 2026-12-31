@@ -12,23 +12,30 @@ import secrets
 import shutil
 import sys
 import tempfile
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
-from . import __version__, credentials, parts, phi
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+
+from . import __version__, connection, credentials, keystore, parts, phi
 from .audit import AuditLog
-from .backends import DatabaseError
+from .backends import PostgresLimitsError, UnsafeRoleError
 from .check import HOW, Report, tables_text
-from .config import DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, Settings, load_settings, positive_int, query_seconds
-from .detect import NO_PERSONAL_WARNING, detect_columns, log_detected
+from .config import (
+    DEFAULT_MAX_ROWS, DEFAULT_QUERY_TIMEOUT, ConfigReadError, ConfigSyntaxError, Settings, load_settings, positive_int, query_seconds,
+)
+from .diagnostics import ValidationError
+from .detect import JSON_KEYS, NO_PERSONAL_WARNING, detect_columns, log_detected
 from .extras import NLP_MODEL, MissingExtra, install_fix
 from .fakes import Fakes
-from .freetext import PATTERN_FINDS, Cleaner, Detector, PatternDetector, finds_names
+from .freetext import PATTERN_FINDS, Cleaner, DetectionError, Detector, PatternDetector, finds_names
 from .gateway import Gateway
 from .hints import ValueHints
 from .catalog import Catalog
-from .labels import GENERIC_KIND, apply_labels, labels_from_config, read_dbt_manifest
-from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, PgServer, open_tls
+from .labels import GENERIC_KIND, Label, apply_labels, labels_from_config, read_dbt_manifest
+from .pgwire import DEFAULT_HOST, DEFAULT_PORT, MIN_PASSWORD_CHARS, PASSWORD_ENV, ListenError, PgServer, TLSConfigError, open_tls
 from .refresh import Refresh, Rules
 from .search import OWNER_NAMES_WARNING, names_among
 from .source import (
@@ -40,9 +47,10 @@ from .source import (
     describe,
     explain,
     from_args,
-    hide_secrets,
+    redact_diagnostic,
     mysql_target,
     postgres_target,
+    sign_in_refused,
 )
 from .suggest import DEFAULT_SAMPLE_ROWS, render, suggest
 from .tokens import KEY_ENV, TOKEN_PATTERN, TokenKey, check_kind
@@ -107,6 +115,13 @@ def _add_source_options(parser: argparse.ArgumentParser) -> None:
         help="serve a built-in demo of made-up people on DuckDB: the shop (default), or the clinic, served in PHI mode",
     )
     parser.add_argument(
+        "--connection",
+        metavar="NAME",
+        help="read the token key and the database password saved for this connection with `pseudogate secret set` "
+        f"from the system's secret store (default: the name {connection.CONNECTION_ENV} gives, if set); "
+        f"{KEY_ENV}, PGPASSWORD, MYSQL_PWD or a password in the address still win when set",
+    )
+    parser.add_argument(
         "--config",
         metavar="FILE",
         default=_config_from_env(),
@@ -129,8 +144,8 @@ def _add_gateway_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--clean-free-text",
         action="store_true",
-        help="replace names, emails, phone numbers, addresses, card numbers, IP addresses and secrets "
-        "inside text cells, JSON text included, with tokens (needs the presidio extra)",
+        help="tokenize personal data and secrets in returned text, including JSON; recognizes birth dates and IDs "
+        "with explicit cues (needs the presidio extra; separate from startup value detection)",
     )
     parser.add_argument(
         "--phi",
@@ -164,10 +179,11 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
             description="Run pseudogate's startup with the server's options and environment, without serving, and "
             "print one line per fact: the database, the tables served, each column that becomes a token and how it "
             "was labelled or detected, whether the token key is set, a client settings or .env file in the agent's "
-            "folder that sets the key, the Postgres parameter-log, MySQL statement-text or BigQuery job-metadata limit, "
-            "missing extras, and "
-            "credentials an agent could read. It never prints a value, a password or the key, and it does not move the "
-            "key or change logging. Exit code 0 means ready, 1 a problem, 2 a usage error.",
+            "folder that sets the key, the secrets saved for --connection in the system's secret store, a client's "
+            "user-level file that holds the token key or a database password in plain text, the Postgres "
+            "parameter-log, MySQL statement-text or BigQuery job-metadata limit, missing extras, and "
+            "credentials an agent could read. It never prints a value, a password or the key, and it does not move a "
+            "secret or change logging. Exit code 0 means ready, 1 a problem, 2 a usage error.",
         )
     else:
         parser = argparse.ArgumentParser(
@@ -175,7 +191,7 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
             description="MCP server that gives AI agents read-only SQL access with personal data "
             "returned as stable tokens computed in the database. "
             f"Without a database option it reads {SOURCE_ENV}: {SOURCE_FORMS}. "
-            "Run `pseudogate check --help` to check a setup, "
+            "Run `pseudogate setup --help` for the local status page, `pseudogate check --help` to check in the terminal, "
             "`pseudogate install --help` to write a user-level client entry, "
             "`pseudogate serve-http --help` to serve it over HTTP with sign-in, "
             "`pseudogate serve-pg --help` to serve the same queries to Postgres clients, "
@@ -190,6 +206,16 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
     if check:
         parser.add_argument("--json", action="store_true", help="print the lines as JSON")
     parser.add_argument("--version", action="version", version=f"pseudogate {__version__}")
+    return parser.parse_args(argv)
+
+
+def parse_setup_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="pseudogate setup",
+        description="Open a read-only status page in your browser, on this computer only.",
+    )
+    _add_gateway_options(parser)
+    parser.add_argument("--no-browser", action="store_true", help="do not open the browser automatically")
     return parser.parse_args(argv)
 
 
@@ -277,6 +303,7 @@ def parse_flow_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--mask-function", action="append", default=[], metavar="NAME", help="extra function that masks its input, such as a project macro's SQL function")
     parser.add_argument("--path-prefix", default="", metavar="DIR", help="folder of the dbt project inside the repository, put before file paths in reports")
     parser.add_argument("--strict", action="store_true", help="also fail when a model could not be followed")
+    parser.add_argument("--what-if", metavar="MODEL_ID", help="read one model's proposed SQL from stdin and print a JSON preview without writing files")
     parser.add_argument("--sarif", metavar="FILE", help="write the findings as SARIF 2.1.0")
     parser.add_argument("--comment", metavar="FILE", help="write the findings as a pull request comment in markdown")
     parser.add_argument(
@@ -284,7 +311,12 @@ def parse_flow_args(argv: list[str]) -> argparse.Namespace:
         metavar="FILE",
         help="write every node, edge and personal column of --manifest as JSON, masked or not, with the nodes that could not be followed",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.what_if is not None:
+        for flag in ("base-manifest", "path-prefix", "strict", "sarif", "comment", "graph"):
+            if getattr(args, flag.replace("-", "_")):
+                parser.error(f"--what-if cannot be combined with --{flag}")
+    return args
 
 
 def parse_reveal_args(argv: list[str]) -> argparse.Namespace:
@@ -292,10 +324,12 @@ def parse_reveal_args(argv: list[str]) -> argparse.Namespace:
         prog="pseudogate reveal",
         usage="pseudogate reveal TOKEN [TOKEN ...] [the server's options]",
         description="Print the value behind each token, for a person in their own terminal. Give it the server's "
-        f"database option, config and {KEY_ENV}. For each token it searches the columns of the token's kind, "
+        f"database option, config and {KEY_ENV}, or the server's --connection when it reads its key from the "
+        "system's secret store. For each token it searches the columns of the token's kind, "
         "with each value's token computed in the database, and prints TOKEN = value (schema.table.column), or that "
         "no column holds it. It refuses unless its input and output are a terminal, so an agent's shell tool cannot "
-        f"run it, and it refuses in PHI mode and when {KEY_ENV} is not set. It keeps max_bytes and query_timeout, "
+        f"run it, and it refuses in PHI mode and when there is no key: {KEY_ENV} is not set and none is saved for "
+        "--connection. It keeps max_bytes and query_timeout, "
         "and writes one audit line per lookup with the token, never the value. Options that change only what the "
         "server serves, such as --rescan, have no effect. Exit code 0 means every token was found, 1 that one was "
         "not, 2 a refusal or an error.",
@@ -321,9 +355,10 @@ def parse_token_args(argv: list[str]) -> argparse.Namespace:
         "stored value, so a query can filter on it: WHERE email = 'EMAIL_...'. A match must be spelled the same as "
         "the stored value, as the database writes it as text: Kenji.Bauer@example.com and kenji.bauer@example.com "
         "get different tokens, and a date is written 1983-08-11. Give the values after KIND, or give none and type "
-        f"them at the prompt, so they stay out of your shell history. Give it {KEY_ENV} and the server's config "
-        "or PHI option. It refuses unless its input and output are a terminal, so an agent's shell tool cannot run "
-        f"it, and it refuses in PHI mode and when {KEY_ENV} is not set. It never prints the key and opens no "
+        f"them at the prompt, so they stay out of your shell history. Give it {KEY_ENV}, or the server's "
+        "--connection when it reads its key from the system's secret store, and the server's config or PHI option. It refuses unless its input and output are a terminal, so an agent's shell tool cannot run "
+        f"it, and it refuses in PHI mode and when there is no key: {KEY_ENV} is not set and none is saved for "
+        "--connection. It never prints the key and opens no "
         "database, so other options have no effect. With an audit log set, it writes one line naming the kind and "
         "how many values, never a value. Exit code 0 means it printed every token, 2 a refusal or an error.",
     )
@@ -368,10 +403,13 @@ def _source(args: argparse.Namespace) -> tuple[str | None, str | None]:
 
 
 def apply_source(args: argparse.Namespace, environ) -> Source | None:
-    """Set ``args.source``, and the option it stands for, from the options or else PSEUDOGATE_SOURCE.
+    """Set ``args.source``, and the option it stands for, from the options or else PSEUDOGATE_SOURCE,
+    and ``args.connection`` from --connection or else PSEUDOGATE_CONNECTION.
 
-    Raises ValueError when PSEUDOGATE_SOURCE is set but unreadable.
+    Raises ValueError when PSEUDOGATE_SOURCE is set but unreadable, and connection.ConnectionNameError,
+    a ValueError, when the connection's name is not one.
     """
+    args.connection = connection.name(getattr(args, "connection", None), environ)
     source = from_args(args, environ)
     args.source = source
     if source is not None and source.origin == SOURCE_ENV:
@@ -384,14 +422,40 @@ def apply_source(args: argparse.Namespace, environ) -> Source | None:
     return source
 
 
-def startup_failure(error: BaseException, source: Source, args: argparse.Namespace) -> str | None:
+def startup_failure(error: BaseException, source: Source, args: argparse.Namespace, environ=os.environ) -> str | None:
     """The one line to print for an error found while opening the source, or None for an unexpected one."""
     if isinstance(error, MissingExtra):
         return str(error.needing(_extras_in_use(args)))
-    message = explain(error, source, os.environ)
-    if message is None and isinstance(error, (ValueError, RuntimeError, OSError, DatabaseError)):
+    name = getattr(args, "connection", None)
+    if isinstance(error, keystore.StoreError):
+        message = connection.unreadable(name, error)
+    elif isinstance(error, (UnsafeRoleError, TLSConfigError, ListenError, ConfigReadError, ConfigSyntaxError, DetectionError, ValidationError, AuditOpenError)):
+        message = error.diagnostic()
+    elif isinstance(error, PostgresLimitsError):
         message = str(error)
-    return None if message is None else hide_secrets(message, source, os.environ)
+    elif isinstance(error, connection.InvalidStoredKey):
+        message = (
+            f"the token-key saved for connection {name} is shorter than 16 bytes; save another with "
+            f"{connection.save_step(name, keystore.TOKEN_KEY)}"
+        )
+    else:
+        message = explain(error, source, environ, name)
+    if message is None and isinstance(error, Exception):
+        message = "pseudogate could not start; check the database connection and configuration settings"
+    return None if message is None else redact_diagnostic(message, source, environ, getattr(args, "database_password", None), name)
+
+
+def store_can_fix(error: BaseException, source: Source, args: argparse.Namespace, environ=os.environ) -> bool:
+    """Whether the person can fix this failure to start in the system's store while the server runs:
+    the store refused a read, as a locked keychain does, or the database refused a missing or wrong
+    password that pseudogate looked for in the store. A missing store, or a refused password from
+    the address or a variable, needs a change to the server's settings and a restart."""
+    name = getattr(args, "connection", None)
+    if name is None:
+        return False
+    if isinstance(error, keystore.ReadRefused):
+        return True
+    return sign_in_refused(error) and connection.store_password_used(source.kind, source.target, environ, name)
 
 
 def _extras_in_use(args: argparse.Namespace) -> set[str]:
@@ -441,7 +505,9 @@ def run_check_env(args: argparse.Namespace) -> tuple[str, int]:
     return credentials.report(found, folder.resolve(), source), int(bool(found))
 
 
-def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Report:
+def run_check(
+    args: argparse.Namespace, environ, folder: Path, home: Path, *, demo_folder: Path | None = None,
+) -> Report:
     """What the server would do with these options and this environment, as report lines.
 
     It runs the server's own startup steps, so a failure here is the one the server would
@@ -451,6 +517,10 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
     report = Report()
     try:
         source = apply_source(args, environ)
+    except connection.ConnectionNameError as error:
+        report.add("problem", "secrets", str(error))
+        args.connection = None
+        source = None
     except ValueError as error:
         report.add("problem", "source", str(error))
         source = None
@@ -465,38 +535,51 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
 
     settings = backend = catalog = None
     if source is not None:
+        report.password_in_settings = _check_password_presence(source, environ)
         try:
-            settings, backend, catalog = _prepare(args)
-            if source.kind == "mysql":
+            settings, backend, catalog = _prepare(args, environ=environ, demo_folder=demo_folder)
+            if source.kind == "postgres":
+                pooler = "pooler detected" if backend.pooler else "no pooler detected"
+                report.add("ok", "pooler", f"Postgres {pooler}; read-only and statement timeout are set per transaction.",
+                           detected=backend.pooler)
+            elif source.kind == "mysql":
                 # A mysql:// URL reaches MariaDB too, so the source line names what answered.
                 report.lines[0].text = describe(source, environ, backend.product)
         except Exception as error:
-            message = startup_failure(error, source, args)
+            message = startup_failure(error, source, args, environ)
             if message is None:
                 raise
             if isinstance(error, MissingExtra):
                 report.add("problem", "extras", message, missing=error.extra)
-            elif isinstance(error, RuntimeError) or explain(error, source, environ) is not None:
+            elif isinstance(error, keystore.StoreError):
+                report.add("problem", "secrets", message, fix=_store_read_fix(error))
+            elif isinstance(error, (PostgresLimitsError, RuntimeError)) or explain(error, source, environ) is not None:
                 report.add("problem", "database", message)
             else:
                 report.add("problem", "config", message)
     try:
+        readable = settings if settings is not None else _readable_settings(args)
         if catalog is not None:
             _check_tables(report, args, settings, backend, catalog)
         else:
             # No database means no settings from _prepare, but the config still says whether
             # the server would stop without presidio.
-            readable = _readable_settings(args)
             if _phi_mode(args, readable):
                 _check_phi_extra(report, args)
             else:
                 _check_value_extras(report, args, readable, args.clean_free_text or bool(readable and readable.clean_free_text))
-        if _phi_mode(args, settings if settings is not None else _readable_settings(args)):
+        phi_mode = _phi_mode(args, readable)
+        if phi_mode:
             report.add("ok", "key", f"PHI mode draws a key of its own for each run, so {KEY_ENV} is not used",
                        set=bool(environ.get(KEY_ENV)))
         else:
-            _check_key(report, environ)
-        _check_key_place(report, folder, home)
+            _check_key(report, args, source, environ)
+        plain = credentials.plain_client_secrets(home)
+        named_key_paths = {found.path for found in plain if found.variable == KEY_ENV}
+        for finding in credentials.key_exposure(folder, home):
+            if finding.path not in named_key_paths:
+                report.add("warn", "key", f"{finding.where}: {finding.what}", where=finding.where)
+        _check_secrets(report, args, source, environ, phi_mode, plain)
         # The pads are bind parameters on Postgres and BigQuery, and statement text on MySQL,
         # even when PHI mode draws its own key, so the limit is named for the database in use.
         # The check does not read or change that database's logging.
@@ -505,7 +588,8 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
         elif source is not None and source.kind == "mysql":
             report.add("warn", "logging", MYSQL_PAD_LIMIT, limit="mysql-statement-text")
         elif source is not None and source.kind == "bigquery":
-            report.add("warn", "logging", BIGQUERY_PAD_LIMIT, limit="bigquery-job-metadata")
+            report.add("warn", "logging", BIGQUERY_PAD_LIMIT, limit="bigquery-job-metadata",
+                       fix="Limit who can read the project’s jobs to people who may hold the key.")
         if settings is not None:
             _check_audit(report, args, settings)
         if source is not None:
@@ -514,6 +598,50 @@ def run_check(args: argparse.Namespace, environ, folder: Path, home: Path) -> Re
         if backend is not None:
             backend.close()
     return report
+
+
+def _check_password_presence(source: Source, environ) -> bool | None:
+    variable = connection.PASSWORD_ENV.get(source.kind)
+    if variable is None:
+        return None
+    if environ.get(variable):
+        return True
+    if source.kind == "postgres":
+        if not source.target:
+            return False
+        params = credentials.parse_conninfo(source.target)
+    else:
+        try:
+            params = credentials.parse_mysql_url(source.target)
+        except ValueError:
+            return None
+    return None if params is None else bool(params.get("password"))
+
+
+def _global_clean_state(type_name: str, dialect: str) -> str:
+    """How the result cleaner treats this declared type, without assuming a shape for mixed cells."""
+    def state(data_type: exp.DataType) -> str:
+        kind = data_type.this
+        if kind in exp.DataType.TEXT_TYPES or kind in (exp.DType.ENUM, exp.DType.JSON, exp.DType.JSONB):
+            return "text"
+        if kind in exp.DataType.NUMERIC_TYPES or kind in exp.DataType.TEMPORAL_TYPES or kind in (
+            exp.DType.BOOLEAN, exp.DType.BINARY, exp.DType.VARBINARY, exp.DType.UUID, exp.DType.INTERVAL,
+        ):
+            return "raw"
+        if kind in (exp.DType.ARRAY, exp.DType.STRUCT, exp.DType.MAP):
+            children = [part.kind if isinstance(part, exp.ColumnDef) else part for part in data_type.expressions]
+            if children and all(isinstance(child, exp.DataType) for child in children):
+                states = {state(child) for child in children}
+                if states == {"raw"}:
+                    return "raw"
+                if kind == exp.DType.ARRAY and states == {"text"}:
+                    return "text"
+        return "mixed"
+
+    try:
+        return state(exp.DataType.build(type_name, dialect=dialect))
+    except (SqlglotError, ValueError):
+        return "mixed"
 
 
 def _check_tables(report: Report, args, settings: Settings, backend, catalog: Catalog) -> None:
@@ -535,20 +663,31 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
             name = f"{table.display_name}.{column.name}"
             how = column.labelled or column.detected
             if column.hidden:
+                state = "hidden"
                 report.add("ok", "hidden", f"{name} is hidden by its name; the owner hid it",
                            column=name, how=column.hidden)
             elif column.kind:
+                state = "token"
                 report.add("ok", "token", f"{name} becomes {column.kind} tokens, {HOW.get(how, how)}",
                            column=name, kind=column.kind, how=how)
-            elif column.clean_text and detector is not None and not finds_names(detector):
-                report.add("ok", "text", f"{name}: {PATTERN_FINDS} inside the text become tokens, {HOW['values']}; "
-                           "names inside it come back as stored, as they are found only with the presidio extra",
+            elif how == JSON_KEYS:
+                state = "text"
+                report.add("ok", "text", f"{name}: values matching JSON key rules or text patterns become tokens",
                            column=name, how=how)
             elif column.clean_text:
-                report.add("ok", "text", f"{name}: personal data inside the text becomes tokens, {HOW['values']}",
-                           column=name, how=how)
+                state = "text"
+                if detector is not None and not finds_names(detector):
+                    report.add("ok", "text", f"{name}: {PATTERN_FINDS} inside the text become tokens, {HOW['values']}; "
+                               "names inside it come back as stored, as they are found only with the presidio extra",
+                               column=name, how=how)
+                else:
+                    report.add("ok", "text", f"{name}: personal data inside the text becomes tokens, {HOW['values']}",
+                               column=name, how=how)
             else:
+                state = _global_clean_state(column.type, catalog.dialect) if wanted and detector is not None else "raw"
                 report.add("ok", "raw", f"{name} comes back as stored", column=name)
+            if table.display_name not in report.closed_tables:
+                report.column_counts[state] += 1
     for table in catalog.tables:
         for column in table.parts:
             name = f"{table.display_name}.{column.part_name}"
@@ -561,7 +700,8 @@ def _check_tables(report: Report, args, settings: Settings, backend, catalog: Ca
                        f"database, to a query that names it; SELECT * leaves it out{small}",
                        column=name, part=column.part, part_of=column.name)
     for problem in parts.problems(catalog.tables, parts.rules_from_config(settings.parts)):
-        report.add("warn", "part", problem)
+        report.add("warn", "part", problem,
+                   fix="Choose a served column of the expected type with no part-name conflict, or remove the unused parts: entry.")
     if wanted and detector is not None:
         report.add("ok", "text", "personal data inside every text cell becomes tokens (free-text cleaning is on)")
     if not any(c.kind or c.clean_text for t in catalog.tables for c in t.columns):
@@ -586,22 +726,29 @@ def _check_scan(
             numbers=numbers,
         )
     except (ValueError, OSError) as error:
-        report.add("problem", "detected", str(error), path=str(saved))
+        report.add("problem", "detected", str(error), path=str(saved),
+                   fix="Check the detected-column file or point --detected-file to a readable file.")
         return
     scan.start()
     scan.join()
-    for name in sorted(scan.waiting()):
-        report.add("warn", "tables", f"{name} could not be checked for personal data, so the server closes it", table=name)
+    report.closed_tables = scan.waiting()
+    for name in sorted(report.closed_tables):
+        report.add("warn", "tables", f"{name} could not be checked for personal data, so the server closes it", table=name,
+                   fix="Check the pseudogate log for the scan failure, address it, and rerun with --rescan.")
     for name in sorted(scan.unreadable):
         if numbers:
             report.add("warn", "phi", phi.unread_warning(name), table=name)
         else:
-            report.add("warn", "tables", f"{name}'s rows could not be read, so it is served on column names alone", table=name)
+            report.add("warn", "tables", f"{name}'s rows could not be read, so it is served on column names alone", table=name,
+                       fix="Check the table or view and its query timeout, then retry with --rescan or label its personal columns explicitly.")
     for name in scan.measures:
-        report.add("warn", "phi", phi.measure_warning(name), column=name)
+        report.add("warn", "phi", phi.measure_warning(name), column=name,
+                   fix="If this measure should not identify an individual, serve a rounded or aggregated version instead.")
     for finding in scan.singling:
         where = {"column": finding.column} if finding.column else {"tables": list(finding.tables)}
-        report.add("warn", "phi", finding.text, **where)
+        fix = ("Remove the column from public: if it should not identify an individual." if finding.column else
+               "Keep small groups out of the schema the agent can read, or serve an aggregated view instead.")
+        report.add("warn", "phi", finding.text, fix=fix, **where)
 
 
 def _check_phi_extra(report: Report, args) -> bool:
@@ -624,9 +771,11 @@ def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catal
     """One line per column PHI mode changes or passes as public, decided as at startup."""
     clean_text = _check_phi_extra(report, args)
     if wanted:
-        report.add("warn", "text", PHI_CLEANS_TEXT_ITSELF if clean_text else PHI_CLEANS_NO_TEXT)
+        report.add("warn", "text", PHI_CLEANS_TEXT_ITSELF if clean_text else PHI_CLEANS_NO_TEXT,
+                   fix="Leave out --clean-free-text or clean_free_text for a PHI-only configuration.")
     if settings.parts:
-        report.add("warn", "part", PHI_SERVES_NO_PARTS)
+        report.add("warn", "part", PHI_SERVES_NO_PARTS,
+                   fix="Remove parts: from a PHI-only configuration; PHI mode sets its own transformations.")
     report.add("ok", "phi", phi.NOTICE_CLEAN if clean_text else phi.notice(_phi_fix(args)))
     backend.load_keys(catalog)
     phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text, fix=_phi_fix(args))
@@ -638,15 +787,21 @@ def _check_phi(report: Report, args, settings: Settings, backend, catalog: Catal
         try:
             finder = phitext.load_finder()
         except RuntimeError as error:
-            report.add("problem", "extras", str(error), missing="phi")
+            report.add("problem", "extras", str(error), missing="phi",
+                       browser_text="The PHI text finder could not load.",
+                       fix="Check that the phi extra and its model are installed and that the model cache is readable. Then rerun setup.")
         else:
             if settings.detect not in ("off", "names"):
                 detector = phitext.AsDetector(finder)
     _check_scan(report, args, settings, backend, catalog, detector, _apply_phi_detected, numbers=True)
     cutoff = phi.birth_cutoff()
+    states = {phi.VALUE: "raw", phi.PUBLIC: "raw", phi.CLEAN: "text", phi.FAKE: "stand_in",
+              **dict.fromkeys(phi.HIDDEN, "hidden")}
     for table in catalog.tables:
         for column in table.columns:
             name = f"{table.display_name}.{column.name}"
+            if table.display_name not in report.closed_tables:
+                report.column_counts[states.get(column.change, "reduced")] += 1
             if column.change == phi.PUBLIC:
                 report.add("warn", "phi", f"{name} is listed under public:, so its values reach the agent unchanged; "
                            "make sure it holds no PHI", column=name, change=column.change)
@@ -699,27 +854,102 @@ def _patterns_only(args: argparse.Namespace) -> str:
     )
 
 
-def _check_key_place(report: Report, folder: Path, home: Path) -> None:
-    """Warn when a client settings file or .env file in the agent's folder sets the key."""
-    for finding in credentials.key_exposure(folder, home):
-        report.add("warn", "key", f"{finding.where}: {finding.what}", where=finding.where)
+def _store_read_fix(error: keystore.StoreError) -> str | None:
+    if isinstance(error, keystore.ReadRefused):
+        return "Unlock the system secret store or allow pseudogate to read the entry, then run setup again."
+    return None
 
 
-def _check_key(report: Report, environ) -> None:
+def _check_key(report: Report, args, source: Source | None, environ) -> None:
+    name = args.connection
+    stored = getattr(args, "database_password", None)
+    safe_name = redact_diagnostic(name, source, environ, stored) if name is not None else None
     try:
-        _, generated = TokenKey.from_env(environ)
+        _, generated = connection.token_key(environ, name)
     except ValueError as error:
-        report.add("problem", "key", str(error), set=True)
+        report.add("problem", "key", redact_diagnostic(str(error), source, environ, stored, name), set=True)
         return
-    if generated:
+    except keystore.StoreError as error:
+        text = redact_diagnostic(connection.unreadable(name, error), source, environ, getattr(args, "database_password", None))
+        if not any(line.item == "secrets" and line.text == text for line in report.lines):
+            report.add("problem", "secrets", text, connection=safe_name, fix=_store_read_fix(error))
+        return
+    if generated and name is not None:
+        text = (
+            f"{KEY_ENV} is not set and connection {name} has no token-key saved, so tokens change each time the server "
+            f"restarts; save a key with {connection.save_step(name, keystore.TOKEN_KEY)} in your own terminal"
+        )
+        report.add("warn", "key", redact_diagnostic(text, source, environ, stored, name), set=False)
+    elif generated:
         report.add(
             "warn", "key",
             f"{KEY_ENV} is not set, so tokens change each time the server restarts; set it in this server's settings "
             "to a secret of at least 16 bytes, marked secret",
             set=False,
         )
-    else:
+    elif environ.get(KEY_ENV):
         report.add("ok", "key", f"{KEY_ENV} is set", set=True)
+    else:
+        report.add("ok", "key", f"the token key is the one saved for connection {safe_name}", set=True, origin="store")
+
+
+def _check_secrets(
+    report: Report, args, source: Source | None, environ, phi_mode: bool, plain: list[credentials.PlainSecret]
+) -> None:
+    """One line per item saved for the connection, and one per secret a client's user-level file
+    holds in plain text for a pseudogate server. No line holds a secret."""
+    name = args.connection
+    if name is not None:
+        safe_name = redact_diagnostic(name, source, environ, getattr(args, "database_password", None))
+        try:
+            store = keystore.store_name()
+            saved = keystore.status(name)
+        except keystore.StoreError as error:
+            text = redact_diagnostic(connection.unreadable(name, error), source, environ, getattr(args, "database_password", None))
+            # The startup checks already report failures to read items the server actually needs.
+            if not any(line.item == "secrets" and line.text == text for line in report.lines):
+                report.add("warn", "secrets", text, connection=safe_name, fix=_store_read_fix(error))
+            saved = dict.fromkeys(keystore.ITEMS)
+        report.saved_secrets = saved
+        for item, is_set in saved.items():
+            if is_set:
+                text = f"{item} for connection {safe_name} is saved in {store}{_why_not_read(item, source, environ, phi_mode)}"
+                report.add("ok", "secrets", text, connection=safe_name, secret=item)
+    for found in plain:
+        report.add(
+            "warn", "secrets",
+            f"{found.where} holds {found.variable} in plain text for the pseudogate server {found.server}, where any "
+            "program that reads the file can read it. See Secret store in the pseudogate README before changing this entry. "
+            "This check does not move it",
+            where=found.where, server=found.server, variable=found.variable,
+        )
+
+
+def _why_not_read(item: str, source: Source | None, environ, phi_mode: bool) -> str:
+    """Why a saved item is not read with these settings, or nothing when it is."""
+    if item == keystore.TOKEN_KEY:
+        if phi_mode:
+            return ", but PHI mode draws a key of its own for each run, so it is not read"
+        if environ.get(KEY_ENV):
+            return f", but {KEY_ENV} is set and wins, so it is not read"
+        return ""
+    if source is None or source.kind not in connection.PASSWORD_ENV:
+        return ", but this database takes no password, so it is not read"
+    if connection.address_password(source.kind, source.target):
+        return f", but the address in {source.origin} holds a password, which wins, so it is not read"
+    variable = connection.PASSWORD_ENV[source.kind]
+    if environ.get(variable):
+        return f", but {variable} is set and wins, so it is not read"
+    return ""
+
+
+def _random_key_warning(name: str | None) -> str:
+    if name is None:
+        return f"{KEY_ENV} is not set; tokens stay the same only until this server restarts"
+    return (
+        f"{KEY_ENV} is not set and connection {name} has no token-key saved; tokens stay the same only until this "
+        f"server restarts. To keep them, save a key with {connection.save_step(name, keystore.TOKEN_KEY)} in your own terminal"
+    )
 
 
 def _check_audit(report: Report, args, settings: Settings) -> None:
@@ -744,7 +974,8 @@ def _check_credentials(report: Report, args, source: Source, environ, folder: Pa
     for finding in found:
         report.add("problem", "credentials",
                    f"{finding.where}: {finding.what}; an agent that reads it can reach the database without pseudogate",
-                   where=finding.where)
+                   where=finding.where,
+                   fix="Keep the database and its credentials outside the agent’s reach. See Credential check in the README.")
     if found:
         return
     if kind == "duckdb":
@@ -778,12 +1009,21 @@ def _warn_about_credentials(args: argparse.Namespace) -> None:
 
 
 def run_flow(args: argparse.Namespace) -> tuple[str, int]:
-    """The text report and the exit code (1 when a personal column reaches an AI-facing table)."""
+    """The flow report and exit code, or an unsaved model's preview as JSON."""
     import json
 
     from . import flow, flow_report
 
     labels = labels_from_config(load_settings(args.config).personal)
+    if args.what_if is not None:
+        from .flow_preview import what_if
+
+        preview = what_if(
+            flow.read_manifest(args.manifest), args.what_if, sys.stdin.read(), labels=labels,
+            ai_tags=tuple(args.ai_tag) or flow.DEFAULT_AI_TAGS,
+            masking_functions=frozenset(args.mask_function),
+        )
+        return json.dumps(preview, indent=2), 0
 
     def check(path: str) -> flow.Result:
         manifest = flow.read_manifest(path)
@@ -812,26 +1052,35 @@ def run_flow(args: argparse.Namespace) -> tuple[str, int]:
     return flow_report.text(result, shown, diff=diff), int(failed)
 
 
+class _UnchangedStorePassword(Exception):
+    """Carry the earlier, redacted refusal when the store still holds the same value."""
+
+
 def _prepare(
-    args: argparse.Namespace, *, demo_labels: bool = True, detect: bool = True, serve: bool = True
+    args: argparse.Namespace, *, demo_labels: bool = True, detect: bool = True, serve: bool = True,
+    environ=os.environ, demo_folder: Path | None = None, settings: Settings | None = None,
+    postgres_reconnect: bool = True,
 ) -> tuple[Settings, object, Catalog]:
     """Settings, an open backend and its catalog with every label applied.
 
     ``serve`` is False for ``suggest``, which reads rows only to propose labels and returns
-    no value, so it may connect as any role.
+    no value, so it may connect as any role. ``environ`` decides whether a password variable
+    is set, so that the connection's saved password is not read.
     """
-    if args.demo:
+    if args.demo and args.duckdb is None:
         from .demo import DEMO_CONFIGS, build_demo_duckdb
 
-        workdir = Path(tempfile.mkdtemp(prefix="pseudogate-demo-"))
-        atexit.register(shutil.rmtree, workdir, ignore_errors=True)
-        args.duckdb = str(build_demo_duckdb(workdir / f"{args.demo}.duckdb", args.demo))
+        if demo_folder is None:
+            demo_folder = Path(tempfile.mkdtemp(prefix="pseudogate-demo-"))
+            atexit.register(shutil.rmtree, demo_folder, ignore_errors=True)
+        args.duckdb = str(build_demo_duckdb(demo_folder / f"{args.demo}.duckdb", args.demo))
         if demo_labels:
             args.config = args.config or str(DEMO_CONFIGS[args.demo])
 
     if _source(args) == (None, None):
         raise ValueError(f"no database is set: pass {SOURCE_OPTIONS}, or set {SOURCE_ENV}")
-    settings: Settings = load_settings(args.config)
+    if settings is None:
+        settings = load_settings(args.config)
     if args.max_rows is not None:
         settings.max_rows = positive_int(args.max_rows, "--max-rows")
     if args.max_bytes is not None:
@@ -847,10 +1096,20 @@ def _prepare(
     elif args.postgres is not None or args.mysql is not None:
         from .backends import MySQLBackend, PostgresBackend
 
-        if args.postgres is not None:
-            backend = PostgresBackend(args.postgres, timeout=settings.query_timeout)
+        kind, target = ("postgres", args.postgres) if args.postgres is not None else ("mysql", args.mysql)
+        # Use the same value for the retry decision, the driver and error redaction.
+        args.database_password = None
+        args.database_password = connection.database_password(kind, target, environ, getattr(args, "connection", None))
+        refused = getattr(args, "refused_password", None)
+        if refused is not None and args.database_password == refused[0]:
+            raise _UnchangedStorePassword(refused[1])
+        if kind == "postgres":
+            backend = PostgresBackend(
+                target, timeout=settings.query_timeout, password=args.database_password, reconnect=postgres_reconnect,
+                agent_role=settings.postgres_agent_role,
+            )
         else:
-            backend = MySQLBackend(args.mysql, timeout=settings.query_timeout)
+            backend = MySQLBackend(target, timeout=settings.query_timeout, password=args.database_password)
         if serve:
             try:
                 backend.refuse_powerful_role()
@@ -880,14 +1139,15 @@ def _prepare(
             docs = read_dbt_manifest(manifest)
             labels += docs.labels
         apply_labels(catalog.tables, labels, docs)
+        phi_mode = _phi_mode(args, settings)
         # PHI mode serves no part: each of its columns already comes back as its own change.
-        if settings.parts and not _phi_mode(args, settings):
+        if settings.parts and not phi_mode:
             parts.apply_parts(catalog.tables, parts.rules_from_config(settings.parts), min_rows=settings.parts_min_rows)
+        if detect:
+            detect_columns(catalog.tables, _public_labels(settings), settings.detect, settings.strict, phi_mode=phi_mode)
     except BaseException:
         backend.close()
         raise
-    if detect:
-        detect_columns(catalog.tables, _public_labels(settings), settings.detect or "names", settings.strict)
     return settings, backend, catalog
 
 
@@ -912,39 +1172,48 @@ def _value_detector(settings: Settings, wanted: bool):
         return PatternDetector()
 
 
-def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gateway:
+def build_gateway(
+    args: argparse.Namespace, *, value_hints: bool = True, demo_folder: Path | None = None,
+    settings: Settings | None = None, postgres_reconnect: bool = True,
+) -> Gateway:
     """The gateway the arguments describe. ``value_hints`` False skips schema's value hints, for
-    serve-pg, which has no schema tool; ``value_hints: false`` in the config skips them too."""
-    settings, backend, catalog = _prepare(args)
-    value_hints = value_hints and settings.value_hints
-    named = names_among(settings.search_words)
-    if named:
-        logger.warning(OWNER_NAMES_WARNING, ", ".join(named))
-    if args.phi or settings.phi:
-        # A key of its own for every run, never PSEUDOGATE_TOKEN_KEY: with the key a server in
-        # normal mode uses, an agent could match a stand-in column against a keyed token that
-        # server showed, as in mrn = (SELECT 'MRN_...'), and link the row to its exact values.
-        try:
-            return _build_phi_gateway(
-                args, settings, backend, catalog, TokenKey(secrets.token_bytes(32)), value_hints=value_hints
+    serve-pg, which has no schema tool; ``value_hints: false`` in the config skips them too.
+    A caller that supplies a demo folder owns its cleanup after the database closes.
+    The trusted editor can pass the same settings it checked for session admission."""
+    settings, backend, catalog = _prepare(
+        args, demo_folder=demo_folder, settings=settings, postgres_reconnect=postgres_reconnect,
+    )
+    with ExitStack() as startup:
+        startup.callback(backend.close)
+        value_hints = value_hints and settings.value_hints
+        named = names_among(settings.search_words)
+        if named:
+            logger.warning(OWNER_NAMES_WARNING, ", ".join(named))
+        if args.phi or settings.phi:
+            # A fixed key would let a normal-mode token link a stand-in to the exact same value.
+            gateway = _build_phi_gateway(
+                args, settings, backend, catalog, TokenKey(secrets.token_bytes(32)),
+                value_hints=value_hints, startup=startup,
             )
-        except Exception:
-            backend.close()
-            raise
+        else:
+            gateway = _build_normal_gateway(args, settings, backend, catalog, value_hints=value_hints, startup=startup)
+        startup.pop_all()
+    return gateway
+
+
+def _build_normal_gateway(
+    args: argparse.Namespace, settings: Settings, backend, catalog: Catalog, *, value_hints: bool, startup: ExitStack,
+) -> Gateway:
     # schema reports these keys. column.key is read only when PHI mode classifies columns,
     # which this path does not, so loading them does not change what a query returns.
     backend.load_keys(catalog)
-    key, generated = TokenKey.from_env()
+    key, generated = connection.token_key(os.environ, args.connection)
     if generated:
-        logger.warning("%s is not set; tokens stay the same only until this server restarts", KEY_ENV)
+        logger.warning("%s", _random_key_warning(args.connection))
     cleaner = column_cleaner = scan = None
     hints = ValueHints(backend, catalog) if value_hints else None
     wanted = args.clean_free_text or settings.clean_free_text
-    try:
-        detector = _value_detector(settings, wanted)
-    except RuntimeError:
-        backend.close()
-        raise
+    detector = _value_detector(settings, wanted)
     if detector is not None:
         column_cleaner = Cleaner(key, detector)
         if wanted:
@@ -952,30 +1221,20 @@ def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gate
         if not finds_names(detector):
             logger.info("%s", _patterns_only(args))
     _warn_about_credentials(args)
-    # Every step that can stop the start runs before the scan starts. Closing the backend under
-    # a running scan fails each table's sample, and the scan saves those tables as unreadable,
-    # so later starts would serve them on name rules alone until --rescan.
-    try:
-        audit = _open_audit(args, settings)
-    except OSError:
-        backend.close()
-        raise
+    audit = _open_audit(args, settings)
+    if audit is not None:
+        startup.callback(audit.close)
     if detector is not None and settings.detect != "off" and settings.detect != "names":
         saved = _detected_path(args)
-        try:
-            scan = ValueScan(backend, catalog, detector, _public_labels(settings), saved, rescan=args.rescan)
-            # Hints are read once the scan has decided which columns are personal.
-            scan.start(then=hints.run if hints else None)
-        except (ValueError, OSError):
-            backend.close()
-            if audit is not None:
-                audit.close()
-            raise
+        scan = ValueScan(backend, catalog, detector, _public_labels(settings), saved, rescan=args.rescan)
+        # Hints are read once the scan has decided which columns are personal.
+        scan.start(then=hints.run if hints else None)
+        startup.callback(_stop_checks, scan, hints, drain_workers=True)
     personal = sum(len(t.personal) for t in catalog.tables)
     scan_pending = bool(scan and scan.waiting())
     log_detected(catalog.tables)
     parts.log_parts(catalog.tables, parts.rules_from_config(settings.parts))
-    if not personal and not scan_pending:
+    if not personal and not scan_pending and not any(c.clean_text for t in catalog.tables for c in t.columns):
         logger.warning(NO_PERSONAL_WARNING)
     logger.info(
         "serving %d tables with %d personal columns from %s%s",
@@ -986,6 +1245,7 @@ def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gate
     )
     if hints is not None and scan is None:
         hints.start()
+        startup.callback(_stop_checks, None, hints, drain_workers=True)
     gateway = Gateway(
         backend,
         catalog,
@@ -997,12 +1257,12 @@ def build_gateway(args: argparse.Namespace, *, value_hints: bool = True) -> Gate
         scan=scan,
         audit=audit,
         random_key=generated,
+        connection=args.connection,
         hints=hints,
         search_words=settings.search_words,
         search_rows=settings.search_rows,
-        search_columns=None if settings.search is None else labels_from_config(
-            dict.fromkeys(settings.search, GENERIC_KIND), "search"
-        ),
+        search_columns=_search_columns(settings),
+        catalog_metadata=settings.catalog_metadata,
     )
     gateway.refresh = _refresh(gateway, args, settings)
     return gateway
@@ -1023,7 +1283,7 @@ def _refresh(
         schemas=args.schema or settings.schemas,
         labels=labels_from_config(settings.personal),
         public=_public_labels(settings),
-        detect=settings.detect or "names",
+        detect=settings.detect,
         strict=settings.strict,
         manifest=Path(manifest) if manifest else None,
         phi_clean_text=phi_clean_text,
@@ -1034,20 +1294,32 @@ def _refresh(
     return Refresh(gateway, rules, settings.refresh_minutes)
 
 
+class AuditOpenError(OSError):
+    """The requested audit log could not be opened."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        super().__init__(self.diagnostic())
+
+    def diagnostic(self) -> str:
+        return f"audit_log: could not open {self.path}; give a path in a folder pseudogate can write"
+
+
 def _open_audit(args: argparse.Namespace, settings: Settings) -> AuditLog | None:
     audit_path = Path(args.audit_log) if args.audit_log else settings.audit_log
     if not audit_path:
         return None
     try:
         audit = AuditLog(audit_path)
-    except OSError as error:
-        raise OSError(f"audit_log: could not open {audit_path}: {error.strerror}") from None
+    except OSError:
+        raise AuditOpenError(audit_path) from None
     logger.info("writing one audit line per query to %s", audit_path)
     return audit
 
 
 def _build_phi_gateway(
-    args: argparse.Namespace, settings: Settings, backend, catalog: Catalog, key: TokenKey, *, value_hints: bool
+    args: argparse.Namespace, settings: Settings, backend, catalog: Catalog, key: TokenKey, *,
+    value_hints: bool, startup: ExitStack,
 ) -> Gateway:
     """A gateway in PHI mode: columns it classifies get a change drawn from the Safe Harbor list (phi.py).
 
@@ -1073,29 +1345,24 @@ def _build_phi_gateway(
     cleaner = phitext.Cleaner(fakes, finder, cutoff=mode.cutoff) if finder else None
     hints = ValueHints(backend, catalog, phi=True) if value_hints else None
     _warn_about_credentials(args)
-    # Before the scan starts: build_gateway closes the backend on any error this function raises,
-    # and a scan still running would then save every table it had left as unreadable.
     audit = _open_audit(args, settings)
+    if audit is not None:
+        startup.callback(audit.close)
     # The scan always runs in PHI mode, for the number columns no rule names; it checks text
     # columns by value only with the phi extra's finder.
     detector = phitext.AsDetector(finder) if finder is not None and settings.detect not in ("off", "names") else None
-    try:
-        scan = ValueScan(
-            backend,
-            catalog,
-            detector,
-            _public_labels(settings),
-            _detected_path(args),
-            rescan=args.rescan,
-            on_kind=_apply_phi_detected,
-            numbers=True,
-        )
-        scan.start(then=hints.run if hints else None)
-    except (ValueError, OSError):
-        backend.close()
-        if audit is not None:
-            audit.close()
-        raise
+    scan = ValueScan(
+        backend,
+        catalog,
+        detector,
+        _public_labels(settings),
+        _detected_path(args),
+        rescan=args.rescan,
+        on_kind=_apply_phi_detected,
+        numbers=True,
+    )
+    scan.start(then=hints.run if hints else None)
+    startup.callback(_stop_checks, scan, hints, drain_workers=True)
     logger.info("serving %d tables in PHI mode from %s", len(catalog.tables), backend.dialect)
     gateway = Gateway(
         backend,
@@ -1109,9 +1376,19 @@ def _build_phi_gateway(
         scan=scan,
         hints=hints,
         search_words=settings.search_words,
+        search_rows=settings.search_rows,
+        search_columns=_search_columns(settings),
+        catalog_metadata=settings.catalog_metadata,
     )
     gateway.refresh = _refresh(gateway, args, settings, phi_clean_text=clean_text, phi_fix=fix)
     return gateway
+
+
+def _search_columns(settings: Settings) -> list[Label] | None:
+    """The columns search: in pseudogate.yaml lists, none for false, or None when it is left out or true."""
+    if settings.search is None:
+        return None
+    return labels_from_config(dict.fromkeys(settings.search, GENERIC_KIND), "search")
 
 
 def _cache_folder() -> Path:
@@ -1184,7 +1461,7 @@ def _reveal_detected_file(args: argparse.Namespace) -> Path:
 def endpoint_password(environ=os.environ) -> str:
     password = environ.get(PASSWORD_ENV, "")
     if len(password) < MIN_PASSWORD_CHARS:
-        raise ValueError(
+        raise ValidationError(
             f"set {PASSWORD_ENV} to the password Postgres clients will sign in with, "
             f"at least {MIN_PASSWORD_CHARS} characters" + (" (it is shorter)" if password else "")
         )
@@ -1195,7 +1472,7 @@ def build_endpoint(args: argparse.Namespace) -> PgServer:
     """The Postgres endpoint for the arguments, listening but not yet serving."""
     password = endpoint_password()
     if bool(args.tls_cert) != bool(args.tls_key):
-        raise ValueError("give --tls-cert and --tls-key together")
+        raise ValidationError("give --tls-cert and --tls-key together")
     tls = open_tls(args.tls_cert, args.tls_key) if args.tls_cert else None
     gateway = build_gateway(args, value_hints=False)
     try:
@@ -1240,6 +1517,12 @@ def _is_terminal(stream) -> bool:
         return False
 
 
+def _terminal_error(error: Exception, source: Source | None, environ, args: argparse.Namespace) -> str:
+    if isinstance(error, (ConfigReadError, ConfigSyntaxError, ValidationError)):
+        return redact_diagnostic(error.diagnostic(), source, environ, getattr(args, "database_password", None), getattr(args, "connection", None))
+    return str(error)
+
+
 def run_reveal(args: argparse.Namespace, environ, stdin, stdout) -> int:
     """Print the value behind each token and return the exit code: 0 when every token was found,
     1 when one was not, 2 for a refusal or an error, which one logged line explains."""
@@ -1250,6 +1533,7 @@ def run_reveal(args: argparse.Namespace, environ, stdin, stdout) -> int:
     if not (_is_terminal(stdin) and _is_terminal(stdout)):
         logger.error("%s", reveal.NO_TERMINAL)
         return 2
+    source = None
     try:
         tokens = reveal.check_tokens(args.tokens)
         source = apply_source(args, environ)
@@ -1259,16 +1543,19 @@ def run_reveal(args: argparse.Namespace, environ, stdin, stdout) -> int:
         config = args.config or (str(DEMO_CONFIGS[args.demo]) if args.demo else None)
         if _phi_mode(args, load_settings(config)):
             raise ValueError(reveal.PHI_MODE)
-        key, generated = TokenKey.from_env(environ)
+        key, generated = connection.token_key(environ, args.connection)
         if generated:
-            raise ValueError(reveal.KEY_UNSET)
+            raise ValueError(reveal.key_unset(args.connection))
+    except keystore.StoreError as error:
+        logger.error("%s", connection.unreadable(args.connection, error))
+        return 2
     except (ValueError, OSError) as error:
-        logger.error("%s", error)
+        logger.error("%s", _terminal_error(error, source, environ, args))
         return 2
     try:
-        settings, backend, catalog = _prepare(args)
+        settings, backend, catalog = _prepare(args, environ=environ)
     except Exception as error:
-        message = startup_failure(error, source, args)
+        message = startup_failure(error, source, args, environ)
         if message is None:
             raise
         logger.error("%s", message)
@@ -1306,18 +1593,19 @@ def run_token(args: argparse.Namespace, environ, stdin, stdout) -> int:
     if not (_is_terminal(stdin) and _is_terminal(stdout)):
         logger.error("%s", knowntoken.NO_TERMINAL)
         return 2
+    source = None
     try:
         kind = check_kind(args.kind)
         # Read as the server reads it, so a demo PSEUDOGATE_SOURCE names loads that demo's config.
-        apply_source(args, environ)
+        source = apply_source(args, environ)
         # A demo's own config is the one the server loads; the clinic's sets PHI mode.
         config = args.config or (str(DEMO_CONFIGS[args.demo]) if args.demo else None)
         settings = load_settings(config)
         if _phi_mode(args, settings):
             raise ValueError(knowntoken.PHI_MODE)
-        key, generated = TokenKey.from_env(environ)
+        key, generated = connection.token_key(environ, args.connection)
         if generated:
-            raise ValueError(knowntoken.KEY_UNSET)
+            raise ValueError(knowntoken.key_unset(args.connection))
         values = args.values or knowntoken.read_values(kind, stdin, stdout)
         if not values:
             raise ValueError(knowntoken.NO_VALUES)
@@ -1326,8 +1614,11 @@ def run_token(args: argparse.Namespace, environ, stdin, stdout) -> int:
     except KeyboardInterrupt:
         print(file=stdout)
         return 130
+    except keystore.StoreError as error:
+        logger.error("%s", connection.unreadable(args.connection, error))
+        return 2
     except (ValueError, OSError) as error:
-        logger.error("%s", error)
+        logger.error("%s", _terminal_error(error, source, environ, args))
         return 2
     try:
         knowntoken.write_audit(audit, kind, found)
@@ -1508,21 +1799,28 @@ def serve_http(gateway: Gateway, checker, host: str, port: int, *, demo: str | N
     uvicorn.run(app, host=host, port=port, log_config=None, access_log=False, server_header=False)
 
 
-def _try_gateway(args: argparse.Namespace, source: Source) -> tuple[Gateway | None, str | None]:
-    """The gateway over ``source``, or None and the logged line that says what failed and how to fix it."""
+def _try_gateway(args: argparse.Namespace, source: Source) -> tuple[Gateway | None, str | None, bool]:
+    """The gateway over ``source``, or None, the logged line that says what failed and how to fix it,
+    and whether a secret saved in the system's store can fix it, so trying again can help."""
     try:
-        return build_gateway(args), None
+        return build_gateway(args), None, False
+    except _UnchangedStorePassword as error:
+        return None, str(error), True
     except Exception as error:
         message = startup_failure(error, source, args)
         if message is None:
             raise
         logger.error("%s", message)
-        return None, message
+        retryable = store_can_fix(error, source, args)
+        # A store read can fail between attempts without changing the last password the database refused.
+        if retryable and sign_in_refused(error):
+            args.refused_password = (args.database_password, message)
+        return None, message, retryable
 
 
 def _open_gateway(args: argparse.Namespace, source: Source) -> Gateway:
     """The gateway over ``source``, or exit 2 after the one line that says what failed and how to fix it."""
-    gateway, _ = _try_gateway(args, source)
+    gateway, _, _ = _try_gateway(args, source)
     if gateway is None:
         raise SystemExit(2)
     return gateway
@@ -1535,17 +1833,27 @@ def _serving(gateway: Gateway) -> Gateway:
     return gateway
 
 
-def _close(gateway: Gateway) -> None:
-    if gateway.refresh is not None:
-        gateway.refresh.stop()
-    if gateway.hints is not None:
-        gateway.hints.stop()
-    # Before the backend closes: the check the scan is running still reads from it.
-    if gateway.scan is not None:
-        gateway.scan.stop()
-    gateway.backend.close()
-    if gateway.audit:
-        gateway.audit.close()
+def _stop_checks(scan: ValueScan | None, hints: ValueHints | None, *, drain_workers: bool) -> None:
+    if hints is not None:
+        hints.stop()
+    # Hints can wait for a scan, or run as its completion callback.
+    if scan is not None:
+        scan.stop(all_workers=drain_workers)
+    if drain_workers and hints is not None:
+        hints.join()
+
+
+def _close(gateway: Gateway, *, drain_workers: bool = False) -> None:
+    # Attempt to close the backend and audit even if a worker fails to drain.
+    with ExitStack() as cleanup:
+        if gateway.audit:
+            cleanup.callback(gateway.audit.close)
+        cleanup.callback(gateway.backend.close)
+        cleanup.callback(_stop_checks, gateway.scan, gateway.hints, drain_workers=drain_workers)
+        if gateway.refresh is not None:
+            gateway.refresh.stop()
+            if drain_workers:
+                gateway.refresh.join()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1582,6 +1890,54 @@ def main(argv: list[str] | None = None) -> None:
             logger.setLevel(level)
         print(report.json() if args.json else report.text())
         raise SystemExit(0 if report.ready else 1)
+    if argv and argv[0] == "setup":
+        from .setup import MAX_MANIFEST_BYTES, lineage_payload, serve_setup, status_payload
+
+        args = parse_setup_args(argv[1:])
+        level = logger.level
+        logger.setLevel(logging.CRITICAL + 1)
+        try:
+            with tempfile.TemporaryDirectory(prefix="pseudogate-setup-") as folder:
+                report = run_check(args, os.environ, Path.cwd(), Path.home(), demo_folder=Path(folder))
+        except KeyboardInterrupt:
+            return
+        except Exception:
+            # A provider or driver may put credentials or sampled data in an exception.
+            report = Report()
+            report.add("problem", "check", "Startup could not be checked. Verify the database and settings, then run setup again.")
+        finally:
+            logger.setLevel(level)
+
+        def safe(text: str) -> str:
+            return redact_diagnostic(text, getattr(args, "source", None), os.environ,
+                                     getattr(args, "database_password", None), args.connection)
+
+        settings = _readable_settings(args)
+        labels_error = settings is None
+        try:
+            labels = labels_from_config(settings.personal) if settings else []
+        except ValueError:
+            labels = []
+            labels_error = True
+        manifest_path = args.dbt_manifest or (settings.dbt_manifest if settings else None)
+        lineage = {"error": "Could not load lineage labels. Check the configuration and run setup again."} if labels_error else None
+        if manifest_path and not labels_error:
+            try:
+                import json
+
+                with Path(manifest_path).open("rb") as stream:
+                    content = stream.read(MAX_MANIFEST_BYTES + 1)
+                if len(content) > MAX_MANIFEST_BYTES:
+                    raise ValueError
+                manifest = json.loads(content)
+                if not isinstance(manifest, dict) or not isinstance(manifest.get("nodes"), dict):
+                    raise ValueError
+                lineage = lineage_payload(manifest, labels, safe)
+            except Exception:
+                lineage = {"error": "Could not read the configured manifest. Run dbt compile or choose manifest.json."}
+        serve_setup(status_payload(report, safe), no_browser=args.no_browser, labels=labels, safe=safe,
+                    manifest=lineage, labels_error=labels_error)
+        return
     if argv and argv[0] == "suggest":
         args = parse_suggest_args(argv[1:])
         try:
@@ -1636,10 +1992,18 @@ def main(argv: list[str] | None = None) -> None:
     if argv and argv[0] == "flow":
         from .flow import FlowError
 
+        args = parse_flow_args(argv[1:])
         try:
-            report, code = run_flow(parse_flow_args(argv[1:]))
+            report, code = run_flow(args)
         except (ValueError, OSError, FlowError) as error:
-            logger.error("%s", error)
+            if isinstance(error, (ConfigReadError, ConfigSyntaxError, ValidationError)):
+                try:
+                    source = from_args(args, os.environ)
+                except ValueError:
+                    source = None
+                logger.error("%s", _terminal_error(error, source, os.environ, args))
+            else:
+                logger.error("%s", error)
             raise SystemExit(2) from None
         print(report)
         raise SystemExit(code)
@@ -1667,7 +2031,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     # An agent cannot see a server that exits, but it reads what the tools answer. So without a
     # database it can serve, the server still starts and every tool answers why.
-    gateway = failure = None
+    gateway = failure = retry = None
+    opened: list[Gateway] = []
     try:
         source = apply_source(args, os.environ)
     except ValueError as error:
@@ -1677,13 +2042,21 @@ def main(argv: list[str] | None = None) -> None:
         if source is None:
             logger.warning("%s", NO_DATABASE_LOG)
         else:
-            gateway, failure = _try_gateway(args, source)
+            gateway, failure, retryable = _try_gateway(args, source)
             if gateway is not None:
-                _serving(gateway)
+                opened.append(_serving(gateway))
+            elif retryable:
+                # The person saves the secret in their own terminal while the agent's session goes on.
+                def retry():
+                    later, line, again = _try_gateway(args, source)
+                    if later is not None:
+                        opened.append(_serving(later))
+                    return later, line, again
+
     from .server import build_server
 
     try:
-        build_server(gateway, demo=args.demo, failure=failure).run("stdio")
+        build_server(gateway, demo=args.demo, failure=failure, retry=retry).run("stdio")
     finally:
-        if gateway is not None:
-            _close(gateway)
+        for served in opened:
+            _close(served)

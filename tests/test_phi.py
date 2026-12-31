@@ -938,20 +938,20 @@ def test_startup_does_not_wait_for_the_number_check(tmp_path, monkeypatch):
     assert len(set(served)) == len(CHART_NUMBERS) and all(is_key_stand_in(c) for c in served)
 
 
-# Closing the server stops the value scan after the check it is running, so a client's close
-# ends the server at once. A table's numbers are checked before its text, from a sample of
-# their own.
+# The text sample is a separate query that could add a full query timeout to CLI shutdown.
 def test_closing_during_a_tables_number_check_reads_none_of_its_text(tmp_path, monkeypatch):
     path = tmp_path / "intake.duckdb"
     with duckdb.connect(str(path)) as con:
         con.execute("CREATE TABLE intake (chart INTEGER, reason VARCHAR)")
         con.executemany("INSERT INTO intake VALUES (?, ?)", [(chart, "follow-up") for chart in CHART_NUMBERS])
+    reading = threading.Event()
     release = threading.Event()
     read = []
     sample, join = DuckDBBackend.sample, ValueScan.join
 
     def held(self, table, columns, rows, **options):
         read.append(columns)
+        reading.set()
         assert release.wait(10)
         return sample(self, table, columns, rows, **options)
 
@@ -963,7 +963,10 @@ def test_closing_during_a_tables_number_check_reads_none_of_its_text(tmp_path, m
     monkeypatch.setattr(DuckDBBackend, "sample", held)
     monkeypatch.setattr(ValueScan, "join", release_then_join)
     gateway = open_clinic("duckdb", str(path), "--phi", monkeypatch=monkeypatch, config=None, finder=Misses(), join=False)
-    _close(gateway)
+    try:
+        assert reading.wait(10), "the value scan did not enter its numeric sample"
+    finally:
+        _close(gateway)
     assert read == [["chart"]]
     assert read_saved(DETECTED_FILE[0]).scanned == {"main.intake": frozenset({"chart"})}  # reason waits for the next start
 

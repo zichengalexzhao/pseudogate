@@ -1,0 +1,12 @@
+{
+  "provenance": "VEIL-487 versioned offline flow and protected local page contract",
+  "flow": {
+    "version": 1,
+    "capabilities": ["manifest", "labels", "graph", "all_columns", "not_followed", "what_if", "model_resolver", "bound_occurrences", "source_expansion", "typed_errors"]
+  },
+  "local_page": {
+    "version": 1,
+    "capabilities": ["guarded_routes", "terminal_launcher", "tab_session", "lineage_renderer"],
+    "assets": ["local_session.js", "lineage_renderer.js", "lineage_renderer.css"]
+  }
+}

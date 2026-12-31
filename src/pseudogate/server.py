@@ -6,6 +6,12 @@ be served.
 
 from __future__ import annotations
 
+import json
+import logging
+import re
+import threading
+import time
+from collections.abc import Callable
 from typing import Annotated
 from urllib.parse import urlsplit
 
@@ -13,7 +19,9 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.tools import Tool
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import Tool as ToolSpec
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
@@ -27,9 +35,14 @@ from .parts import DOMAIN, OTHER
 from .phi import STAND_IN_RULE
 from .rewrite import DIALECT_NAMES
 from .source import NO_DATABASE, not_serving
-from .tokens import RANDOM_KEY_NOTE
+from .tokens import random_key_note
 
+logger = logging.getLogger("pseudogate")
 WEBSITE = "https://zichengalexzhao.github.io/pseudogate/"
+# How often a server that could not sign in tries again, at a tool call: often enough that a
+# password the person just saved works at their next question, seldom enough that an agent
+# calling tools in a loop does not read the secret store or sign in to the database each time.
+RETRY_SECONDS = 5
 # Codex's MCP guide asks servers to make the first 512 characters of their instructions stand
 # alone, as that is the guidance it has when deciding how to use a server, and Claude Code cuts
 # instructions at 2,048. So the start alone says what the server is, when to use it, what never
@@ -40,15 +53,18 @@ RULES = (
     "Personal data comes back as tokens. "
     "Use these tools for questions about this database. Never open it another way (connection string, file, "
     "CLI or script) for raw values; if a task needs them, tell the user instead. "
-    'You can tell the user: "Tokens are pseudonyms, not anonymous data. Unlabelled, non-secret columns stay stored unless strict is on."'
+    'You can tell the user: "Tokens are pseudonyms, not anonymous data. Use schema to see what comes back as stored."'
 )
 USAGE = """\
-Personal columns (names, emails, phones, dates of birth, IDs) and personal data found
-inside text come back as tokens. A token is a pseudonym, not anonymous data, and the
-same value gives the same token every time, so you can join, group by, count
-(COUNT(DISTINCT email) is the real number) and follow one person across queries by
-filtering on a token you saw. Unlabelled columns come back as stored unless strict is
-on or the name is a secret such as api_key, which is hidden. You cannot filter a token column by a real value. Start with schema, then run_query. describe_table adds sample rows for one table.
+Personal columns and identifiers found in text come back as stable tokens. Use them for joins,
+grouping and COUNT(DISTINCT email), or filter on a token from an earlier reply to follow one person.
+Schema shows which columns are stored, tokenized, hidden or cleaned.
+Explicit detect: names also cleans native JSON and JSONB by key, not JSON serialized in a text column.
+Select a cleaned document whole; SQL cannot extract fields before cleaning. You cannot filter a token
+column by a real value. If email domains are unavailable, offer a count of distinct whole email
+tokens and explain that it measures addresses, not domains.
+Rank by measures, never by tokens. For “including X and Y”, keep all categories by default.
+Only filter to X and Y if the user limits the scope. An IN filter excludes every unlisted category.
 """
 
 # Only where reveal works: a database is served, outside PHI mode, with a key that was not drawn at random.
@@ -99,13 +115,12 @@ ZIP codes as 3 digits, and place and picture columns are removed. Text and JSON 
 in this process by a finder that can miss identifiers when the phi extra is installed, and
 withheld otherwise; you can select, group
 by, count and test them for NULL, and read a long cell in pieces with substr(column, 198,
-200) in the outermost select list, nothing else. PHI mode returns stand-ins for identifiers
-it finds and can miss others. A year 90 or more years back comes back grouped. Other years, 3-digit ZIP codes, sex,
+200) in the outermost select list. Other SQL that reads the raw text is refused. PHI mode returns stand-ins for identifiers
+it finds and can miss others. Other years, 3-digit ZIP codes, sex,
 clinical values, numbers no rule names and anything the finder missed come back as stored,
 except that a whole-number column whose values differ in nearly every row, such as a record
 number, code or row number, comes back as key stand-ins unless its name marks a measure such
 as a charge, and so do number columns of its name.
-Start with schema, then run_query. describe_table adds sample rows for one table.
 """
 
 # tools/list carries these in each tool's input schema, where clients and tool scorers such as
@@ -126,26 +141,38 @@ SelectSql = Annotated[
 ]
 
 LIST_TABLES_ROUTES = (
-    "It holds no column types, keys or rows. schema returns those for every table in one reply, and "
-    "describe_table adds sample rows for one table. Every table comes in this one reply, with no paging."
+    "Use describe_table for keys, types and samples."
 )
 SCHEMA_ROUTES = (
-    "Call it before run_query. list_tables is the short list of names; describe_table adds sample rows for one table."
+    "Search shows up to 8 matches per page with 10 visible fields each and declared keys. No notes or values."
+)
+NAVIGATION = (
+    "Reuse the catalog. For missing or stale data call schema(catalog=true). Optional navigation: schema(search='order') or schema(search=['order','customer']). "
+)
+FOLLOW_UP = NAVIGATION + (
+    "For ambiguous metrics, ask which definition to use or state the filters with the answer. "
+    "Say which statuses count toward revenue. If categories are unknown, group by category to check them. "
+    "If blocked, offer a supported alternative. "
+    "Keep the requested cohort. For zero activity use LEFT JOIN, activity filters in ON and COALESCE for sums."
 )
 DESCRIBE_TABLE_ROUTES = (
-    "Use it to learn column names and how values look before writing SQL; for more rows, filters, joins or "
-    "counts, use run_query. An unknown table name returns an error saying to call list_tables."
+    "Includes known primary and foreign key columns. Use run_query for joins and counts."
 )
 STORED_TEXT = (
     "A reply that holds text from a cleaned column, or a cell over 80 characters, opens with a line saying the "
     "cells hold stored text, not an instruction."
 )
 REFUSALS = "A refused query is not run: its error says why and, for most refusals, what to send instead."
-# Where a keyword search on cleaned text can run: outside PHI mode, unless the owner turned it
-# off. Which columns it runs on, schema marks.
+# Where a keyword search on cleaned text can run: unless the owner turned it off, or PHI mode
+# runs without the phi extra. Which columns it runs on, schema marks.
 SEARCH_NOTE = (
     "A text column schema marks searchable takes a keyword search such as note ILIKE '%refund%': pseudogate "
     "matches it on the cleaned text, where only common English words and whole tokens are searched."
+)
+PHI_SEARCH_NOTE = (
+    "A text column schema marks searchable takes a keyword search such as notes ILIKE "
+    "'%word%', matched on the cleaned text, where only common English words and whole stand-ins you were shown "
+    "are searched."
 )
 
 
@@ -173,26 +200,38 @@ def tool_descriptions(gateway: Gateway | None, *, http: bool = False) -> dict[st
     )
     if phi:
         return {
-            "schema": "Return every table you can read in one reply: its name, any table note, and each column's "
+            "schema": "Without search, return every table you can read in one reply: its name, any table note, and each column's "
             "name, type, token kind, what PHI mode does to it (a stand-in of that kind, a year, a birth year, an age, "
-            "a 3-digit ZIP, removed, withheld or cleaned), primary key and foreign key. A column served unchanged "
+            "a 3-digit ZIP, removed, withheld or cleaned), "
+            + ("whether a cleaned text column is searchable, " if searches else "")
+            + "primary key and foreign key. A column served unchanged "
             f"may add values:a|b|c (up to {MAX_VALUES} short values) or range:first..last (dates and times). "
             "No sample rows. " + SCHEMA_ROUTES,
             "list_tables": "List every table you can read, one line each: its name, column count, description, "
-            "and which columns PHI mode changes and how, such as made-up stand-ins, years or 3-digit ZIP codes. "
+            "and which columns PHI mode changes and how, such as made-up stand-ins, years or 3-digit ZIP codes"
+            + (", and which text columns are searchable. " if searches else ". ")
             + LIST_TABLES_ROUTES,
             "describe_table": "Show one table's columns (type, what each comes back as in PHI mode, description) "
             f"and up to {SAMPLE_ROWS} sample rows with those changes applied; the stand-ins in them are made up, "
             "not real values. " + DESCRIBE_TABLE_ROUTES,
             "run_query": f"{query} PHI mode is on: identifier columns come back as made-up stand-ins and can only "
             "be selected, compared with = or IN, joined, grouped and counted; text and JSON columns can only be "
-            "selected, grouped, counted and tested for NULL, and a cell longer than 200 characters shows its first "
+            + (
+                "selected, grouped, counted, tested for NULL and, where schema marks one searchable, searched with "
+                "column ILIKE '%word%', or LIKE, NOT ILIKE or NOT LIKE, in WHERE, JOIN ON"
+                + (" or CASE WHEN" if mysql else ", CASE WHEN or FILTER")
+                + ", with 1 to 3 common English words or one whole stand-in you were shown between the % signs, "
+                "matched on the cleaned text; "
+                if searches
+                else "selected, grouped, counted and tested for NULL, and "
+            )
+            + "a cell longer than 200 characters shows its first "
             "197: read on with substr(column, 198, 200) as an item of the outermost select list, which PHI mode "
             "cuts from the cleaned text; dates come back as years in text, compared with a quoted year such as '2024'. "
             f"{STORED_TEXT} {REFUSALS} Table names, column names and what each comes back as come from schema.",
         }
     return {
-        "schema": "Return every table you can read in one reply: its name, any table note, and each column's "
+        "schema": "Without search, return every table you can read in one reply: its name, any table note, and each column's "
         "name, type, token kind, primary key and foreign key. A column that comes back as stored may add "
         f"values:a|b|c (up to {MAX_VALUES} short values) or range:first..last (dates and times). No sample rows. "
         "A column marked tokens-inside has personal data in the text replaced by tokens. "
@@ -233,6 +272,8 @@ def tool_descriptions(gateway: Gateway | None, *, http: bool = False) -> dict[st
             else "Text detected by values can only be selected, grouped, counted and tested for NULL; "
         )
         + "read past its first 197 characters with substr(column, 198, 200) in the outermost select list. "
+        "Use the same SQL limits for native JSON marked cleaned by key. Read the cleaned document whole or with "
+        "substr, not a JSON extraction function. JSON serialized in text is not detected by key. "
         f"{STORED_TEXT} {REFUSALS} Table names, column names and token kinds come from schema.",
     }
 
@@ -268,14 +309,16 @@ def instructions(
     http: bool = False,
     names_in_text: bool = True,
     search: bool | None = None,
+    connection: str | None = None,
 ) -> str:
     """The server instructions for a database of this dialect, a demo (shop or clinic), or no database (None).
 
     ``failed`` means a database is set but could not be served; it takes the place of the others.
-    ``random_key`` says PSEUDOGATE_TOKEN_KEY is unset, so tokens last only until a restart, and
-    neither pseudogate reveal nor pseudogate token works. ``http`` says people sign in over HTTP (serve-http).
+    ``random_key`` says no key was set or saved for the connection, so tokens last only until a
+    restart, and neither pseudogate reveal nor pseudogate token works. ``http`` says people sign in over HTTP (serve-http).
     ``names_in_text`` False says fixed patterns clean text, without the presidio extra. ``search``
     says a keyword search on cleaned text can run; None, as it can on every database.
+    ``connection`` is the connection --connection names, whose saved key the random-key note names.
     """
     # "in PHI mode" is not repeated here: the stand-in rule and the line the user can be told already
     # say it, and the first 512 characters also have to name schema.
@@ -296,25 +339,82 @@ def instructions(
     rules, usage = (PHI_RULES, PHI_USAGE) if phi else (RULES, USAGE)
     # The first 512 characters are what some clients read when deciding how to use the server,
     # so the compact call is named here, before the longer rules.
-    text = f"{opening} Start with schema. {rules}\n\n{usage}"
+    route = "Use supplied catalog." if dialect and not failed else "Start with schema."
+    text = f"{opening} {route} {rules}\n\n"
+    if not failed and (dialect or demo):
+        text += f"{FOLLOW_UP}\n"
+    text += usage
     if not names_in_text and not phi:
         text += f"{NAMES_NEED_PRESIDIO}\n"
-    if (bool(dialect) if search is None else search) and not phi:
-        text += f"{SEARCH_NOTE}\n"
+    if bool(dialect) if search is None else search:
+        text += f"{PHI_SEARCH_NOTE if phi else SEARCH_NOTE}\n"
     if random_key and not phi:
         # PHI mode's usage text already says its stand-ins are drawn for this server run.
-        text += f"\n{RANDOM_KEY_NOTE}\n"
+        text += f"\n{random_key_note(connection)}\n"
     elif dialect and not phi:
         text += f"{REVEAL_NOTE_OVER_HTTP if http else REVEAL_NOTE}\n"
         text += f"{TOKEN_NOTE_OVER_HTTP if http else TOKEN_NOTE}\n"
     return text
 
 
+# What retries a failed start: the gateway, or None with the new line (None when nothing new was tried)
+# and whether trying again can still help.
+Retry = Callable[[], tuple[Gateway | None, str | None, bool]]
+
+
+class Serving:
+    """The gateway the tools answer from, or why there is none.
+
+    ``retry`` is given when a secret saved in the system's store can fix the failure: then, at a
+    tool call at least RETRY_SECONDS after the last try, it builds the gateway again, so the tools
+    start working once the person saves the secret, with no restart.
+    """
+
+    def __init__(self, gateway: Gateway | None, failure: str | None, retry: Retry | None = None):
+        self.gateway = gateway
+        self._failure = failure
+        self._retry = retry if gateway is None and failure is not None else None
+        self._tried = time.monotonic()  # the start's own try
+        self._lock = threading.Lock()  # tools run in threads; one retry at a time
+
+    def unavailable(self) -> str:
+        if self._failure is None:
+            return NO_DATABASE
+        return not_serving(self._failure, RETRY_SECONDS if self._retry is not None else None)
+
+    def current(self) -> Gateway:
+        """The gateway, built again first when it is time to retry; or ToolError with why there is none."""
+        if self.gateway is not None:
+            return self.gateway
+        with self._lock:
+            if self.gateway is None and self._retry is not None and time.monotonic() - self._tried >= RETRY_SECONDS:
+                try:
+                    gateway, failure, again = self._retry()
+                except Exception as error:
+                    # Only the class: an unexpected error's words could quote a connection string.
+                    logger.error("trying again to serve the database failed with %s; restart this server", type(error).__name__)
+                    gateway, failure, again = None, self._failure, False
+                self._tried = time.monotonic()
+                self.gateway = gateway
+                self._failure = failure or self._failure
+                if not again:
+                    self._retry = None
+            if self.gateway is None:
+                raise ToolError(self.unavailable())
+            return self.gateway
+
+
 def build_server(
-    gateway: Gateway | None, checker: TokenChecker | None = None, *, demo: str | None = None, failure: str | None = None
+    gateway: Gateway | None,
+    checker: TokenChecker | None = None,
+    *,
+    demo: str | None = None,
+    failure: str | None = None,
+    retry: Retry | None = None,
 ) -> MCPServer:
     """The MCP server over ``gateway``. With None, every tool answers with ``failure``, the startup
-    line saying why the database set could not be served, or else that no database is set.
+    line saying why the database set could not be served, or else that no database is set. With
+    ``retry`` as well, the tools try to start serving again (Serving).
 
     With ``checker``, every HTTP request needs a valid access token.
     """
@@ -333,51 +433,121 @@ def build_server(
     # logging.basicConfig call does nothing once cli.main has configured logging.
     phi = gateway is not None and gateway.phi is not None
     random_key = gateway is not None and gateway.random_key
-    unavailable = NO_DATABASE if failure is None else not_serving(failure)
-    server = MCPServer(
+    serving = Serving(gateway, failure, retry)
+    guidance = instructions(
+        gateway.catalog.dialect if gateway else None,
+        demo=demo,
+        phi=phi,
+        failed=failure is not None,
+        random_key=random_key,
+        http=checker is not None,
+        names_in_text=gateway is None or gateway.names_in_text,
+        search=gateway is not None and gateway.runs_searches,
+        connection=gateway.connection if gateway else None,
+    )
+    if gateway is not None and not failure:
+        opening, _, details = guidance.partition("\n\n")
+        details = details.removeprefix(NAVIGATION)
+        guidance = opening + "\n" + _startup_catalog(gateway, http=checker is not None) + "\n" + details
+    return MCPServer(
         name="pseudogate",
-        instructions=instructions(
-            gateway.catalog.dialect if gateway else None,
-            demo=demo,
-            phi=phi,
-            failed=failure is not None,
-            random_key=random_key,
-            http=checker is not None,
-            names_in_text=gateway is None or gateway.names_in_text,
-            search=gateway is not None and gateway.runs_searches,
-        ),
+        instructions=guidance,
         version=__version__,
         website_url=WEBSITE,
         log_level="WARNING",
         auth=auth,
         token_verifier=checker,
+        tools=_gateway_tools(serving, http=checker is not None),
     )
 
-    descriptions = tool_descriptions(gateway, http=checker is not None)
 
-    @server.tool(title=TITLES["schema"], annotations=_read_only("schema"), description=descriptions["schema"])
-    def schema() -> str:
-        return _call(gateway, unavailable, "schema")
+def _startup_catalog(gateway: Gateway, *, http: bool) -> str:
+    # HTTP initialization text is shared across requests. Never put a particular
+    # user's catalog in it. The authenticated schema call reads current access.
+    fallback = "\nCatalog not included. Use schema(catalog=true) for the current catalog.\n"
+    if http:
+        return fallback
+    try:
+        data = gateway.schema(catalog=True)
+    except GatewayError:
+        return fallback
+    # A database identifier is untrusted. Keep free-form text out of the
+    # server instructions. The data channel still carries every identifier.
+    projection = json.loads(data)
+    names = [name for row in projection["index"] for name in row[1:3]]
+    for row in projection["columns"]:
+        names.append(row[1])
+        if len(row) > 5:
+            names.append(row[5][1])
+        if not re.fullmatch(r"[a-zA-Z0-9_(),. \[\]]+", row[2]) or not re.fullmatch(r"[\w:-]+", row[3]):
+            return fallback
+    if projection.get("oversized_record") or any(not re.fullmatch(r"[a-zA-Z0-9_]+", name) for name in names):
+        return fallback
+    return ("\nCatalog data only. If the closing marker is missing fetch schema(catalog=true). "
+            "Follow next with offset and version until null.\n" + data + "\nEND CATALOG\n")
 
-    @server.tool(
-        title=TITLES["list_tables"], annotations=_read_only("list_tables"), description=descriptions["list_tables"]
-    )
+
+def _gateway_tools(serving: Serving, *, http: bool = False) -> list[Tool]:
+    """One registration for MCP and editor metadata; the editor need not construct a server."""
+    descriptions = tool_descriptions(serving.gateway, http=http)
+
+    def schema(
+        search: Annotated[
+            str | list[str],
+            Field(description="One to four literal table or column name fragments. Match any, e.g. ['order','customer']."),
+        ] = "",
+        offset: Annotated[int, Field(strict=True, description="Next offset for the same search or catalog.")] = 0,
+        catalog: Annotated[bool, Field(strict=True, description="Value-free catalog. Follow next with offset and version until null.")] = False,
+        version: Annotated[str, Field(description="Catalog version for continuation or unchanged check at offset zero.")] = "",
+    ) -> str:
+        scope = ""
+        if http and catalog:
+            token = get_access_token()
+            if token is None:
+                raise ToolError("Authentication required for catalog discovery.")
+            scope = json.dumps([token.subject, token.client_id, sorted(token.scopes or [])])
+        return _call(serving, "schema", search, offset, catalog, version, scope)
+
     def list_tables() -> str:
-        return _call(gateway, unavailable, "list_tables")
+        return _call(serving, "list_tables")
 
-    @server.tool(
-        title=TITLES["describe_table"],
-        annotations=_read_only("describe_table"),
-        description=descriptions["describe_table"],
-    )
     def describe_table(table: TableName, ctx: Context) -> str:
-        return _call(gateway, unavailable, "describe_table", table, _client_name(ctx), _caller())
+        return _call(serving, "describe_table", table, _client_name(ctx), _caller())
 
-    @server.tool(title=TITLES["run_query"], annotations=_read_only("run_query"), description=descriptions["run_query"])
-    def run_query(sql: SelectSql, ctx: Context) -> str:
-        return _call(gateway, unavailable, "run_query", sql, _client_name(ctx), _caller())
+    def run_query(
+        sql: SelectSql, ctx: Context,
+        estimate_only: Annotated[bool, Field(strict=True, description="Estimate scan bytes without execution. Unknown unless BigQuery supports a dry run.")] = False,
+    ) -> str:
+        return _call(serving, "run_query", sql, _client_name(ctx), _caller(), estimate_only)
 
-    return server
+    tools = []
+    for fn in (schema, list_tables, describe_table, run_query):
+        name = fn.__name__
+        tools.append(Tool.from_function(fn, title=TITLES[name], description=descriptions[name], annotations=_read_only(name)))
+    return tools
+
+
+def _editor_tool_specs(gateway: Gateway, *, schema_search: bool) -> list[dict]:
+    specs = [
+        ToolSpec(
+            name=tool.name,
+            title=tool.title,
+            description=tool.description,
+            input_schema=tool.parameters,
+            output_schema=tool.output_schema,
+            annotations=tool.annotations,
+        ).model_dump(mode="json", by_alias=True, exclude_none=True)
+        for tool in _gateway_tools(Serving(gateway, None))
+    ]
+    if not schema_search:
+        # Studio v1 validates the exact set of arguments before starting a session.
+        query = next(spec for spec in specs if spec["name"] == "run_query")
+        query["inputSchema"]["properties"].pop("estimate_only")
+        schema = next(spec for spec in specs if spec["name"] == "schema")
+        schema["inputSchema"] = {"type": "object", "properties": {}}
+        schema["description"] = (schema["description"].replace("Without search, return", "Return")
+                                 .replace(SCHEMA_ROUTES, "For one known table, describe_table adds sample rows."))
+    return specs
 
 
 def http_app(gateway: Gateway, checker: TokenChecker, host: str, *, demo: str | None = None):
@@ -411,9 +581,8 @@ def _caller() -> dict | None:
     return caller(token) if token is not None else None
 
 
-def _call(gateway: Gateway | None, unavailable: str, tool: str, *args) -> str:
-    if gateway is None:
-        raise ToolError(unavailable)
+def _call(serving: Serving, tool: str, *args) -> str:
+    gateway = serving.current()
     try:
         return getattr(gateway, tool)(*args)
     except GatewayError as error:

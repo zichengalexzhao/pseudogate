@@ -1,7 +1,7 @@
 name: leak-fuzz
 # The leak fuzzer (tests/leakfuzz.py): generated SELECT statements over the demo shop and clinic,
-# run through the gateway in four setups on DuckDB, Postgres and MySQL. The pull request run in
-# ci.yml uses one fixed seed on DuckDB; this one draws a fresh seed each week, so it looks where
+# run through the gateway on DuckDB, Postgres and MySQL, including the locked files backend
+# on DuckDB. The pull request run in ci.yml uses one fixed seed; this one draws a fresh seed each week, so it looks where
 # that run does not. A failure prints its seed and a minimized statement; rerun it with
 # `PSEUDOGATE_FUZZ_SEED=<seed> uv run pytest tests/test_leak_fuzz.py -k generated`.
 on:

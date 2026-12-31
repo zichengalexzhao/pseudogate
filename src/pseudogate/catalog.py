@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 
 from sqlglot import exp
@@ -19,10 +20,10 @@ class Column:
     type: str
     kind: str | None = None  # token kind when the column is personal
     description: str = ""
-    detected: str = ""  # "name", "values" or "strict" when pseudogate chose the kind or the cleaning itself
+    detected: str = ""  # "name", "values", "strict" or "json-keys" when pseudogate chose the protection
     hidden: str = ""  # "name" when a secret name rule left the column out; it is not a token
     labelled: str = ""  # "config", "dbt" or "policy_tag" for the label that set the kind; "public" when listed public
-    clean_text: bool = False  # personal data was found inside this text: results that read it are cleaned
+    clean_text: bool = False  # results that read this text or JSON have to be cleaned
     change: str = ""  # in PHI mode, what the column becomes (phi.FAKE, phi.YEAR, ...); empty otherwise
     why: str = ""  # in PHI mode, the reason a column is removed or withheld, as list_tables words it
     key: bool = False  # part of a primary or foreign key; PHI mode treats it as an identifier
@@ -33,6 +34,7 @@ class Column:
     # MySQL and MariaDB: the text column's collation, such as utf8mb4_0900_ai_ci, which sets how
     # its LIKE compares letters (search.like_folds). Empty elsewhere.
     collation: str = ""
+    sample_as_json: bool = False  # Files can infer structured types that still need JSON value detection.
 
     @property
     def part_name(self) -> str:
@@ -108,7 +110,11 @@ class Catalog:
     database: str = ""  # current database (DuckDB, Postgres) or project (BigQuery)
     _index: dict[tuple[str, str], Table] = field(default_factory=dict, repr=False)
 
+    _collisions: set[str] = field(init=False, repr=False)
+
     def __post_init__(self) -> None:
+        counts = Counter(t.display_name for t in self.tables)
+        self._collisions = {name for name, count in counts.items() if count > 1}
         self._index = {(self._fold(t.schema), self._fold(t.name)): t for t in self.tables}
 
     def _fold(self, stored_name: str) -> str:
@@ -142,19 +148,39 @@ class Catalog:
         """Whether a name written in SQL finds a schema or database name stored from the database."""
         return normalize(identifier, self.dialect) == self._fold(stored_name)
 
+    def discovery_name(self, table: Table) -> str:
+        """Quote separate identifiers only where joining them with a dot loses identity."""
+        if table.display_name in self._collisions:
+            return self.table_ref(table).sql(dialect=self.dialect)
+        return table.display_name
+
+    def ambiguous_names(self, label: str) -> list[str]:
+        if label not in self._collisions:
+            return []
+        return [self.discovery_name(t) for t in self.tables if t.display_name == label]
+
     def find(self, display_name: str) -> Table | None:
         """Look a table up by the name list_tables shows, or by its bare name when unique."""
-        for t in self.tables:
-            if t.display_name == display_name:
-                return t
+        if display_name in self._collisions:
+            return None
+        matches = [t for t in self.tables if self.discovery_name(t) == display_name]
+        if matches:
+            return matches[0] if len(matches) == 1 else None
         lowered = ascii_lower(display_name)
         for candidates in (
             [t for t in self.tables if ascii_lower(t.display_name) == lowered],
             [t for t in self.tables if ascii_lower(t.name) == lowered],
         ):
-            if len(candidates) == 1:
-                return candidates[0]
+            if candidates:
+                return candidates[0] if len(candidates) == 1 else None
         return None
+
+    def find_exact(self, name: str | tuple[str, str]) -> Table | None:
+        if isinstance(name, tuple):
+            return self._index.get((self._fold(name[0]), self._fold(name[1])))
+        # A dotted display label can describe more than one exact PostgreSQL identity.
+        matches = [table for table in self.tables if name in (table.name, table.display_name)]
+        return matches[0] if len(matches) == 1 else None
 
     def table_ref(self, table: Table) -> exp.Table:
         """A fully qualified, quoted reference, so the database resolves exactly this table."""

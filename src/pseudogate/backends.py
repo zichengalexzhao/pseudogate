@@ -12,6 +12,8 @@ import os
 import re
 import threading
 import time
+import zlib
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 
 from sqlglot import exp
@@ -21,11 +23,14 @@ from sqlglot.tokens import TokenType
 from .catalog import LOAD_TIME_COLUMNS, Catalog, Column, Table
 from .config import DEFAULT_QUERY_TIMEOUT
 from .credentials import MYSQL_PWD_ENV, parse_mysql_url
+from .diagnostics import ValidationError
 from .detect import is_json_type
 from .extras import MissingExtra
 from .labels import GENERIC_KIND
+from .pg_grouping import confirm_group_key, group_additions, with_group_additions
 from .refusal import Refused
 from .rewrite import Rewritten, digest_parameter
+from .temporal import TemporalInfinity
 from .tokens import BIGQUERY_PARAM_NAMES, MYSQL_PARAM_NAMES, TokenKey
 
 logger = logging.getLogger("pseudogate")
@@ -33,6 +38,7 @@ logger = logging.getLogger("pseudogate")
 # Postgres's SQLSTATE for a statement stopped by statement_timeout, which the Postgres
 # endpoint also answers for a query stopped at query_timeout on DuckDB or BigQuery.
 QUERY_CANCELED = "57014"
+_POSTGRES_REJECTED_STARTUP_OPTION = re.compile(r"\bFATAL:[ \t]+unsupported startup parameter(?: in options)?:")
 
 
 @dataclass(frozen=True)
@@ -44,8 +50,34 @@ class MissingColumn:
     matches: tuple[str, ...] = ()  # the database's own close matches, as it wrote them
 
 
+class UnsafeRoleError(RuntimeError):
+    """A first-party refusal with structured role and privilege information."""
+
+    def __init__(self, product: str, login: str, reason: str, *, role: str | None = None, privilege: str | None = None):
+        self.product, self.login, self.reason = product, login, reason
+        self.role, self.privilege = role, privilege
+        super().__init__(self.diagnostic())
+
+    def diagnostic(self) -> str:
+        if self.product == "Postgres":
+            why = {"superuser": "it is a superuser", "superuser-member": f"it is a member of the superuser role {self.role}",
+                   "member": f"it is a member of {self.role}"}[self.reason]
+            return (
+                f"refusing to connect to Postgres as {self.login}: {why}, so it can read files or run programs "
+                "on the database server. Connect as a role that can only SELECT the tables you serve."
+            )
+        held = "every privilege" if self.privilege == "ALL" else f"the {self.privilege} privilege"
+        why = "it is root" if self.reason == "root" else f"it holds {held}"
+        if self.role:
+            why += f" through the role {self.role}"
+        return (
+            f"refusing to connect to {self.product} as {self.login}: {why}, so it can read or write files on the "
+            "database server or change its settings. Connect as a user that can only SELECT the tables you serve."
+        )
+
+
 class DatabaseError(Exception):
-    """The database rejected a query; the message is the database's own, except a QueryTimeout's.
+    """A failed database operation, with a message from the database or pseudogate.
 
     ``type_error`` is True when the database could not apply a function, operator,
     comparison or cast to a value of the type it was given, such as year() on text.
@@ -59,21 +91,32 @@ class DatabaseError(Exception):
         *,
         type_error: bool = False,
         missing_column: MissingColumn | None = None,
+        editor_code: str | None = None,
     ):
         super().__init__(message)
         self.sqlstate = sqlstate  # Postgres's error code, or a QueryTimeout's; the Postgres endpoint passes it on
         self.type_error = type_error
         self.missing_column = missing_column
+        self.editor_code = editor_code
+
+
+class RewordedDatabaseError(DatabaseError):
+    """Fixed wording from pseudogate that contains no part of the database's message text."""
+
+
+class PostgresLimitsError(DatabaseError):
+    """Startup refused rather than drop caller options or serve with unverified limits."""
 
 
 class QueryTimeout(DatabaseError):
     """The query ran past query_timeout and was stopped; the message is worded for the agent."""
 
-    def __init__(self, seconds: float):
+    def __init__(self, seconds: float, *, editor_code: str | None = "timeout"):
         super().__init__(
             f"The query ran longer than {seconds:g} s and was stopped. "
             "Add filters, aggregate first or use a smaller LIMIT.",
             QUERY_CANCELED,
+            editor_code=editor_code,
         )
         self.seconds = seconds
 
@@ -164,6 +207,8 @@ class Result:
     cleaned: frozenset[int] | None = frozenset()
     # The columns whose cleaned text keyword searches matched to choose the rows; a reply says so.
     searched: tuple[str, ...] = ()
+    # Rows the gateway left out for holding fewer people than a marked table's minimum (groups.py).
+    hidden_groups: int = 0
 
 
 def _missing_driver(extra: str, database: str) -> MissingExtra:
@@ -242,17 +287,26 @@ def _sample_sql(
     """
     # A JSON column is read as its text: Postgres has no substring of json, and its driver would
     # hand back a parsed object, not the text the value scan classifies.
-    json_columns = {c.name for c in table.columns if is_json_type(c.type)}
-    cells = [
-        exp.cast(exp.column(c, quoted=True), exp.DataType.build("text")) if c in json_columns else exp.column(c, quoted=True)
-        for c in columns
-    ]
+    json_columns = {c.name for c in table.columns if is_json_type(c.type) or c.sample_as_json}
+    structured = {c.name for c in table.columns if c.sample_as_json}
+    cells = []
+    for name in columns:
+        cell = exp.column(name, quoted=True)
+        if name in structured:
+            cell = exp.Anonymous(this="to_json", expressions=[cell])
+        if name in json_columns:
+            cell = exp.cast(cell, exp.DataType.build("text"))
+        cells.append(cell)
     if cell_chars:
         cells = [exp.Substring(this=c, start=exp.Literal.number(1), length=exp.Literal.number(cell_chars)) for c in cells]
+    seed = zlib.crc32(f"{table.schema}\0{table.name}".encode()) if spread and not newest else None
     query = exp.select(*cells)
     ref = exp.Table(this=exp.to_identifier(table.name, quoted=True), db=exp.to_identifier(table.schema, quoted=True))
     if percent is not None:
-        ref.set("sample", exp.TableSample(method=exp.var("SYSTEM"), percent=exp.Literal.number(repr(percent))))
+        ref.set("sample", exp.TableSample(
+            method=exp.var("SYSTEM"), percent=exp.Literal.number(repr(percent)),
+            seed=exp.Literal.number(seed) if seed is not None else None,
+        ))
     query = query.from_(ref)
     key = _row_key(table)
     if newest and key:
@@ -262,15 +316,34 @@ def _sample_sql(
         # order is NULLS FIRST, and Postgres then sorts every row instead.
         ordered = exp.Ordered(this=exp.column(key, quoted=True), desc=True, nulls_first=dialect == "postgres")
         return query.order_by(ordered).limit(rows).sql(dialect=dialect)
-    if spread and dialect in ("postgres", "mysql"):
-        # MySQL has no TABLESAMPLE, so its spread sample sorts by a random number, as a Postgres
-        # view's does.
-        query = query.order_by(exp.Rand()).limit(rows)
-        return query.sql(dialect=dialect)
-    sql = query.sql(dialect=dialect)
+    if seed is not None:
+        return _spread_sample_sql(query, rows, dialect, seed)
     if spread:
-        return f"{sql} USING SAMPLE reservoir({int(rows)} ROWS)"
+        return query.order_by(exp.Rand()).limit(rows).sql(dialect=dialect)
     return query.limit(rows).sql(dialect=dialect)
+
+
+def _spread_sample_sql(query: exp.Select, rows: int, dialect: str, seed: int) -> str:
+    # A seeded RNG still assigns different draws when a plan reads rows in a different order.
+    # Number only identical sampled tuples together, so each copy gets its own chance without
+    # needing a row ID (which a view may not have) or reading any extra columns.
+    names = [f"cell_{i}" for i in range(len(query.expressions))]
+    query.set("expressions", [exp.alias_(cell, name) for cell, name in zip(query.expressions, names)])
+    cells = ", ".join(names)
+    if dialect == "postgres":
+        key = f'CAST(ROW({cells}) AS TEXT) COLLATE "C"'
+        priority = f"pg_catalog.hashtextextended(sample_key || ':' || occurrence, {seed})"
+    elif dialect == "mysql":
+        # A fixed-width key avoids collation or long-sort-key limits on the sampled cells.
+        key = f"SHA2(JSON_ARRAY({cells}), 256)"
+        priority = f"SHA2(CONCAT(sample_key, ':', occurrence, ':{seed}'), 256)"
+    else:
+        key = f"CAST(to_json(ROW({cells})) AS VARCHAR)"
+        priority = f"hash(sample_key, occurrence, {seed})"
+    return f"""SELECT {cells} FROM (
+    SELECT {cells}, sample_key, ROW_NUMBER() OVER (PARTITION BY sample_key) AS occurrence
+    FROM (SELECT {cells}, {key} AS sample_key FROM ({query.sql(dialect=dialect)}) AS sample_cells) AS sample_keys
+) AS sample_rows ORDER BY {priority}, sample_key, occurrence LIMIT {int(rows)}"""
 
 
 class _Deadline:
@@ -311,6 +384,13 @@ class _Deadline:
                 self._con.interrupt()
 
 
+def _open_duckdb(path: str):
+    import duckdb
+
+    # External access off: no file, URL or extension reads even if a path slips through.
+    return duckdb.connect(path, read_only=True, config={"enable_external_access": False, "lock_configuration": True})
+
+
 class DuckDBBackend:
     dialect = "duckdb"
 
@@ -319,14 +399,12 @@ class DuckDBBackend:
 
         self._duckdb = duckdb
         self.timeout = timeout
-        # External access off: no file, URL or extension reads even if a path slips through.
-        self._con = duckdb.connect(
-            path,
-            read_only=True,
-            config={"enable_external_access": False, "lock_configuration": True},
-        )
+        self._con = self._connect(path)
         self._lock = threading.Lock()
         self._hint_lock = threading.Lock()  # held by a hint query; close() waits for it
+
+    def _connect(self, path: str):
+        return _open_duckdb(path)
 
     def load_catalog(self, schemas: list[str]) -> Catalog:
         with self._lock:
@@ -381,23 +459,59 @@ class DuckDBBackend:
                 keys.append((schema, table, column, schema, ref_table, ref))
         _mark_keys(catalog, keys)
 
+    def _query_scope(self, deadline: _Deadline) -> AbstractContextManager[_Deadline]:
+        return deadline
+
+    @staticmethod
+    def _fetch_result(connection, sql: str, params, max_rows: int) -> Result:
+        # DuckDB converts +/- infinity to Python's finite endpoints on fetch.
+        # Attach flags by position to the same result before conversion. This keeps
+        # duplicate aliases, ordering and bound values out of the generated syntax.
+        relation = connection.sql(sql, params=params)
+        columns = relation.columns
+        types = [str(t) for t in relation.types]
+        indices = [i for i, t in enumerate(types) if t in ("DATE", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE")]
+        if indices:
+            flags = [f"CASE WHEN isinf(#{i+1}) THEN CAST(#{i+1} AS VARCHAR) END" for i in indices]
+            relation = relation.project("*, " + ", ".join(flags))
+        # Bound the fetch even for queries supplied directly to the backend.
+        rows = relation.limit(max_rows + 1).fetchall()
+        if indices:
+            width = len(columns)
+            for n, row in enumerate(rows):
+                cells = list(row[:width])
+                for i, marker in zip(indices, row[width:], strict=True):
+                    if marker is not None:
+                        cells[i] = TemporalInfinity(marker)
+                rows[n] = tuple(cells)
+        return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
+
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         params = query.params(key)
         deadline = _Deadline(self._con, self.timeout)
         with self._lock:
             try:
-                with deadline:
-                    cursor = self._con.execute(query.sql, params)
-                    columns = [d[0] for d in cursor.description]
-                    types = [str(d[1]) for d in cursor.description]
-                    rows = cursor.fetchmany(max_rows + 1)
+                with self._query_scope(deadline):
+                    result = self._fetch_result(self._con, query.sql, params, max_rows)
+                    # Only undo driver suffixes when the select list maps one-to-one.
+                    # A real alias like x_1 must survive alongside two columns named x.
+                    if len(query.output_names) == len(result.columns):
+                        for i, name in enumerate(query.output_names):
+                            label = result.columns[i]
+                            if name and label.startswith(name + "_") and label[len(name) + 1:].isdigit():
+                                result.columns[i] = name
+                    return result
             except self._duckdb.Error as error:
                 if deadline.fired:
                     raise QueryTimeout(self.timeout) from None
-                raise DatabaseError(
-                    str(error), type_error=self._type_error(error), missing_column=self._missing_column(error)
-                ) from None
-        return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
+                raise self._database_error(error, query=True) from None
+
+    def _database_error(self, error, *, query: bool = False) -> DatabaseError:
+        return DatabaseError(
+            str(error),
+            type_error=query and self._type_error(error),
+            missing_column=self._missing_column(error) if query else None,
+        )
 
     def _missing_column(self, error) -> MissingColumn | None:
         if not isinstance(error, self._duckdb.BinderException):
@@ -438,12 +552,12 @@ class DuckDBBackend:
         deadline = _Deadline(self._con, self.timeout)
         with self._lock:
             try:
-                with deadline:
+                with self._query_scope(deadline):
                     return self._con.execute(sql).fetchall()
             except self._duckdb.Error as error:
                 if deadline.fired:
                     raise QueryTimeout(self.timeout) from None
-                raise DatabaseError(str(error)) from None
+                raise self._database_error(error) from None
 
     def hint_rows(self, sql: str, rows: int) -> list[tuple]:
         """Up to ``rows`` rows of a schema hint query, stopped after HINT_SECONDS or query_timeout.
@@ -455,9 +569,9 @@ class DuckDBBackend:
             cursor = self._con.cursor()
             try:
                 with _Deadline(cursor, min(HINT_SECONDS, self.timeout)):
-                    return cursor.execute(sql).fetchmany(rows)
+                    return self._fetch_result(cursor, sql, None, rows).rows
             except self._duckdb.Error as error:
-                raise DatabaseError(str(error)) from None
+                raise self._database_error(error) from None
             finally:
                 # Closed only once the deadline is left, so its interrupt never reaches a closed cursor.
                 cursor.close()
@@ -475,7 +589,10 @@ class DuckDBBackend:
 class PostgresBackend:
     dialect = "postgres"
 
-    def __init__(self, dsn: str, timeout: float = DEFAULT_QUERY_TIMEOUT):
+    def __init__(self, dsn: str, timeout: float = DEFAULT_QUERY_TIMEOUT, password: str | None = None, *,
+                 reconnect: bool = True, agent_role: str | None = None):
+        """``password``, when given, is passed to libpq at each connect, in place of the address's
+        or PGPASSWORD's, and never set in os.environ, where programs this process starts would read it."""
         try:
             import psycopg
             from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -483,40 +600,152 @@ class PostgresBackend:
             raise _missing_driver("postgres", "Postgres") from None
         self._psycopg = psycopg
         self.timeout = timeout
-        options = conninfo_to_dict(dsn).get("options") or ""
+        custom_options = conninfo_to_dict(dsn).get("options") or ""
+        self._has_custom_options = bool(custom_options.strip())
+        self._retry_conninfo = make_conninfo(dsn, options=custom_options)
         # DateStyle fixes the text form a date is hashed from, so a date gets the same
         # token here as on DuckDB and BigQuery whatever the server's default.
         # jit is off because Postgres does not act on statement_timeout while it loads LLVM and
         # compiles a costly query: on a CI runner whose disk had not read LLVM yet, a join sent
         # with a 1 s limit was stopped only after 5.4 s, holding the connection all that time.
-        options += (
-            f" -c default_transaction_read_only=on -c statement_timeout={_milliseconds(timeout)}"
+        options = (
+            f"{custom_options} -c default_transaction_read_only=on -c statement_timeout={_milliseconds(timeout)}"
             " -c DateStyle=ISO -c jit=off"
         )
         self._conninfo = make_conninfo(dsn, options=options.strip())
-        self._conn = self._connect()
+        self._password = password
+        self._reconnect = reconnect
+        self._agent_role = agent_role
+        self._conn, self.pooler = self._connect()
         self._lock = threading.Lock()
         self._hint_conn = None  # opened for schema hints and closed once they are read
         self._hint_lock = threading.Lock()
 
     def _connect(self):
-        conn = self._psycopg.connect(self._conninfo, autocommit=False)
-        conn.read_only = True
-        return conn
+        extra = {} if self._password is None else {"password": self._password}
+        retried = False
+        try:
+            conn = self._psycopg.connect(self._conninfo, autocommit=False, **extra)
+        except self._psycopg.OperationalError as error:
+            if not _POSTGRES_REJECTED_STARTUP_OPTION.search(str(error)):
+                raise
+            try:
+                conn = self._psycopg.connect(self._retry_conninfo, autocommit=False, **extra)
+            except self._psycopg.OperationalError as retry_error:
+                if self._has_custom_options and _POSTGRES_REJECTED_STARTUP_OPTION.search(str(retry_error)):
+                    raise PostgresLimitsError(
+                        "Postgres pooler refused startup options from the connection address. "
+                        "Use a direct Postgres address or configure the pooler to support those options."
+                    ) from None
+                raise
+            retried = True
+        try:
+            pooled = retried or conn.info.parameter_status("pgbouncer.version") is not None
+            if pooled:
+                conn.prepare_threshold = None
+            conn.read_only = True
+            with self._transaction_cursor(conn, self.timeout) as cursor:
+                self._verify_limits(cursor)
+            conn.rollback()
+        except BaseException as error:
+            conn.close()
+            if isinstance(error, self._psycopg.Error) and "transaction blocks not allowed in statement pooling mode" in str(error):
+                raise PostgresLimitsError(
+                    "Postgres pooler does not allow transactions in statement mode. Set pool_mode = transaction."
+                ) from None
+            raise
+        return conn, pooled
+
+    def _verify_limits(self, cursor) -> None:
+        read_only, timeout_ms = cursor.execute(
+            "SELECT pg_catalog.current_setting('transaction_read_only'), setting::integer "
+            "FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'"
+        ).fetchone()
+        if read_only != "on":
+            setting = "transaction_read_only"
+        elif timeout_ms != _milliseconds(self.timeout):
+            setting = "statement_timeout"
+        else:
+            return
+        raise PostgresLimitsError(
+            f"Postgres did not keep {setting}. If you use a pooler, check that pool_mode = transaction "
+            "keeps BEGIN READ ONLY and transaction-local settings on the same server."
+        )
+
+    def _transaction_cursor(self, conn, seconds: float, *, raw: bool = False):
+        # The owner selects the effective role. Never accept a role from a tool call.
+        # This is the first statement after BEGIN READ ONLY, also on hint connections,
+        # after a rollback, on a replacement connection and on transaction poolers.
+        if self._agent_role is not None:
+            try:
+                sql = self._psycopg.sql
+                with conn.cursor() as cursor:
+                    cursor.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(self._agent_role)), prepare=False)
+            except self._psycopg.Error:
+                raise PostgresLimitsError("Postgres could not assume postgres_agent_role.") from None
+        # Psycopg starts BEGIN READ ONLY before the first statement. Transaction pooling can
+        # assign a different server next time, so no limit can depend on the last transaction.
+        conn.execute(
+            "SELECT pg_catalog.set_config('statement_timeout', %s, true), "
+            "pg_catalog.set_config('jit', 'off', true), pg_catalog.set_config('DateStyle', 'ISO', true)",
+            [str(_milliseconds(seconds))],
+            prepare=False,
+        )
+        if self._agent_role is not None:
+            self._verify_agent_role(conn, seconds)
+        return self._psycopg.RawCursor(conn) if raw else conn.cursor()
+
+    def _verify_agent_role(self, conn, seconds: float) -> None:
+        # SET LOCAL expires at rollback. Recheck before any catalog or data access.
+        # An administrator may change membership while the session is open.
+        with conn.execute(
+            """
+            SELECT current_user, pg_catalog.current_setting('transaction_read_only'),
+                   (SELECT setting::integer FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'),
+                   EXISTS (
+                       SELECT 1 FROM pg_catalog.pg_roles r
+                       WHERE pg_catalog.pg_has_role(current_user, r.oid, 'MEMBER')
+                         AND (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolreplication
+                              OR r.rolname IN ('pg_execute_server_program', 'pg_read_server_files',
+                                               'pg_write_server_files', 'pg_read_all_data', 'pg_write_all_data'))
+                   )
+            """, prepare=False,
+        ) as cursor:
+            if cursor.fetchone() != (self._agent_role, "on", _milliseconds(seconds), False):
+                raise PostgresLimitsError("Postgres could not verify the restricted agent role and read-only limits.")
 
     def _open(self):
-        """The connection, opened again when the server closed it.
+        """Reuse the connection or, only for callers that allow it, reconnect after loss.
 
-        A restart, a failover or a proxy that drops idle connections closes it. The query that
-        finds it closed fails; the next one gets a new connection with the same settings, so a
-        long-running serve-http needs no restart.
+        Legacy serving can reconnect on the next request after a disconnect. A trusted Phase 1
+        handle instead stays unavailable until its caller explicitly opens a new session.
         """
         if self._conn.closed:
-            self._conn = self._connect()
+            if not self._reconnect:
+                raise DatabaseError("The configured Postgres connection ended.", editor_code="source_unavailable")
+            self._conn, self.pooler = self._connect()
         return self._conn
 
+    @property
+    def connection_closed(self) -> bool:
+        return self._conn.closed
+
+    def check_connection(self) -> None:
+        """Check the lease even before serving cached metadata from a closed server connection."""
+        with self._lock:
+            try:
+                try:
+                    with self._transaction_cursor(self._open(), self.timeout) as cursor:
+                        cursor.execute("SELECT 1")
+                finally:
+                    self._end_transaction()
+            except self._psycopg.Error as error:
+                raise DatabaseError(
+                    "Postgres did not answer the connection check.", editor_code=self._editor_error_code(error),
+                ) from None
+
     def refuse_powerful_role(self) -> None:
-        """Stop when the login role can read or write server files or run programs on the server.
+        """Stop when the effective role can access server files or run programs.
 
         A superuser can, and so can members of a superuser role or of the predefined roles that
         grant those powers. The query checks refuse every such call, but a role without them
@@ -524,7 +753,7 @@ class PostgresBackend:
         """
         with self._lock:
             try:
-                with self._open().cursor() as cursor:
+                with self._transaction_cursor(self._open(), self.timeout) as cursor:
                     cursor.execute(
                         """
                         SELECT current_user, r.rolname, r.rolsuper
@@ -540,21 +769,13 @@ class PostgresBackend:
                 self._end_transaction()
         if found:
             login, role, superuser = found[0]
-            if superuser and role == login:
-                why = "it is a superuser"
-            elif superuser:
-                why = f"it is a member of the superuser role {role}"
-            else:
-                why = f"it is a member of {role}"
-            raise RuntimeError(
-                f"refusing to connect to Postgres as {login}: {why}, so it can read files or run programs "
-                "on the database server. Connect as a role that can only SELECT the tables you serve."
-            )
+            reason = "superuser" if superuser and role == login else "superuser-member" if superuser else "member"
+            raise UnsafeRoleError("Postgres", login, reason, role=role)
 
     def load_catalog(self, schemas: list[str]) -> Catalog:
         with self._lock:
             try:
-                with self._open().cursor() as cursor:
+                with self._transaction_cursor(self._open(), self.timeout) as cursor:
                     cursor.execute("SELECT current_database(), current_schemas(false)")
                     database, search_path = cursor.fetchone()
                     wanted = schemas or list(search_path)
@@ -602,7 +823,7 @@ class PostgresBackend:
         schemas = sorted({t.schema for t in catalog.tables})
         with self._lock:
             try:
-                with self._conn.cursor() as cursor:
+                with self._transaction_cursor(self._open(), self.timeout) as cursor:
                     cursor.execute(
                         """
                         SELECT n.nspname, c.relname, a.attname, rn.nspname, rc.relname, ra.attname
@@ -628,25 +849,81 @@ class PostgresBackend:
         with self._lock:
             started = time.monotonic()
             try:
+                conn = self._open()
                 # RawCursor sends the SQL with $1 placeholders as is and the pads, and a keyword
                 # search's digests, as bind parameters, so the SQL text never carries them.
-                with self._psycopg.RawCursor(self._open()) as cursor:
-                    cursor.execute(query.sql, params)
+                with self._transaction_cursor(conn, self.timeout, raw=True) as cursor:
+                    sql = query.sql
+                    probed = False
+
+                    def confirm(table: Table, keys: list[str], dependent: str) -> str | None:
+                        nonlocal probed
+                        probed = True
+                        errors = self._psycopg.errors
+                        try:
+                            # A proof error must not abort the original query's transaction.
+                            with conn.transaction():
+                                self._set_query_budget(conn, started)
+                                return confirm_group_key(cursor, table, keys, dependent)
+                        except (errors.GroupingError, errors.UndefinedTable, errors.UndefinedColumn,
+                                errors.InsufficientPrivilege):
+                            return None
+
+                    additions = group_additions(sql, query.tables, confirm)
+                    if additions:
+                        sql = with_group_additions(sql, additions)
+                        logged = query.log_sql or query.sql
+                        query.log_sql = sql if logged == query.sql else with_group_additions(logged, additions)
+                    if probed:
+                        self._set_query_budget(conn, started)
+                    cursor.execute(sql, params)
                     columns = [d.name for d in cursor.description]
                     types = [d.type_code for d in cursor.description]
-                    rows = cursor.fetchmany(max_rows + 1)
+                    if query.json_key_columns:
+                        from psycopg.adapt import Transformer
+                        from psycopg.pq import Format
+
+                        # Keep the exact digits only at protected positions, not in every JSON loader (including arrays).
+                        reader = Transformer(cursor)
+                        reader.set_pgresult(cursor.pgresult, set_loaders=False)
+                        text = cursor.adapters.types["text"].oid
+                        reader.set_loader_types([text if i in query.json_key_columns else t for i, t in enumerate(types)], Format.TEXT)
+                        rows = reader.load_rows(0, min(max_rows + 1, cursor.pgresult.ntuples), tuple)
+                    else:
+                        rows = cursor.fetchmany(max_rows + 1)
             except self._psycopg.Error as error:
+                code = self._editor_error_code(error)
                 if self._timed_out(error, started):
-                    raise QueryTimeout(self.timeout) from None
+                    raise QueryTimeout(self.timeout, editor_code=code) from None
                 raise DatabaseError(
                     str(error).strip(),
                     error.sqlstate,
                     type_error=error.sqlstate in POSTGRES_TYPE_ERRORS,
                     missing_column=_postgres_missing_column(error),
+                    editor_code=code,
                 ) from None
             finally:
                 self._end_transaction()
         return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
+
+    def _editor_error_code(self, error) -> str | None:
+        state = error.sqlstate or ""
+        if state == QUERY_CANCELED:
+            # 57014 also covers timeouts, and a stored routine can raise it. Require PostgreSQL's
+            # own interrupt site and a known diagnostic; localized or unfamiliar diagnostics stay unknown.
+            if error.diag.source_function == "ProcessInterrupts":
+                return {
+                    "canceling statement due to statement timeout": "timeout",
+                    "canceling statement due to user request": "cancelled",
+                }.get(error.diag.message_primary)
+            return None
+        if state == "42P01":
+            return "unknown_table"
+        if self._conn.closed or state.startswith("08") or state in {"57P01", "57P02", "57P03"}:
+            return "source_unavailable"
+        if state == "42601":
+            return "invalid_sql"
+        return None
 
     def sample(
         self,
@@ -662,23 +939,25 @@ class PostgresBackend:
         """Rows of the given columns, raw: the first ones, with ``spread`` ones from across the
         table, or with ``newest`` the last ones by primary key.
 
-        A spread sample of a table reads about SAMPLE_PAGES_PER_ROW pages per row asked, picked
-        at random with TABLESAMPLE SYSTEM, and takes its rows at random from those pages. A
-        view cannot take TABLESAMPLE, and pages of deleted rows can leave the sample short,
-        so then every row is sorted by a random number instead, which reads the whole table.
-        A newest sample never does: a table without a one-column integer primary key gives the
-        rows of its TABLESAMPLE pages, however few, and a view its first rows. ``capped_query``
-        matters only on BigQuery.
+        A spread sample reads about SAMPLE_PAGES_PER_ROW pages per row asked, picked with
+        repeatable TABLESAMPLE SYSTEM, then ranks rows at a stable pseudorandom priority.
+        A view cannot take TABLESAMPLE, and pages of deleted rows can leave the sample short,
+        so those cases rank every row instead. A newest sample never does: a table without a
+        one-column integer primary key gives rows from randomly selected pages, however few,
+        and a view its first rows. ``capped_query`` matters only on BigQuery.
         """
         keyed = newest and _row_key(table) is not None
         with self._lock:
             started = time.monotonic()
             try:
-                with self._open().cursor() as cursor:
+                with self._transaction_cursor(self._open(), self.timeout) as cursor:
                     percent = self._sample_percent(cursor, table, rows) if (spread or newest) and not keyed else None
                     if percent is not None:
                         cursor.execute(
-                            _sample_sql(table, columns, rows, self.dialect, spread=True, cell_chars=cell_chars, percent=percent)
+                            _sample_sql(
+                                table, columns, rows, self.dialect, spread=True, newest=newest,
+                                cell_chars=cell_chars, percent=percent,
+                            )
                         )
                         found = cursor.fetchall()
                         if newest or len(found) >= rows or percent >= 100:
@@ -693,6 +972,13 @@ class PostgresBackend:
                 raise DatabaseError(str(error).strip()) from None
             finally:
                 self._end_transaction()
+
+    def _set_query_budget(self, conn, started: float) -> None:
+        remaining = self.timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            raise QueryTimeout(self.timeout)
+        conn.execute("SELECT pg_catalog.set_config('statement_timeout', %s, true)",
+                     [str(_milliseconds(remaining))], prepare=False)
 
     def _timed_out(self, error, started: float) -> bool:
         # An administrator's cancel gives 57014 too, so only a statement that ran the whole
@@ -737,10 +1023,8 @@ class PostgresBackend:
         with self._hint_lock:
             try:
                 if self._hint_conn is None or self._hint_conn.closed:
-                    self._hint_conn = self._connect()
-                with self._hint_conn.cursor() as cursor:
-                    # SET LOCAL lasts until the rollback below, so the limit is this query's alone.
-                    cursor.execute(f"SET LOCAL statement_timeout = {_milliseconds(min(HINT_SECONDS, self.timeout))}")
+                    self._hint_conn, _ = self._connect()
+                with self._transaction_cursor(self._hint_conn, min(HINT_SECONDS, self.timeout)) as cursor:
                     cursor.execute(sql)
                     return cursor.fetchmany(rows)
             except self._psycopg.Error as error:
@@ -767,24 +1051,25 @@ class PostgresBackend:
         self._conn.close()
 
 
-def mysql_connect_args(url: str, environ=os.environ) -> dict:
+def mysql_connect_args(url: str, environ=os.environ, password: str | None = None) -> dict:
     """PyMySQL's connection arguments from a mysql:// or mariadb:// URL.
 
-    The password is the URL's, else MYSQL_PWD's, as the mysql client takes it; PyMySQL reads
-    neither variable nor option file itself. Errors name the part that is wrong, never the URL,
-    which can hold a password.
+    The password is the URL's, else MYSQL_PWD's, as the mysql client takes it, else ``password``,
+    one read from the system's secret store; PyMySQL reads neither variable nor option file itself.
+    Errors name the part that is wrong, never the URL, which can hold a password.
     """
     scheme = url.strip().partition("://")[0].lower()
     parts = parse_mysql_url(url) if scheme in ("mysql", "mariadb") else None
     if parts is None:
-        raise ValueError("a MySQL URL starts with mysql:// or mariadb://")
+        raise ValidationError("a MySQL URL starts with mysql:// or mariadb://")
     if parts["options"]:
-        raise ValueError(f"the MySQL URL has options pseudogate does not read: {', '.join(parts['options'])}")
+        raise ValidationError(f"the MySQL URL has options pseudogate does not read: {', '.join(parts['options'])}",
+                              safe="the MySQL URL has unsupported options; remove those options")
     return {
         "host": parts["host"],
         "port": parts["port"],
         "user": parts["user"],
-        "password": parts["password"] or environ.get(MYSQL_PWD_ENV) or "",
+        "password": parts["password"] or environ.get(MYSQL_PWD_ENV) or password or "",
         "database": parts["database"],
     }
 
@@ -874,14 +1159,14 @@ class MySQLBackend:
 
     dialect = "mysql"
 
-    def __init__(self, url: str, timeout: float = DEFAULT_QUERY_TIMEOUT):
+    def __init__(self, url: str, timeout: float = DEFAULT_QUERY_TIMEOUT, password: str | None = None):
         try:
             import pymysql
         except ImportError:
             raise _missing_driver("mysql", "MySQL") from None
         self._pymysql = pymysql
         self.timeout = timeout
-        self._args = mysql_connect_args(url)
+        self._args = mysql_connect_args(url, password=password)
         self.mariadb = False
         self._conn = self._connect()
         self._lock = threading.Lock()
@@ -954,17 +1239,10 @@ class MySQLBackend:
             finally:
                 self._end_transaction()
         if login == "root":
-            why = "it is root"
-        elif found is None:
-            return
-        else:
+            raise UnsafeRoleError(self.product, login, "root")
+        if found is not None:
             privilege, role = found
-            held = "every privilege" if privilege == "ALL" else f"the {privilege} privilege"
-            why = f"it holds {held} through the role {role}" if role else f"it holds {held}"
-        raise RuntimeError(
-            f"refusing to connect to {self.product} as {login}: {why}, so it can read or write files on the "
-            "database server or change its settings. Connect as a user that can only SELECT the tables you serve."
-        )
+            raise UnsafeRoleError(self.product, login, "privilege", role=role, privilege=privilege)
 
     def _powerful_grant(self, cursor, login: str, host: str) -> tuple[str, str | None] | None:
         """(privilege, the role it comes through or None) for the first powerful grant, or None.
@@ -1021,7 +1299,7 @@ class MySQLBackend:
                 (current,) = cursor.fetchone()
                 wanted = list(schemas) or ([current] if current else [])
                 if not wanted:
-                    raise ValueError("name a database in the MySQL URL, or the databases to serve as schemas")
+                    raise ValidationError("name a database in the MySQL URL, or the databases to serve as schemas")
                 marks = ", ".join(["%s"] * len(wanted))
                 # MySQL and MariaDB keep BOOLEAN as TINYINT(1), the width connectors read as a yes
                 # or no, so the catalog names it boolean, as the other databases do. PHI mode then
@@ -1084,23 +1362,56 @@ class MySQLBackend:
                 self._end_transaction()
         _mark_keys(catalog, rows)
 
+    @contextmanager
+    def _marked_grouping(self, marked: bool):
+        if not marked:
+            yield
+            return
+        conn = self._open()
+        if self.mariadb:
+            yield
+            return
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT @@SESSION.sql_mode")
+            (original,) = cursor.fetchone()
+        modes = original.split(",") if original else []
+        if "ONLY_FULL_GROUP_BY" in modes:
+            yield
+            return
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("SET SESSION sql_mode = %s", [",".join([*modes, "ONLY_FULL_GROUP_BY"])])
+            yield
+        finally:
+            if conn.open:
+                try:
+                    with conn.cursor() as cursor:
+                        cursor.execute("SET SESSION sql_mode = %s", [original])
+                except BaseException:
+                    # An ordinary query must never reuse a session whose mode could not be restored.
+                    if conn.open:
+                        conn.close()
+                    raise
+
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         sql, args = bind_mysql(query.sql, key.params() if query.uses_key else [], query.digests)
         with self._lock:
             try:
-                cursor = self._begin()
-                cursor.execute(sql, args)
-                columns = [d[0] for d in cursor.description or ()]
-                # PEP 249's description holds no character set, and only the field's tells
-                # BINARY, VARBINARY and BLOB from CHAR, VARCHAR and TEXT, as PyMySQL itself tells
-                # them apart, so the type is read from its field packets.
-                fields = cursor._result.fields if cursor.description else []
-                types = [mysql_type_name(f.type_code, f.charsetnr) for f in fields]
-                rows = cursor.fetchmany(max_rows + 1)
+                with self._marked_grouping(bool(query.group_counts)):
+                    try:
+                        cursor = self._begin()
+                        cursor.execute(sql, args)
+                        columns = [d[0] for d in cursor.description or ()]
+                        # PEP 249's description holds no character set, and only the field's tells
+                        # BINARY, VARBINARY and BLOB from CHAR, VARCHAR and TEXT, as PyMySQL itself tells
+                        # them apart, so the type is read from its field packets.
+                        fields = cursor._result.fields if cursor.description else []
+                        types = [mysql_type_name(f.type_code, f.charsetnr) for f in fields]
+                        rows = cursor.fetchmany(max_rows + 1)
+                    finally:
+                        self._end_transaction()
             except self._pymysql.MySQLError as error:
                 raise self._error(error) from None
-            finally:
-                self._end_transaction()
         return Result(columns, list(rows[:max_rows]), truncated=len(rows) > max_rows, types=types)
 
     def sample(
@@ -1165,13 +1476,17 @@ class MySQLBackend:
             missing = MissingColumn(found["name"], found["qualifier"])
         message = MYSQL_QUOTED_SQL.sub("", message).strip()
         if MYSQL_PAD_TEXT.search(message):
-            message = (
-                f"{self.product} error {code} (details withheld because they quote the SQL that computes "
-                "tokens). Token columns hold text, so a cast or arithmetic on one is a likely cause."
+            notice = (
+                "(details withheld because they quote the SQL that computes tokens). "
+                "Token columns hold text, so a cast or arithmetic on one is a likely cause."
             )
         elif MYSQL_DIGEST_TEXT.search(message):
-            message = f"{self.product} error {code} (details withheld because they quote the SQL of a keyword search)."
-        return DatabaseError(message, missing_column=missing)
+            notice = "(details withheld because they quote the SQL of a keyword search)."
+        else:
+            return DatabaseError(message, missing_column=missing)
+        # A driver error with no numeric code can have message text as its first argument.
+        number = f" {code}" if type(code) is int else ""
+        return RewordedDatabaseError(f"{self.product} error{number} {notice}", missing_column=missing)
 
     def close(self) -> None:
         self.end_hints()
@@ -1319,12 +1634,15 @@ class BigQueryBackend:
         return dry
 
     def scan_bytes(self, query: Rewritten, key: TokenKey) -> int:
+        return self.estimate_bytes(query, key) or 0
+
+    def estimate_bytes(self, query: Rewritten, key: TokenKey) -> int | None:
         """The bytes ``query`` would scan, as a dry run, which is not billed, says; refuse a
         statement other than SELECT."""
         from google.api_core.exceptions import GoogleAPICallError
 
         try:
-            return self._dry_run(query, key).total_bytes_processed or 0
+            return self._dry_run(query, key).total_bytes_processed
         except GoogleAPICallError as error:
             raise _bigquery_error(error) from None
 

@@ -48,6 +48,8 @@ from conftest import (
     stopped_after,
     table_rows,
 )
+from leakfuzz import preview_leaks
+from preview_cases import PREVIEWS, Shop, assert_answer, assert_originals_refused
 
 from pseudogate import backends, phi
 from pseudogate.audit import AuditLog
@@ -59,6 +61,7 @@ from pseudogate.demo import DEMO_CONFIG
 from pseudogate.fakes import Fakes
 from pseudogate.freetext import Cleaner, PatternDetector
 from pseudogate.gateway import Gateway, GatewayError, missing_column_answer
+from pseudogate.groups import Rule
 from pseudogate.hints import ValueHints
 from pseudogate.labels import apply_labels, labels_from_config
 from pseudogate.parts import apply_parts, rules_from_config
@@ -179,6 +182,23 @@ def stand_in_gateway(demo_duckdb):
         return Gateway(backend, catalog, TokenKey(TEST_KEY.encode()))
 
     return build
+
+
+def test_preview_sql_rewrites_and_originals_never_start_a_bigquery_dry_run(stand_in_gateway):
+    """VEIL-486: parser coverage only; hosted result parity needs the sandbox test."""
+    client = DryRunOnly(scanned=0)
+    gateway = stand_in_gateway(client)
+    assert_originals_refused(gateway, "bigquery", client.jobs)
+    with pytest.raises(GatewayError) as refused:
+        gateway.run_query("SELECT ANY_VALUE(email HAVING MIN email) FROM customers")
+    assert refused.value.reason == "token-math"
+    assert "HAVING MIN" in str(refused.value)
+    assert client.jobs == []
+    for preview in PREVIEWS.values():
+        ready = rewrite(preview.sql, gateway.catalog, max_rows=100)
+        parsed = sqlglot.parse_one(ready.sql, read="bigquery")
+        assert ready.uses_key
+        assert tuple(parsed.named_selects) == preview.columns
 
 
 def test_query_over_the_byte_cap_is_refused_before_it_runs(stand_in_gateway):
@@ -699,6 +719,25 @@ def test_a_bigquery_search_keeps_case_for_like_and_reports_the_bytes_of_both_que
     assert "searchable: note" in gateway.list_tables()
 
 
+def test_bigquery_rewrite_leaves_the_filter_out_of_a_marked_tables_search_read(search_gateway):
+    # The group-size plan keeps the search cap independent of filters on a marked table.
+    # Inspect the generated SQL locally; the BigQuery stand-in does not execute that filter.
+    gateway, _ = search_gateway(lambda notes: SearchesNotes(notes, read=2_000, scanned=3_000))
+    table = gateway.catalog.find("support_notes").display_name
+    sql = "SELECT count(*) FROM support_notes WHERE customer_id = 7 AND note ILIKE '%parcel%'"
+    for rules in ({}, {table: Rule("customer_id", 2)}):
+        query = rewrite(sql, gateway.catalog, max_rows=10, searchable=gateway.searchable, groups_only=rules)
+        [first] = query.search_reads
+        sent = first.select.sql(dialect="bigquery")
+        if rules:
+            assert sent == (
+                "SELECT DISTINCT `note`, TO_HEX(MD5(`note`)) FROM `demo-project`.`shop`.`support_notes` "
+                "WHERE NOT `note` IS NULL"
+            )
+        else:
+            assert sent.endswith("WHERE NOT `note` IS NULL AND customer_id = 7")
+
+
 class CountsOrders(DryRunOnly):
     """Stands in for the BigQuery client: records the SQL of each job, and each job that runs
     counts customer 7's orders, as BigQuery names an unnamed count."""
@@ -834,6 +873,17 @@ _TODAY = datetime.datetime.now(datetime.timezone.utc).date()
 LOAD_DAYS = (_TODAY - datetime.timedelta(days=1), _TODAY)
 
 
+def bigquery_table(con, table):
+    from google.cloud import bigquery
+
+    described = con.execute(f"DESCRIBE {table}").fetchall()
+    schema = [bigquery.SchemaField(name, BIGQUERY_TYPES[kind]) for name, kind, *_ in described]
+    cursor = con.execute(f"SELECT * FROM {table}")
+    names = [d[0] for d in cursor.description]
+    rows = [{n: (v if isinstance(v, (int, str)) or v is None else str(v)) for n, v in zip(names, row)} for row in cursor.fetchall()]
+    return schema, rows
+
+
 @pytest.fixture(scope="module")
 def bigquery_demo(bigquery_client, tmp_path_factory):
     """Copy the demo shop's four tables into the dataset with free load jobs (a sandbox allows no DML)."""
@@ -849,11 +899,7 @@ def bigquery_demo(bigquery_client, tmp_path_factory):
     loaded = {}
     with duckdb.connect(str(source), read_only=True) as con:
         for table in ("customers", "orders", "newsletter_signups", "support_notes"):
-            described = con.execute(f"DESCRIBE {table}").fetchall()
-            schema = [bigquery.SchemaField(name, BIGQUERY_TYPES[kind]) for name, kind, *_ in described]
-            cursor = con.execute(f"SELECT * FROM {table}")
-            names = [d[0] for d in cursor.description]
-            rows = [{n: (v if isinstance(v, (int, str)) or v is None else str(v)) for n, v in zip(names, row)} for row in cursor.fetchall()]
+            schema, rows = bigquery_table(con, table)
             load(table, rows, bigquery.LoadJobConfig(schema=schema))
             loaded[table] = schema, rows
     # Two copies of orders BigQuery can skip parts of, to read partition pruning through the
@@ -873,14 +919,72 @@ def bigquery_demo(bigquery_client, tmp_path_factory):
     return bigquery_client
 
 
-def live_gateway(client, max_bytes: int, **options) -> Gateway:
+def live_gateway(client, max_bytes: int, *, dataset=BIGQUERY_DATASET, **options) -> Gateway:
     settings = BigQuerySettings(
-        project=BIGQUERY_PROJECT, datasets=[BIGQUERY_DATASET], location="US", max_bytes=max_bytes, **options
+        project=BIGQUERY_PROJECT, datasets=[dataset], location="US", max_bytes=max_bytes, **options
     )
     backend = BigQueryBackend(settings, client=client)
     catalog = backend.load_catalog([])
     labelled(catalog.tables)
     return Gateway(backend, catalog, TokenKey(TEST_KEY.encode()))
+
+
+@pytest.fixture
+def preview_dataset(bigquery_client, demo_duckdb):
+    from google.api_core.exceptions import NotFound
+    from google.cloud import bigquery
+
+    name = f"pseudogate_previews_{uuid.uuid4().hex}"
+    target = f"{BIGQUERY_PROJECT}.{name}"
+    with pytest.raises(NotFound):
+        bigquery_client.get_dataset(target)
+    dataset = bigquery.Dataset(target)
+    dataset.location = "US"
+    dataset.default_table_expiration_ms = 86_400_000
+    bigquery_client.create_dataset(dataset, exists_ok=False)
+    print("Preview sandbox dataset was absent before creation.")
+    try:
+        with duckdb.connect(str(demo_duckdb), read_only=True) as con:
+            for table in ("customers", "orders"):
+                schema, rows = bigquery_table(con, table)
+                config = bigquery.LoadJobConfig(schema=schema, write_disposition="WRITE_EMPTY")
+                bigquery_client.load_table_from_json(rows, f"{target}.{table}", job_config=config).result()
+        yield name
+    finally:
+        bigquery_client.delete_dataset(target, delete_contents=True)
+        with pytest.raises(NotFound):
+            bigquery_client.get_dataset(target)
+        print("Preview sandbox dataset is absent after cleanup.")
+
+
+def test_live_token_previews_match_the_demo_shop(bigquery_client, preview_dataset, demo_duckdb, monkeypatch, tmp_path, caplog):
+    """VEIL-486: exact typed and agent results, with no BigQuery client call on a refusal."""
+    shop = Shop.read(demo_duckdb)
+    mib = 1024 * 1024
+    # Spend joins two tables, each subject to BigQuery's 10 MiB minimum per table.
+    limits = {"contacts": 10 * mib, "spend": 20 * mib, "directory": 10 * mib}
+    gateway = live_gateway(bigquery_client, max_bytes=limits["contacts"], dataset=preview_dataset)
+    audit = tmp_path / "previews.jsonl"
+    gateway.audit = AuditLog(audit)
+    jobs = []
+    query = bigquery_client.query
+
+    def watched(sql, *args, **kwargs):
+        config = kwargs["job_config"]
+        jobs.append((bool(config.dry_run), config.maximum_bytes_billed))
+        return query(sql, *args, **kwargs)
+
+    monkeypatch.setattr(bigquery_client, "query", watched)
+    try:
+        messages = assert_originals_refused(gateway, "bigquery", jobs)
+        assert jobs == []
+        for name, cap in limits.items():
+            gateway.backend.settings.max_bytes = cap
+            messages.append(assert_answer(gateway, shop, name))
+        assert jobs == [job for cap in limits.values() for job in ((True, None), (False, cap)) * 2]
+    finally:
+        gateway.audit.close()
+    assert not preview_leaks("\n".join([*messages, audit.read_text(), caplog.text]), shop.personal())
 
 
 def query_jobs_holding(client, marker: str) -> list:
@@ -1103,6 +1207,87 @@ def test_live_null_records_and_json_stay_null(bigquery_client):
     assert tuple(row.values()) == (None, None, expected_token("PII", '{"street":"1 Main St"}'))
 
 
+def _observe_shared_group_input(sql: str) -> str:
+    """Check two reads of the actual grouped input in the same synthetic-view job."""
+    exp = sqlglot.exp
+    statement = sqlglot.parse_one(sql, read="bigquery")
+    source = next(cte for cte in statement.ctes if cte.this.find(exp.RowNumber) is not None)
+    slots = {item.unalias().name: item.alias for item in source.this.selects if isinstance(item.unalias(), exp.Column)}
+    person, marker = (exp.to_identifier(slots[name], quoted=True).sql("bigquery") for name in ("id", "read_marker"))
+    saved = source.args["alias"].this.sql("bigquery")
+    checked = sqlglot.parse_one(f"""
+        SELECT * FROM page_result
+        WHERE IF((SELECT COUNT(*) = 2 AND COUNTIF(a.{marker} = b.{marker}) = 2
+                  FROM {saved} AS a JOIN {saved} AS b ON a.{person} = b.{person}),
+                 TRUE, ERROR('Shared group input did not retain both per-row markers'))
+    """, read="bigquery")
+    checked.set("with_", statement.args["with_"].copy())
+    statement.set("with_", None)
+    checked.args["from_"].set("this", statement.subquery("page_result"))
+    return checked.sql("bigquery")
+
+
+def test_live_marked_groups_check_values_in_the_database(bigquery_client, monkeypatch):
+    # VEIL-446: a real BigQuery grouping can compare two differently spelled values as equal.
+    from google.cloud import bigquery
+
+    submit = bigquery_client.query
+    attempts = observed_attempts = 0
+    observe_input = False
+
+    def query_once(sql, *, job_config):
+        nonlocal attempts, observed_attempts
+        if observe_input:
+            sql = _observe_shared_group_input(sql)
+        if not job_config.dry_run:
+            assert attempts < 3, "The sandbox check may only attempt three SELECT jobs"
+            attempts += 1
+            observed_attempts += int(observe_input)
+        job = submit(sql, job_config=job_config, retry=None, job_retry=None)
+        result = job.result
+
+        # The backend sets its own job retry at result time, which can resubmit a failed SELECT.
+        def read_once(**kwargs):
+            return result(**{**kwargs, "retry": None, "job_retry": None})
+
+        monkeypatch.setattr(job, "result", read_once)
+        return job
+
+    monkeypatch.setattr(bigquery_client, "query", query_once)
+    dataset = bigquery.Dataset(f"{BIGQUERY_PROJECT}.pseudogate_guard_{uuid.uuid4().hex[:12]}")
+    dataset.location = "US"
+    dataset = bigquery_client.create_dataset(dataset)
+    try:
+        view = bigquery.Table(f"{dataset.project}.{dataset.dataset_id}.signups")
+        view.view_query = """
+            SELECT *, COLLATE(city, 'und:ci') AS city_ci, GENERATE_UUID() AS read_marker FROM UNNEST([
+                STRUCT(2 AS id, 'FAIRVIEW' AS city), STRUCT(27 AS id, 'Fairview' AS city),
+                STRUCT(3 AS id, 'Lakeview' AS city), STRUCT(10 AS id, 'Lakeview' AS city)
+            ])
+        """
+        bigquery_client.create_table(view)
+        settings = BigQuerySettings(project=dataset.project, datasets=[dataset.dataset_id], max_bytes=64 * 1024**2)
+        backend = BigQueryBackend(settings, client=bigquery_client)
+        catalog = backend.load_catalog([])
+        table = catalog.find("signups")
+        gateway = Gateway(backend, catalog, TokenKey(TEST_KEY.encode()), groups_only={table.display_name: Rule("id", 2)})
+        sql = "SELECT COLLATE(city, 'und:ci') AS place, COUNT(*) AS people FROM signups WHERE {} GROUP BY 1"
+        assert table_rows(gateway.run_query(sql.format("id IN (3, 10)"))) == [["Lakeview", "2"]]
+        with pytest.raises(GatewayError, match="The database found more than one value") as refusal:
+            gateway.run_query(sql.format("id IN (2, 27)") + " LIMIT 0")
+        assert refusal.value.reason == "groups-only"
+        normalized = (
+            "SELECT CASE WHEN COUNT(*) = 2 THEN LOWER(city_ci) "
+            "ELSE CAST(CAST(city_ci AS INT64) AS STRING) END AS place, COUNT(read_marker) AS samples "
+            "FROM signups WHERE id IN (2, 27) GROUP BY city_ci"
+        )
+        observe_input = True
+        assert table_rows(gateway.run_query(normalized)) == [["fairview", "2"]]
+        assert attempts == 3 and observed_attempts == 1
+    finally:
+        bigquery_client.delete_dataset(dataset.reference, delete_contents=True)
+
+
 def test_live_misspelled_column_is_answered_with_the_table_and_its_columns(bigquery_demo):
     # From the SQL-errors work: a misspelled column is answered with the table's columns and the
     # database's close matches, on BigQuery as on DuckDB and Postgres.
@@ -1280,3 +1465,21 @@ def test_live_a_zip_part_gives_the_first_3_digits_and_000_for_a_small_area(bigqu
         ["PT-0005", "100"], ["PT-0006", "974"], ["PT-0007", "021"], ["PT-0008", "NULL"],
     ]
     assert offices == [["PR-01", "974"], ["PR-02", "021"], ["PR-03", "000"]]
+
+
+@pytest.mark.parametrize("size", [0, None, 5 * GIGABYTE])
+def test_estimate_only_never_dispatches_a_paid_job(stand_in_gateway, size):
+    client = DryRunOnly(scanned=size)
+    gateway = stand_in_gateway(client)
+    answer = gateway.run_query("SELECT * FROM orders", estimate_only=True)
+    assert ("unknown" if size is None else f"{size} bytes") in answer
+    assert "not executed" in answer
+    with pytest.raises(GatewayError):
+        gateway.run_query("DELETE FROM orders", estimate_only=True)
+    assert [job.dry_run for job in client.jobs] == [True]
+
+
+def test_search_estimate_never_reads_the_search_column(search_gateway):
+    gateway, client = search_gateway(lambda notes: SearchesNotes(notes, read=2000, scanned=3000))
+    answer = gateway.run_query("SELECT count(*) FROM support_notes WHERE note LIKE '%Refund%'", estimate_only=True)
+    assert "unknown" in answer and not client.sent

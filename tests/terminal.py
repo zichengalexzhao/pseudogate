@@ -41,16 +41,18 @@ def run(
     prompt: str = "",
     typed: list[str] = (),
     timeout=120,
+    launcher: list[str] = ("-m", "pseudogate"),
 ) -> tuple[int, str, float]:
     """Run `pseudogate COMMAND`; return its exit code, everything the terminal showed, and the seconds it took.
 
     Each time the terminal shows ``prompt`` at its end, the next line of ``typed`` is typed, as a
     person types it after reading the prompt; the terminal echoes it, as a person's does.
+    ``launcher`` is what Python runs before COMMAND, such as a -c script that sets up a stand-in store.
     """
     master, slave = pty.openpty()
     started = time.monotonic()
     process = subprocess.Popen(
-        [sys.executable, "-m", "pseudogate", *command],
+        [sys.executable, *launcher, *command],
         stdin=slave if stdin_terminal else subprocess.DEVNULL,
         stdout=slave if stdout_terminal else subprocess.PIPE,
         stderr=slave,

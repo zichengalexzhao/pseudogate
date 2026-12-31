@@ -295,6 +295,38 @@ def test_check_runs_without_the_shells_password_and_the_shell_keeps_it(home, cap
     assert os.environ["PGPASSWORD"] == PASSWORD
 
 
+def test_install_checks_the_entry_without_the_shell_connection_name(home, capsys, monkeypatch, postgres_demo):
+    """The approved install migration is separate: this entry must not depend on a shell-only name."""
+    import keyring.core
+    from conftest import READER_PASSWORD
+    from memory_keyring import MemoryKeyring
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    from pseudogate import keystore
+
+    params = conninfo_to_dict(postgres_demo)
+    params.pop("password")
+    backend = MemoryKeyring()
+    backend.set_password(keystore.SERVICE, "shop/database-password", READER_PASSWORD)
+    seen = []
+    get_password = backend.get_password
+
+    def read(service, username):
+        seen.append(username)
+        return get_password(service, username)
+
+    monkeypatch.setattr(backend, "get_password", read)
+    monkeypatch.setattr(keyring.core, "_keyring_backend", backend)
+    monkeypatch.setitem(keystore.SYSTEM_STORES, "memory_keyring.MemoryKeyring", "the test store")
+    monkeypatch.setenv("PSEUDOGATE_CONNECTION", "shop")
+    code, out, _ = install(capsys, "--client", "gemini", "--postgres", make_conninfo(**params))
+    assert code == 1
+    assert "asks role" in out and "for a password and none is set" in out
+    assert "next: Add PGPASSWORD to the env of the pseudogate-postgres" in out
+    assert seen == []
+    assert "--connection" not in server(home, "gemini", "pseudogate-postgres")["args"]
+
+
 def test_the_saved_command_is_the_path_entry_not_what_a_symlink_points_to(home, tmp_path, monkeypatch, capsys):
     versioned = tmp_path / "Cellar" / "uv" / "0.5" / "bin"
     versioned.mkdir(parents=True)

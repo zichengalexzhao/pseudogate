@@ -26,6 +26,7 @@ import unicodedata
 
 from .gateway import Gateway
 from .pgcatalog import CatalogCopy
+from .fakes import shown_tokens
 from .pgsession import (
     SERVER_VERSION,
     Notice,
@@ -119,14 +120,35 @@ def _scram_attributes(text: str) -> dict[str, str]:
 # ---- the server -------------------------------------------------------------------------
 
 
+class TLSConfigError(ValueError):
+    """A certificate and key could not be loaded for the Postgres endpoint."""
+
+    def __init__(self, cert: str, key: str):
+        self.cert, self.key = cert, key
+        super().__init__(self.diagnostic())
+
+    def diagnostic(self) -> str:
+        return f"could not load the TLS certificate {self.cert} and key {self.key}; check that both files are readable and match"
+
+
+class ListenError(OSError):
+    """The Postgres endpoint could not bind its requested address."""
+
+    def __init__(self, host: str, port: int):
+        self.host, self.port = host, port
+        super().__init__(self.diagnostic())
+
+    def diagnostic(self) -> str:
+        return f"could not listen on {self.host} port {self.port}; check the address and whether the port is already in use"
+
+
 def open_tls(cert: str, key: str) -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     try:
         context.load_cert_chain(cert, key)
-    except (ssl.SSLError, OSError) as error:
-        reason = getattr(error, "reason", None) or error.strerror or error
-        raise ValueError(f"could not load the TLS certificate {cert} and key {key}: {reason}") from None
+    except (ssl.SSLError, OSError):
+        raise TLSConfigError(cert, key) from None
     return context
 
 
@@ -169,8 +191,8 @@ class PgServer:
         try:
             info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]
             self._socket = socket.create_server(info[4][:2], family=info[0])
-        except OSError as error:
-            raise OSError(f"could not listen on {host} port {port}: {error.strerror or error}") from None
+        except OSError:
+            raise ListenError(host, port) from None
         self.host, self.port = self._socket.getsockname()[:2]
         self._lock = threading.Lock()
         self._connections: set[socket.socket] = set()
@@ -301,6 +323,7 @@ class Connection:
         self.server = server
         self.sock: socket.socket | ssl.SSLSocket = client
         self.out = bytearray()
+        self.shown: set[str] = set()
         self.session: Session | None = None
         self.skipping = False  # after an error in the extended protocol, until Sync
 
@@ -316,8 +339,10 @@ class Connection:
             remaining -= len(chunk)
         return b"".join(chunks)
 
-    def send(self, kind: bytes, body: bytes = b"") -> None:
+    def send(self, kind: bytes, body: bytes = b"", *, shown=()) -> None:
         self.out += _message(kind, body)
+        if self.session is not None and self.session.gateway.phi:
+            self.shown.update(shown)
         if len(self.out) >= SEND_BUFFER_BYTES:
             self.flush()
 
@@ -325,6 +350,10 @@ class Connection:
         if self.out:
             self.sock.sendall(self.out)
             self.out.clear()
+            # A portal can hold rows that never reach the client, and a buffered send can fail.
+            if self.session is not None and self.shown:
+                self.session.gateway.show_stand_ins(self.shown)
+                self.shown.clear()
 
     def close(self) -> None:
         try:
@@ -525,7 +554,7 @@ class Connection:
                     self.skipping = True
 
     def _error(self, error: PgError) -> None:
-        self.send(b"E", _error_fields(error.severity, error.code, error.message, error.hint, error.routine))
+        self.send(b"E", _error_fields(error.severity, error.code, error.message, error.hint, error.routine), shown=error.shown)
 
     def _notice(self, notice: Notice) -> None:
         self.send(b"N", _error_fields(notice.severity, notice.code, notice.message))
@@ -642,7 +671,7 @@ class Connection:
         body = struct.pack("!h", len(described))
         for name, oid, length, fmt in described:
             body += _cstring(name) + struct.pack("!ihihih", 0, 0, oid, length, -1, fmt)
-        self.send(b"T", body)
+        self.send(b"T", body, shown=shown_tokens(fields))
 
     def _send_outcome(self, outcome: Outcome, formats: list[int], start: int, limit: int) -> int:
         """Send the rows from ``start`` (up to ``limit``, 0 for all) and the completion; return rows sent so far."""
@@ -659,7 +688,7 @@ class Connection:
         described = encode_fields(outcome.fields, formats)
         end = len(outcome.rows) if limit <= 0 else min(len(outcome.rows), start + limit)
         for row in outcome.rows[start:end]:
-            self.send(b"D", _data_row(row, described))
+            self.send(b"D", _data_row(row, described), shown=shown_tokens(row))
         if end < len(outcome.rows):
             self.send(b"s")
         else:

@@ -16,6 +16,11 @@ word on the bundled first-name and surname lists is neither a term nor kept by t
 when it is a common word such as grace, unless the owner listed it, and a PERSON token, which
 such a cleaner never writes, is not a term.
 
+In PHI mode a reply shows a made-up stand-in where cleaning found an identifier. A search there
+reads the text with each identifier as its keyed token instead (``keyed``), so a stand-in a run
+has shown is searched by the token it stands for, and a word never matches inside a stand-in,
+whose words are drawn at random for each run and would make a count random too.
+
 The match compares letters as the database's own LIKE would (like_folds): exactly on DuckDB,
 Postgres and BigQuery, where ILIKE alone ignores case, and on MySQL and MariaDB by the column's
 collation, which by default ignores both case and accents.
@@ -145,11 +150,19 @@ class SearchWords:
     ``finds_names`` is whether its cleaner finds names in text, ``kinds`` the token kinds its
     cleaning can write, of which PERSON is dropped when it finds no names, and ``owner_words``
     its search_words, which are searched even when they are names.
+
+    With ``keyed``, as in PHI mode, the text a search reads holds the keyed token of each
+    identifier cleaning found, of any kind, where a reply shows its stand-in: a term is never a
+    token, since no reply shows one, but the mask keeps every whole token and a word never
+    matches inside one, as a word never matches inside a stand-in.
     """
 
-    def __init__(self, *, finds_names: bool, kinds: Iterable[str], owner_words: Iterable[str] = ()):
+    def __init__(
+        self, *, finds_names: bool, kinds: Iterable[str], owner_words: Iterable[str] = (), keyed: bool = False
+    ):
         self.finds_names = finds_names
         self.kinds = frozenset(kinds) if finds_names else frozenset(kinds) - {NAME_KIND}
+        self.keyed = keyed
         owner = frozenset(owner_words)
         self._names = frozenset() if finds_names else (common_words() & name_words()) - owner
         self.words = (common_words() - self._names) | owner
@@ -159,7 +172,7 @@ class SearchWords:
         pattern; otherwise the reason it may not."""
         if TOKEN_PATTERN.fullmatch(term):
             kind = _kind(term)
-            if kind in self.kinds:
+            if kind in self.kinds and not self.keyed:
                 return None
             return NAME_TOKEN if kind == NAME_KIND and not self.finds_names else UNKNOWN_KIND
         if not _TERM.fullmatch(term):
@@ -183,7 +196,7 @@ class SearchWords:
         term of words the listed words alone: never a token's kind, as phone in PHONE_..., or
         letters among its hex digits."""
         if TOKEN_PATTERN.fullmatch(term):
-            tokens = [token for token in TOKEN_IN_TEXT.findall(masked) if _kind(token) in self.kinds]
+            tokens = [token for token in TOKEN_IN_TEXT.findall(masked) if self._kept(token)]
             return term.lower() in (token.lower() for token in tokens) if case else term in tokens
         words = TOKEN_IN_TEXT.sub(self._masked_token, masked)
         return fold(term, case=case, accents=accents) in fold(words, case=case, accents=accents)
@@ -192,13 +205,17 @@ class SearchWords:
     def _unaccented(self) -> frozenset[str]:
         return frozenset(fold(word, case=True, accents=True) for word in self.words)
 
+    def _kept(self, token: str) -> bool:
+        """Whether the mask keeps ``token`` whole, and so a term may match it but no word inside it."""
+        return self.keyed or _kind(token) in self.kinds
+
     def _masked_token(self, match: re.Match) -> str:
-        return MASK if _kind(match.group()) in self.kinds else match.group()
+        return MASK if self._kept(match.group()) else match.group()
 
     def _piece(self, match: re.Match, accents: bool) -> str:
         piece = match.group()
         if match.lastgroup == "token":
-            return piece if _kind(piece) in self.kinds else _WORD.sub(lambda word: self._piece(word, accents), piece)
+            return piece if self._kept(piece) else _WORD.sub(lambda word: self._piece(word, accents), piece)
         if piece.lower() in self.words or (accents and fold(piece, case=True, accents=True) in self._unaccented):
             return piece
         return MASK

@@ -11,12 +11,11 @@ text it sends, where the server's process list, statement history and query logs
 from __future__ import annotations
 
 import hashlib
-import os
 import re
-import secrets
-from collections.abc import Mapping
 
 from sqlglot import exp
+
+from .diagnostics import ValidationError
 
 KEY_ENV = "PSEUDOGATE_TOKEN_KEY"
 # What the server instructions and list_tables say when the key was drawn at random. The
@@ -26,6 +25,21 @@ RANDOM_KEY_NOTE = (
     "an earlier session will not match the same value. If the user needs tokens that stay the same "
     f"across restarts, they can set {KEY_ENV} in this server's settings, never in this chat."
 )
+
+
+def random_key_note(connection: str | None = None) -> str:
+    """RANDOM_KEY_NOTE, or for a server started with --connection, the same note naming the command
+    that saves the connection's key in the system's secret store instead of a client setting."""
+    if connection is None:
+        return RANDOM_KEY_NOTE
+    return (
+        f"{KEY_ENV} is not set and connection {connection} has no saved token key, so tokens stay the same only "
+        "until this server restarts: a token from an earlier session will not match the same value. If the user "
+        "needs tokens that stay the same across restarts, they can save a key by running pseudogate secret set "
+        f"--connection {connection} token-key in their own terminal, never in this chat."
+    )
+
+
 TOKEN_HEX_DIGITS = 16
 KIND_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
 TOKEN_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,31}_[0-9a-f]{%d}$" % TOKEN_HEX_DIGITS)
@@ -59,20 +73,12 @@ class TokenKey:
 
     def __init__(self, secret: bytes):
         if len(secret) < 16:
-            raise ValueError(f"{KEY_ENV} must be at least 16 bytes long")
+            raise ValidationError(f"{KEY_ENV} must be at least 16 bytes long")
         block_key = hashlib.sha256(secret).digest() if len(secret) > _BLOCK else secret
         block_key = block_key.ljust(_BLOCK, b"\0")
         self.ipad = bytes(b ^ 0x36 for b in block_key)
         self.opad = bytes(b ^ 0x5C for b in block_key)
         self._secret_forms = (secret, self.ipad, self.opad)
-
-    @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None) -> tuple[TokenKey, bool]:
-        """Return the key from PSEUDOGATE_TOKEN_KEY, or a random one; the flag says which."""
-        value = (os.environ if environ is None else environ).get(KEY_ENV)
-        if value:
-            return cls(value.encode("utf-8")), False
-        return cls(secrets.token_bytes(32)), True
 
     def params(self) -> list[bytes]:
         return [self.ipad, self.opad]

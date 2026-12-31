@@ -59,18 +59,19 @@ pseudogate is a gateway between an AI agent and your database. The agent connect
 to pseudogate, never to the database, and pseudogate decides what reaches it: one
 read-only query at a time, with personal columns returned as stable tokens. The
 database computes each token with a keyed hash, so raw names, emails and phone
-numbers of columns tokenized in the database never leave it. Unlabelled columns
-come back as stored unless strict is on, which tokenizes unlabelled text columns, or
-unless their name is a secret such as `api_key`, which pseudogate hides.
-Value detection, free-text cleaning and PHI mode's cleaning of text read raw values
-inside this process. The agent can still join, group and count on the tokens.
+numbers of columns tokenized in the database never leave it. The schema shows whether
+an unlabelled column comes back as stored, is tokenized, is hidden or is cleaned in
+pseudogate. Value detection, free-text cleaning and PHI mode's cleaning of text read raw
+values inside this process, as does JSON-key cleaning under explicit `detect: names`.
+The agent can still join, group and count on the tokens.
 It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
 whatever language the agent or the client is written in, and with `pseudogate serve-pg`
 it also speaks the Postgres protocol, so psql, psycopg and other Postgres clients can too.
 
-It works with DuckDB, Postgres, MySQL, MariaDB and BigQuery, and it is read-only. Emails, phone
-numbers, addresses, card numbers, IP addresses and secrets inside free-text cells, such as
-conversation logs, can be tokenized too, and names with the presidio extra (see Free text).
+It works with DuckDB, Postgres, MySQL, MariaDB and BigQuery, and it is read-only. Text selected
+for cleaning can hold tokenized emails, phone numbers, addresses, card numbers, IP addresses,
+secrets, and birth dates and IDs with explicit cues. Names in text need the presidio extra
+(see [Free text](#free-text)).
 
 Every way to connect, each with an install form and the one setting that names the database:
 
@@ -102,7 +103,8 @@ Cursor: [add pseudogate](https://cursor.com/en/install-mcp?name=pseudogate&confi
 - **One install command.** `pseudogate install --client claude-code`, `codex` or `gemini`, with `--demo`, `--duckdb PATH`, `--postgres DSN` or `--mysql URL`, writes that client's user-level entry. Without a `pseudogate` on the path, run it as `uvx --python 3.12 pseudogate install ...`, for Postgres as `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate install ...` and for MySQL or MariaDB as `uvx --python 3.12 --from 'pseudogate[mysql]' pseudogate install ...`, so the check can open the database. Saved paths are absolute. Every `uvx` command here passes `--python 3.12`: without it, a default uv Python older than 3.11 silently runs pseudogate 0.2.1, which has no `install`, and `uvx --python 3.12 pseudogate --version` shows which version runs. The token key is written into the entry and is not printed. A database password is not written into the entry or the shell.
 - **A new session is required.** A client does not load a server added during the session that added it. Start a new session.
 - **Before adding it,** run `uvx --python 3.12 pseudogate check --demo` (for a real database, the same options or `PSEUDOGATE_SOURCE`). It lists what would be served and which columns become tokens, prints no value or secret, and exits 0 when ready.
-- **The one user step for a real database:** `pseudogate install` prints it for Claude Code, Codex and Gemini CLI. For Postgres that step is adding `PGPASSWORD` where the step names, and for MySQL or MariaDB adding `MYSQL_PWD`, never in the chat or the shell. The step is printed only when check says the database asked for a password; a Postgres trust sign-in or `~/.pgpass`, or a MySQL user with no password, needs none. For Cursor, VS Code, Claude Desktop and BigQuery, which install does not cover, put the database address, `PGPASSWORD`, `MYSQL_PWD` or `GOOGLE_APPLICATION_CREDENTIALS`, and `PSEUDOGATE_TOKEN_KEY` in that client's secret settings or environment for this server. Never put a password in the chat or in a file of the project. Until the password or credentials are set, every tool says so.
+- **Secrets for a manually added server.** Give it the database address and `--connection NAME`. Ask the user to save the token key and, for a database that needs one, its password in their own terminal with `pseudogate secret set`. See [Secret store](#secret-store). BigQuery still uses `GOOGLE_APPLICATION_CREDENTIALS` or application-default credentials. Where there is no secret store, use the server's environment or the client's secret settings. Never put a password in chat or a project file.
+- **The one user step after `pseudogate install`.** For Claude Code, Codex and Gemini CLI, the command still writes an entry with a token key in the client file and tells the user where to add `PGPASSWORD` or `MYSQL_PWD` if the database asks for one. It prints no password. A Postgres trust sign-in or password file, or a MySQL user with no password, needs no such step. Until the password or other credentials are set, every tool says so.
 - **What to tell your user:** "This adds pseudogate, a Python package from PyPI, as an MCP server that runs on this computer and connects to your database with the credentials you give it, sending only read-only queries. I see tokens in place of the personal columns it tokenizes and every other column as it is, and `pseudogate check` lists which is which."
 
 See [Where the gateway stops](#where-the-gateway-stops) for what it does not cover.
@@ -113,7 +115,7 @@ pseudogate protects only what passes through it. The agent talks to pseudogate o
 MCP, or over the Postgres protocol through `pseudogate serve-pg`, and pseudogate talks to
 the database. A script, notebook or BI tool the agent would point at the database can be
 given pseudogate's address and password instead: it then gets tokens, read-only, and
-every query lands in the audit log, like the agent's own (see
+its queries go to the configured audit log, like the agent's own (see
 [Postgres endpoint](#postgres-endpoint)).
 
 If an agent, a tool or a client still opens its own database connection (a Postgres
@@ -124,6 +126,9 @@ the file, and let only pseudogate's own database role (one that can only `SELECT
 tables you serve) connect.
 `pseudogate check-env` looks for those credentials where an agent would find them, and
 pseudogate warns at startup when its working folder holds them (see Credential check).
+The [Python editor API](#python-editor-api) offers a separate direct DuckDB reader for
+trusted person code. It is read-only, but the gateway does not filter or audit its rows.
+Keep the reader and its results away from the agent.
 
 The queries pseudogate accepts are SQL, because that is what the databases it
 serves speak. The agent does not need to write Python or any other code, and
@@ -293,6 +298,34 @@ Each suggestion goes in a `personal:` block of a `pseudogate.yaml` file (see
 
 ### Postgres
 
+**Using existing credentials with a separate agent role.** A login that can write
+ordinary tables can already connect. For a privileged login, choose an existing
+restricted role in the owner-controlled `pseudogate.yaml` used by Gateway or Studio.
+
+```yaml
+postgres_agent_role: reporting_reader
+```
+
+The login must be allowed to assume this role. Use a role with only schema usage and
+SELECT on the intended objects. It should not own those tables because owners normally
+bypass row-level security. Review policies, views and functions for the intended access.
+Gateway does not create the role or change grants. Custom `allow_functions` are disabled
+with this option. Keep credentials and configuration outside the agent's reach.
+
+Before reading metadata, sampling or running SQL, Gateway starts a read-only
+transaction, uses `SET LOCAL ROLE` and checks the effective role, read-only mode and
+timeout. If a check fails the read stops. SQL checks and tokenization still apply.
+There is no fallback to administrative execution. Without the option, the usual
+privileged-role refusal applies.
+
+A dedicated reader login provides stronger isolation. PostgreSQL still retains the
+original session identity after a role change. A role switch cannot protect against
+compromise of the Gateway process or use of the original credentials outside Gateway.
+For the distinction see [SET ROLE](https://www.postgresql.org/docs/17/sql-set-role.html)
+and [row security](https://www.postgresql.org/docs/17/ddl-rowsecurity.html).
+
+**Setting up the demo.**
+
 Needs a Postgres server you can create a database on, and its `psql` and `createdb` tools;
 no Postgres? Use the demo above or a DuckDB file. The commands assume the server is on
 `localhost:5432`. If it is elsewhere, set `PGHOST`, `PGPORT` and `PGUSER` for `psql` and
@@ -423,15 +456,63 @@ For clients that reach a server by URL, such as claude.ai and ChatGPT, run
 
 | Tool | What it does |
 | --- | --- |
-| `schema` | Every table in one reply: names, column names and types, token kinds, each part the owner serves beside a token, primary keys, foreign keys, any table note and each column's note cut at 120 characters. A column that comes back as stored also shows its few short values or a date's first and last (see below). No sample rows. The server instructions tell the agent to start here |
+| `schema` | Every table in one reply: names, column names and types, token kinds, each part the owner serves beside a token, primary keys, foreign keys, any table note and each column's note cut at 120 characters. A column that comes back as stored also shows its few short values or a date's first and last (see below). No sample rows. Use `schema(catalog=true)` for the complete value-free catalog described below. For optional navigation use `schema(search="customer")` to match a literal part of a table or visible column name, ignoring case. For a join, use `schema(search=["order", "customer"])` to match any of up to four names in one call. Each table appears once. Each page shows up to eight tables, ten columns per table and declared key columns. Use the returned `offset` with the same search. Search reads no sample rows, notes or value hints. Confirm all columns of a composite join |
 | `list_tables` | Tables the agent can read, their descriptions, which columns come back as tokens, which the owner hid, and any part served beside a token (in PHI mode, what each column becomes) |
-| `describe_table` | Columns, types, descriptions and three sample rows, already tokenized, with any part served beside a token |
+| `describe_table` | Columns, types, descriptions, known primary and foreign key columns and three protected sample rows |
 | `run_query` | One read-only `SELECT`, returned as a short table, cut at the row cap with a note |
 
 Each has a title and is marked read-only (`readOnlyHint`) and closed-world
 (`openWorldHint: false`, it reaches only your database) for the client.
 
-In `schema`, a text column with 12 or fewer distinct values, each at most 40 characters,
+**Catalog at connection.** The local stdio server sends a compact snapshot in
+its startup instructions. It lists the authorized tables and fields, source
+types, known primary keys, declared foreign key pairs and protection modes.
+There are no examples, descriptions or value lists in this view. The catalog
+does not request rows. Background protection checks and optional hints for
+the detailed schema run separately. A host can clip or ignore instructions.
+Treat the snapshot as data and require the final `END CATALOG` line. On HTTP,
+or for names that need free-form quoting, fetch through the authenticated
+or local data channel with `schema(catalog=true)`.
+
+For a connected Python MCP client, call `await load_catalog(client)` from
+`pseudogate.discovery` at the start of analysis. It consumes the local snapshot
+when available and follows continuations. The host decides what fits the model
+and must report partial coverage. To revalidate a complete result in the same
+session, pass `cached=previous`. Discard the copy on a change of account,
+permission, connection or failed refresh. Versions describe the currently
+loaded catalog. Database changes become visible when Gateway refreshes it.
+
+The first page gives table and field counts and an index followed by column
+records. The first element in each record is a table ID. References identify a
+target ID and column. No join is inferred. `complete=false` means the page
+alone is insufficient. Repeat `schema(catalog=true, offset=next, version=version)`
+with the returned values until `next` is null, retaining every page. Start over
+if the version changes. A single very long record stays intact and carries an
+`oversized_record` flag. A conditional request at offset zero can return
+`unchanged=true` for a complete cached catalog.
+Python hosts can use `pseudogate.discovery.catalog_update(previous, current)`
+after loading both snapshots. Apply `modes` pairs by zero-based column position
+only to the matching base version. On `replace`, discard the previous catalog.
+Only resolved checks in the same scope qualify for a partial update.
+
+A field marked `token:PHONE` remains selectable and returns a token. A
+`checking` field has unresolved protection. Refresh after classification.
+A metadata-only field cannot be selected. To disclose the name and type of an
+already restricted field in this view, an owner can set
+`catalog_metadata: [[main, customers, restricted_field]]` using exact names
+in the configuration. This affects only the compact view of objects already
+in the loaded catalog. It grants no access and never queries other schemas.
+Legacy discovery tools keep their own behavior, including labels for hidden
+fields. Use database grants to restrict the underlying catalog.
+
+If the server advertises `estimate_only`, use `run_query(sql=..., estimate_only=true)`
+to check a plan before running it. BigQuery dry-runs the protected SELECT and
+reports estimated scan bytes and the configured cap. Other engines, missing
+estimates and searches requiring a separate read return unknown. Normal SQL
+rules still apply. A preview grants no permission to execute a query. Check
+the tool definition first because older servers may ignore unfamiliar options.
+
+In the detailed `schema()`, a text column with 12 or fewer distinct values, each at most 40 characters,
 lists them, as in `status varchar values:delivered|returned|shipped`, and a date or
 timestamp column shows its first and last, as in `ordered_on date range:2023-02-09..2025-11-07`.
 So an agent filters on `'shipped'`, not `'Shipped'`, and sees where the data ends before it
@@ -453,9 +534,9 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 763 tokens of tool definitions: 3,053 characters of tool names, parameter names and
+- About 846 tokens of tool definitions from 3,384 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
-- About 1627 characters of server instructions.
+- About 2314 characters of server instructions.
 
 A test recomputes these from the server and fails when this list drifts from them.
 
@@ -498,7 +579,11 @@ PGPASSWORD="$PSEUDOGATE_PG_PASSWORD" psql -h 127.0.0.1 -p 5433 -U agent -c \
   query as a typed value and checked like one, so comparing it with a personal column is
   refused too. That holds on MySQL, MariaDB and BigQuery as well, whose SQL has no `$1`. A parameter
   the client sends without a type takes the type Postgres would give it: the column it is
-  compared with, its cast, or `bigint` in `LIMIT`. A date or timestamp sent with a zone
+  compared with, its cast, or `bigint` in `LIMIT`, `OFFSET` or `FETCH`.
+  If uses of the same untyped parameter imply conflicting types, specify a type or
+  use separate parameters. DuckDB reads offset-free `timestamptz` binds in UTC.
+  Numeric binds that exceed DuckDB's exact decimal precision can be refused.
+  A date or timestamp sent with a zone
   offset, as pgjdbc sends dates, is read as Postgres reads it. On MySQL and MariaDB, which have
   no zoned time, a `timestamptz` parameter is written as its UTC time, a `uuid` or `json`
   one as text, and an array parameter is refused. A `$1` in a query sent without bound
@@ -740,7 +825,11 @@ claude mcp add pseudogate-tokens -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 32
   uvx --python 3.12 pseudogate --duckdb "$HOME/data/shop.duckdb" --config pseudogate.yaml
 ```
 
-Without it pseudogate makes a random key, so tokens change when the server restarts.
+Or save the key in the system's [secret store](#secret-store) with
+`pseudogate secret set --connection NAME token-key` and give the server `--connection NAME`,
+so that no client file holds it; `PSEUDOGATE_TOKEN_KEY` wins when both are set.
+
+Without a key pseudogate makes a random key, so tokens change when the server restarts.
 It warns in its log, and since an agent does not see that log, the server's instructions
 and `list_tables` say so too. The key reaches the database only as two bind parameters (the
 HMAC inner and outer pads), never in the SQL pseudogate writes, and pseudogate withholds any
@@ -752,7 +841,8 @@ itself; pseudogate warns at startup when the folder it starts in holds it.
 
 `pseudogate check` warns when a client settings file or a `.env` file in the agent's folder
 sets `PSEUDOGATE_TOKEN_KEY`. Move the key into the MCP client's user-level or secret settings
-for this server. Check does not move it or print it.
+for this server, or save it in the system's [secret store](#secret-store) and give the server
+`--connection`. Check does not move it or print it.
 
 ## Unlabelled columns
 
@@ -776,11 +866,12 @@ Columns of type boolean are skipped: `is_mobile` is a flag, not a phone number.
   their names and kinds, never a value.
 - A name is a guess. List a column under `public:` to leave it readable; a column
   that has an explicit label keeps that label even when `public:` lists it.
-- If no column at all is personal, pseudogate warns at startup that every value
+- If no column is tokenized or cleaned, pseudogate warns at startup that every value
   reaches the agent as it is.
-- `detect: off` turns the name rules off. `detect: names` uses the name rules only and
-  reads no values. Unset, `detect` adds the value checks below: with Presidio installed it
-  is `values`, and without it the values are checked by fixed patterns.
+- `detect: off` turns the name rules off. `detect: names` skips the startup value scan and
+  applies the name rules to columns and to keys inside native JSON results. Unset, `detect`
+  adds the value checks below: with Presidio installed it is `values`, and without it the
+  values are checked by fixed patterns.
 - `strict: true` goes further: every unlabelled column that can hold text (text, JSON,
   array, struct, map and user-defined types) becomes a `TEXT` token until you list it under `public:`. It is off by default.
   A secret-named column is hidden instead of tokenized.
@@ -800,6 +891,18 @@ words of a longer name such as `user_api_key`, are `password`, `password_hash`, 
 match, because `token` is not its last word. List the column under `public:` to serve it
 as stored. A column with an explicit label keeps that label. `detect: off` turns these rules off with the others.
 
+Outside PHI mode, explicit `detect: names` cleans unlabelled native `JSON` and `JSONB`
+columns unless listed under `public:`. It walks nested objects and arrays, replacing values
+under keys such as `first_name` and `email` with the tokens those values get in a column of
+that kind. Fixed patterns also find values such as email addresses under other keys. Other
+values can remain, including names under unrecognized keys. Select the column whole, or use
+`substr` in the outermost select list to read a piece after cleaning. SQL cannot extract a field
+before cleaning, and pseudogate withholds an unreadable document. A top-level `UNION ALL`
+may combine cleaned documents only at positions that hold cleaned JSON in every arm. An
+explicit whole-column label still yields one token. Storing JSON in a text column does not
+mark it for JSON-key protection. When
+selected on its own, it follows the usual column name rules and any enabled free-text cleaning.
+
 ## Detection by values
 
 Names miss a column called `contact` or `c1`, so pseudogate also reads values at startup,
@@ -808,14 +911,14 @@ with the rule `pseudogate suggest` uses, unless `detect` is `names` or `off`. Wh
 addresses and phone numbers, and `detect` defaults to `values`. Without them it finds email
 addresses and phone numbers by the fixed patterns listed under Free text, and no names;
 `detect: values` without them keeps pseudogate from serving the database, and it says what
-to install. To read no values, set `detect: names`.
+to install. To skip the startup value scan, set `detect: names`.
 
-For each table it samples 20 rows into memory, spread through the table. On DuckDB it uses
-`USING SAMPLE`. On Postgres it picks about 100 pages of a table with `TABLESAMPLE SYSTEM`
-and takes 20 rows from them at random; a view, or a table whose sample comes back short
-because most of its rows were deleted, is sampled with `ORDER BY random() LIMIT 20`, which
-reads all of it. MySQL and MariaDB have no `TABLESAMPLE`, so there every table is sampled
-with `ORDER BY RAND() LIMIT 20`, which also reads all of it. On BigQuery it reads the first
+For each table it samples 20 rows into memory, spread through the table. DuckDB, Postgres,
+MySQL and MariaDB rank rows with a repeatable pseudorandom order, so a fresh scan of unchanged
+rows picks the same sample. On Postgres the scan first picks about 100 pages of a table with
+`TABLESAMPLE SYSTEM REPEATABLE`; it ranks every row for a view or when the page sample comes
+back short. A change to a Postgres table's storage layout can change which pages are picked.
+DuckDB, MySQL and MariaDB rank rows across the whole table. On BigQuery it reads the first
 10 rows and the last 10 through the table data API, which bills no bytes; rows added later
 usually sit at the end. A table whose rows cannot be read, such as a BigQuery view, is
 skipped and logged. It checks only unlabelled text and JSON columns that you have not listed
@@ -908,11 +1011,10 @@ text columns and 1,000 rows each is ready to serve in 0.9 seconds and fully chec
 29; the second start takes 1.6. Without the extra there is no model to load, and the fixed
 patterns are quick: the demo shop is ready in 0.2 seconds, as with no scan, and fully checked
 0.03 seconds later, and the 200 tables are fully checked in 0.6 seconds. On Postgres, a
-table's sample reads about 100 pages (800 kB) whatever its size: on a made-up table of 3
-million rows (317 MB, 40,576 pages) it took under 20 milliseconds, where sorting the whole
-table by `random()` read every page and took about 1 second. A Postgres view is still read whole, and on DuckDB the spread sample
-reads each whole table, so a view over a large join or a very large DuckDB table can hit
-`query_timeout` (30 seconds by default). The scan then checks the table's first rows instead,
+table's spread sample reads about 100 pages (800 kB) unless it comes back short. A Postgres
+view is read whole, as is each table on DuckDB, MySQL and MariaDB. A spread sample over a
+large join or a very large table can hit `query_timeout` (30 seconds by default). The scan
+then checks the table's first rows instead,
 and skips the table only when those also take longer, as for a view that aggregates a large
 join; label its columns, or list them under `public:`.
 
@@ -932,18 +1034,25 @@ what it finds with a token:
 | US-style street addresses, with the city, state and ZIP code written after them; PO boxes | `ADDRESS_...` |
 | Card numbers that pass the card checksum, and the four digits after "card ending" or "last four" | `CARD_...` |
 | IPv4 and IPv6 addresses | `IP_...` |
+| Numeric or written dates after a birth cue such as `DOB` or `born on` | `DATE_...` |
+| Codes after an explicit member, medical record or insurance ID cue | `ID_...` |
 | API keys with a known prefix (OpenAI, Anthropic, Langfuse, AWS, GitHub, Stripe, Google, Slack, Hugging Face), JSON web tokens, bearer tokens, private key blocks, the password in `user:password@host`, and values after `password=`, `api_key:` and the like | `SECRET_...` |
 
-A name, email or phone token is the token that value gets in a labeled column, so
-`PERSON_a01d006d94631ace` in a note is the same person as in `customers.full_name`.
+A name, email, phone, birth date or ID token is the token the same value gets in a
+column labeled with that kind. Birth dates and IDs keep their spelling when tokenized:
+`DOB: 04/16/1986` gets a `DATE_...` token, but `shipped on 04/16/1986` does not.
+Likewise, `member ID AB-123456` gets an `ID_...` token, but `order ID AB-123456` does not.
+A label can wrap between words, but the value must start on the label’s last line.
+These cues apply when the text reaches the cleaner; they do not mark a column for cleaning on their own.
 
 Without the presidio extra, as with a plain `uvx pseudogate`, everything in the table but
-names is found by fixed patterns, and a name inside text comes back as stored. Cleaning then
-runs on a column that value detection marks, which takes an email address or a phone number
-among its sampled values; `--clean-free-text`, which cleans every text column, still needs the
-extra. The phone pattern finds a number written with a country code (`+44 20 7946 0958`), a
-North American number with separators (`(202) 555-0142`, `202.555.0143`, `1-800-555-0199`)
-and a national number after a leading 0 (`020 7946 0959`). Ten digits with no separator, such
+names is found by fixed patterns, and a name inside text comes back as stored. Startup value
+detection can mark a column for cleaning when it samples an email address, phone number, street
+address or secret inside text. `--clean-free-text` is separate: it cleans returned text whether
+or not the scan marked the column, and still needs the extra. The phone pattern finds a number
+written with a country code (`+44 20 7946 0958`), a North American number with separators
+(`(202) 555-0142`, `202.555.0143`, `1-800-555-0199`) and a national number after a leading 0
+(`020 7946 0959`). Ten digits with no separator, such
 as `2025550106`, are not found, and neither are dates such as `05.12.2024`, clock times or
 three-part versions. A number written the way a phone number is written, such as an order
 number `0123-456-789`, is taken for one.
@@ -993,20 +1102,22 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   found there by a hash of the text, not the text.
 - A cell with more than 200,000 characters of text in all is replaced by a note saying
   it was too long to clean. If cleaning fails, the whole result is withheld.
-- A note token equals the labeled column's only when that column is labeled `PERSON`,
-  `EMAIL` or `PHONE`. A column labeled with another kind (including `PII` from dbt
-  `pii: true` or an unmapped BigQuery policy tag) gives tokens that never match.
-- SQL can only select, group, count and test for `NULL` a column that value detection
-  found (see Detection by values), and search it for a keyword as below. Any other text column is cleaned as the query returns
-  it: a query that changes its text first, such as `CAST(note AS BLOB)`, `hex(note)`,
-  `lower(note)` or splitting it into characters, gets names past cleaning. With
-  `detect: names` or `detect: off`, that is every text column. Database error messages
+- A note token matches a labeled column's token for the same token kind and exact
+  spelling, including `DATE` and `ID`. Dates and IDs are not normalized across spellings.
+  A column labeled with a different kind, such as `PII` from dbt `pii: true` or an
+  unmapped BigQuery policy tag, gives a different token.
+- SQL can only select, group, count and test for `NULL` a column marked for cleaning by
+  value detection or by the native JSON key rules. Outermost `substr` reads a piece of the cleaned
+  cell. A column marked searchable also takes a keyword search as below. With free-text cleaning
+  enabled, ordinary text columns not marked for cleaning are cleaned as the query returns them.
+  SQL can still change their text first, including text that holds serialized JSON. Database error messages
   that quote a cell are cleaned too, with `[personal data]` in place of each value found
   rather than its token.
-- A keyword search such as `note ILIKE '%refund%'` is matched on the cleaned text outside PHI
-  mode, on every database pseudogate serves, in two queries. The first reads each different
-  text in the column, as `SELECT DISTINCT note, md5(note) FROM support_notes WHERE NOT note IS
-  NULL LIMIT 100001` (`TO_HEX(MD5(note))` on BigQuery), with no term and no `LIKE`. pseudogate
+- A keyword search such as `note ILIKE '%refund%'` is matched on the cleaned text, on every
+  database pseudogate serves and in PHI mode too (see PHI mode), in two queries. The first
+  reads each different text in the column, as `SELECT DISTINCT note, md5(note) FROM
+  support_notes WHERE NOT note IS NULL LIMIT 100001` (`TO_HEX(MD5(note))` on BigQuery), with
+  no term and no `LIKE`. pseudogate
   cleans each text as a reply would, hides every word the word list below does not take, and
   matches the term as the database's own `LIKE` or `ILIKE` would (below): a word never matches
   inside a token, so `%phone%` does not match `PHONE_...`, and a token matches only a whole
@@ -1017,7 +1128,8 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   as a list of quoted strings. The database computes the digests of both queries the same
   way, so they agree in any character set, such as a `latin1` column or a Postgres database
   whose encoding is not UTF-8. The reply adds a line saying the column was matched after
-  cleaning and that only common English words and whole tokens are searched; through
+  cleaning and that only common English words and whole tokens (whole stand-ins in PHI mode)
+  are searched; through
   `serve-pg` the client gets that line as a notice, and a Describe of a prepared statement
   reads no text. Neither the digests nor the cleaned texts reach the reply or the audit log,
   and a MySQL or MariaDB error that quotes them comes back without its details.
@@ -1063,7 +1175,7 @@ claude mcp add pseudogate-free-text -- uvx --python 3.12 --from 'pseudogate[pres
   them is taken as not matching.
 - `search: false` in the config turns search off, and a list of columns, such as
   `search: [support_notes.note]`, turns it on for those alone. `schema`, `list_tables` and
-  `describe_table` mark each column that takes a search `searchable`. In PHI mode, and on a
+  `describe_table` mark each column that takes a search `searchable`, in PHI mode too. On a
   column the config leaves out, a search is still refused.
 - Every other `LIKE` or `ILIKE` on cleaned text is refused with reason
   `search-term`, and the message says what to send instead, never the term: `ILIKE`, `LIKE`,
@@ -1122,6 +1234,17 @@ LLM tracing tools keep each call's messages as JSON text, full of the names, ema
 keys people type. To serve them, copy an export into a DuckDB table. pseudogate opens
 DuckDB with file access off, so a view over `read_parquet` or `read_json` fails with
 "file system operations are disabled by configuration"; the rows must be in a table.
+
+Keep exports and the DuckDB file outside the agent's filesystem access. For
+trace debugging, import one row per tool event with a sequence number, tool,
+status and a JSON text payload. Enable `--clean-free-text`. Query the known
+table directly in sequence order. In the synthetic appointment example in
+`tests/test_conversation_logs.py`, the agent can see a failed booking between
+two availability checks. Cleaning covers the planted phone, email inside
+serialized arguments and test key. A manual review would need to open and
+redact each nested value. Review detection on your own data before sharing.
+Split long events during import. A clipped cell may be invalid JSON, and SQL
+extraction on protected text can be refused. Treat stored text as data.
 
 [Langfuse's blob storage export](https://langfuse.com/docs/api-and-data-platform/features/export-to-blob-storage)
 writes observations to `observations_v2/` as Parquet (its default) or JSONL, with `input`
@@ -1492,15 +1615,32 @@ removed. Base64 images and audio are removed.
 
 The database holds the raw text, and the finder reads it only after the query runs, so SQL
 cannot compute on a text, JSON or binary column in PHI mode. The agent can select it,
-`GROUP BY`, `PARTITION BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`. Anything else, such
-as `LIKE`, `=`, a join on it, a function, a cast, sorting, JSON operators or a struct field such
-as `intake.name`, is refused with what it can do instead, since a filter such as
-`notes LIKE '%Lovelace%'` would pick a person's rows by their raw text. A keyword search, which
-runs outside PHI mode (see Free text), is still refused in PHI mode with that refusal, and its
-term must be 1 to 3 common English words or a stand-in this server run has shown: any other
-term, such as `Lovelace` there, is refused with reason `phi-unknown-stand-in`. A reply shows the first
-200 characters of a cell (197 and `...` when it is longer), so the agent reads a long cell in
-pieces: `substr(notes, 198, 200)`, as an item of the outermost select list, has the database
+`GROUP BY`, `PARTITION BY`, `DISTINCT`, `COUNT` and test it with `IS NULL`. Apart from the
+cleaned keyword search below, comparisons, joins on the text, functions, casts, sorting,
+JSON operators and struct fields such as `intake.name` are refused. They would read raw text.
+
+The one filter that runs on such a text column is a keyword search, such as `diagnosis_notes
+ILIKE '%asthma%'`, in the two queries and with the settings Free text describes. Its term must
+be 1 to 3 common English words or one whole stand-in this server run has shown: any other term,
+such as `Lovelace` there, is refused with reason `phi-unknown-stand-in`. pseudogate matches the
+term on the text as it cleans it for a reply, so where a note says `Readmitted March 3, 2025`
+the cleaned text says `Readmitted 2025`, and `%march%` does not match it. In the text a search
+reads, each identifier the finder found is the keyed token behind its stand-in, so a search
+draws no stand-in for a note no reply has shown, and a stand-in term matches every note that
+names the value it stands for, as `=` does on a stand-in column: the stand-in a reply showed
+in `patients.full_name` matches the notes that name that patient, shown or not. If the
+stand-in is also a common word, it still matches only the identifier. A word never
+matches inside a stand-in, whose words are drawn at random for each run, so `%lane%` does not
+match a note showing the address stand-in `1833 Elm Lane`. A condition the first query copies
+from the `WHERE` compares a stand-in as its keyed token, and the audit log keeps the stand-in.
+The reply adds a line saying the column was matched after cleaning and that only common English
+words and whole stand-ins are searched. Each different text the search reads goes through the
+model, so on a column of many notes a search can take longer than a reply's rows, within
+`query_timeout`. Without the phi extra, text columns are withheld, so a search on one is
+refused with reason `phi-hidden-column`, and the message names the install.
+
+A reply shows the first 200 characters of a cell (197 and `...` when it is longer), so the
+agent reads a long cell in pieces: `substr(notes, 198, 200)`, as an item of the outermost select list, has the database
 return the whole cell, and pseudogate cuts that piece from the cleaned text. Positions count the
 cleaned text, whose stand-ins differ in length from the values they replace. Every output column
 is cleaned except one whose change the database already made (a stand-in, a year, 3 ZIP digits,
@@ -1590,6 +1730,65 @@ leaking AI-facing models (`dbt compile` there needs a `shop.duckdb` made with
 **Diff mode.** `--base-manifest BASE.json` (the base branch's manifest) reports only
 columns that are new compared with it, so an old leak does not block an unrelated change.
 
+**Unsaved SQL preview.** Pass one model's dbt unique id to `--what-if` and send the
+proposed SELECT on stdin. For example, with the shop project's compiled manifest:
+
+```sh
+pseudogate flow --manifest target/manifest.json \
+  --what-if model.shop_demo.ai_customer_contacts <<'SQL'
+select c.city, count(*) as customers, count(distinct c.email) as emails
+from {{ ref('stg_customers') }} as c
+group by 1
+SQL
+```
+
+This prints JSON to stdout. It does not run dbt, connect to a database or write a
+file. `columns.added` and `columns.removed` list a node id, column name, direct
+inputs and personal origins, including whether each origin is masked. For a
+column that keeps its name, `columns.changed` gives its `before` and `after` lineage
+and marks edits to explicit output expressions, including through query scopes, with
+`expression_changed`. `leaks` gives the project-wide `before` and `after` counts plus
+`opened` and `closed` origins, including effects downstream of the edited model. The
+example removes `sample_email`, adds `emails` and closes one leak, taking the count
+from two to one.
+
+`not_followed` lists unresolved headings or inputs before and after the edit. An
+unexpanded `*` does not confirm that a heading disappeared. If a leak changes but its
+lineage cannot be followed, it appears in `leaks.uncertain` with the observed origin
+on either side, not in `opened` or `closed`. A count is `null` when a model read by AI
+has unknown lineage. This compares static lineage, not row contents or SQL equivalence.
+A masked result here is not permission to run a query through the gateway.
+
+Use literal `ref('model')`, `ref('package', 'model')` or `source('source', 'table')`
+calls for nodes in the manifest. `ref()` also accepts a literal `version=` (or `v=`).
+Flow refuses other Jinja, named tables it cannot bind to a manifest node and SQL it
+cannot parse. It reports unknown column inputs, for example those from a table function,
+in `not_followed`. A successful preview exits 0 even if leaks or warnings remain. An
+error exits 2 without partial JSON.
+`--config`, `--ai-tag` and `--mask-function` still apply; report, diff and strict
+options cannot be combined with `--what-if`.
+
+From Python, `pseudogate.flow_preview.what_if(manifest, model_id, sql)` returns the
+same version 1 object and raises `pseudogate.flow.FlowError` on a refused proposal.
+Pass `labels=` for extra config labels. `pseudogate.flow_sql.resolve_model_sql(manifest,
+sql, model_id=...)` returns the expanded `sql` and the referenced dbt ids in `dependencies`,
+without compiling or validating that the SQL can run. The resolver looks in the root
+project first, then in the calling model's package if you pass `model_id`.
+
+`pseudogate.flow_sql.resolve_bound_model_sql(manifest, sql, model_id=...)` also
+returns an occurrence map from inclusive character offsets in the resolved SQL to dbt
+unique ids. It refuses relations it cannot bind, rather than guessing from a relation
+name. This resolves one model; it does not inline its dependencies.
+
+`pseudogate.flow_inline.inline_model_sources(manifest, model_id)` expands a model and
+its upstream models to source-only SQL for a restricted DuckDB subset. It reads the
+models' raw SQL from the same manifest, preserves bound source identities and raises
+`pseudogate.flow.FlowError` if it cannot follow an input or safely expand the SQL. It
+supports flat SELECTs with named outputs and `JOIN` or `LEFT JOIN` with an `ON`
+equality condition. It refuses explicit `INNER JOIN` and `LEFT OUTER JOIN`, CTEs,
+subqueries, set operations, projection stars and other unsupported shapes. It
+does not run SQL, open a database or establish that a query is permitted or will run.
+
 **Reports.** `--sarif FILE` writes SARIF 2.1.0 for code scanning and `--comment FILE`
 a markdown pull request comment. `--path-prefix DIR` puts the dbt project's folder
 before file paths when it is not the repository root.
@@ -1609,10 +1808,21 @@ view or other tools, with the leaks marked:
   whole `--manifest`.
 - `edges` from each node to the nodes that read it, and `not_followed`, each node that
   could not be followed with the `reason`.
+- `columns`: a separate object keyed by node id. Each entry is an array of named columns,
+  including public columns, with `column` and `from`. Each input in `from` is a `node`
+  id and `column` on the immediate upstream table, not the start of the whole path.
+  `[]` means no column input, as on a source or for `COUNT(*)`; `null` means the
+  column could not be followed. For a model, flow reads the output expressions, not
+  the columns used only to choose rows, such as those in a `WHERE` clause. It uses
+  names from the SQL and manifest. An unexpanded `*` cannot list columns the manifest
+  does not name, and the graph does not derive headings from `PIVOT` values. Flow uses
+  no database connection.
 
-It holds names, kinds and file paths only: no SQL, description or value. `version` is 1,
-and goes up when a field changes meaning. On `examples/shop_dbt`, `ai_customer_spend`
-carries the email hashed and `ai_customer_contacts` carries it unmasked:
+It holds names, kinds and file paths only: no SQL, description or value. `version` stays
+at 1: `columns` adds data without changing the existing fields. In `examples/shop_dbt`,
+`ai_customer_spend.total_spent` reads `stg_orders.total` and
+`ai_customer_contacts.customers` has no column input. In `personal_columns`,
+`ai_customer_spend` carries the email hashed and `ai_customer_contacts` carries it unmasked:
 
 ```json
 {"column": "customer_key", "from": {"node": "source.shop_demo.shop.customers", "column": "email", "kind": "EMAIL"},
@@ -1657,6 +1867,124 @@ It posts one comment on the pull request and updates it on later runs. Inputs:
 
 The check is static: it does not read data, and it cannot see a column that was
 copied without a label on the way in. Label the columns at the source.
+
+## Python editor API
+
+`pseudogate.editor` is for a trusted local editor that keeps its agent on a separate
+wire. It uses `PSEUDOGATE_SOURCE`, `PSEUDOGATE_CONFIG`, and the same token and database
+settings as the server. An explicit `config=` takes the place of `PSEUDOGATE_CONFIG`.
+No MCP transport starts. Load `await gateway.tool_specs()` inside the context to get
+the four definitions with the original editor v1 arguments. Clients that support
+optional parameters can use `await gateway.tool_specs(schema_search=True)` to
+get the current MCP definitions and call `gateway.schema(catalog=True)` at startup.
+Use `gateway.schema(search="customer")` for optional navigation.
+
+```python
+from pseudogate.editor import API_VERSION, CAPABILITIES, open_gateway
+
+if API_VERSION != 1 or not {"mcp_tools", "structured_refusals"} <= set(CAPABILITIES):
+    raise RuntimeError("Install a pseudogate wheel with Python editor API v1")
+
+with open_gateway() as gateway:
+    reply = gateway.run_query("SELECT count(*) AS orders FROM orders")
+```
+
+The four calls are `list_tables()`, `schema()`, `describe_table(table)` and
+`run_query(sql)`. A successful reply has `ok: true` and `text`, exactly as MCP shows
+it. An unsuccessful reply has `ok: false`, `reason` (the gateway refusal code, or
+`null` when there is none), and `message`. Use the message as given; never rerun a
+refusal through another connection. `EditorStartupError` means the editor cannot
+start its gateway. Close the context only after calls have finished.
+
+For configured PostgreSQL, `open_phase1` is a separate trusted interface with
+structured catalog, read and failure events. Its optional `receipt_log` path keeps
+row-free JSON Lines receipts apart from the protected results and the legacy audit.
+Use the [PostgreSQL Phase 1 profile](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/editor-phase1.md)
+to verify compatibility and configure receipt storage. The external MCP tools are unchanged.
+
+`pseudogate.editor_person` is a separate v1 import for the trusted person's code,
+not an agent tool. It advertises `bounded_duckdb_read`, `pattern_cleaning` and
+`known_value_token` in `CAPABILITIES`:
+
+- `read_duckdb(sql, config=..., max_rows=..., query_timeout=...)` reads one `SELECT`
+  against the local file in `PSEUDOGATE_SOURCE=duckdb:PATH`. The optional caller
+  `max_rows` and `query_timeout` limits can tighten, but never loosen, the configured
+  limits read for that operation. `max_rows` must be a positive integer;
+  `query_timeout` is seconds above zero and at most 86,400. Invalid caller limits
+  raise `PersonError` with code `configuration`. Omitted limits use the configured
+  values. It returns `columns`, `rows` and `truncated`, never a connection. Rows may hold
+  stored values. Use only current-model SQL from the trusted editor and do not
+  serialize these results to the agent, disk or logs.
+- `token_for_value(kind, value, config=...)` computes the same token as the gateway
+  for a known value with the same text spelling. `clean_prompt(text, config=...)`
+  uses pseudogate's fixed patterns to replace recognized values with matching
+  tokens. The patterns can miss names and other personal values. Neither call
+  opens a database.
+
+In normal mode, both imports use `PSEUDOGATE_TOKEN_KEY` first, then the key saved
+for `PSEUDOGATE_CONNECTION` in the [secret store](#secret-store). The gateway uses a
+fresh key for each PHI session. The person utilities refuse in PHI mode or without a
+configured key. `PersonError.code` identifies local refusals such as `phi`,
+`configured-key`, `select-only` and `timeout`. These imports are not a
+sandbox: run the agent without access to the editor's files, environment, Python
+process or direct reader. The gateway itself still has no raw tool, and the
+terminal guards on `pseudogate reveal` and `pseudogate token` are unchanged.
+
+### Offline flow and local page contracts
+
+`pseudogate.flow_api` v1 exports `read_manifest`, `dbt_docs`, `labels_from_config`,
+`follow`, `graph`, `check`, `what_if`, the model resolvers and `inline_model_sources`.
+These operations do not open a database. `graph` returns the documented graph v1,
+including direct `columns` and `not_followed`; an unknown input is not a safety
+verdict. Resolver and expansion refusals raise `FlowError` without a partial result.
+Source expansion is deliberately limited to supported DuckDB model shapes.
+
+`pseudogate.local_page` v1 supplies the same loopback session and renderer used by
+setup. Before starting a page **or agent**, the editor must call both
+`flow_api.require_compatibility(1, required_flow_capabilities)` and
+`local_page.require_compatibility(1, required_page_capabilities)`. Missing versions
+or capabilities raise an error identifying the required v1 contract; stop rather
+than opening another database connection. The exact capability names are in each
+module's `CAPABILITIES`. `local_page.serve_local(version=1, capabilities=..., assets=...,
+routes=...)` checks the page contract again, requires a terminal, and chooses a
+loopback port. Its `assets` map is path to `(bytes, media_type)` and is available
+before a session; never put private data in an asset. Its `routes` map is `(method,
+path)` to an async Starlette request handler returning a response. Register editor
+data routes there, not on a second listener. Each route receives
+the same Host, mutation Origin, one-time launch, cookie, tab-proof, CSP, no-CORS
+and idle protections as setup. Only trusted editor code should register handlers; those
+handlers still own their data validation and authorization decisions.
+
+`shared_asset(name)` returns the packaged `local_session.js`, `lineage_renderer.js`
+and `lineage_renderer.css` assets. Serve them under their names and load the two
+scripts before the editor script. Check that both browser objects report `version`
+1 before starting the page; refuse a mismatch. Call `PseudogateLocalSessionV1.start()`
+once on load, then `PseudogateLocalSessionV1.request(path, options)` for protected routes;
+it refuses cross-origin requests. The session removes the launch fragment and
+keeps the tab proof in session storage, not the address.
+
+`PseudogateLineageV1.render(graph, {graph: svg, selected, showFolded})` accepts a
+flow graph v1, including `nodes`, `edges`, `columns` and `not_followed`. Pass
+`showFolded: true` to show all models. A selection is `{node: dbtUniqueId, column:
+columnName}`; omit `column` for a table. `select(graph, node, column)` returns
+`selected`, `node-not-found` or `column-not-found` in its `status` field, so a
+caller can resolve its own table and column controls without guessing names. Pass
+`onSelect: ({node, column}) => ...` to receive a pointer selection: a table name
+returns its dbt ID and `column: null`, while clicking a fully visible column returns
+its name. The SVG uses `data-node`, `data-from` and `data-to` for caller controls.
+The default input is the public graph v1, whose paths and leak flags are conservative,
+not verified provenance. Setup explicitly selects its separate enriched format. The
+renderer follows known static dependencies; a missing or not-followed path is not a
+runtime permission. Apply the shared stylesheet and supply `--bg`, `--fg`, `--edge`,
+`--muted`, `--problem` and `--warn` CSS variables for each theme. It does not
+attach editor actions or fetch data.
+
+When testing a candidate before release, pin the wheel to both its source commit
+and SHA-256. Check the API versions and required capabilities at startup, not the
+package version alone. A wheel without them is not a compatible editor dependency.
+From a clean checked-out commit, `uv run python scripts/check_editor_wheel.py BASE OUTPUT`
+builds both the candidate and a pre-API `BASE` as a negative control, checks their
+wheel digests, and runs the v1 fixture from a clean candidate install.
 
 ## Configuration
 
@@ -1736,7 +2064,7 @@ Command line options override the file:
 
 ```
 pseudogate [--duckdb PATH | --postgres DSN | --mysql URL | --bigquery PROJECT | --demo [shop|clinic]]
-        [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
+        [--connection NAME] [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
         [--max-rows N] [--max-bytes N] [--query-timeout SECONDS] [--clean-free-text] [--phi]
         [--rescan] [--detected-file FILE] [--audit-log FILE]
 pseudogate serve-http <same options> --issuer URL --public-url URL
@@ -1744,6 +2072,7 @@ pseudogate serve-http <same options> --issuer URL --public-url URL
 pseudogate serve-pg <same options> [--host ADDRESS] [--port N]
         [--tls-cert FILE --tls-key FILE]
 pseudogate check <same options as the server> [--json]
+pseudogate setup <same options as the server> [--no-browser]
 pseudogate reveal TOKEN [TOKEN ...] <same options as the server>
 pseudogate token KIND [VALUE ...] <same options as the server>
 pseudogate install --client claude-code|codex|gemini
@@ -1752,12 +2081,18 @@ pseudogate suggest <same source options> [--rows N]
 pseudogate check-env [--duckdb PATH | --postgres DSN | --mysql URL | --bigquery PROJECT] [--folder DIR]
 pseudogate flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-tag TAG]...
              [--mask-function NAME]... [--path-prefix DIR] [--strict]
-             [--sarif FILE] [--comment FILE]
+             [--sarif FILE] [--comment FILE] [--graph FILE]
+pseudogate flow --what-if MODEL_ID [--manifest FILE] [--config FILE] [--ai-tag TAG]...
+             [--mask-function NAME]... < proposed.sql
 ```
 
-Give pseudogate its credentials in the environment of a user-level MCP entry (for Claude
-Code, `claude mcp add --scope user -e ...`), not in a project file such as `.mcp.json`,
-which sits in the agent's folder:
+Keep the token key and the Postgres or MySQL password in the system's
+[secret store](#secret-store), saved with `pseudogate secret set` and read with
+`--connection NAME`, so that no client file holds them. Otherwise give pseudogate its
+credentials in the environment of a user-level MCP entry (for Claude Code,
+`claude mcp add --scope user -e ...`), not in a project file such as `.mcp.json`, which sits
+in the agent's folder; `pseudogate check` warns that the user-level file holds them in plain
+text:
 
 - Postgres: `PGPASSWORD`, or `PGPASSFILE` naming a password file outside the agent's
   folder. Not in the DSN, the agent's shell or `~/.pgpass`, where psql and other tools
@@ -1807,8 +2142,13 @@ that still comes back as stored, whether the key is set, a missing extra or spaC
 model, and credentials an agent could find (see [Credential check](#credential-check)). It
 also warns when a client settings file or a `.env` file in the agent's folder sets
 `PSEUDOGATE_TOKEN_KEY`, and, for Postgres, MySQL, MariaDB or BigQuery, names
-the limit on where the HMAC pads can be recorded. It does not move the key or change
-logging. It prints no value from the database and no secret. A `raw` line names a column that
+the limit on where the HMAC pads can be recorded. A `secrets` line warns when a client's
+user-level settings file (`~/.claude.json`, `~/.codex/config.toml`, `~/.gemini/settings.json`,
+`~/.cursor/mcp.json` or Claude Desktop's) holds `PSEUDOGATE_TOKEN_KEY`, `PGPASSWORD` or
+`MYSQL_PWD` in plain text for a pseudogate server, naming the file, the server and the variable.
+The warning points to the [secret store](#secret-store) without choosing a slot or moving any
+credential. With `--connection`, a `secrets` line names each item saved for the connection.
+The check does not change logging. It prints no value from the database and no secret. A `raw` line names a column that
 comes back as stored. A `hidden` line names a column the owner hid. A `part` line names each
 part served beside a token, and warns about each `parts:` entry that serves none.
 
@@ -1839,7 +2179,9 @@ its own key for each run, so the key line says `PSEUDOGATE_TOKEN_KEY` is not use
 extras line says whether the phi extra is installed; with it, check loads the finder and
 runs value detection on text columns as the server would.
 
-When the server cannot open its database, it logs one line with the cause and the fix:
+When the server cannot open its database, it logs one line with the cause and fix when it recognizes them.
+For an unclassified failure it gives general troubleshooting advice without repeating external error details.
+For example, a recognized connection failure says:
 
 ```
 pseudogate: cannot reach Postgres at localhost:5432 (connection refused); start the database server, or fix the host and port in PSEUDOGATE_SOURCE
@@ -1849,10 +2191,43 @@ It keeps running all the same, because an agent cannot see a server that exits b
 what its tools answer. Each tool answers with an error that holds the same line, until the
 cause is fixed and the server restarts. This covers a missing extra, a wrong password, an
 unreachable host, a missing DuckDB file, missing Google credentials, an unreadable
-`PSEUDOGATE_SOURCE` and every other startup failure that has such a line. A command line
+`PSEUDOGATE_SOURCE` and every other startup failure that has such a line. With
+`--connection`, a missing or refused saved password and a locked store are tried again at a
+later tool call, with no restart (see [Secret store](#secret-store)). A command line
 it cannot read, such as an unknown option, still stops it with a usage message.
 `serve-http`, `serve-pg` and `suggest` print the line and exit with 2, since a person runs
 them and reads it.
+
+## Setup in your browser
+
+Run `pseudogate setup --demo` in your terminal to open a read-only Status page for the
+made-up shop. For your own database, use the same source and configuration options as
+[`pseudogate check`](#checking-a-setup), including `--connection NAME` for secrets saved in
+the [system store](#secret-store). Status shows the database, served tables, counts of
+columns by protection, credential presence, and warnings and problems with guidance.
+It shows no database values or secrets, and it does not edit settings, move secrets,
+or add an agent. It checks once at startup; rerun the command after changing settings.
+
+The Lineage section shows dbt dependencies and the paths of labelled personal columns.
+Set `dbt_manifest` in the configuration, pass `--dbt-manifest`, or choose a manifest on
+the page after running `dbt compile`. Pick a personal column to highlight its traced
+paths. AI-facing outputs show leaks with the same file and line as `pseudogate flow`,
+or show a hash or a count as safe when the analysis follows that path. A safe count
+does not return the original value, but a small group may still identify someone. Models
+that cannot be followed are listed separately; absence of a finding does not establish that
+those paths are safe. Models with no traced personal columns and no unknown inputs are
+folded behind a count. The page reads the selected manifest in memory and does not save
+it. Manifests are limited
+to 16 MiB.
+
+The page listens only on `127.0.0.1`, on a port picked by the operating system. The
+initial address is a one-time link for your browser; do not share it. The page removes
+its token from the address bar. Reload the tab that setup opened; it holds proof for
+this address and port. The cookie alone cannot open the report in an independently
+opened tab. Run setup again for a fresh session. With `--no-browser`, open the initial address printed
+in your terminal yourself. Redirected output never contains that address. Press Ctrl-C
+in the terminal to stop, or let the listener close after 15 minutes without a session
+request.
 
 ## Seeing the value behind a token
 
@@ -1871,7 +2246,9 @@ PERSON_eceb0ea326370c7e = Kenji Bauer (main.customers.full_name)
 ```
 
 For a real key, read it into the terminal without echo or history, such as with
-`read -rs PSEUDOGATE_TOKEN_KEY && export PSEUDOGATE_TOKEN_KEY`.
+`read -rs PSEUDOGATE_TOKEN_KEY && export PSEUDOGATE_TOKEN_KEY`. For a server that reads its key
+from the [secret store](#secret-store), give `reveal` the server's `--connection NAME` instead,
+with no key in the terminal.
 
 - For each token it searches the columns served as the token's kind: labelled, matched by
   name, or found by values as the server saved them in `pseudogate.detected.yaml`. Run it in
@@ -1888,7 +2265,8 @@ For a real key, read it into the terminal without echo or history, such as with
   This is no boundary against someone who holds the key and the database password: they can
   read raw values anyway.
 - It refuses in PHI mode, whose key and stand-ins last for one server run, and when
-  `PSEUDOGATE_TOKEN_KEY` is not set, since a server without it draws a new key at each start.
+  `PSEUDOGATE_TOKEN_KEY` is not set and no key is saved for the `--connection` given, since a
+  server without a key draws a new key at each start.
 - Each lookup keeps `query_timeout` and, on BigQuery, `max_bytes`. A column it could not
   search is named with the reason.
 - With an audit log set, each column it searches writes one line with tool `reveal` and the
@@ -1931,15 +2309,16 @@ The agent can then send `SELECT id, email FROM customers WHERE email = 'EMAIL_46
   the space is part of its token. A token of a BigQuery `BYTES`, `JSON` or `STRUCT` column, or a
   MySQL or MariaDB binary column, is made from its bytes or JSON text, which a typed value may
   not match.
-- It computes the token in its own process, with `PSEUDOGATE_TOKEN_KEY`, as free-text cleaning
-  does, and opens no database, so it needs only the key and, for PHI mode and the audit log, the
+- It computes the token in its own process, with `PSEUDOGATE_TOKEN_KEY` or the key saved for
+  its `--connection`, as free-text cleaning does, and opens no database, so it needs only the key and, for PHI mode and the audit log, the
   server's `--config` or options. It never prints the key.
 - It runs only when its input and output are a terminal, as `pseudogate reveal` does. An agent
   that could run it could turn any value it guesses into a token and learn whether that value is
   in the database. An agent's shell tool has no terminal, so the agent cannot run it. This is no
   boundary against someone who holds the key and the database password.
 - It refuses in PHI mode, whose key and stand-ins last for one server run, and when
-  `PSEUDOGATE_TOKEN_KEY` is not set, since a server without it draws a new key at each start.
+  `PSEUDOGATE_TOKEN_KEY` is not set and no key is saved for the `--connection` given, since a
+  server without a key draws a new key at each start.
 - With an audit log set, each run writes one line with tool `token`, the kind in `token_kinds`
   and how many values in `rows`, never a value or a token (see [Audit log](#audit-log)). When
   the line cannot be written, it prints no token.
@@ -1989,8 +2368,42 @@ removed database-password for connection shop from the macOS Keychain
   each command stops with one error and saves nothing. pseudogate never saves a secret to a
   file instead, and it refuses any other keyring backend, such as the plain-text file of the
   `keyrings.alt` package. Keep the environment variables there.
-- The server, `check`, `reveal`, `token` and `install` do not read the store yet. They read
-  `PSEUDOGATE_TOKEN_KEY`, `PGPASSWORD` and `MYSQL_PWD` as before.
+- `install` does not read the store yet: it writes `PSEUDOGATE_TOKEN_KEY` into the client's
+  settings as before.
+
+Give the server the connection's name with `--connection NAME`, or in `PSEUDOGATE_CONNECTION`,
+and it reads that connection's token key and database password from the store. `check`,
+`setup`, `reveal`, `token`, `suggest`, `serve-pg` and `serve-http` take the same option.
+
+```json
+"args": ["pseudogate", "--postgres", "postgresql://reader@db.example.com/shop", "--connection", "shop"]
+```
+
+- Without `--connection` or `PSEUDOGATE_CONNECTION`, the server does not read the store. With
+  a named connection, `PSEUDOGATE_TOKEN_KEY` wins over the saved `token-key`. For database sign-in,
+  a password in the address wins first, then `PGPASSWORD` or `MYSQL_PWD`, then the saved
+  `database-password`. Postgres still tries its password file (`PGPASSFILE` or `~/.pgpass`) if
+  none of those supplies a password. A saved password takes precedence over that file.
+- The saved password goes to the database driver as an argument. pseudogate does not put it in
+  its environment, so a program it starts does not get it.
+- With no key in the environment or the store, the server draws a new key at each start, as
+  without `--connection`, and its instructions and `list_tables` give the agent the command
+  that saves one, to pass on to you.
+- When the server over stdio finds no saved password, the database refuses the saved one, or
+  the store refuses a read, as a locked keychain does, it keeps running, and each tool answers
+  with the cause and, for a password, `pseudogate secret set --connection NAME database-password`
+  as the step to run in your own terminal, never in the chat. At a tool call at least five
+  seconds after its last try, it reads the store again and signs in only when the saved
+  password changed, so the tools start working once you save the right password, with no
+  restart, and a refused password is not sent to the database again. A password fixed only at
+  the database, a refused `PGPASSWORD`, `MYSQL_PWD` or password in the address, a missing store
+  and every other startup failure still need a restart.
+- A server that starts serving this way keeps the instructions and tool descriptions it gave
+  the agent at its start, which say that no database could be served, until the agent's next
+  session. Its tool replies are those of the database it now serves.
+- `check --connection NAME` adds a `secrets` line for each item saved for the connection, and
+  says when the environment or the address wins over it, never the value. An unreadable store
+  is a problem if startup needs a saved item from it, and a warning otherwise.
 
 The store keeps secrets out of files, command lines and chats. It does not keep them from a
 program run as the same user: on a Mac, a program run with the same Python reads the entry
@@ -2084,8 +2497,8 @@ proxy works the same way when it passes the `Host` header on.
 ## Read-only and limits
 
 - DuckDB opens the file read-only with external access off.
-- Postgres sessions run read-only. Connect as
-  a role that can only `SELECT` the tables you serve. pseudogate refuses to serve as
+- Postgres sessions run read-only. Use a dedicated reader login or configure an
+  [agent role](#postgres) with only the required table access. pseudogate refuses to serve as
   a superuser or a member of `pg_execute_server_program`, `pg_read_server_files` or
   `pg_write_server_files`, roles that can run programs or read files on the server.
 - MySQL and MariaDB sessions run read-only, and each query runs in a `START TRANSACTION
@@ -2095,7 +2508,7 @@ proxy works the same way when it passes the `Host` header on.
   files on the server or change its settings. On these servers the check also refuses
   `LOAD_FILE`, `SLEEP`, `BENCHMARK`, user and system variables, `INTO OUTFILE`,
   `HANDLER` and optimizer hints, and no comment of the query is sent on.
-- Every query is checked before it is sent: one statement, `SELECT` only, no write,
+- Every gateway query is checked before it is sent: one statement, `SELECT` only, no write,
   `SET` or `COPY` inside it, only known pure functions, and only the tables pseudogate
   serves. [docs/read-only-bypass-tests.md](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/read-only-bypass-tests.md) lists the
   attempts to get around this that the tests send, such as `COMMIT; DROP TABLE`, a
@@ -2121,6 +2534,10 @@ proxy works the same way when it passes the `Host` header on.
   with SCRAM-SHA-256; catalog queries read a copy of the catalog that holds only the
   served tables, and stop after 10 seconds or 10,000 rows.
 
+The separate Python person reader accepts one `SELECT` on a locked read-only DuckDB
+connection and uses the row and time caps. It does not use the gateway's table,
+function or token filters.
+
 ## Audit log
 
 Set `audit_log` in the config file, or pass `--audit-log FILE`, and pseudogate appends
@@ -2137,7 +2554,9 @@ own, when a run of the statement comes back with column types other than the one
 client was told, such as an `int8` parameter bound to a small number, to learn whether
 the statement's columns changed. The queries pseudogate sends on its own after
 startup, to detect personal data by values and to read `schema`'s value lists and date
-ranges, get no line. It is off unless set. A line holds:
+ranges, get no line. The Python editor façade uses the same gateway audit; direct
+person reads and person-side cleaning or token computations do not write audit lines.
+The audit log is off unless set. A line holds:
 
 | Field | What it holds |
 | --- | --- |
@@ -2145,11 +2564,11 @@ ranges, get no line. It is off unless set. A line holds:
 | `client` | the name the MCP client gave when it connected, such as `claude-code`; for a Postgres client, its `application_name`, else its user name |
 | `user` | over HTTP, who signed in: the token's `subject`, a `name` (the first of its `email`, `preferred_username`, `upn` or `name` claims) and the OAuth `client_id`; null over stdio and for a Postgres client |
 | `tool` | `run_query` or `describe_table`; `reveal` for a `pseudogate reveal` lookup; `token` for a `pseudogate token` run; for a Postgres client, `postgres` for a query, `postgres-catalog` for one answered from the catalog copy, and `postgres-session` for `BEGIN`, `SET`, `SHOW` and the like, and for a statement the endpoint refuses itself, such as several statements in one prepared statement |
-| `outcome` | `ok`; `refused` by pseudogate, normally before the database; a domain check or the first query of a keyword search can produce a refusal; `error` from the database; or `withheld` when free-text cleaning failed |
+| `outcome` | `ok`; `refused` by pseudogate, either before dispatch or after a database result, as with a keyword search limit or a marked group with differing output values; `error` from the database; or `withheld` when free-text cleaning failed |
 | `reason` | for `refused`, the check that refused it, such as `read-only` or `typed-filter`; for a statement `serve-pg` refuses itself, why, such as `statements`, `setting`, `transaction`, `failed-transaction` or `function-call`; for `error`, `timeout` when the query ran past `query_timeout` and was stopped |
 | `sql` | the SQL as the agent sent it, with a Postgres client's bound parameters written in; null for `reveal` and `token` |
 | `token` | for `reveal`, the token looked up; absent otherwise |
-| `rewritten_sql` | the query as rewritten, including a domain check when needed; null when no query was rewritten |
+| `rewritten_sql` | the database SQL pseudogate prepared for the query, or null if no rewrite was recorded; a refusal after execution can still include it |
 | `search_sql` | for a keyword search on cleaned text, the query that read the column's different texts, with any conditions copied from the search's `WHERE`, one per different query; absent otherwise. The digests of matched texts are bound as a parameter of `rewritten_sql`, which on MySQL and MariaDB writes them into the statement the server receives, and never written here |
 | `tables` | the tables it read |
 | `columns` | the columns it read, each with its token `kind` (or `free_text` when it is cleaned) and `how` it got it: `config`, `dbt`, `policy_tag`, `name`, `values`, `strict` or `public` |
@@ -2264,9 +2683,9 @@ says how it loads and compares.
   a personal rule (a guess that misses `contact` or `c1`), a column named like a secret
   (left out, not tokenized), plain text and JSON columns whose sampled values look like or
   hold names, emails or phones, or emails and phones alone without Presidio (a guess from 20
-  rows that can miss or hit wrongly, see Detection by values), every unlabelled column that can hold text when
-  `strict: true`, and the personal data and secrets that free-text cleaning finds in
-  text cells. A city, a postcode and a date
+  rows that can miss or hit wrongly, see Detection by values), native JSON keys and patterns
+  matched under `detect: names`, every unlabelled column that can hold text when `strict: true`,
+  and the personal data and secrets that free-text cleaning finds in text cells. A city, a postcode and a date
   together can still point to one person.
 - Tokens are pseudonyms, not anonymous data. Anyone with the key can compute the token of a value
   they already know. With free-text cleaning on, a value the query builds, typed in the
@@ -2350,6 +2769,10 @@ loopback ports; `python tests/scratch_idp.py --port 9000` runs that provider alo
 Postgres endpoint tests also run `psql` and make a TLS certificate with `openssl` when
 those are installed, and skip those checks when not. Optional suites:
 
+- Setup browser: set `PSEUDOGATE_TEST_SETUP_BROWSER` to the path to a Chromium executable
+  and have Node.js on `PATH`. The journey starts the local page in a disposable browser
+  profile and checks the one-time link and session after reload. The default tests do not
+  need a browser.
 - Postgres: set `PSEUDOGATE_TEST_POSTGRES_DSN` to a throwaway database and a superuser
   of its server. The tests drop and recreate the demo tables and a
   `pseudogate_unserved` schema there, change its
@@ -2365,7 +2788,8 @@ those are installed, and skip those checks when not. Optional suites:
   load the demo clinic into a `clinic` schema there and drop it when they end. The answer
   bench's public-run tests load a made-up pottery club into an `answer_bench_bird` schema
   there, read by a role `pseudogate_answer_bench_bird` with a password made for the run, and
-  drop both when they end. The catalog
+  drop both when they end. The primary-key grouping tests create and drop a
+  `pk_group_repro` schema for a made-up stockroom. The catalog
   reload tests create and drop the tables `refunds`, `gift_cards`, `gift_card_uses` and
   `gift_wraps` in the default schema and `charts`, `chart_visits`, `chart_scans` and
   `chart_requests` in `clinic`, add, rename and drop columns of `orders` and
@@ -2392,7 +2816,7 @@ those are installed, and skip those checks when not. Optional suites:
   it is gone, even if a test fails. They use
   Application Default Credentials, or an access token in `PSEUDOGATE_TEST_BIGQUERY_ACCESS_TOKEN`.
 
-The leak fuzzer, `tests/test_leak_fuzz.py`, generates SELECT statements over the demo shop and clinic from a grammar and runs them through the gateway in four setups (name rules only, value detection, strict and PHI mode). It fails on a raw value of a column the setup tokenizes or withholds, on anything but a refusal raised by the gateway, and on a refusal with no reason code, and prints the seed and a minimized statement. The default run uses a fixed seed and 2,000 statements on DuckDB. Set `PSEUDOGATE_FUZZ_SEED`, `PSEUDOGATE_FUZZ_COUNT` and `PSEUDOGATE_FUZZ_BACKENDS` (`duckdb`, `postgres`, `mysql`, comma-separated) to run another seed or database; the weekly `leak-fuzz` workflow draws a fresh seed and prints it in its log.
+The leak fuzzer, `tests/test_leak_fuzz.py`, generates SELECT statements over the demo shop and clinic from a grammar and runs them through the gateway in four setups (name rules only, value detection, strict and PHI mode). It fails on a raw value of a column the setup tokenizes or withholds, on anything but a refusal raised by the gateway, and on a refusal with no reason code, and prints the seed and a minimized statement. A separate seeded stream checks exact whole-token answers and public cells for the shop previews, refusals before database calls, and names or email fragments in replies, errors and audit lines. The default run uses a fixed seed and 2,000 grammar statements on DuckDB. Set `PSEUDOGATE_FUZZ_SEED`, `PSEUDOGATE_FUZZ_COUNT` and `PSEUDOGATE_FUZZ_BACKENDS` (`duckdb`, `postgres`, `mysql`, `mariadb`, comma-separated) to run another seed or database; the weekly `leak-fuzz` workflow draws a fresh seed and prints it in its log.
 
 The PHI accuracy bench measures, for each of the 18 Safe Harbor identifier kinds, how many
 identifiers free-text cleaning leaves raw in text and JSON, on public synthetic health records

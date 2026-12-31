@@ -18,6 +18,7 @@ import shutil
 import tomllib
 from pathlib import Path
 
+from .connection import CONNECTION_ENV
 from .credentials import MYSQL_PWD_ENV, parse_conninfo, parse_mysql_url
 from .tokens import KEY_ENV
 
@@ -355,7 +356,7 @@ def _print_check(args, kind: str, target: str, config: Path | None, key: str, en
     The shell's password is not in the entry, so check must not see it either. libpq reads
     PGPASSWORD and PGPASSFILE, and pseudogate's MySQL connection MYSQL_PWD, from the process
     environment, not from the dict passed in, so they are removed there for the length of the
-    check.
+    check. A shell-only connection name is not part of the entry either.
     """
     from .cli import parse_args, run_check
 
@@ -363,7 +364,7 @@ def _print_check(args, kind: str, target: str, config: Path | None, key: str, en
     if config is not None:
         check_args += ["--config", str(config)]
     parsed = parse_args(check_args, check=True)
-    check_env = {k: v for k, v in environ.items() if k not in _DRIVER_SECRETS}
+    check_env = {k: v for k, v in environ.items() if k not in _DRIVER_SECRETS and k != CONNECTION_ENV}
     check_env[KEY_ENV] = key
     held = {k: os.environ.pop(k) for k in _DRIVER_SECRETS if k in os.environ}
     try:

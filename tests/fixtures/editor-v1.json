@@ -1,0 +1,62 @@
+{
+  "provenance": {
+    "contract": "pseudogate trusted Python editor API v1",
+    "data": "Packaged pseudogate.demo shop.sql, customer 29 (made up)",
+    "token": "Expected value calculated independently with the repository's synthetic test key; no key is included."
+  },
+  "gateway": {
+    "version": 1,
+    "capabilities": ["mcp_tools", "structured_refusals"],
+    "tools": [
+      {"name": "schema", "inputSchema": {"properties": {}, "type": "object"}},
+      {"name": "list_tables", "inputSchema": {"properties": {}, "type": "object"}},
+      {
+        "name": "describe_table",
+        "inputSchema": {
+          "properties": {
+            "table": {
+              "description": "A table name as list_tables shows it, such as sales.orders. The name without its schema, such as orders, works when no other schema has a table of that name.",
+              "type": "string"
+            }
+          },
+          "required": ["table"],
+          "type": "object"
+        }
+      },
+      {
+        "name": "run_query",
+        "inputSchema": {
+          "properties": {
+            "sql": {
+              "description": "One SELECT statement in the database's SQL dialect; WITH and UNION are accepted. Writes and more than one statement are refused.",
+              "type": "string"
+            }
+          },
+          "required": ["sql"],
+          "type": "object"
+        }
+      }
+    ],
+    "success": {
+      "sql": "SELECT email FROM customers WHERE id = 29",
+      "reply": {"ok": true, "text": "| email |\n| --- |\n| EMAIL_a26a3c1e28fbffe6 |\n1 row."}
+    },
+    "refusal": {
+      "sql": "SELECT split_part(email, '@', 2) FROM customers",
+      "reply": {
+        "ok": false,
+        "reason": "token-math",
+        "message": "email comes back as a token (EMAIL_...), so split_part would read the token, not the stored value, and is not run. Send email as it is, GROUP BY email, COUNT(DISTINCT email), a join on email, or email = 'EMAIL_0123456789abcdef' with a token from an earlier result instead. If the question needs the stored value, tell the user that pseudogate returns email only as a token."
+      }
+    }
+  },
+  "person": {
+    "version": 1,
+    "capabilities": ["bounded_duckdb_read", "pattern_cleaning", "known_value_token"],
+    "known_value": {"kind": "EMAIL", "value": "ines.weber@example.org", "token": "EMAIL_a26a3c1e28fbffe6"},
+    "prompt": {
+      "input": "How many orders did ines.weber@example.org place?",
+      "cleaned": "How many orders did EMAIL_a26a3c1e28fbffe6 place?"
+    }
+  }
+}

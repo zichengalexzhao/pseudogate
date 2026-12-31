@@ -7,14 +7,15 @@ only ever sees tokens, because the raw values are hidden below the subquery. A c
 gained after the catalog loaded, which no rule has checked, is not in the list, so the agent
 cannot read it by name, through ``*`` or in a whole row. The other checks here keep the agent
 away from paths around that subquery: other statements, table functions, functions that read
-data by name, and tables outside the catalog.
+data by name, and tables outside the catalog. Cleaned text and JSON are read raw inside this process;
+separate checks prevent the database from computing on them before cleaning.
 """
 
 from __future__ import annotations
 
 import re
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
@@ -24,15 +25,19 @@ from sqlglot.errors import OptimizeError, ParseError, TokenError
 from sqlglot.optimizer.scope import Scope, traverse_scope
 from sqlglot.tokens import TokenType
 
+from . import group_query
+from . import groups as group_rules
 from . import parts as part_rules
 from . import phi as phi_rules
 from .catalog import Catalog, Column, Table, ascii_lower, normalize
+from .detect import JSON_KEYS
+from .duckdb_parser import parse_duckdb
 from .refusal import Refused
 from .search import SearchWords
 from .tokens import TOKEN_HEX_DIGITS, TOKEN_PATTERN, TokenKey, key_params, token_sql
 
 DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery", "mysql": "MySQL"}
-# Outside PHI mode a keyword search on cleaned text runs as two queries (gateway.py), and the
+# A keyword search on cleaned text runs as two queries (gateway.py), and the
 # second becomes a test of the column's md5 digest against a list of digests, never written into
 # the SQL by the rewrite. The list always holds the empty string, which no digest equals, so the
 # test is NULL for a NULL cell, as the LIKE was, even when no cell matched. Both queries compute
@@ -169,9 +174,17 @@ class SearchRead:
     uses_key: bool = False
     # It holds conditions copied from the search's WHERE, so it reads only the rows they choose.
     narrowed: bool = False
+    # In PHI mode, the same query naming the stand-ins its copied conditions compare with, where
+    # ``select`` has the keyed tokens the database compares, which the audit log must not hold; None when
+    # the two agree.
+    log_select: exp.Select | None = None
 
     def sql(self, limit: int, dialect: str) -> str:
         return _generate(self.select.limit(limit), dialect)
+
+    def log_sql(self, limit: int, dialect: str) -> str:
+        """The SQL as the audit log keeps it."""
+        return _generate((self.log_select or self.select).limit(limit), dialect)
 
 
 @dataclass
@@ -182,7 +195,8 @@ class Rewritten:
     # Output columns (by position) whose text may come from a column found to hold personal
     # data inside text; None when that cannot be traced, so every output column counts.
     text_columns: frozenset[int] | None = frozenset()
-    columns: list[tuple[Table, Column]] = field(default_factory=list)  # catalog columns the query reads
+    columns: list[tuple[Table, Column]] = field(default_factory=list)  # conservative legacy audit candidates
+    observed_columns: list[tuple[Table, Column]] | None = None
     # The SQL as the audit log keeps it. In PHI mode it names stand-ins where ``sql`` has the
     # keyed tokens they stand for, which must never leave the process.
     log_sql: str = ""
@@ -228,11 +242,47 @@ class Rewritten:
     # BigQuery: the bytes a dry run already made for this SQL said it scans, so the backend need
     # not make another. None when no dry run was made.
     scanned: int | None = None
+    # The subset of cleaned outputs that carry native JSON protected by key names.
+    json_key_columns: frozenset[int] = frozenset()
+    json_output_width: int | None = None
+    # The people counts added as the last output columns, one for each reference to a table that
+    # answers only in groups. The first may report a failed group check instead of a count.
+    group_counts: tuple[group_rules.Count, ...] = ()
+    group_sort_width: int = 0
+    # Older DuckDB releases rename repeated labels on parameterized relations.
+    output_names: tuple[str, ...] = ()
+    # Metadata for agent replies only. Never retain the filter values here.
+    aggregate_in_list: bool = False
 
     def params(self, key: TokenKey) -> list | None:
         """The bind parameters for ``sql`` on DuckDB or Postgres, or None when it takes none."""
         params = [*(key.params() if self.uses_key else ()), *(list(found) for found in self.digests)]
         return params or None
+
+
+def _aggregate_in_list(tree: exp.Expression) -> bool:
+    """A positive WHERE conjunct limits this aggregate to listed text values."""
+    if not isinstance(tree, exp.Select) or not (where := tree.args.get("where")):
+        return False
+    pending = [where.this]
+    while pending:
+        term = pending.pop().unnest()
+        if isinstance(term, exp.And):
+            pending.extend((term.this, term.expression))
+            continue
+        if not isinstance(term, exp.In):
+            continue
+        field = term.this.unnest()
+        if isinstance(field, (exp.Lower, exp.Upper)):
+            field = field.this.unnest()
+        if (isinstance(field, exp.Column) and len(term.expressions) >= 2
+                and all(isinstance(v, exp.Literal) and v.is_string and not TOKEN_PATTERN.fullmatch(v.this)
+                        for v in term.expressions)):
+            # Ignore aggregates inside nested queries. The outer filter need
+            # not limit the input rows of those aggregates.
+            return any(isinstance(node, exp.AggFunc) for item in tree.expressions
+                       for node in item.walk(prune=lambda n: isinstance(n, exp.Query)))
+    return False
 
 
 def digest_parameter(index: int) -> str:
@@ -256,14 +306,18 @@ def rewrite(
     phi: phi_rules.Mode | None = None,
     search_words: SearchWords | None = None,
     searchable: Callable[[Table, Column], bool] = lambda table, column: False,
+    observe_access: bool = False,
+    groups_only: Mapping[str, group_rules.Rule] | None = None,
     check_domains: bool = True,
 ) -> Rewritten:
-    """``search_words`` is the term check a keyword search on cleaned text is held to, and
-    ``searchable`` tells which cleaned text columns a search runs on."""
+    """``search_words`` is the term check a keyword search on cleaned text is held to,
+    ``searchable`` tells which cleaned text columns a search runs on, and ``groups_only`` maps the
+    display name of each table that answers only in groups to how its people are counted (groups.py)."""
     dialect = catalog.dialect
     words = _strictest_search_words() if search_words is None else search_words
     tree = _parse_one(sql, catalog)
     _check_nodes(tree, catalog, DEFAULT_ALLOWED_FUNCTIONS[dialect] | allow_functions)
+    aggregate_in_list = not phi and _aggregate_in_list(tree)
 
     sources: list[tuple[exp.Table, Table]] = []
     for node in list(tree.find_all(exp.Table)):
@@ -276,7 +330,18 @@ def rewrite(
                 f"Table {node.sql(dialect=dialect)} is not available. {UNKNOWN_TABLE_HINT}",
             )
         sources.append((node, table))
+    # Before the other checks: a row read on a marked table is refused for that first, whatever else it does.
+    marked = group_rules.check(
+        tree,
+        sources,
+        groups_only or {},
+        phi=phi is not None,
+        functions=DEFAULT_ALLOWED_FUNCTIONS[dialect],
+        named=lambda node: _operation(node, sql, dialect),
+        dialect=dialect,
+    )
 
+    group_names = group_rules.held_names(tree, sources, dialect=dialect) if marked else None
     named_columns = frozenset(
         ascii_lower(node.name) for node in tree.find_all(exp.Column) if not isinstance(node.this, exp.Star)
     )
@@ -306,20 +371,29 @@ def rewrite(
         # A whole row read as one value, as in to_json(c), gets no part: its refusal names the row.
         if not isinstance(found, Column):
             return ""
-        return part_rules.refusal_hint(owners.get(id(found)), found, catalog.tables)
+        part = part_rules.refusal_hint(owners.get(id(found)), found, catalog.tables)
+        if marked or len(sources) != 1 or found.part:
+            return part
+        if part and sum(table.name == sources[0][1].name for table in catalog.tables) > 1:
+            # Keep the qualified configuration key for ambiguous table names.
+            return part
+        # For a plain preview keep the actionable count the current editor
+        # supports. A grouped or filtered request still gets the opt-in hint.
+        return _count_alternative(tree, sources[0], found, catalog) or part
 
-    typed_text = _typed_text(tree)
     swaps: list[tuple[exp.Literal, str]] = []
     typed_tokens: list[Column] = []
     settled_outputs = None
     text_pieces = None
+    json_key_columns: frozenset[int] = frozenset()
+    json_output_width = None
     searches: list[phi_rules.Search] = []
     domain_tests: tuple[tuple[_DomainOrigin, tuple[str, ...]], ...] = ()
     # Before PHI's own hidden-column check: a secret name is hidden in both modes, and the
     # database's missing-column error would not say the owner hid it.
     _refuse_owner_hidden(tree, sources)
     if phi:
-        swaps, pieces, searches = phi_rules.check_query(tree, sources, phi.fakes, words, dialect)
+        swaps, pieces, searches = phi_rules.check_query(tree, sources, phi.fakes, words, dialect, searchable)
         text_pieces = phi_rules.cut_pieces(tree, pieces)
         text_columns: frozenset[int] | None = frozenset()
         settled_outputs = _settled_outputs(tree, sources)
@@ -329,35 +403,63 @@ def rewrite(
         _refuse_small_areas(tree, sources, named_parts)
         if check_domains:
             domain_tests = _domain_tests(tree, sources, named_parts, catalog)
-        # Before the trace: cutting a piece puts its whole column in the select list, which the
-        # trace then marks for cleaning.
-        pieces, searches = phi_rules.check_text(tree, sources, words, searchable, dialect=dialect)
+        trace = (_NativeJsonTrace(sources, dialect, pseudo, named_parts)
+                 if any(_native_json(c) for _, table in sources for c in table.columns) else None)
+        pieces, searches = phi_rules.check_text(
+            tree, sources, words, searchable, dialect=dialect, scoped=trace,
+            cleaned=lambda c: c.clean_text and not c.kind and c.detected != JSON_KEYS,
+        )
+        if trace is not None:
+            projected = trace.outputs(tree)
+            json_key_columns = frozenset(i for i, (_, protected) in enumerate(projected) if protected)
+            json_output_width = len(projected) if json_key_columns else None
         text_pieces = phi_rules.cut_pieces(tree, pieces)
         _refuse_token_math(tree, token_column, sources, dialect, pseudo, sql, hint)
         text_columns = _text_output_columns(tree, sources)
+        if text_columns is not None:
+            text_columns |= json_key_columns
         typed_tokens = _typed_token_uses(tree, token_column, dialect)
+    typed_text = _typed_text(tree, {id(search.pattern) for search in searches if search.pattern is not None})
     # After cut_pieces, which leaves a piece's whole column where its start and length were,
     # and before the token subqueries, whose own SQL holds literals the client did not type.
     built_outputs = _built_outputs(tree, sources, dialect, pseudo, phi=phi is not None)
     columns = _read_columns(tree, sources)
+    observed_columns = (
+        _single_scope_columns(tree, sources) if observe_access and dialect == "postgres" and not allow_functions else None
+    )
+    if marked:
+        # Report the resolved reads without tracing generated SQL or making an unknown receipt available.
+        people = {(id(ref.table), id(ref.person)): (ref.table, ref.person) for ref in marked}
+        for reads in (columns, observed_columns):
+            if reads is not None:
+                seen = {(id(table), id(column)) for table, column in reads}
+                reads.extend(pair for identity, pair in people.items() if identity not in seen)
     references = _references(sources)
 
     for column in tree.find_all(exp.Column):
         if ascii_lower(column.name) in pseudo:
             column.set("this", exp.to_identifier(pseudo_column_alias(column.name)))
 
-    runs_searches = bool(searches) and not phi
     # Before the tables become token subqueries, after which a column no longer finds its table.
-    narrowing = [_narrowing(search, sources) for search in searches] if runs_searches else []
+    # A search on a marked table copies no condition: one such as customer_id = 7 would narrow its
+    # first query to fewer people than the minimum, and the search-rows and search-too-long
+    # refusals would then state a fact about them.
+    marked_names = groups_only or {}
+    narrowing = [
+        None if search.table.display_name in marked_names else _narrowing(search, sources)
+        for search in searches
+    ]
 
     # Every table is replaced, not only those with personal columns: the subquery's column list
     # is what keeps a column the catalog does not hold away from the agent.
     _refuse_shared_names(tree, sources, dialect)
     uses_key = False
     served_parts: dict[int, tuple[Table, list[Column]]] = {}  # each subquery that serves a part
+    # One cutoff for the query and the first queries of its searches, which read its tables alike.
+    cutoff = phi.cutoff() if phi else None
     for node, table in sources:
         _unqualify_columns(tree, node, table, catalog)
-        subquery = _token_subquery(node, table, catalog, phi.cutoff() if phi else None, pseudo, named_parts)
+        subquery = _token_subquery(node, table, catalog, cutoff, pseudo, named_parts)
         node.replace(subquery)
         listed = [c for c in table.parts if ascii_lower(c.part_name) in named_parts]
         if listed:
@@ -366,11 +468,12 @@ def rewrite(
             uses_key = uses_key or any(c.change == phi_rules.FAKE for c in table.columns)
         else:
             uses_key = uses_key or bool(table.personal)
-
-    search_reads: tuple[SearchRead, ...] = ()
-    if runs_searches:
+    def search_reads_now() -> tuple[SearchRead, ...]:
         # After the tables were replaced, so each copied condition reads as the second query does.
-        search_reads = tuple(_search_read(search, found, catalog, pseudo) for search, found in zip(searches, narrowing))
+        return tuple(_search_read(search, found, catalog, pseudo, cutoff) for search, found in zip(searches, narrowing))
+
+    search_reads = search_reads_now()
+    if searches:
         first = len(key_params(dialect)) + 1 if uses_key else 1
         for index, search in enumerate(searches):
             parameter = f"${first + index}" if dialect in ("duckdb", "postgres") else digest_parameter(index)
@@ -380,16 +483,37 @@ def rewrite(
     _cap_rows(tree, max_rows + 1)
     tree, domain_tail, domain_refusals, domain_labels = _guard_domain_result(tree, domain_tests, dialect)
     unique = list({id(t): t for _, t in sources}.values())
-    log_sql = _generate(tree, dialect)
+
+    def grouped_sql() -> tuple[str, tuple[group_rules.Count, ...], int]:
+        if not marked:
+            return _generate(tree, dialect), (), 0
+        # Build the counts after tracing the client's columns. Copy the value checks separately
+        # for logged and executed SQL: PHI stand-ins are swapped for tokens only in the latter.
+        statement, counts, hidden_width = group_query.rewrite(tree, marked, dialect, group_names)
+        return _generate(statement, dialect), counts, hidden_width
+
+    log_sql, group_counts, group_sort_width = grouped_sql()
     for literal, token in swaps:
         literal.set("this", token)
         literal.set("is_string", True)
+    if swaps:
+        # Copied again from conditions that now hold the keyed tokens the database compares;
+        # the first copies, which name the stand-ins, are what the audit log keeps.
+        search_reads = tuple(
+            replace(read, log_select=logged.select) for read, logged in zip(search_reads_now(), search_reads)
+        )
     return Rewritten(
-        sql=_generate(tree, dialect) if swaps else log_sql,
+        sql=grouped_sql()[0] if swaps else log_sql,
+        aggregate_in_list=aggregate_in_list,
+        output_names=tuple(c.alias or (c.name if isinstance(c, exp.Column) else "") for c in tree.selects)
+        if dialect == "duckdb" and (uses_key or searches) and not marked else (),
         tables=unique,
         uses_key=uses_key,
         text_columns=text_columns,
+        json_key_columns=json_key_columns,
+        json_output_width=json_output_width,
         columns=columns,
+        observed_columns=observed_columns,
         log_sql=log_sql,
         typed_tokens=typed_tokens,
         settled_outputs=settled_outputs,
@@ -401,6 +525,8 @@ def rewrite(
         searches=tuple(searches),
         search_reads=search_reads,
         parts=list({id(c): (t, c) for t, listed in served_parts.values() for c in listed}.values()),
+        group_counts=group_counts,
+        group_sort_width=group_sort_width,
         domain_tail=domain_tail,
         domain_refusals=domain_refusals,
         domain_labels=domain_labels,
@@ -490,7 +616,7 @@ def _narrows(condition: exp.Expression, node: exp.Table, sources: list) -> bool:
     for part in condition.walk():
         if isinstance(part, exp.Column):
             read = phi_rules.read_source(part, sources)
-            if read is None or read[0] is not node or (read[2].clean_text and not read[2].kind):
+            if read is None or read[0] is not node or _cleaned_text(read[2]):
                 return False
             reads = True
         elif isinstance(part, exp.Var):
@@ -505,14 +631,20 @@ def _narrows(condition: exp.Expression, node: exp.Table, sources: list) -> bool:
     return reads
 
 
+def _cleaned_text(column: Column) -> bool:
+    """Whether ``column`` is text cleaned after the query runs, in PHI mode or by value detection."""
+    return column.change == phi_rules.CLEAN or (column.clean_text and not column.kind)
+
+
 def _search_read(
     search: phi_rules.Search,
     narrowing: tuple[exp.Table, Table, list[exp.Expression]] | None,
     catalog: Catalog,
     pseudo: frozenset[str],
+    cutoff: int | None = None,
 ) -> SearchRead:
     """The first query of ``search``: the different texts of its column, with the conditions
-    ``narrowing`` found, if any."""
+    ``narrowing`` found, if any. ``cutoff`` is PHI mode's, for whose changes the table is read."""
     column = exp.column(search.column.name, quoted=True)
     # The digest is part of DISTINCT: a MySQL _ci collation, or a PAD SPACE one, would otherwise
     # take refund and Refund, or a text and the same text with spaces after it, for one text.
@@ -525,9 +657,13 @@ def _search_read(
     # columns there and a token column gives its token; but without TABLESAMPLE or another clause
     # that could leave out a row the second query reads.
     kept = {key: node.args[key].copy() for key in ("this", "db", "catalog", "alias") if node.args.get(key)}
-    source = _token_subquery(exp.Table(**kept), table, catalog, None, pseudo)
+    source = _token_subquery(exp.Table(**kept), table, catalog, cutoff, pseudo)
     select = select.from_(source).where(exp.and_(unread, *(condition.copy() for condition in conditions)))
-    return SearchRead(select, uses_key=bool(table.personal), narrowed=True)
+    if cutoff is None:
+        uses_key = bool(table.personal)
+    else:
+        uses_key = any(column.change == phi_rules.FAKE for column in table.columns)
+    return SearchRead(select, uses_key=uses_key, narrowed=True)
 
 
 def _digest_test(search: phi_rules.Search, parameter: str, dialect: str) -> exp.Expression:
@@ -561,11 +697,11 @@ def _references(sources: list[tuple[exp.Table, Table]]) -> dict[str, Table]:
 _FILTER_CLAUSES = (exp.Where, exp.Having, exp.Qualify, exp.Limit, exp.Offset)
 
 
-def _typed_text(tree: exp.Expression) -> tuple[str, ...]:
+def _typed_text(tree: exp.Expression, search_patterns: set[int]) -> tuple[str, ...]:
     """The distinct text literals of a query that sit outside a filter, in the order typed."""
     found: dict[str, None] = {}
     for node in tree.find_all(exp.Literal):
-        if not node.is_string or not str(node.this).strip():
+        if id(node) in search_patterns or not node.is_string or not str(node.this).strip():
             continue
         if node.find_ancestor(*_FILTER_CLAUSES) is not None:
             continue
@@ -611,6 +747,100 @@ def _in_join_condition(node: exp.Expression) -> bool:
             return True
         child = child.parent
     return False
+
+
+def _joined_columns(tree: exp.Select, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]] | None:
+    """Resolve only a direct two-table join with explicit, qualified inputs."""
+    (left, first), (right, second) = sources
+    source = tree.args.get("from_")
+    joins = tree.args.get("joins") or []
+    if (source is None or source.this is not left or len(joins) != 1 or joins[0].this is not right
+        or first is second or any(tree.args.get(key) for key in ("distinct", "windows", "having", "qualify"))):
+        return None
+    join = joins[0]
+    if (not join.args.get("on") or join.args.get("using") or join.method
+        or join.side not in ("", "LEFT") or join.kind not in ("", "INNER", "OUTER")):
+        return None
+    visible = {}
+    for node, table in sources:
+        alias = node.args.get("alias")
+        if (alias and alias.args.get("columns")) or any(node.args.get(k) for k in ("joins", "pivots", "laterals")):
+            return None
+        qualifier = normalize(alias.this if alias else node.this, "postgres")
+        if qualifier in visible:
+            return None
+        visible[qualifier] = {c.name for c in table.columns if not c.hidden}
+    aliases = [normalize(item.args["alias"], "postgres") for item in tree.expressions if isinstance(item, exp.Alias)]
+    if len(aliases) != len(set(aliases)) or tree.find(exp.Star):
+        return None
+    picked = set()
+    for column in tree.find_all(exp.Column):
+        if column.args.get("catalog") or column.args.get("db") or not isinstance(column.this, exp.Identifier):
+            return None
+        name = normalize(column.this, "postgres")
+        ref = column.args.get("table")
+        if ref is None:
+            # Only the top-level ORDER BY can use a standalone output alias here.
+            ordered = column.parent
+            if (isinstance(ordered, exp.Ordered) and ordered.parent is tree.args.get("order")
+                and name in aliases and all(name not in names for names in visible.values())):
+                continue
+            return None
+        qualifier = normalize(ref, "postgres")
+        if qualifier not in visible or name not in visible[qualifier]:
+            return None
+        picked.add((qualifier, name))
+    return [(table, c) for qualifier, (_, table) in zip(visible, sources, strict=True)
+            for c in table.columns if (qualifier, c.name) in picked]
+
+
+def _single_scope_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]] | None:
+    # A CTE may never run. Do not infer its accesses from the legacy candidates.
+    if (not isinstance(tree, exp.Select) or len(sources) > 2
+        or any(tree.args.get(key) for key in ("with_", "laterals"))
+        or any(query is not tree for query in tree.find_all(exp.Query))):
+        return None
+    if len(sources) == 2:
+        return _joined_columns(tree, sources)
+    if any(tree.args.get(key) for key in ("joins", "group", "having")):
+        return None
+    distinct = tree.args.get("distinct")
+    if (tree.args.get("order") or (distinct is not None and distinct.args.get("on"))) and any(
+        isinstance(item, exp.Alias) for item in tree.expressions
+    ):
+        return None
+    if not sources:
+        return [] if tree.args.get("from_") is None else None
+    node, table = sources[0]
+    source = tree.args.get("from_")
+    if source is None or source.this is not node or any(node.args.get(key) for key in ("laterals", "pivots")):
+        return None
+    alias = node.args.get("alias")
+    if alias is not None and alias.args.get("columns"):
+        return None
+    qualifier = normalize(alias.this if alias else node.this, "postgres")
+    named = {column.name for column in table.columns if not column.hidden}
+    picked = set()
+    for column in tree.find_all(exp.Column):
+        ref = column.args.get("table")
+        schema = column.args.get("db")
+        if (ref is not None and normalize(ref, "postgres") != qualifier
+            or schema is not None and normalize(schema, "postgres") != table.schema
+            or column.args.get("catalog")):
+            return None
+        if isinstance(column.this, exp.Star):
+            picked.update(named)
+        else:
+            name = normalize(column.this, "postgres")
+            if name not in named:
+                return None
+            picked.add(name)
+    for star in tree.find_all(exp.Star):
+        if star.parent is tree:
+            picked.update(named)
+        elif not isinstance(star.parent, (exp.Count, exp.Column)):
+            return None
+    return [(table, column) for column in table.columns if column.name in picked]
 
 
 def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> list[tuple[Table, Column]]:
@@ -664,7 +894,7 @@ def _read_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) 
 
 
 def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Table]]) -> frozenset[int] | None:
-    """Which output columns may carry text from a column detected to hold personal data inside text.
+    """Which output columns may carry text detected by value that needs cleaning.
 
     Traced only for one plain SELECT whose output columns line up with its select list. The
     trace is by name: a select item is marked when it mentions such a column, a table (a
@@ -672,7 +902,12 @@ def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Ta
     Anything it cannot follow (stars, ``COLUMNS()``, ``#2`` positions, ``SELECT AS STRUCT``, subqueries, set operations, CTEs, column
     alias lists, table functions) gives None, which means every output column is cleaned.
     """
-    flagged = {ascii_lower(c.name) for _, table in sources for c in table.columns if c.clean_text}
+    flagged, holders = set(), set()
+    for node, table in sources:
+        for column in table.columns:
+            if column.clean_text and column.detected != JSON_KEYS:
+                flagged.add(ascii_lower(column.name))
+                holders.add(ascii_lower(node.alias_or_name))
     if not flagged:
         return frozenset()
     if not isinstance(tree, exp.Select) or len(list(tree.find_all(exp.Select))) != 1:
@@ -685,11 +920,6 @@ def _text_output_columns(tree: exp.Expression, sources: list[tuple[exp.Table, Ta
         return None
     if any(alias.args.get("columns") for alias in tree.find_all(exp.TableAlias)):
         return None
-    holders = {  # a table's names in this query, for whole-row reads
-        ascii_lower(node.alias_or_name)
-        for node, table in sources
-        if any(c.clean_text for c in table.columns)
-    }
     marked = flagged | holders
     found: set[int] = set()
     changed = True
@@ -789,7 +1019,8 @@ def _reads_settled(item: exp.Expression, relations: dict[str, Table | None], ali
 def _parse_one(sql: str, catalog: Catalog) -> exp.Expression:
     dialect = catalog.dialect
     try:
-        statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
+        parsed = parse_duckdb(sql) if dialect == "duckdb" else sqlglot.parse(sql, read=dialect)
+        statements = [s for s in parsed if s is not None]
     except ParseError as error:
         if dialect == "mysql" and _is_mysql_command(sql):
             raise Refused("read-only", READ_ONLY_MESSAGE) from None
@@ -1115,6 +1346,14 @@ def _token_subquery(
             projection.append(
                 exp.alias_(token_sql(ref, column.kind, dialect, column.type), column.name, quoted=True)
             )
+        elif dialect == "bigquery" and _native_json(column):
+            # The BigQuery SDK decodes JSON numbers as floats. Read its JSON serialization, preserving SQL NULL.
+            encoded = exp.If(this=exp.Is(this=ref.copy(), expression=exp.Null()), true=exp.Null(),
+                             false=exp.Anonymous(this="TO_JSON_STRING", expressions=[ref]))
+            projection.append(exp.alias_(encoded, column.name, quoted=True))
+        elif column.sample_as_json and column.clean_text:
+            # Use the sample's JSON representation so native scalars reach the same text cleaner.
+            projection.append(exp.alias_(exp.Anonymous(this="to_json", expressions=[ref]), column.name, quoted=True))
         else:
             projection.append(ref)
     if not projection:
@@ -1881,7 +2120,7 @@ def _refuse_token_math(
                     "column it sorts on, and token columns are not sorted. Sort by a named column.",
                 )
             if found:
-                raise Refused("token-math", _token_math_message(found, "ORDER BY") + hint(found))
+                raise Refused("token-math", _token_math_message(found, "ORDER BY", dialect) + hint(found))
 
 
 def _check_token_use(
@@ -1890,7 +2129,8 @@ def _check_token_use(
     misuse = _token_use(start, found, dialect, trace)
     if misuse is not None:
         use, read = misuse
-        raise Refused("token-math", _token_math_message(read, _operation(use, sql, dialect)) + hint(read))
+        message = _token_math_message(read, _operation(use, sql, dialect), dialect, use)
+        raise Refused("token-math", message + hint(read))
 
 
 def _token_use(
@@ -2125,13 +2365,58 @@ def _operation(node: exp.Expression, sql: str, dialect: str) -> str:
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 
 
-def _token_math_message(found: Column | _Row, operation: str) -> str:
+def _count_alternative(tree, source, column: Column, catalog: Catalog) -> str:
+    """Offer a separate metric only for an unfiltered, single-column preview."""
+    node, table = source
+    if not isinstance(tree, exp.Select) or len(tree.expressions) != 1:
+        return ""
+    if any(value and key not in {"expressions", "from_", "from", "distinct"} for key, value in tree.args.items()):
+        return ""
+    if node.parent is None or not isinstance(node.parent, exp.From) or node.parent.parent is not tree:
+        return ""
+    if any(value and key not in {"this", "db", "catalog", "alias"} for key, value in node.args.items()):
+        return ""
+    projection = tree.expressions[0].unalias()
+    if not isinstance(projection, (exp.Substring, exp.Left, exp.Right, exp.SplitPart)):
+        return ""
+    if len(list(projection.find_all(exp.Column))) != 1 or projection.find(exp.Query):
+        return ""
+    # Construct the suggestion from the served identifiers only. No user SQL,
+    # literals or comments are copied into the proposed query.
+    field = exp.column(column.name, quoted=True)
+    count = exp.Count(this=exp.Distinct(expressions=[field]))
+    alternative = exp.select(count).from_(catalog.table_ref(table)).sql(dialect=catalog.dialect)
+    meaning = "whole email addresses" if column.kind == "EMAIL" else "whole protected values"
+    return f" If a different metric helps, this counts distinct {meaning} across the table: {alternative}"
+
+
+def _token_math_message(
+    found: Column | _Row, operation: str, dialect: str, use: exp.Expression | None = None,
+) -> str:
     if isinstance(found, _Row):
         return _row_math_message(found, operation)
     name, kind = found.name, found.kind
-    return (
+    refused = (
         f"{name} comes back as a token ({kind}_...), so {operation} would read the token, not the stored value, "
-        f"and is not run. Send {name} as it is, GROUP BY {name}, COUNT(DISTINCT {name}), a join on {name}, or "
+        "and is not run. "
+    )
+    if isinstance(use, (exp.Min, exp.Max, exp.ArgMin, exp.ArgMax, exp.HavingMax)):
+        alternative = "Ask for a count instead."
+        if dialect != "bigquery":
+            alternative += f" Or choose a row by a unique public key and select its whole {name} token in a separate query."
+        return refused + "Finding a stored minimum or maximum needs the stored value's order. " + alternative
+    if isinstance(use, (exp.MD5, exp.MD5Digest, exp.SHA, exp.SHA1Digest, exp.SHA2, exp.SHA2Digest)) or (
+        isinstance(use, exp.Anonymous) and ascii_lower(use.name) in {"digest", "sha224"}
+    ):
+        if dialect == "bigquery":
+            alternative = f"Select the whole {name} token instead."
+        else:
+            alternative = f"Group by the whole {name} token in a separate query for a stable key within this gateway."
+        return refused + alternative + " The keyed token is not the unkeyed digest this query asks for."
+    if isinstance(use, (exp.Upper, exp.Lower)):
+        return refused + f"Select the whole {name} token instead. It cannot display the stored value."
+    return refused + (
+        f"Send {name} as it is, GROUP BY {name}, COUNT(DISTINCT {name}), a join on {name}, or "
         f"{name} = '{kind}_0123456789abcdef' with a token from an earlier result instead. If the question needs "
         f"the stored value, tell the user that pseudogate returns {name} only as a token."
     )
@@ -2249,12 +2534,7 @@ class _OutputTrace:
         if isinstance(query, exp.SetOperation):
             if query.args.get("by_name"):
                 return [_UNKNOWN]
-            merged = []
-            for left, right in zip(self.outputs(query.this), self.outputs(query.expression)):
-                if left is _UNKNOWN or right is _UNKNOWN:
-                    return merged + [_UNKNOWN]
-                merged.append(left or right)
-            return merged
+            return self._merge_set(self.outputs(query.this), self.outputs(query.expression))
         if not isinstance(query, exp.Select) or query.args.get("kind"):  # BigQuery SELECT AS STRUCT
             return [_UNKNOWN]
         entries: list = []
@@ -2271,6 +2551,14 @@ class _OutputTrace:
             if _UNKNOWN in entries:
                 return entries[: entries.index(_UNKNOWN) + 1]
         return entries
+
+    def _merge_set(self, left: list, right: list) -> list:
+        merged = []
+        for a, b in zip(left, right):
+            if a is _UNKNOWN or b is _UNKNOWN:
+                return merged + [_UNKNOWN]
+            merged.append(a or b)
+        return merged
 
     def _item(self, node: exp.Expression):
         raise NotImplementedError
@@ -2346,6 +2634,160 @@ class _OutputTrace:
         if isinstance(node, exp.Values):
             return self._values(node)
         return [_UNKNOWN]
+
+
+def _native_json(column: Column) -> bool:
+    return column.detected == JSON_KEYS and column.clean_text and not column.kind and not column.hidden
+
+
+class _NativeJsonTrace(_OutputTrace):
+    """Track the origin of each whole document, before SQL can inspect it and after the query returns it.
+
+    An entry is (output name, protected). Names bind references within a SELECT; positions bind set
+    arms and the final reply. An unknown shape is refused, not cleaned as if every output were JSON.
+    """
+
+    def __init__(self, sources, dialect, pseudo, parts):
+        super().__init__(sources, dialect, pseudo)
+        self._parts = parts
+        self._shapes: dict[int, list] = {}
+
+    @staticmethod
+    def _unknown() -> None:
+        raise Refused(
+            "free-text", "pseudogate cannot follow the columns of this query on a table with JSON it cleans. "
+            "Name the columns and use explicit table aliases.",
+        )
+
+    def _key(self, name: exp.Identifier | str) -> str:
+        return normalize(name, self._dialect) if self._dialect == "postgres" else ascii_lower(
+            name.name if isinstance(name, exp.Identifier) else name
+        )
+
+    def outputs(self, query: exp.Expression) -> list[tuple[str, bool]]:
+        if id(query) not in self._shapes:
+            entries = super().outputs(query)
+            if _UNKNOWN in entries:
+                self._unknown()
+            self._shapes[id(query)] = entries
+        return self._shapes[id(query)]
+
+    def _catalog(self, table: Table) -> list:
+        visible = [(self._key(exp.to_identifier(c.name, quoted=True)), _native_json(c)) for c in table.columns if not c.hidden]
+        if not visible:
+            visible.append(("pseudogate_no_columns", False))
+        return visible + [(self._key(n), False) for n in table.pseudo_columns if ascii_lower(n) in self._pseudo]
+
+    def _merge_set(self, left: list, right: list) -> list:
+        if _UNKNOWN in left or _UNKNOWN in right or len(left) != len(right):
+            return [_UNKNOWN]
+        if any(a[1] != b[1] for a, b in zip(left, right)):
+            raise Refused(
+                "free-text", "Each output of a UNION ALL on JSON that pseudogate cleans must read cleaned JSON "
+                "in every arm, or in none. Select the protected documents in a separate query.",
+            )
+        return left
+
+    def _relation_name(self, relation: exp.Expression) -> str:
+        alias = relation.args.get("alias")
+        identifier = alias.this if alias else relation.this if isinstance(relation, exp.Table) else None
+        return self._key(identifier) if isinstance(identifier, exp.Identifier) else ""
+
+    def _star(self, select: exp.Select, column: exp.Expression) -> list:
+        star = column.this if isinstance(column, exp.Column) else column
+        if any(v for k, v in star.args.items() if k != "except_"):
+            return [_UNKNOWN]
+        if isinstance(column, exp.Column):
+            qualifier = self._key(column.args["table"])
+            matches = [r for r in _from_relations(select) if self._relation_name(r) == qualifier]
+            if len(matches) != 1 or column.db:
+                return [_UNKNOWN]
+            entries = self._relation(matches[0])
+        else:
+            entries = super()._star(select, exp.Star())
+        if _UNKNOWN in entries:
+            return [_UNKNOWN]
+        excluded = {self._key(c.this) for c in star.args.get("except_") or []}
+        return [entry for entry in entries if entry[0] not in excluded]
+
+    def _item(self, node: exp.Expression) -> tuple[str, bool]:
+        alias = node.parent.args.get("alias") if isinstance(node.parent, exp.Alias) else None
+        inner = phi_rules._unwrap(node)
+        if isinstance(inner, exp.Substring):
+            inner = phi_rules._unwrap(inner.this)
+        if isinstance(inner, exp.Column):
+            name = self._key(alias or inner.this) if isinstance(node, exp.Column) or alias else ""
+            return name, self.reads(inner)
+        if isinstance(inner, exp.Query):
+            entries = self.outputs(inner)
+            return self._key(alias) if alias else "", len(entries) == 1 and entries[0][1]
+        return self._key(alias) if alias else "", False
+
+    def _relations(self, select: exp.Select, name: str, qualifier: str, column: exp.Column) -> list[bool]:
+        found = []
+        row = False
+        for relation in _from_relations(select):
+            relation_name = self._relation_name(relation)
+            if qualifier and qualifier != relation_name:
+                continue
+            table = self._tables.get(id(relation))
+            if column.db and (table is None or relation.alias or self._key(column.args["db"]) != self._key(
+                exp.to_identifier(table.schema, quoted=True)
+            )):
+                self._unknown()
+            entries = self._relation(relation)
+            if _UNKNOWN in entries:
+                self._unknown()
+            if table is not None:
+                entries += [(self._key(c.part_name), False) for c in table.parts if ascii_lower(c.part_name) in self._parts]
+            elif any(protected for _, protected in entries):
+                headings = [heading for heading, _ in entries]
+                # An engine can invent or disambiguate derived column names. Never guess those bindings.
+                if len(set(headings)) != len(headings) or not all(headings):
+                    self._unknown()
+            found += [protected for heading, protected in entries if heading == name]
+            row |= not qualifier and relation_name == name and any(protected for _, protected in entries)
+        if not found and row:
+            raise Refused("free-text", "A whole row can hold JSON that pseudogate cleans. Name its columns instead.")
+        return found
+
+    def reads(self, column: exp.Column) -> bool:
+        name = self._key(column.this)
+        qualifier = self._key(column.args["table"]) if column.table else ""
+        order = column.find_ancestor(exp.Order, exp.Select)
+        if isinstance(order, exp.Order) and isinstance(order.parent, exp.SetOperation):
+            return any(held for heading, held in self.outputs(order.parent) if heading == name)
+        select = column.find_ancestor(exp.Select)
+        while select is not None:
+            own = self._relations(select, name, qualifier, column)
+            if not qualifier:
+                # DuckDB can read earlier select aliases in another select item, and multiple engines
+                # allow select aliases in clauses. A matching input does not make an alias there safe.
+                branch = column
+                while branch.parent is not select:
+                    branch = branch.parent
+                for item in select.expressions:
+                    if item is branch:
+                        break
+                    if isinstance(item, exp.Alias) and self._key(item.args["alias"]) == name:
+                        own.append(self._item(item.this)[1])
+            if own:
+                return any(own)
+            select = select.find_ancestor(exp.Select)
+        raise Refused("unknown-column", f"pseudogate could not bind {column.sql(dialect=self._dialect)} to a served column.")
+
+    def compares(self, join: exp.Join) -> bool:
+        keys = {self._key(key) for key in join.args.get("using") or []}
+        natural = join.method == "NATURAL"
+        if not natural and not keys:
+            return False
+        for relation in _from_relations(join.find_ancestor(exp.Select)):
+            entries = self._relation(relation)
+            if _UNKNOWN in entries or any(held and (natural or name in keys) for name, held in entries):
+                return True
+            if relation is join.this:
+                break
+        return False
 
 
 class _TokenTrace(_OutputTrace):

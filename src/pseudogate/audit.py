@@ -35,6 +35,8 @@ class Entry:
     user: dict | None = None  # who signed in over HTTP: subject, name and client_id; None over stdio
     # A small-domain refusal follows the combined result statement; a keyword search may stop after its first read.
     outcome: str = "error"
+    estimate_only: bool = False
+    estimated_bytes: int | None = None
     reason: str | None = None  # why pseudogate refused it, or timeout for an error at query_timeout
     query: Rewritten | None = None  # set once the query is sent to the database
     result: Result | None = None  # the rows the agent receives
@@ -47,6 +49,9 @@ class Entry:
     token: str | None = None  # the token a reveal lookup looks for; never the value it finds
     # The query that read each searched column whole before a keyword search on cleaned text.
     search_sql: list[str] = field(default_factory=list)
+    # The trusted editor needs actual backend dispatches, not a rewrite that may still be refused.
+    # Keep this off the legacy audit projection. The flag means the backend returned a result.
+    executions: list[tuple[Rewritten, bool]] | None = None
     at: datetime.datetime = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
     started: float = field(default_factory=time.monotonic)
 
@@ -83,6 +88,11 @@ class Entry:
                 {"table": table.display_name, "column": column.part_name, "part_of": column.name, "part": column.part}
                 for table, column in query.parts
             ]
+        if query is not None and query.group_counts:
+            # How many groups were left out for holding too few people; never what they held.
+            fields["hidden_groups"] = result.hidden_groups if result else None
+        if self.estimate_only:
+            fields.update(estimate_only=True, estimated_bytes=self.estimated_bytes)
         if self.phi:
             fields["phi"] = "safe_harbor"
         if self.token is not None:

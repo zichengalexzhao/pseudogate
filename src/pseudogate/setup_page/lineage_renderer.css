@@ -1,0 +1,14 @@
+.edge { stroke: var(--edge); stroke-width: 2; }
+.edge.selected { stroke: var(--fg); stroke-width: 3; }
+.arrow.normal { fill: var(--edge); }
+.arrow.selected { fill: var(--fg); }
+.graph-node rect { fill: var(--bg); stroke: var(--edge); }
+.graph-node.selected rect { stroke-width: 3; }
+.graph-node.leak rect { stroke: var(--problem); stroke-width: 2; }
+.graph-node.unknown rect { stroke: var(--warn); stroke-dasharray: 4 3; }
+.node-name { fill: var(--fg); font-weight: 600; }
+.node-state { fill: var(--muted); font-size: 12px; }
+.graph-node.leak .node-state { fill: var(--problem); }
+.graph-node.unknown .node-state { fill: var(--warn); }
+.graph-node.leak.unknown rect { stroke: var(--problem); }
+.graph-node.leak.unknown .node-state { fill: var(--problem); }

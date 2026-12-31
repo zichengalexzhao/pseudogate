@@ -18,17 +18,18 @@ found inside text the same fake that value gets in a column of the same kind.
 
 from __future__ import annotations
 
+import json
 import random
 import re
 import secrets
 import string
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from pathlib import Path
 
-from .tokens import TOKEN_HEX_DIGITS, TOKEN_IN_TEXT, TOKEN_PATTERN, TokenKey
+from .tokens import TOKEN_HEX_DIGITS, TOKEN_IN_TEXT, TokenKey
 
 DATA = Path(__file__).parent / "data"
 # A token in any spelling, for the last check before a reply leaves: upper-case hex and a
@@ -171,6 +172,77 @@ SHAPES: dict[str, Callable[[random.Random, int], str]] = {
 DEFAULT_SHAPE = _code(10)
 
 
+class StandInText(str):
+    """Reply text that knows which spans are stand-ins, even when the same word occurs as prose."""
+
+    def __new__(cls, text: str, spans: list[tuple[int, int, str]]):
+        value = super().__new__(cls, text)
+        value.spans = spans
+        return value
+
+    def cut(self, start: int, end: int | None):
+        limit = len(self) if end is None else end
+        spans = [(left - start, right - start, token) for left, right, token in self.spans
+                 if start <= left and right <= limit]
+        text = self[start:end]
+        return StandInText(text, spans) if spans else text
+
+
+def join_stand_in_text(parts: Sequence[str]) -> str:
+    spans = []
+    offset = 0
+    for part in parts:
+        if isinstance(part, StandInText):
+            spans.extend((left + offset, right + offset, token) for left, right, token in part.spans)
+        offset += len(part)
+    text = "".join(parts)
+    return StandInText(text, spans) if spans else text
+
+
+def stand_in_json(value) -> str:
+    """Use the cleaner's JSON format without losing stand-in spans when escaping strings."""
+    if isinstance(value, StandInText):
+        parts = ['"']
+        at = 0
+        for left, right, token in value.spans:
+            parts.append(json.dumps(value[at:left], ensure_ascii=False)[1:-1])
+            fake = json.dumps(value[left:right], ensure_ascii=False)[1:-1]
+            parts.append(StandInText(fake, [(0, len(fake), token)]))
+            at = right
+        parts.extend((json.dumps(value[at:], ensure_ascii=False)[1:-1], '"'))
+        return join_stand_in_text(parts)
+    if isinstance(value, list):
+        parts = ["["]
+        for i, item in enumerate(value):
+            if i:
+                parts.append(", ")
+            parts.append(stand_in_json(item))
+        parts.append("]")
+        return join_stand_in_text(parts)
+    if isinstance(value, dict):
+        parts = ["{"]
+        for i, (key, item) in enumerate(value.items()):
+            if i:
+                parts.append(", ")
+            parts.extend((stand_in_json(key), ": ", stand_in_json(item)))
+        parts.append("}")
+        return join_stand_in_text(parts)
+    return json.dumps(value, ensure_ascii=False)
+
+
+def shown_tokens(value):
+    """Tokens of whole stand-ins in the given reply fields, never allocated but unshown ones."""
+    if isinstance(value, StandInText):
+        yield from (token for _, _, token in value.spans)
+    elif isinstance(value, (tuple, list)):
+        for cell in value:
+            yield from shown_tokens(cell)
+    elif isinstance(value, dict):
+        for key, cell in value.items():
+            yield from shown_tokens(key)
+            yield from shown_tokens(cell)
+
+
 class Fakes:
     """The run's table of keyed tokens and their fakes, safe across threads."""
 
@@ -180,6 +252,7 @@ class Fakes:
         self._lock = threading.Lock()
         self._fake_by_token: dict[str, str] = {}
         self._token_by_fake: dict[tuple[str, str], str] = {}
+        self._shown: dict[str, set[str]] = {}
         self._seen: set[str] = set()  # digests of every token read from the database
         self._issued: set[str] = set()  # digests a fake would get as a value, for each fake given out
         self.late_matches = 0  # values first read after a fake equal to them was given out
@@ -195,29 +268,43 @@ class Fakes:
         with self._lock:
             self._seen.add(digest)
 
-    def for_value(self, kind: str, value: str) -> str:
+    def for_value(self, kind: str, value: str, *, track: bool = False) -> str:
         """The fake for a value found in text: the one the same value gets in a column of that kind."""
         token = self._key.token(kind, value)
         with self._lock:
             self._seen.add(token[-TOKEN_HEX_DIGITS:])
-            return self._fake(token)
+            fake = self._fake(token)
+        return StandInText(fake, [(0, len(fake), token)]) if track else fake
+
+    def keyed(self, kind: str, value: str) -> str:
+        """The keyed token for_value would give a fake for, with no fake drawn. A keyword search
+        matches the text it cleans this way for notes no reply has shown, so none gets a fake."""
+        token = self._key.token(kind, value)
+        with self._lock:
+            self._seen.add(token[-TOKEN_HEX_DIGITS:])
+        return token
 
     def token_for(self, kind: str, fake: str) -> str | None:
         """The keyed token behind a fake given out for this kind, or None if it was never given out."""
         with self._lock:
             return self._token_by_fake.get((kind, fake))
 
-    def gave_out(self, fake: str) -> bool:
-        """Whether this run gave ``fake`` out as the stand-in of a value of any kind."""
+    def show(self, tokens) -> None:
+        """Record stand-ins only after the reply carrying them has passed its last checks."""
         with self._lock:
-            return any(given == fake for _, given in self._token_by_fake)
+            for token in tokens:
+                self._shown.setdefault(self._fake_by_token[token], set()).add(token)
+
+    def shown_tokens_for(self, fake: str) -> frozenset[str]:
+        """The keyed tokens whose stand-in this run actually showed."""
+        with self._lock:
+            return frozenset(self._shown.get(fake, ()))
 
     def swap_text(self, text: str) -> str:
         """Text with every keyed token in it replaced by its fake."""
         with self._lock:
-            tokens = {match.group(0) for match in TOKEN_IN_TEXT.finditer(text)}
-            self._seen.update(token[-TOKEN_HEX_DIGITS:] for token in tokens)
-            return TOKEN_IN_TEXT.sub(lambda match: self._fake(match.group(0)), text)
+            self._note_tokens([text])
+            return self._swap(text)
 
     def swap_rows(self, columns: list[str], rows: list[tuple]) -> tuple[list[str], list[tuple]]:
         """Column names and rows with every keyed token replaced by its fake.
@@ -248,9 +335,17 @@ class Fakes:
 
     def _swap(self, value):
         if isinstance(value, str):
-            if TOKEN_PATTERN.match(value):
-                return self._fake(value)
-            return TOKEN_IN_TEXT.sub(lambda match: self._fake(match.group(0)), value)
+            parts, at = [], 0
+            for match in TOKEN_IN_TEXT.finditer(value):
+                parts.append(value.cut(at, match.start()) if isinstance(value, StandInText) else value[at:match.start()])
+                token = match[0]
+                fake = self._fake(token)
+                parts.append(StandInText(fake, [(0, len(fake), token)]))
+                at = match.end()
+            if at == 0:
+                return value
+            parts.append(value.cut(at, None) if isinstance(value, StandInText) else value[at:])
+            return join_stand_in_text(parts)
         if isinstance(value, (list, tuple)):
             return type(value)(self._swap(v) for v in value)
         if isinstance(value, dict):

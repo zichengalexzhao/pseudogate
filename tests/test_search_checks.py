@@ -4,10 +4,9 @@ Intent: from the plan for keyword search on cleaned text, the step that teaches 
 find a search. The checks take column ILIKE, LIKE, NOT ILIKE or NOT LIKE with one quoted pattern
 holding % at both ends and no other wildcard, on a cleaned text column read straight from its
 table in the same SELECT, in WHERE, JOIN ON, CASE WHEN or an aggregate's FILTER, with a term the
-search word list accepts, and return each such search on the rewritten query. Outside PHI mode
-the gateway runs such a search on every database (tests/test_search_run.py, tests/test_bigquery.py);
-in PHI mode, where a later step of the plan runs it, the gateway refuses a query holding one with
-the refusal it gave before, so nothing reaches the database. Every other search shape is refused with reason search-term,
+search word list accepts, and return each such search on the rewritten query. The gateway runs
+such a search on every database (tests/test_search_run.py, tests/test_bigquery.py), in PHI mode
+too (tests/test_search_phi.py). Every other search shape is refused with reason search-term,
 whose message says what to send and never repeats the term, and other matchers keep their
 earlier refusal. No refused query reaches the database, on any database pseudogate serves.
 
@@ -54,8 +53,6 @@ SEARCHABLE = (
     "CASE WHEN or an aggregate's FILTER is matched on its cleaned text; nothing else is run on it, because a "
     "filter, sort, join or function would read the text before it is cleaned."
 )
-# The same for the demo clinic's notes in PHI mode, as main gave it for notes ILIKE '%family%'.
-PHI_HELD = HELD.replace("note is", "notes is").replace("pseudogate cleans", "PHI mode cleans")
 
 
 def send(name: str = "note", database: str = "duckdb") -> str:
@@ -387,29 +384,17 @@ def phi_searches(gateway, sql: str) -> list[tuple[str, str, str, bool, bool]]:
     return [(s.table.name, s.column.name, s.term, s.negated, s.ilike) for s in query.searches]
 
 
-def test_phi_mode_finds_a_search_for_common_words_and_holds_it(clinic, monkeypatch):
+def test_phi_mode_finds_a_search_for_common_words(clinic):
     sql = "SELECT count(*) FROM patients WHERE notes ILIKE '%morning calls%'"
     assert phi_searches(clinic, sql) == [("patients", "notes", "morning calls", False, True)]
-    sent = watch_database(clinic, monkeypatch)
-    with pytest.raises(GatewayError) as refusal:
-        clinic.run_query(sql)
-    assert refusal.value.reason == "phi-text"
-    assert str(refusal.value) == PHI_HELD
-    assert sent == []
 
 
-def test_phi_mode_finds_a_search_for_a_stand_in_it_showed_and_holds_it(clinic, monkeypatch):
+def test_phi_mode_finds_a_search_for_a_stand_in_it_showed(clinic):
     notes = [row[0] for row in table_rows(clinic.run_query("SELECT notes FROM patients"))]
     stand_in = clinic.phi.fakes.for_token(clinic.key.token("PERSON", "Tybalt"))
     assert any(f"nephew {stand_in};" in note for note in notes)
     sql = f"SELECT count(*) FROM patients WHERE notes LIKE '%{stand_in}%'"
     assert phi_searches(clinic, sql) == [("patients", "notes", stand_in, False, False)]
-    sent = watch_database(clinic, monkeypatch)
-    with pytest.raises(GatewayError) as refusal:
-        clinic.run_query(sql)
-    assert refusal.value.reason == "phi-text"
-    assert str(refusal.value) == PHI_HELD
-    assert sent == []
 
 
 @pytest.mark.parametrize("term", ["Tybalt", "Quentin Marlowe"])
@@ -452,13 +437,10 @@ def test_phi_mode_takes_a_word_listed_under_search_words_as_a_search_term(clinic
         clinic.run_query(sql)
     db = build_demo_duckdb(tmp_path / "listed.duckdb", "clinic")
     listed = _phi_gateway(db, owner_config(tmp_path, CLINIC_CONFIG), Marks(), tmp_path / "listed.yaml", monkeypatch)
-    sent = watch_database(listed, monkeypatch)
     try:
         assert phi_searches(listed, sql) == [("visits", "diagnosis_notes", "zorblax", False, True)]
-        with pytest.raises(GatewayError) as held:
-            listed.run_query(sql)
+        counted = table_rows(listed.run_query(sql))
     finally:
         listed.backend.close()
     assert unlisted.value.reason == "phi-unknown-stand-in"
-    assert (held.value.reason, str(held.value)) == ("phi-text", PHI_HELD.replace("notes is", "diagnosis_notes is"))
-    assert sent == []
+    assert counted == [["0"]]  # no demo note names it

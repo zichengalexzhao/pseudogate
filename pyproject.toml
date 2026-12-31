@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pseudogate"
-version = "0.4.0"
+version = "0.7.0"
 description = "MCP server for AI agents and LLMs. It gives read-only SQL, with PII masking, on DuckDB, Postgres, MySQL, MariaDB and BigQuery. Personal columns come back as stable tokens computed in the database."
 readme = "README.md"
 license = "Apache-2.0"
@@ -14,7 +14,8 @@ dependencies = [
     "mcp>=2.3,<3",
     "sqlglot>=30.41,<31",
     "pyyaml>=6",
-    "duckdb>=1.1",
+    "duckdb>=1.2",
+    "fsspec>=2024.6",
     "pyjwt[crypto]>=2.10.1",
     "uvicorn>=0.31.1",
     "anyio>=4.9",
@@ -60,7 +61,7 @@ pseudogate = "pseudogate.cli:main"
 [dependency-groups]
 dev = [
     "pytest>=8",
-    "duckdb>=1.1",
+    "duckdb>=1.2",
     "psycopg[binary]>=3.2",
     "pymysql>=1.2",
     "google-cloud-bigquery>=3.20",
