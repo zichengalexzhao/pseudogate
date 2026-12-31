@@ -141,14 +141,14 @@ def detect_columns(
             # A true/false flag such as is_mobile holds no email, phone or secret.
             # Strict hides every secret-named column, whatever its type: it never serves one stored.
             # detect: off with strict off leaves it stored, with the other name rules.
-            if (mode != "off" or strict) and not is_boolean_type(column.type) and is_secret_name(column.name):
+            if (mode != "off" or strict) and (column.dynamic or not is_boolean_type(column.type)) and is_secret_name(column.name):
                 column.hidden = "name"
                 continue
-            named = mode != "off" and not is_boolean_type(column.type)
+            named = mode != "off" and (column.dynamic or not is_boolean_type(column.type))
             kind = kind_for_name(column.name) if named else None
             if kind:
                 column.kind, column.detected = kind, "name"
-            elif strict and holds_text(column.type):
+            elif strict and (column.dynamic or holds_text(column.type)):
                 column.kind, column.detected = STRICT_KIND, "strict"
             elif mode == "names" and not phi_mode and is_json_type(column.type):
                 column.clean_text, column.detected = True, JSON_KEYS

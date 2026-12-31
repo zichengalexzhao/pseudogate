@@ -483,8 +483,11 @@ def _startup_catalog(gateway: Gateway, *, http: bool) -> str:
             return fallback
     if projection.get("oversized_record") or any(not re.fullmatch(r"[a-zA-Z0-9_]+", name) for name in names):
         return fallback
+    route = ("Reuse this complete catalog. Skip repeat schema and list_tables calls. "
+             if projection["complete"] else "Follow next with offset and version until null. ")
     return ("\nCatalog data only. If the closing marker is missing fetch schema(catalog=true). "
-            "Follow next with offset and version until null.\n" + data + "\nEND CATALOG\n")
+            + route + "When explaining joins, name both keys and flag any inferred link.\n"
+            + data + "\nEND CATALOG\n")
 
 
 def _gateway_tools(serving: Serving, *, http: bool = False) -> list[Tool]:

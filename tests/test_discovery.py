@@ -35,6 +35,8 @@ def test_connection_has_all_authorized_facts_before_any_tool_call(monkeypatch):
     )
     monkeypatch.setattr(gateway, "_hints", lambda *args: pytest.fail("read hints"))
     server = build_server(gateway)
+    assert "Skip repeat schema and list_tables calls" in server.instructions
+    assert "name both keys and flag any inferred link" in server.instructions
     assert "owner comment" not in server.instructions and "private note" not in server.instructions
     assert "private value" not in server.instructions and "secret" not in server.instructions
     data = first(gateway)
@@ -67,6 +69,8 @@ def test_pages_are_exhaustive_stable_and_scoped(monkeypatch):
     data = first(gateway)
     assert not data["complete"] and data["fields"] == 875 and data["tables"] == 35
     assert "t0" in build_server(gateway).instructions and '"complete":false' in build_server(gateway).instructions
+    assert "Skip repeat" not in build_server(gateway).instructions
+    assert "Follow next with offset and version" in build_server(gateway).instructions
     version = data["version"]
     assert json.loads(gateway.schema(catalog=True, version=version))["unchanged"]
     assert first(make(*tables))["version"] != version

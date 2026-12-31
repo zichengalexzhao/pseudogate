@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -25,7 +26,7 @@ from pseudogate.demo import CLINIC_MYSQL_SQL, DEMO_SQL, SHOP_MYSQL_SQL, build_de
 
 from .classify import Answer
 
-DATABASES = ("duckdb", "postgres", "mysql")
+DATABASES = ("duckdb", "sqlite", "postgres", "mysql")
 VARIABLES = {"postgres": "PSEUDOGATE_TEST_POSTGRES_DSN", "mysql": "PSEUDOGATE_TEST_MYSQL_URL"}
 DEMOS = ("shop", "clinic")
 PLACES = {"shop": "answer_bench_shop", "clinic": "answer_bench_clinic"}  # Postgres schemas, MySQL databases
@@ -52,8 +53,8 @@ class Place:
 
 
 def available(environ=os.environ) -> list[str]:
-    """DuckDB, and each other database whose test variable is set."""
-    return ["duckdb", *(name for name, variable in VARIABLES.items() if environ.get(variable))]
+    """DuckDB, SQLite and each other database whose test variable is set."""
+    return ["duckdb", "sqlite", *(name for name, variable in VARIABLES.items() if environ.get(variable))]
 
 
 @contextmanager
@@ -61,6 +62,8 @@ def demos(database: str, folder: Path, environ=os.environ) -> Iterator[dict[str,
     """Both demos on ``database``, for as long as the block runs."""
     if database == "duckdb":
         yield _duckdb(folder)
+    elif database == "sqlite":
+        yield _sqlite(folder)
     elif database == "postgres":
         with _postgres(_variable(database, environ)) as places:
             yield places
@@ -76,6 +79,32 @@ def _variable(database: str, environ) -> str:
     if not value:
         raise RuntimeError(f"set {VARIABLES[database]} to a scratch server to run the bench on {database}")
     return value
+
+
+class _SQLite(Direct):
+    def __init__(self, path: Path):
+        self._con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+
+    def run(self, sql: str) -> Answer:
+        cursor = self._con.execute(sql)
+        return Answer(tuple(d[0] for d in cursor.description), tuple(cursor.fetchall()))
+
+    def close(self) -> None:
+        self._con.close()
+
+
+def _sqlite(folder: Path) -> dict[str, Place]:
+    places = {}
+    for demo in DEMOS:
+        path = folder.resolve() / f"{demo}.sqlite"
+        con = sqlite3.connect(path)
+        try:
+            lines = DEMO_SQL[demo].read_text(encoding="utf-8").splitlines()
+            con.executescript("\n".join(line for line in lines if not line.startswith("COMMENT ON ")))
+        finally:
+            con.close()
+        places[demo] = Place(["--sqlite", str(path)], lambda path=path: _SQLite(path))
+    return places
 
 
 class _DuckDB(Direct):

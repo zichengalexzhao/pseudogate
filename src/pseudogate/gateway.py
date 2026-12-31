@@ -278,6 +278,12 @@ class Gateway:
         self, search: str | list[str] = "", offset: int = 0, catalog: bool = False, version: str = "",
         scope: str = "", *, clean_table_notes: bool = False,
     ) -> str:
+        if self.catalog.dialect == "sqlite" and self.backend is not None:
+            try:
+                self.backend.check_catalog()
+            except DatabaseError:
+                raise GatewayError("SQLite catalog unavailable or changed. Reconnect before discovery.",
+                                   "catalog-changed") from None
         if catalog or version:
             if catalog is not True or search != "":
                 raise GatewayError("Use catalog=true without search for complete discovery.")
@@ -460,6 +466,16 @@ class Gateway:
             )
         else:
             lines.append(f"{len(result.rows)} row{'s' if len(result.rows) != 1 else ''}.")
+        lines.extend(self.result_notes(entry, result))
+        if result.bytes_scanned is not None:
+            lines.append(f"Scanned {human_bytes(result.bytes_scanned)}.")
+        return self._reply("\n".join(lines), shown)
+
+    def result_notes(self, entry: Entry, result: Result) -> list[str]:
+        """Factual qualifications shared by MCP and the JSON terminal."""
+        lines = []
+        if entry.query and any(c.part == part_rules.DOMAIN for _, c in entry.query.parts):
+            lines.append(discovery.DOMAIN_GUIDANCE)
         if entry.query and entry.query.aggregate_in_list:
             lines.append(
                 "The IN filter excludes unlisted values. If the user gave examples, "
@@ -471,9 +487,7 @@ class Gateway:
             lines.append(BUILT_MARK_NOTE)
         if result.searched:
             lines.append(search_note(result.searched, phi=self.phi is not None))
-        if result.bytes_scanned is not None:
-            lines.append(f"Scanned {human_bytes(result.bytes_scanned)}.")
-        return self._reply("\n".join(lines), shown)
+        return lines
 
     def _reply(self, text: str, shown: set[str]) -> str:
         self._checked(text)
@@ -484,7 +498,10 @@ class Gateway:
         if self.phi and shown:
             self.phi.fakes.show(shown)
 
-    def query(self, sql: str, tool: str, client: str | None = None, *, max_rows: int | None = None) -> Result:
+    def query(
+        self, sql: str, tool: str, client: str | None = None, *, max_rows: int | None = None,
+        entry: Entry | None = None,
+    ) -> Result:
         """Run one query for a client that takes rows rather than text, such as the Postgres endpoint.
 
         ``max_rows`` 0 asks for the columns only: BigQuery then stops after its dry run.
@@ -495,7 +512,7 @@ class Gateway:
             # The rewrite fetches one extra row to detect truncation. It must
             # never become a result row when the caller requests a larger page.
             max_rows = min(max_rows, self.max_rows)
-        result = self._run(sql, tool, client, max_rows=max_rows, deliver_errors=False)
+        result = self._run(sql, tool, client, max_rows=max_rows, deliver_errors=False, entry=entry)
         pending = [*result.columns, *(value for row in result.rows for value in row)]
         while pending:
             value = pending.pop()
@@ -1418,7 +1435,7 @@ def _near_names(name: str, columns: list[str]) -> list[str]:
 
 def _selectable(table: Table, phi: bool) -> list[Column]:
     # PHI mode leaves removed and withheld columns out of what the database reads.
-    return [c for c in table.columns if not phi or c.change not in phi_rules.HIDDEN]
+    return [c for c in table.columns if not c.hidden and (not phi or c.change not in phi_rules.HIDDEN)]
 
 
 def _known_matches(matches: tuple[str, ...], tables: list[Table], listed: dict, query: Rewritten) -> list[str]:

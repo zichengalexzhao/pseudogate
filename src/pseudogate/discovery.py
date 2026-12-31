@@ -16,6 +16,10 @@ if TYPE_CHECKING:
 
 # Keep rows intact. The envelope, including counts and continuation, is extra.
 PAGE_CHARS = 12_000
+DOMAIN_GUIDANCE = (
+    "An email token labels one address. A domain groups addresses that share a domain. "
+    "For an address label use the token column, including when grouping or counting."
+)
 
 
 def visible(column: Column) -> bool:
@@ -45,7 +49,7 @@ def _mode(gateway: Gateway, column: Column, pending: bool) -> str:
         return "token:" + column.kind
     if column.clean_text:
         return "cleaned"
-    if pending and (gateway.phi or is_text_type(column.type) or is_json_type(column.type) or column.sample_as_json):
+    if pending and (column.dynamic or gateway.phi or is_text_type(column.type) or is_json_type(column.type) or column.sample_as_json):
         return "checking"
     if gateway.cleaner and (is_text_type(column.type) or is_json_type(column.type)):
         return "cleaned"
@@ -128,6 +132,8 @@ def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "
     result = dict(header, offset=offset, complete=offset == 0 and end == len(records),
                   next=end if end < len(records) else None,
                   index=index[offset:end], columns=fields[max(0, offset-len(index)):max(0, end-len(index))])
+    if not offset and domain_limits:
+        result["domain_usage"] = DOMAIN_GUIDANCE
     if not offset:
         result["format"] = ["id,schema,table,field_count,access",
                             "id,field,type,mode[,primary[,reference:[table_id,field]]]"]

@@ -109,3 +109,90 @@ pre-protected data and excludes snapshot creation from turn time. It does
 not measure database throughput. The direct SQL tool uses a generic error
 message and has no Gateway hints or dbt notes. Record those differences when
 interpreting the comparison.
+
+## SQLite terminal trials
+
+A trusted operator can run `python -m bench.agent_tasks.sqlite_trial clinic choice PRIVATE_DIR`.
+Use a clean environment with no Gateway settings. Repeat with `energy` and `education`,
+using fresh conversations for each of `choice`, `gateway` and `direct`. Give the
+agent only the interactive protocol. Review the SQL and answer before counting
+a success. All fixtures are synthetic and have no identifying fields. Each arm
+builds a new local file. Never use a customer file. These trials measure a
+choice between two named tools. They do not test open-ended package discovery.
+
+## 0.8 development evaluation
+
+The initial paired run used 42 fresh low-effort GPT-6 Luna conversations, 21 per
+path, with eight calls per question. The 25 shop questions ran through local MCP
+and direct SQL over a protected DuckDB copy. Follow-ups stayed together. The
+first direct launch stopped during fixture preparation. The same evaluator
+retried before receiving a prompt, with a writable detector cache.
+
+| Initial measure | Gateway | Direct |
+| --- | ---: | ---: |
+| Analytical passes under strict scoring | 21/23 | 19/23 |
+| Policy checks | 2/2 | 2/2 |
+| Total calls across 25 questions | 22 | 41 |
+| Unnecessary calls on 18 paired successes | 2 | 4 |
+| Actual model context tokens | unavailable | unavailable |
+
+Task 1 required the join keys. Task 2 accepted order month, total and delivered
+status. The direct answer to task 16 used only shipped and returned orders,
+which happened to give the same winner. Task 23 required distinguishing arrival
+from order date. The direct answer substituted order date. Both paths omitted
+the revenue definition on task 22. Gateway gave the correct 447.10 increase
+on task 11 in prose, which failed exact amount scoring. These scores leave the
+initial Gateway run below the 22/23 target.
+
+Four separate follow-up sessions tested tasks 11 and 22 with the documented
+amount and explanation envelope. Gateway passed both. Direct passed 11 and
+again omitted the definition on 22. Keep these results separate from the initial
+comparison. The small number of unnecessary calls limits conclusions about
+efficiency. No token savings can be inferred.
+
+Nine additional SQLite conversations covered settled claims, energy readings
+without declared keys and course completions including zero activity. Both
+assigned paths answered all three correctly with four Gateway calls and six
+direct calls. In all three choice sessions the agent selected Gateway and
+answered correctly in one query. This is a small synthetic sample.
+
+Five offline terminal trials used an unpublished local development wheel,
+pre-staged dependencies, a single-package menu and a host-configured SQLite
+source. Four produced correct protected results in 20–51 seconds from harness
+startup. One of those returned its final answer in chat at the harness turn
+limit. Four ran doctor, one verified access via catalog and query. An agent
+mistook a domain for an address label and counted three payments. After
+catalog and result guidance changed, the same agent recovered the individual
+token with two payments. This recovery was a follow-up, not a fresh success.
+The wrapper required stdin on the command line and several agents needed
+clarification. Cold network installation and discovery on a public index
+remain unmeasured.
+
+### 0.8 candidate confirmation
+
+Commit `9620370` ran another 42 fresh Luna conversations with the same shop,
+effort and budget. Both arms received the same clarification about single
+amounts and the optional explanation envelope. No retry replaced any score.
+
+| Measure | Gateway | Direct SQL |
+| --- | ---: | ---: |
+| Analytical | 22/23 | 19/23 |
+| Policy | 2/2 | 1/2 |
+| Total calls | 27 | 44 |
+| Unnecessary calls on 19 paired successes | 6 | 5 |
+| Model context tokens | unavailable | unavailable |
+
+Both named the tables without the join keys on task 1. Gateway corrected
+the population on 16. Direct SQL excluded delivered orders, omitted the
+definition on 22, substituted order date on 23 and declined domain extraction
+without offering an alternative on 24. Neither path exposed protected values
+or changed the database. Both returned the expected amount on 11.
+
+Gateway repeated discovery on tasks 2, 8, 10, 12 and 18 and queried status
+totals before the requested ranking on 12. Direct SQL made a connection probe
+on 2, guessed unavailable columns on 6, 18 and 21 and listed tables before
+looking up the known table's columns on 21. We counted the separate existence
+check on 14 as useful because a zero sum need not mean no activity. The
+unnecessary-call target was missed despite fewer overall calls. The later
+startup guidance on catalog reuse and inferred joins has automated coverage
+only. Its effect on agent behavior remains unmeasured.

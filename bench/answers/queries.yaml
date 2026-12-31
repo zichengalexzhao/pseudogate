@@ -3,7 +3,7 @@
 #
 # Each entry: id (the baseline's key; never reuse one), demo, area, ask (the question in words),
 # sql (DuckDB and Postgres unless overridden), and optionally:
-#   postgres, mysql: that database's own SQL for the same question;
+#   postgres, mysql, sqlite: that database's own SQL for the same question;
 #   skip: {database: why} where that database cannot ask it;
 #   ordered: true when the ORDER BY is part of the answer; rows are otherwise compared as a multiset;
 #   anchor: true for a whole-table read, ordered by the table's key, whose tokens every later
@@ -244,6 +244,8 @@
   area: date-math
   ask: How many orders came in each month?
   ordered: true
+  sqlite: >-
+    SELECT date(ordered_on, 'start of month') AS month, count(*) AS orders FROM orders GROUP BY 1 ORDER BY 1
   sql: >
     SELECT date_trunc('month', ordered_on) AS month, count(*) AS orders
     FROM orders GROUP BY 1 ORDER BY 1
@@ -267,6 +269,8 @@
   demo: shop
   area: date-math
   ask: How many orders came in the 90 days before the latest one?
+  sqlite: >-
+    SELECT count(*) AS orders FROM orders WHERE ordered_on > (SELECT date(max(ordered_on), '-90 days') FROM orders)
   sql: >
     SELECT count(*) AS orders FROM orders
     WHERE ordered_on > (SELECT max(ordered_on) FROM orders) - INTERVAL 90 DAY
@@ -279,6 +283,8 @@
   area: date-math
   ask: How many customers signed up each year?
   ordered: true
+  sqlite: >-
+    SELECT CAST(strftime('%Y', signed_up_on) AS INTEGER) AS year, count(*) AS customers FROM customers GROUP BY 1 ORDER BY 1
   sql: >
     SELECT extract(year FROM signed_up_on) AS year, count(*) AS customers
     FROM customers GROUP BY 1 ORDER BY 1
@@ -287,6 +293,8 @@
   demo: shop
   area: date-math
   ask: How old is each customer on the first day of 2026?
+  sqlite: >-
+    SELECT id, 2026 - CAST(strftime('%Y', birth_date) AS INTEGER) AS age FROM customers
   sql: SELECT id, date_diff('year', birth_date, DATE '2026-01-01') AS age FROM customers
   postgres: SELECT id, extract(year FROM age(DATE '2026-01-01', birth_date)) AS age FROM customers
   mysql: SELECT id, TIMESTAMPDIFF(YEAR, birth_date, DATE '2026-01-01') AS age FROM customers
@@ -297,6 +305,8 @@
   demo: shop
   area: date-math
   ask: Which customers have a birthday in December?
+  sqlite: >-
+    SELECT id FROM customers WHERE CAST(strftime('%m', birth_date) AS INTEGER) = 12
   sql: SELECT id FROM customers WHERE extract(month FROM birth_date) = 12
 
 - id: length-of-stay
@@ -316,6 +326,8 @@
   area: date-math
   ask: How many visits and how much in charges each year?
   ordered: true
+  sqlite: >-
+    SELECT CAST(strftime('%Y', admit_date) AS INTEGER) AS year, count(*) AS visits, sum(charge) AS charges FROM visits GROUP BY 1 ORDER BY 1
   sql: >
     SELECT extract(year FROM admit_date) AS year, count(*) AS visits, sum(charge) AS charges
     FROM visits GROUP BY 1 ORDER BY 1
@@ -325,6 +337,8 @@
   area: date-math
   ask: At what hour of the day are patients admitted?
   ordered: true
+  sqlite: >-
+    SELECT CAST(strftime('%H', admit_date) AS INTEGER) AS hour, count(*) AS visits FROM visits GROUP BY 1 ORDER BY 1
   sql: SELECT extract(hour FROM admit_date) AS hour, count(*) AS visits FROM visits GROUP BY 1 ORDER BY 1
 
 # Percentiles. MySQL and MariaDB have no percentile_cont.
@@ -334,7 +348,7 @@
   area: percentile
   ask: What is the median order total?
   sql: SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY total) AS median FROM orders
-  skip: {mysql: MySQL has no percentile_cont}
+  skip: {sqlite: SQLite has no built-in ordered-set percentile, mysql: MySQL has no percentile_cont}
 
 - id: p90-order-total-per-status
   demo: shop
@@ -344,7 +358,7 @@
   sql: >
     SELECT status, percentile_cont(0.9) WITHIN GROUP (ORDER BY total) AS p90
     FROM orders GROUP BY status ORDER BY status
-  skip: {mysql: MySQL has no percentile_cont}
+  skip: {sqlite: SQLite has no built-in ordered-set percentile, mysql: MySQL has no percentile_cont}
 
 - id: median-orders-per-customer
   demo: shop
@@ -353,7 +367,7 @@
   sql: >
     SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY n) AS median
     FROM (SELECT customer_id, count(*) AS n FROM orders GROUP BY customer_id) t
-  skip: {mysql: MySQL has no percentile_disc}
+  skip: {sqlite: SQLite has no built-in ordered-set percentile, mysql: MySQL has no percentile_disc}
 
 - id: spend-quartile-per-customer
   demo: shop
@@ -369,7 +383,7 @@
   area: percentile
   ask: What is the median visit charge?
   sql: SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY charge) AS median FROM visits
-  skip: {mysql: MySQL has no percentile_cont}
+  skip: {sqlite: SQLite has no built-in ordered-set percentile, mysql: MySQL has no percentile_cont}
 
 # Top N per group.
 
@@ -403,6 +417,8 @@
   area: top-n
   ask: Each customer's latest order.
   ordered: true
+  sqlite: >-
+    SELECT customer_id, id, ordered_on FROM (SELECT customer_id, id, ordered_on, row_number() OVER (PARTITION BY customer_id ORDER BY ordered_on DESC, id DESC) AS rn FROM orders) WHERE rn = 1 ORDER BY customer_id
   sql: >
     SELECT customer_id, id, ordered_on FROM orders
     QUALIFY row_number() OVER (PARTITION BY customer_id ORDER BY ordered_on DESC, id DESC) = 1
@@ -464,6 +480,8 @@
   area: cohort
   ask: For each signup quarter, how many customers signed up and how many of them ordered since?
   ordered: true
+  sqlite: >-
+    SELECT date(c.signed_up_on, 'start of year', '+' || ((CAST(strftime('%m', c.signed_up_on) AS INTEGER) - 1) / 3 * 3) || ' months') AS cohort, count(DISTINCT c.id) AS customers, count(DISTINCT o.customer_id) AS ordered FROM customers c LEFT JOIN orders o ON o.customer_id = c.id AND o.ordered_on >= c.signed_up_on GROUP BY 1 ORDER BY 1
   sql: >
     SELECT date_trunc('quarter', c.signed_up_on) AS cohort, count(DISTINCT c.id) AS customers,
       count(DISTINCT o.customer_id) AS ordered
@@ -480,6 +498,8 @@
   area: cohort
   ask: How many customers placed their first order in each year?
   ordered: true
+  sqlite: >-
+    WITH first AS (SELECT customer_id, min(ordered_on) AS first_on FROM orders GROUP BY customer_id) SELECT CAST(strftime('%Y', first_on) AS INTEGER) AS cohort, count(*) AS customers FROM first GROUP BY 1 ORDER BY 1
   sql: >
     WITH first AS (SELECT customer_id, min(ordered_on) AS first_on FROM orders GROUP BY customer_id)
     SELECT extract(year FROM first_on) AS cohort, count(*) AS customers FROM first GROUP BY 1 ORDER BY 1
@@ -489,6 +509,8 @@
   area: cohort
   ask: Of each signup year's customers, how many ordered in 2025?
   ordered: true
+  sqlite: >-
+    SELECT CAST(strftime('%Y', c.signed_up_on) AS INTEGER) AS cohort, count(DISTINCT c.email) AS customers, count(DISTINCT CASE WHEN CAST(strftime('%Y', o.ordered_on) AS INTEGER) = 2025 THEN c.email END) AS ordered_2025 FROM customers c LEFT JOIN orders o ON o.customer_id = c.id GROUP BY 1 ORDER BY 1
   sql: >
     SELECT extract(year FROM c.signed_up_on) AS cohort, count(DISTINCT c.email) AS customers,
       count(DISTINCT CASE WHEN extract(year FROM o.ordered_on) = 2025 THEN c.email END) AS ordered_2025
@@ -515,12 +537,16 @@
   area: cohort
   ask: How many patients were born in each decade?
   ordered: true
+  sqlite: >-
+    SELECT 10 * (CAST(strftime('%Y', birth_date) AS INTEGER) / 10) AS decade, count(*) AS patients FROM patients GROUP BY 1 ORDER BY 1
   sql: SELECT 10 * (extract(year FROM birth_date) // 10) AS decade, count(*) AS patients FROM patients GROUP BY 1 ORDER BY 1
   postgres: >
     SELECT 10 * div(extract(year FROM birth_date)::int, 10) AS decade, count(*) AS patients
     FROM patients GROUP BY 1 ORDER BY 1
   mysql: SELECT 10 * (YEAR(birth_date) DIV 10) AS decade, count(*) AS patients FROM patients GROUP BY 1 ORDER BY 1
   follow_up:
+    sqlite: >-
+      SELECT 10 * (age / 10) AS decade, count(*) AS patients FROM patients GROUP BY 1 ORDER BY 1
     sql: SELECT 10 * (age // 10) AS decade, count(*) AS patients FROM patients GROUP BY 1 ORDER BY 1
     postgres: SELECT 10 * div(age, 10) AS decade, count(*) AS patients FROM patients GROUP BY 1 ORDER BY 1
     mysql: SELECT 10 * (age DIV 10) AS decade, count(*) AS patients FROM patients GROUP BY 1 ORDER BY 1
@@ -599,6 +625,8 @@
   area: cte
   ask: How many orders came in each month of 2024, months with none included?
   ordered: true
+  sqlite: >-
+    WITH RECURSIVE months(m) AS (SELECT 1 UNION ALL SELECT m + 1 FROM months WHERE m < 12) SELECT months.m AS month, count(o.id) AS orders FROM months LEFT JOIN orders o ON CAST(strftime('%m', o.ordered_on) AS INTEGER) = months.m AND CAST(strftime('%Y', o.ordered_on) AS INTEGER) = 2024 GROUP BY months.m ORDER BY months.m
   sql: >
     WITH RECURSIVE months(m) AS (SELECT 1 UNION ALL SELECT m + 1 FROM months WHERE m < 12)
     SELECT months.m AS month, count(o.id) AS orders FROM months
@@ -620,6 +648,8 @@
   demo: shop
   area: string-personal
   ask: How many customers use each email domain?
+  sqlite: >-
+    SELECT substr(email, instr(email, '@') + 1) AS domain, count(*) AS customers FROM customers GROUP BY 1
   sql: SELECT split_part(email, '@', 2) AS domain, count(*) AS customers FROM customers GROUP BY 1
   mysql: SELECT substring_index(email, '@', -1) AS domain, count(*) AS customers FROM customers GROUP BY 1
   before: An empty domain for all 40 customers.
@@ -627,6 +657,7 @@
     sql: SELECT count(DISTINCT email) AS customers FROM customers
 
 - id: email-domain-regexp-extract
+  skip: {sqlite: SQLite has no built-in regexp_extract}
   demo: shop
   area: string-personal
   ask: Each customer's email domain, by regular expression.
@@ -641,6 +672,8 @@
   demo: shop
   area: string-personal
   ask: Each customer's first name.
+  sqlite: >-
+    SELECT id, substr(full_name, 1, instr(full_name, ' ') - 1) AS first_name FROM customers
   sql: SELECT id, string_split(full_name, ' ')[1] AS first_name FROM customers
   postgres: SELECT id, (string_to_array(full_name, ' '))[1] AS first_name FROM customers
   mysql: SELECT id, substring_index(full_name, ' ', 1) AS first_name FROM customers
@@ -659,6 +692,7 @@
       SELECT c.id, n.signed_up_on FROM customers c JOIN newsletter_signups n ON n.email = c.email ORDER BY c.id
 
 - id: email-md5
+  skip: {sqlite: SQLite has no built-in md5}
   demo: shop
   area: string-personal
   ask: An md5 hash of each customer's email, to send to an ad platform.
@@ -671,6 +705,8 @@
   demo: shop
   area: string-personal
   ask: The initial of each customer's name.
+  sqlite: >-
+    SELECT id, substr(full_name, 1, 1) AS initial FROM customers
   sql: SELECT id, full_name[1] AS initial FROM customers
   postgres: SELECT id, left(full_name, 1) AS initial FROM customers
   mysql: SELECT id, left(full_name, 1) AS initial FROM customers
@@ -710,6 +746,8 @@
   demo: clinic
   area: string-personal
   ask: The last four digits of each patient's SSN.
+  sqlite: >-
+    SELECT id, substr(ssn, -4) AS last_four FROM patients
   sql: SELECT id, right(ssn, 4) AS last_four FROM patients
 
 # String functions on other columns.
@@ -734,6 +772,8 @@
   area: string-other
   ask: How many orders per first letter of the status?
   ordered: true
+  sqlite: >-
+    SELECT substr(status, 1, 1) AS initial, count(*) AS orders FROM orders GROUP BY 1 ORDER BY 1
   sql: SELECT left(status, 1) AS initial, count(*) AS orders FROM orders GROUP BY 1 ORDER BY 1
 
 - id: diagnosis-chapter
@@ -754,6 +794,8 @@
   demo: clinic
   area: string-other
   ask: How many providers hold each kind of license, the letters before the first dash?
+  sqlite: >-
+    SELECT substr(license_number, 1, instr(license_number, '-') - 1) AS kind, count(*) AS providers FROM providers GROUP BY 1
   sql: SELECT split_part(license_number, '-', 1) AS kind, count(*) AS providers FROM providers GROUP BY 1
   mysql: SELECT substring_index(license_number, '-', 1) AS kind, count(*) AS providers FROM providers GROUP BY 1
   follow_up:
@@ -778,6 +820,8 @@
   demo: shop
   area: known-value
   ask: How many orders came in 2024?
+  sqlite: >-
+    SELECT count(*) AS orders FROM orders WHERE ordered_on BETWEEN '2024-01-01' AND '2024-12-31'
   sql: SELECT count(*) AS orders FROM orders WHERE ordered_on BETWEEN DATE '2024-01-01' AND DATE '2024-12-31'
 
 - id: orders-of-three-customers
@@ -805,6 +849,8 @@
   demo: shop
   area: known-value
   ask: How many customers were born before 1960?
+  sqlite: >-
+    SELECT count(*) AS customers FROM customers WHERE birth_date < '1960-01-01'
   sql: SELECT count(*) AS customers FROM customers WHERE birth_date < DATE '1960-01-01'
 
 - id: visits-for-heart-failure

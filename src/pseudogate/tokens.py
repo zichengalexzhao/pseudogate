@@ -51,6 +51,7 @@ _BLOCK = 64  # SHA-256 block size in bytes, fixed by RFC 2104
 # parameters, BigQuery and MySQL named ones. MySQL's driver takes only positional %s
 # parameters, so the MySQL backend swaps each name for one (backends.bind_mysql).
 _PARAMS = {
+    "sqlite": (),
     "duckdb": ("$1", "$2"),
     "postgres": ("$1", "$2"),
     "bigquery": ("@pseudogate_ipad", "@pseudogate_opad"),
@@ -146,7 +147,7 @@ def hashed_text_sql(value: exp.Expression, dialect: str, column_type: str = "") 
     behind a token. ``column_type`` is the stored type as the catalog names it."""
     if dialect == "duckdb":
         return _cast(value, "VARCHAR", dialect)
-    if dialect == "postgres":
+    if dialect in ("postgres", "sqlite"):
         return _cast(value, "TEXT", dialect)
     if dialect == "bigquery":
         if column_type.upper() == "BYTES":
@@ -167,6 +168,8 @@ def token_sql(value: exp.Expression, kind: str, dialect: str, column_type: str =
     """SQL that turns ``value`` into its token inside the database. ``column_type`` is the stored
     type as the catalog names it; BigQuery and MySQL hash some types' bytes or JSON form instead."""
     kind = check_kind(kind)
+    if dialect == "sqlite":
+        return _fn("pseudogate_token", exp.Literal.string(kind), value)
     ipad, opad = _param(dialect, 0), _param(dialect, 1)
     prefix = exp.Literal.string(f"{kind}_")
     digits = exp.Literal.number(TOKEN_HEX_DIGITS)

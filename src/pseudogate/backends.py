@@ -298,7 +298,17 @@ def _sample_sql(
             cell = exp.cast(cell, exp.DataType.build("text"))
         cells.append(cell)
     if cell_chars:
-        cells = [exp.Substring(this=c, start=exp.Literal.number(1), length=exp.Literal.number(cell_chars)) for c in cells]
+        def clipped(c):
+            piece = exp.Substring(this=c.copy(), start=exp.Literal.number(1), length=exp.Literal.number(cell_chars))
+            if dialect != "sqlite":
+                return piece
+            # SQLite substr(number, ...) produces text. Preserve the original
+            # storage class so the value scanner cannot mistake numbers for identifiers.
+            storage = exp.Anonymous(this="typeof", expressions=[c.copy()])
+            text = exp.In(this=storage, expressions=[exp.Literal.string(t) for t in ("text", "blob")])
+            return exp.Case().when(text, piece).else_(c)
+
+        cells = [clipped(c) for c in cells]
     seed = zlib.crc32(f"{table.schema}\0{table.name}".encode()) if spread and not newest else None
     query = exp.select(*cells)
     ref = exp.Table(this=exp.to_identifier(table.name, quoted=True), db=exp.to_identifier(table.schema, quoted=True))
@@ -330,7 +340,10 @@ def _spread_sample_sql(query: exp.Select, rows: int, dialect: str, seed: int) ->
     names = [f"cell_{i}" for i in range(len(query.expressions))]
     query.set("expressions", [exp.alias_(cell, name) for cell, name in zip(query.expressions, names)])
     cells = ", ".join(names)
-    if dialect == "postgres":
+    if dialect == "sqlite":
+        key = f"pseudogate_sample({cells})"
+        priority = f"pseudogate_sample(sample_key, occurrence, {seed})"
+    elif dialect == "postgres":
         key = f'CAST(ROW({cells}) AS TEXT) COLLATE "C"'
         priority = f"pg_catalog.hashtextextended(sample_key || ':' || occurrence, {seed})"
     elif dialect == "mysql":

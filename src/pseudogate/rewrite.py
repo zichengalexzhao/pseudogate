@@ -36,7 +36,7 @@ from .refusal import Refused
 from .search import SearchWords
 from .tokens import TOKEN_HEX_DIGITS, TOKEN_PATTERN, TokenKey, key_params, token_sql
 
-DIALECT_NAMES = {"duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery", "mysql": "MySQL"}
+DIALECT_NAMES = {"sqlite": "SQLite", "duckdb": "DuckDB", "postgres": "Postgres", "bigquery": "BigQuery", "mysql": "MySQL"}
 # A keyword search on cleaned text runs as two queries (gateway.py), and the
 # second becomes a test of the column's md5 digest against a list of digests, never written into
 # the SQL by the rewrite. The list always holds the empty string, which no digest equals, so the
@@ -60,6 +60,8 @@ _DIGEST_TESTS = {
 # its arguments, or the clock: none reads a file, a setting, another table, a sequence or
 # the network.
 DEFAULT_ALLOWED_FUNCTIONS = {
+    "sqlite": frozenset({"date", "datetime", "time", "julianday", "unixepoch", "strftime", "typeof",
+                         "total", "json_extract", "json_valid", "json_array_length", "group_concat"}),
     "duckdb": frozenset({
         "age", "arbitrary", "bar", "bit_count", "century", "count_star", "current_localtime",
         "damerau_levenshtein", "date_part", "date_sub", "datepart", "datesub", "element_at",
@@ -669,10 +671,15 @@ def _search_read(
 def _digest_test(search: phi_rules.Search, parameter: str, dialect: str) -> exp.Expression:
     """The test that takes the place of ``search``: the digest of its column is among the digests
     bound as ``parameter``, $3 or a name, or for NOT LIKE and NOT ILIKE is not."""
-    test = sqlglot.parse_one(_DIGEST_TESTS[dialect], read=dialect)
     column = search.node.this
     while isinstance(column, exp.Paren):
         column = column.this
+    if dialect == "sqlite":
+        test = exp.Anonymous(this="pseudogate_match", expressions=[
+            digest_sql(column, dialect), exp.Placeholder(this=parameter),
+        ])
+        return exp.Paren(this=exp.Not(this=test) if search.negated else test)
+    test = sqlglot.parse_one(_DIGEST_TESTS[dialect], read=dialect)
     test.set("this", digest_sql(column, dialect))
     marker = parameter if parameter.startswith("$") else ("@" if dialect == "bigquery" else ":") + parameter
     test.find(exp.Placeholder, exp.Parameter).replace(exp.maybe_parse(marker, dialect=dialect))
@@ -1339,7 +1346,7 @@ def _token_subquery(
             continue
         ref = exp.column(column.name, quoted=True)
         if birth_cutoff is not None and column.change != phi_rules.FAKE:
-            changed = phi_rules.column_sql(column, ref, birth_cutoff)
+            changed = phi_rules.column_sql(column, ref, birth_cutoff, dialect)
             if changed is not None:
                 projection.append(changed if changed is ref else exp.alias_(changed, column.name, quoted=True))
         elif column.kind:

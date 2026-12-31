@@ -88,6 +88,7 @@ def _config_from_env() -> str | None:
 def _add_source_options(parser: argparse.ArgumentParser) -> None:
     # Not required: without one, the database comes from PSEUDOGATE_SOURCE.
     source = parser.add_mutually_exclusive_group()
+    source.add_argument("--sqlite", metavar="PATH", help="SQLite database file (opened read-only)")
     source.add_argument("--duckdb", metavar="PATH", help="DuckDB database file (opened read-only)")
     source.add_argument(
         "--postgres",
@@ -191,6 +192,7 @@ def parse_args(argv: list[str] | None, *, check: bool = False) -> argparse.Names
             description="MCP server that gives AI agents read-only SQL access with personal data "
             "returned as stable tokens computed in the database. "
             f"Without a database option it reads {SOURCE_ENV}: {SOURCE_FORMS}. "
+            "Run `pseudogate agent --help` for terminal JSON queries. "
             "Run `pseudogate setup --help` for the local status page, `pseudogate check --help` to check in the terminal, "
             "`pseudogate install --help` to write a user-level client entry, "
             "`pseudogate serve-http --help` to serve it over HTTP with sign-in, "
@@ -386,6 +388,7 @@ def parse_check_env_args(argv: list[str]) -> argparse.Namespace:
         "database credential found counts. Prints where each one is, never its value. Exit code 1 means one was found.",
     )
     source = parser.add_mutually_exclusive_group()
+    source.add_argument("--sqlite", metavar="PATH", help="SQLite database file (opened read-only)")
     source.add_argument("--duckdb", metavar="PATH", help="the DuckDB file pseudogate serves")
     source.add_argument("--postgres", metavar="DSN", help="the connection string pseudogate uses")
     source.add_argument("--mysql", metavar="URL", help="the MySQL or MariaDB URL pseudogate uses")
@@ -395,7 +398,7 @@ def parse_check_env_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _source(args: argparse.Namespace) -> tuple[str | None, str | None]:
-    for name in ("duckdb", "postgres", "mysql", "bigquery"):
+    for name in ("duckdb", "sqlite", "postgres", "mysql", "bigquery"):
         # An empty --postgres connects with libpq's variables alone.
         if getattr(args, name, None) is not None:
             return name, getattr(args, name)
@@ -968,7 +971,7 @@ def _check_credentials(report: Report, args, source: Source, environ, folder: Pa
     kind, target = _source(args)
     if kind is None:  # the demo failed before its file was made; it has no credentials
         return
-    if kind == "duckdb" and not Path(target).exists():  # the database line says so; no agent can open a missing file
+    if kind in ("duckdb", "sqlite") and not Path(target).exists():  # the database line says so; no agent can open a missing file
         return
     found = credentials.check(kind, target, environ, folder, home, agent_shell=False)
     for finding in found:
@@ -977,6 +980,9 @@ def _check_credentials(report: Report, args, source: Source, environ, folder: Pa
                    where=finding.where,
                    fix="Keep the database and its credentials outside the agent’s reach. See Credential check in the README.")
     if found:
+        return
+    if kind == "sqlite":
+        report.add("ok", "credentials", "the SQLite file is outside this folder")
         return
     if kind == "duckdb":
         report.add("ok", "credentials", "the DuckDB file is outside this folder, so an agent working here does not find it")
@@ -1089,7 +1095,11 @@ def _prepare(
         settings.query_timeout = query_seconds(args.query_timeout, "--query-timeout")
     schemas = args.schema or settings.schemas
 
-    if args.duckdb is not None:
+    if getattr(args, "sqlite", None) is not None:
+        from .sqlite_backend import SQLiteBackend
+
+        backend = SQLiteBackend(args.sqlite, timeout=settings.query_timeout)
+    elif args.duckdb is not None:
         from .backends import DuckDBBackend
 
         backend = DuckDBBackend(args.duckdb, timeout=settings.query_timeout)
@@ -1276,7 +1286,7 @@ def _refresh(
     DuckDB has none: no other process can change a file pseudogate holds open. Its rules are
     the ones _prepare applied at startup.
     """
-    if settings.refresh_minutes == 0 or gateway.backend.dialect == "duckdb":
+    if settings.refresh_minutes == 0 or gateway.backend.dialect in ("duckdb", "sqlite"):
         return None
     manifest = args.dbt_manifest or settings.dbt_manifest
     rules = Rules(
@@ -1404,6 +1414,15 @@ def _detected_path(args: argparse.Namespace) -> Path:
         return Path(args.detected_file)
     if args.demo:
         return Path(args.duckdb).parent / SAVED_FILE  # the demo's scratch folder, removed at exit
+    if getattr(args, "sqlite", None) is not None:
+        # Two databases in one working directory can have identical column
+        # names and completely different values. Keep scan decisions separate.
+        cached = _cached_detected_file(args)
+        try:
+            cached.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass  # ValueScan can still run without a writable cache.
+        return cached
     return Path(args.config).parent / SAVED_FILE if args.config else _default_detected_file(args)
 
 
@@ -1427,7 +1446,9 @@ def _default_detected_file(args: argparse.Namespace) -> Path:
 def _cached_detected_file(args: argparse.Namespace) -> Path:
     """The database's file in the user's cache folder. Its name is a hash of the source, so a
     DSN's password never appears in a path."""
-    if args.duckdb is not None:
+    if getattr(args, "sqlite", None) is not None:
+        source = "sqlite:" + str(Path(args.sqlite).resolve())
+    elif args.duckdb is not None:
         source = str(Path(args.duckdb).resolve())
     elif args.postgres is not None:
         # Connecting with libpq's variables alone: they say which database it is.
@@ -1449,7 +1470,7 @@ def _reveal_detected_file(args: argparse.Namespace) -> Path:
     server started in an unwritable folder, as Claude Desktop starts it in /, saved to the cache
     folder; so reveal reads the cache folder's file when its own folder has none.
     """
-    if args.detected_file or args.demo or args.config:
+    if args.detected_file or args.demo or args.config or getattr(args, "sqlite", None) is not None:
         return _detected_path(args)
     here = Path.cwd() / SAVED_FILE
     if here.exists():
@@ -1870,12 +1891,22 @@ def main(argv: list[str] | None = None) -> None:
     # cannot redirect a child process's output, a line that has nothing to do with pseudogate.
     logging.getLogger("torch.distributed.elastic.multiprocessing.redirects").setLevel(logging.ERROR)
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "agent":
+        from .agent_cli import run
+
+        raise SystemExit(run(argv[1:], sys.stdin, sys.stdout))
     if argv and argv[0] == "install":
         from .install import InstallError, parse_install_args, run_install
 
         try:
             code = run_install(parse_install_args(argv[1:]), os.environ, Path.cwd(), Path.home())
         except InstallError as error:
+            if "--json" in argv:
+                import json
+
+                print(json.dumps({"ok": False, "error": {"code": "install", "message": str(error),
+                                                         "next": "Run pseudogate install --help."}}))
+                raise SystemExit(2) from None
             logger.error("%s", error)
             raise SystemExit(2) from None
         raise SystemExit(code)

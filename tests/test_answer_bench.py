@@ -127,3 +127,10 @@ def test_the_committed_baseline_holds_every_listed_query_on_duckdb():
     baseline = json.loads(run.BASELINE.read_text(encoding="utf-8"))
     assert set(baseline["duckdb"]) == listed
     assert CHANGED not in baseline["duckdb"].values()
+
+
+def test_sqlite_baseline_has_all_portable_questions():
+    baseline = json.loads((Path(__file__).parents[1] / "bench/answers/baseline.json").read_text())
+    portable = {q.id for q in run.load_queries() if q.sql_for("sqlite")}
+    assert set(baseline["sqlite"]) == portable
+    assert CHANGED not in baseline["sqlite"].values()
