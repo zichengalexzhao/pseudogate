@@ -243,6 +243,8 @@ class Rewritten:
     # answers only in groups. The first may report a failed group check instead of a count.
     group_counts: tuple[group_rules.Count, ...] = ()
     group_sort_width: int = 0
+    # Older DuckDB releases rename repeated labels on parameterized relations.
+    output_names: tuple[str, ...] = ()
 
     def params(self, key: TokenKey) -> list | None:
         """The bind parameters for ``sql`` on DuckDB or Postgres, or None when it takes none."""
@@ -440,6 +442,8 @@ def rewrite(
         )
     return Rewritten(
         sql=grouped_sql()[0] if swaps else log_sql,
+        output_names=tuple(c.alias or (c.name if isinstance(c, exp.Column) else "") for c in tree.selects)
+        if dialect == "duckdb" and (uses_key or searches) and not marked else (),
         tables=unique,
         uses_key=uses_key,
         text_columns=text_columns,

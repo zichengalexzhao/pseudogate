@@ -463,7 +463,15 @@ class DuckDBBackend:
         with self._lock:
             try:
                 with self._query_scope(deadline):
-                    return self._fetch_result(self._con, query.sql, params, max_rows)
+                    result = self._fetch_result(self._con, query.sql, params, max_rows)
+                    # Only undo driver suffixes when the select list maps one-to-one.
+                    # A real alias like x_1 must survive alongside two columns named x.
+                    if len(query.output_names) == len(result.columns):
+                        for i, name in enumerate(query.output_names):
+                            label = result.columns[i]
+                            if name and label.startswith(name + "_") and label[len(name) + 1:].isdigit():
+                                result.columns[i] = name
+                    return result
             except self._duckdb.Error as error:
                 if deadline.fired:
                     raise QueryTimeout(self.timeout) from None

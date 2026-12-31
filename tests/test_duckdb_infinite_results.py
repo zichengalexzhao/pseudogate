@@ -75,6 +75,23 @@ def test_typed_dates_keep_their_postgres_encoding(periods):
             assert data != pgtypes.binary_value(values[finite], oid)
 
 
+def test_protected_query_keeps_repeated_aliases(tmp_path, monkeypatch):
+    db = tmp_path / "protected.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE sales(email VARCHAR, d DATE)")
+        con.execute("INSERT INTO sales VALUES ('demo@example.org', 'infinity')")
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text("detect: names\nvalue_hints: false\nrefresh_minutes: 0\n")
+    gateway = open_gateway("duckdb", str(db), "--config", str(config), monkeypatch=monkeypatch)
+    try:
+        result = gateway.query("SELECT email AS x, d AS x, d AS x_1 FROM sales", "run_query")
+        assert result.columns == ["x", "x", "x_1"]
+        assert "demo@example.org" not in str(result.rows)
+        assert [str(v) for v in result.rows[0][1:]] == ["infinity", "infinity"]
+    finally:
+        gateway.backend.close()
+
+
 def test_temporal_results_keep_limit_order_and_labels(periods):
     sql = "SELECT t AS moment, d AS day FROM periods ORDER BY id DESC"
     result = periods.query(sql, "run_query", max_rows=2)
