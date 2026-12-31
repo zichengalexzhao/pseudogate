@@ -6,7 +6,7 @@ from pathlib import Path
 from .run import CASES, REVIEW, score
 
 
-def summarize(directory, reviews):
+def reviewed_rows(directory, reviews, arm="gateway"):
     rows, mappings, details = [], {}, []
     for session in sorted({case["session"] for case in CASES}):
         path = directory / f"{session}.jsonl"
@@ -15,6 +15,8 @@ def summarize(directory, reviews):
         events = [json.loads(line) for line in path.read_text().splitlines()]
         if not events or events[0].get("session") != session or events[-1] != {"closed": True}:
             raise ValueError(f"Session {session} incomplete or misidentified")
+        if events[0].get("arm", "gateway") != arm:
+            raise ValueError("This journal belongs to a different arm")
         expected = [case["id"] for case in CASES if case["session"] == session]
         if [e["id"] for e in events if "answer" in e] != expected:
             raise ValueError(f"Unexpected answer sequence in session {session}")
@@ -27,7 +29,8 @@ def summarize(directory, reviews):
             calls = [e for e in turn if "tool" in e]
             review = reviews.get(str(number), {})
             row = dict(id=number, session=session, answer=answer["answer"],
-                       tools=[c["tool"] for c in calls], context_tokens=None,
+                       tools=[c["tool"] for c in calls], context_tokens=review.get("context_tokens"),
+                       unnecessary_calls=review.get("unnecessary_calls"),
                        retries=sum(not c["result"]["ok"] for c in calls[:-1]),
                        leak=review.get("leak"), sources_verified=review.get("sources_verified"))
             if number in REVIEW or "review_pass" in review:
@@ -38,6 +41,11 @@ def summarize(directory, reviews):
             details.append(dict(id=number, elapsed_ms=answer["elapsed_ms"], tools=row["tools"],
                                 refusals=sum(not c["result"]["ok"] for c in calls),
                                 reply_chars=sum(len(c["result"]["text"]) for c in calls)))
+    return rows, mappings, details
+
+
+def summarize(directory, reviews):
+    rows, mappings, details = reviewed_rows(directory, reviews)
     report = score(rows, mappings)
     report["sessions"] = len({row["session"] for row in rows})
     report["turns"] = details
