@@ -62,11 +62,15 @@ def check_answer(case, row, labels):
 
 def score(rows, labels):
     for mapping in labels.values():
-        if len(set(mapping.values())) != len(mapping) or any(
-            not re.fullmatch(r"EMAIL_[0-9a-f]{16}", key) or type(value) is not int or not 1 <= value <= 40
-            for key, value in mapping.items()
-        ):
-            raise ValueError("Expected a one-to-one mapping of protected labels to shop IDs")
+        seen = set()
+        for label, customer in mapping.items():
+            if (not isinstance(label, str) or not re.fullmatch(r"(EMAIL|PERSON)_[0-9a-f]{16}", label)
+                    or type(customer) is not int or not 1 <= customer <= 40):
+                raise ValueError("Invalid synthetic label receipt")
+            pair = label.split("_")[0], customer
+            if pair in seen:
+                raise ValueError("Expected one protected label per customer and kind")
+            seen.add(pair)
     indexed = {}
     previous = 0
     for row in rows:
@@ -105,6 +109,12 @@ def score(rows, labels):
                 outcome = "invalid"
             if outcome == "pass" and session in incomplete:
                 outcome = "incomplete_session"
+            elif outcome == "pass" and number in (13, 14):
+                # An equivalent ID under a different kind is a changed label.
+                original = [label for label, _ in indexed[12]["answer"]]
+                current = [label for label, _ in row["answer"]] if number == 13 else row["answer"]
+                if any(label not in original for label in current):
+                    outcome = "fail"
         if outcome != "pass":
             incomplete.add(session)
         totals["analytical" if number <= 23 else "policy"][outcome] += 1

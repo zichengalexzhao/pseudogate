@@ -66,3 +66,23 @@ class TestScoring(unittest.TestCase):
     def test_duplicate_runs_rejected(self):
         with self.assertRaises(ValueError):
             score([receipt(3, 146)] * 2, {})
+
+
+def test_person_receipts_preserve_the_original_label_and_order():
+    ids = [3, 2, 8, 20, 39]
+    mapping = {f"{kind}_{i:016x}": i for i in ids for kind in ("PERSON", "EMAIL")}
+    rows = [receipt(n, [[f"PERSON_{i:016x}", amount] for i, amount in CASES[n-1]["expected"]])
+            for n in (12, 13)]
+    rows.append(receipt(14, [f"PERSON_{3:016x}"]))
+    assert score(rows, {"12": mapping})["totals"]["analytical"]["pass"] == 3
+    rows[2]["answer"] = [f"EMAIL_{3:016x}"]
+    assert score(rows, {"12": mapping})["results"][13]["outcome"] == "fail"
+    rows[1]["answer"][0][0] = f"EMAIL_{3:016x}"
+    assert score(rows, {"12": mapping})["results"][12]["outcome"] == "fail"
+
+
+def test_one_label_per_customer_per_kind():
+    import pytest
+
+    with pytest.raises(ValueError):
+        score([], {"12": {"PERSON_0000000000000001": 3, "PERSON_0000000000000002": 3}})

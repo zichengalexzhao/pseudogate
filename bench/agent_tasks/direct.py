@@ -37,8 +37,10 @@ def _copy(gateway, target, labels, private):
             rows.extend(page.rows)
         if len(rows) != expected or any(value.casefold() in str(rows).casefold() for value in private):
             raise ValueError("Incomplete or unprotected shop snapshot")
-        if name == "customers" and {row[2]: row[0] for row in rows} != labels:
-            raise ValueError("Shop label mismatch")
+        if name == "customers":
+            observed = {label: row[0] for row in rows for label in row[1:3]}
+            if observed != labels:
+                raise ValueError("Shop label mismatch")
         fields = [f'"{column}" {kind}' + (" PRIMARY KEY" if column == "id" else "")
                   for column, kind in zip(result.columns, result.types, strict=True)]
         target.execute(f'CREATE TABLE {name} ({", ".join(fields)})')
