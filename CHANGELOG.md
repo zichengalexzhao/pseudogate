@@ -5,9 +5,11 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-31
+
 ### Added
 
-- The owner can add `customers.email: domain` under `parts:` to serve `email_domain` beside the unchanged email token. The part holds the lowercase domain of a valid address, `other` for a domain fewer than `parts_min_rows` distinct normalized addresses share (5 by default), or `NULL` for a missing or malformed address. The database counts addresses over the whole table version in the same statement as the result. A comparison against an absent or small domain is refused with `small-domain`; agents can compare with `other` to count small domains together. `SELECT *` leaves the part out, and PHI mode never serves it. When it is off, `schema` marks each eligible email token column `part-off:<column>_domain` and shows the owner how to turn it on. BigQuery refuses domain reads on external tables or when their source is sampled; an unrelated sampled table still works. See the README's A year, 3-digit ZIP or email domain beside a token section.
+- The owner can add `customers.email: domain` under `parts:` to serve `email_domain` beside the unchanged email token. The part holds the lowercase domain of a valid address, `other` for a domain fewer than `parts_min_rows` distinct normalized addresses share (5 by default), or `NULL` for a missing or malformed address. The database counts addresses over the whole table version in the same statement as the result. Direct equality checks against absent or small domains return `small-domain`. Complex expressions can return no matches instead. Agents can compare with `other` to count small domains together. `SELECT *` leaves the part out, and PHI mode never serves it. When it is off, `schema` marks each eligible email token column `part-off:<column>_domain` and shows the owner how to turn it on. BigQuery refuses domain reads on external tables or when their source is sampled; an unrelated sampled table still works. See the README's A year, 3-digit ZIP or email domain beside a token section.
 
 ### Fixed
 
