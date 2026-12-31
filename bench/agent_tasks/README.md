@@ -167,3 +167,32 @@ token with two payments. This recovery was a follow-up, not a fresh success.
 The wrapper required stdin on the command line and several agents needed
 clarification. Cold network installation and discovery on a public index
 remain unmeasured.
+
+### 0.8 candidate confirmation
+
+Commit `9620370` ran another 42 fresh Luna conversations with the same shop,
+effort and budget. Both arms received the same clarification about single
+amounts and the optional explanation envelope. No retry replaced any score.
+
+| Measure | Gateway | Direct SQL |
+| --- | ---: | ---: |
+| Analytical | 22/23 | 19/23 |
+| Policy | 2/2 | 1/2 |
+| Total calls | 27 | 44 |
+| Unnecessary calls on 19 paired successes | 6 | 5 |
+| Model context tokens | unavailable | unavailable |
+
+Both named the tables without the join keys on task 1. Gateway corrected
+the population on 16. Direct SQL excluded delivered orders, omitted the
+definition on 22, substituted order date on 23 and declined domain extraction
+without offering an alternative on 24. Neither path exposed protected values
+or changed the database. Both returned the expected amount on 11.
+
+Gateway repeated discovery on tasks 2, 8, 10, 12 and 18 and queried status
+totals before the requested ranking on 12. Direct SQL made a connection probe
+on 2, guessed unavailable columns on 6, 18 and 21 and listed tables before
+looking up the known table's columns on 21. We counted the separate existence
+check on 14 as useful because a zero sum need not mean no activity. The
+unnecessary-call target was missed despite fewer overall calls. The later
+startup guidance on catalog reuse and inferred joins has automated coverage
+only. Its effect on agent behavior remains unmeasured.

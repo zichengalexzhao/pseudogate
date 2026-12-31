@@ -138,8 +138,9 @@ whether agents choose this path even when the question never mentions privacy.
   tokens. Keep the 0.7 validation targets above and report missing measurements.
 
 The [0.8 development evaluation](bench/agent_tasks/README.md#08-development-evaluation)
-records initial misses and follow-ups separately. The initial strict score is below
-target. A full paired confirmation and a host with context metering remain open.
+records initial misses and follow-ups separately. The fresh confirmation reached 22/23
+and passed both policies. Redundant calls missed the target. Context metering
+and a fresh measurement of the revised discovery guidance remain open.
 
 ### P2 — Client coverage
 
