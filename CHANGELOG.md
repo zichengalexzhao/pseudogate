@@ -7,6 +7,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Fixed
 
+- Postgres top-level queries can select groupable columns while grouping by the table's complete primary key, including alongside a joined aggregate. Pseudogate keeps the masking projection and checks the key against Postgres. The editor's executed SQL shape reflects the expanded grouping. Columns PostgreSQL cannot group, such as plain `json`, remain unsupported in this form.
 - Fresh value scans pick repeatable spread samples on DuckDB, Postgres, MySQL and MariaDB, so unchanged data no longer gets different labels and query refusals just because the sampled rows changed between starts.
 - Refusals for a minimum or maximum, digest, or case change on a token column explain why the stored value is not used and what a separate token query can return instead. The original query still does not run; whole-token queries do not return a stored extremum, digest or changed name.
 - `serve-pg` respects bound FETCH counts, resolves nested aliases locally and reports conflicting parameter types. DuckDB numeric binds preserve decimal precision across scientific notation, binary parameters and mixed-scale arrays.

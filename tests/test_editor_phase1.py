@@ -744,6 +744,25 @@ def test_phase1_reports_the_person_column_its_group_count_reads(phase1, phase1_p
     assert f"| {CUSTOMER_COUNT} |" in read["reply"]["text"]
 
 
+def test_phase1_receipt_reports_expanded_primary_key_grouping(phase1, phase1_postgres, tmp_path):
+    audit = tmp_path / "receipts.jsonl"
+    with _open_phase1(phase1, receipt_log=audit) as session:
+        read = session.run_query(
+            "SELECT id, email FROM customers WHERE id = 1 GROUP BY id ORDER BY id", action_id=_action(),
+        )
+    receipt = read["receipt"]
+    persisted, = _audit_rows(audit)
+    assert persisted == {"kind": "protected_read", "link": read["link"], "receipt": receipt}
+    assert expected_token("EMAIL", "ana.farah@example.com") in read["reply"]["text"]
+    assert receipt["row_count"] == {"state": "available", "value": 1}
+    requested = receipt["requested_sql"]["value"]
+    executed, = receipt["executed_sql"]["value"]
+    print(f"Requested: {requested}\nReturned: {executed}\nPersisted: {persisted['receipt']['executed_sql']['value'][0]}")
+    assert requested.split(" GROUP BY ")[1].split(" ORDER BY ")[0] == "?"
+    assert executed.split(" GROUP BY ")[1].split(" ORDER BY ")[0] == "? , ? . ?"
+    assert "email" not in executed and "customers" not in executed
+
+
 _CANARY = "CANARY_R7X42"
 
 
