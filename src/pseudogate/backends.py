@@ -77,7 +77,7 @@ class UnsafeRoleError(RuntimeError):
 
 
 class DatabaseError(Exception):
-    """The database rejected a query; the message is the database's own, except a QueryTimeout's.
+    """A failed database operation, with a message from the database or pseudogate.
 
     ``type_error`` is True when the database could not apply a function, operator,
     comparison or cast to a value of the type it was given, such as year() on text.
@@ -98,6 +98,10 @@ class DatabaseError(Exception):
         self.type_error = type_error
         self.missing_column = missing_column
         self.editor_code = editor_code
+
+
+class RewordedDatabaseError(DatabaseError):
+    """Fixed wording from pseudogate that contains no part of the database's message text."""
 
 
 class PostgresLimitsError(DatabaseError):
@@ -1472,13 +1476,17 @@ class MySQLBackend:
             missing = MissingColumn(found["name"], found["qualifier"])
         message = MYSQL_QUOTED_SQL.sub("", message).strip()
         if MYSQL_PAD_TEXT.search(message):
-            message = (
-                f"{self.product} error {code} (details withheld because they quote the SQL that computes "
-                "tokens). Token columns hold text, so a cast or arithmetic on one is a likely cause."
+            notice = (
+                "(details withheld because they quote the SQL that computes tokens). "
+                "Token columns hold text, so a cast or arithmetic on one is a likely cause."
             )
         elif MYSQL_DIGEST_TEXT.search(message):
-            message = f"{self.product} error {code} (details withheld because they quote the SQL of a keyword search)."
-        return DatabaseError(message, missing_column=missing)
+            notice = "(details withheld because they quote the SQL of a keyword search)."
+        else:
+            return DatabaseError(message, missing_column=missing)
+        # A driver error with no numeric code can have message text as its first argument.
+        number = f" {code}" if type(code) is int else ""
+        return RewordedDatabaseError(f"{self.product} error{number} {notice}", missing_column=missing)
 
     def close(self) -> None:
         self.end_hints()
