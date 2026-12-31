@@ -56,3 +56,22 @@ def test_session_does_not_reuse_customer_labels():
             return token
 
     assert anyio.run(get_label) != anyio.run(get_label)
+
+
+def test_preview_refusal_offers_a_different_metric_without_losing_filters():
+    async def check():
+        async with shop() as (call, _, _):
+            preview = "SELECT split_part(email, '@', 2) FROM customers"
+            result = await call("run_query", {"sql": preview})
+            assert not result["ok"] and "different metric" in result["text"]
+            assert "whole email addresses" in result["text"]
+            sql = result["text"].split("across the table: ")[1]
+            count = await call("run_query", {"sql": sql})
+            assert count["ok"] and rows(count["text"]) == [["40"]]
+            for request in (preview + " WHERE city = 'Example'", preview + " LIMIT 1",
+                            preview + " JOIN orders ON customers.id = orders.customer_id",
+                            "SELECT email, LEFT(email, 2) FROM customers"):
+                refused = await call("run_query", {"sql": request})
+                assert not refused["ok"] and "across the table:" not in refused["text"]
+
+    anyio.run(check)

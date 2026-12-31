@@ -112,7 +112,7 @@ def test_lookup_size_is_independent_of_unrelated_tables(monkeypatch):
     print(f"102 tables, reply characters: describe_table={len(local)}, list_tables={len(listing)}, schema={len(full)}")
 
 
-@pytest.mark.parametrize("extra, first", [(0, "schema"), (1, "list_tables")])
+@pytest.mark.parametrize("extra, first", [(0, "schema"), (1, "schema(search=")])
 def test_discovery_hint_uses_catalog_width_without_reading_rows(extra, first):
     columns = [Column(f"field_{i}", "INTEGER") for i in range(COMPACT_SCHEMA_COLUMNS + extra)]
     catalog = Catalog("postgres", [Table("main", "orders", columns)], ["main"])
@@ -129,3 +129,73 @@ def test_mixed_case_duckdb_reference_uses_catalog_folding():
     catalog = Catalog("duckdb", [orders, target], ["Main"])
     assert "ref -> Main.Customer.ID" in _table_keys(orders, catalog)
     assert Catalog("postgres", [target], ["Main"]).find_exact(("main", "customer")) is None
+
+
+def test_schema_search_matches_declared_keys_without_reads(monkeypatch):
+    catalog = shop()
+    parent, child = catalog.tables
+    parent.columns.append(Column("email", "VARCHAR", kind="EMAIL", description="private note"))
+    child.description = "internal note"
+    extra = [Table("main", f"archive_{i}", [Column(f"metric_{n}", "INTEGER") for n in range(20)])
+             for i in range(100)]
+    gateway = Gateway(None, Catalog("duckdb", catalog.tables + extra, ["main"]), TokenKey(b"k" * 32))
+    full = gateway.schema()
+    monkeypatch.setattr(gateway, "_hints", lambda *a: pytest.fail("read value hints"))
+
+    async def check():
+        async with Client(build_server(gateway)) as client:
+            result = await client.call_tool("schema", {"search": "CUSTOMER"})
+            assert not result.is_error
+            text = result.content[0].text
+            assert result.structured_content["result"] == text
+            assert EditorGateway(gateway).schema(search="CUSTOMER") == {"ok": True, "text": text}
+            assert "main.customers(" in text and "main.orders(" in text
+            assert "customer_id -> main.customers.id" in text and "email varchar token:EMAIL" in text
+            assert "archive" not in text and "note" not in text and "Sample rows" not in text
+            assert len(text) < len(full) / 10
+            pair = gateway.schema(["orders", "customer"])
+            assert pair.count("main.orders(") == pair.count("main.customers(") == 1
+            assert "customer_id -> main.customers.id" in pair and "archive" not in pair
+            assert "note" not in pair and "Sample rows" not in pair
+            print(f"102 tables, reply characters: schema={len(full)}, search={len(text)}")
+            assert (await client.call_tool("schema", {"offset": 1})).is_error
+
+    anyio.run(check)
+
+
+def test_search_pages_are_stable_and_wide_tables_are_marked():
+    tables = [Table("main", f"orders_{i}", [Column(f"field_{n}", "INTEGER") for n in range(11)])
+              for i in range(10)]
+    gateway = Gateway(None, Catalog("duckdb", tables[::-1], ["main"]), TokenKey(b"k" * 32))
+    first = gateway.schema("orders")
+    last = gateway.schema("orders", 8)
+    assert "offset=8" in first and "field_10" not in first and "1 more" in first
+    assert "offset=" not in last
+    for i in range(10):
+        assert (f"main.orders_{i}(" in first) == (i < 8)
+        assert (f"main.orders_{i}(" in last) == (i >= 8)
+    assert gateway.schema(["orders", "ORDERS", "field_1"]) == first
+    assert gateway.schema(["field_1", "orders"], 8) == last
+    assert "No more matches" in gateway.schema("orders", 10)
+    for terms in ([], ["orders", " "], ["orders", 1], ["x"] * 5, ["x" * 129]):
+        assert not EditorGateway(gateway).schema(search=terms)["ok"]
+    assert "No matching" in gateway.schema(".*")
+    assert "No matching" in gateway.schema("unseen") and "unseen" not in gateway.schema("unseen")
+    for args in [("   ",), ("x" * 129,), ("orders", -1), ("orders", True)]:
+        assert not EditorGateway(gateway).schema(*args)["ok"]
+
+
+@pytest.mark.parametrize("rule", ["hidden", "removed", "withheld"])
+def test_search_excludes_unavailable_columns_and_partial_keys(rule):
+    catalog = shop()
+    gateway = Gateway(None, catalog, TokenKey(b"k" * 32))
+    parent, child = catalog.tables
+    parent.columns[0].hidden = "name"
+    assert "main.customers" not in gateway.schema("orders")
+    if rule == "hidden":
+        child.columns[0].hidden = "name"
+    else:
+        child.columns[0].change = rule
+    assert "No matching" in gateway.schema("customer")
+    text = gateway.schema("orders")
+    assert "customer_id" not in text and "Primary key" not in text and "Foreign key" not in text

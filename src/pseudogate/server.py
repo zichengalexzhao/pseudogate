@@ -141,19 +141,20 @@ SelectSql = Annotated[
 ]
 
 LIST_TABLES_ROUTES = (
-    "No types, keys or rows. For a large catalog, narrow this list to relevant tables, then use "
-    "describe_table for keys, columns and samples."
+    "Use describe_table for keys, types and samples."
 )
 SCHEMA_ROUTES = (
-    "Use for joins or a small catalog. For one known table, describe_table adds sample rows."
+    "Search shows up to 8 matches per page with 10 visible fields each and declared keys. No notes or values."
 )
 FOLLOW_UP = (
-    "Reuse current schema details. Keep the requested cohort. Clarify ambiguous metrics or state filters. "
-    "If blocked, offer a supported alternative."
+    "Reuse current schema details. Try schema(search='order') or schema(search=['order','customer']) for joins. "
+    "For ambiguous metrics, ask which definition to use or state the filters with the answer. "
+    "Say which statuses count toward revenue. If categories are unknown, group by category to check them. "
+    "If blocked, offer a supported alternative. "
+    "Keep the requested cohort. For zero activity use LEFT JOIN, activity filters in ON and COALESCE for sums."
 )
 DESCRIBE_TABLE_ROUTES = (
-    "Includes known primary and foreign key columns. For more rows, filters, joins or "
-    "counts, use run_query. An unknown table name returns an error saying to call list_tables."
+    "Includes known primary and foreign key columns. Use run_query for joins and counts."
 )
 STORED_TEXT = (
     "A reply that holds text from a cleaned column, or a cell over 80 characters, opens with a line saying the "
@@ -197,7 +198,7 @@ def tool_descriptions(gateway: Gateway | None, *, http: bool = False) -> dict[st
     )
     if phi:
         return {
-            "schema": "Return every table you can read in one reply: its name, any table note, and each column's "
+            "schema": "Without search, return every table you can read in one reply: its name, any table note, and each column's "
             "name, type, token kind, what PHI mode does to it (a stand-in of that kind, a year, a birth year, an age, "
             "a 3-digit ZIP, removed, withheld or cleaned), "
             + ("whether a cleaned text column is searchable, " if searches else "")
@@ -228,7 +229,7 @@ def tool_descriptions(gateway: Gateway | None, *, http: bool = False) -> dict[st
             f"{STORED_TEXT} {REFUSALS} Table names, column names and what each comes back as come from schema.",
         }
     return {
-        "schema": "Return every table you can read in one reply: its name, any table note, and each column's "
+        "schema": "Without search, return every table you can read in one reply: its name, any table note, and each column's "
         "name, type, token kind, primary key and foreign key. A column that comes back as stored may add "
         f"values:a|b|c (up to {MAX_VALUES} short values) or range:first..last (dates and times). No sample rows. "
         "A column marked tokens-inside has personal data in the text replaced by tokens. "
@@ -337,10 +338,11 @@ def instructions(
     # so the compact call is named here, before the longer rules.
     route = "Start with schema."
     if large_catalog and dialect and not failed:
-        route = "Start with list_tables, then describe_table."
-    text = f"{opening} {route} {rules}\n\n{usage}"
+        route = "Start with schema(search=...) by name."
+    text = f"{opening} {route} {rules}\n\n"
     if not failed and (dialect or demo):
         text += f"{FOLLOW_UP}\n"
+    text += usage
     if not names_in_text and not phi:
         text += f"{NAMES_NEED_PRESIDIO}\n"
     if bool(dialect) if search is None else search:
@@ -460,8 +462,14 @@ def _gateway_tools(serving: Serving, *, http: bool = False) -> list[Tool]:
     """One registration for MCP and editor metadata; the editor need not construct a server."""
     descriptions = tool_descriptions(serving.gateway, http=http)
 
-    def schema() -> str:
-        return _call(serving, "schema")
+    def schema(
+        search: Annotated[
+            str | list[str],
+            Field(description="One to four literal table or column name fragments. Match any, e.g. ['order','customer']."),
+        ] = "",
+        offset: Annotated[int, Field(strict=True, description="Next offset for the same search.")] = 0,
+    ) -> str:
+        return _call(serving, "schema", search, offset)
 
     def list_tables() -> str:
         return _call(serving, "list_tables")
@@ -479,8 +487,8 @@ def _gateway_tools(serving: Serving, *, http: bool = False) -> list[Tool]:
     return tools
 
 
-def _editor_tool_specs(gateway: Gateway) -> list[dict]:
-    return [
+def _editor_tool_specs(gateway: Gateway, *, schema_search: bool) -> list[dict]:
+    specs = [
         ToolSpec(
             name=tool.name,
             title=tool.title,
@@ -491,6 +499,13 @@ def _editor_tool_specs(gateway: Gateway) -> list[dict]:
         ).model_dump(mode="json", by_alias=True, exclude_none=True)
         for tool in _gateway_tools(Serving(gateway, None))
     ]
+    if not schema_search:
+        # Studio v1 validates the exact set of arguments before starting a session.
+        schema = next(spec for spec in specs if spec["name"] == "schema")
+        schema["inputSchema"] = {"type": "object", "properties": {}}
+        schema["description"] = (schema["description"].replace("Without search, return", "Return")
+                                 .replace(SCHEMA_ROUTES, "For one known table, describe_table adds sample rows."))
+    return specs
 
 
 def http_app(gateway: Gateway, checker: TokenChecker, host: str, *, demo: str | None = None):
