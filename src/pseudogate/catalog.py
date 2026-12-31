@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 
 from sqlglot import exp
@@ -103,7 +104,11 @@ class Catalog:
     database: str = ""  # current database (DuckDB, Postgres) or project (BigQuery)
     _index: dict[tuple[str, str], Table] = field(default_factory=dict, repr=False)
 
+    _collisions: set[str] = field(init=False, repr=False)
+
     def __post_init__(self) -> None:
+        counts = Counter(t.display_name for t in self.tables)
+        self._collisions = {name for name, count in counts.items() if count > 1}
         self._index = {(self._fold(t.schema), self._fold(t.name)): t for t in self.tables}
 
     def _fold(self, stored_name: str) -> str:
@@ -137,18 +142,31 @@ class Catalog:
         """Whether a name written in SQL finds a schema or database name stored from the database."""
         return normalize(identifier, self.dialect) == self._fold(stored_name)
 
+    def discovery_name(self, table: Table) -> str:
+        """Quote separate identifiers only where joining them with a dot loses identity."""
+        if table.display_name in self._collisions:
+            return self.table_ref(table).sql(dialect=self.dialect)
+        return table.display_name
+
+    def ambiguous_names(self, label: str) -> list[str]:
+        if label not in self._collisions:
+            return []
+        return [self.discovery_name(t) for t in self.tables if t.display_name == label]
+
     def find(self, display_name: str) -> Table | None:
         """Look a table up by the name list_tables shows, or by its bare name when unique."""
-        for t in self.tables:
-            if t.display_name == display_name:
-                return t
+        if display_name in self._collisions:
+            return None
+        matches = [t for t in self.tables if self.discovery_name(t) == display_name]
+        if matches:
+            return matches[0] if len(matches) == 1 else None
         lowered = ascii_lower(display_name)
         for candidates in (
             [t for t in self.tables if ascii_lower(t.display_name) == lowered],
             [t for t in self.tables if ascii_lower(t.name) == lowered],
         ):
-            if len(candidates) == 1:
-                return candidates[0]
+            if candidates:
+                return candidates[0] if len(candidates) == 1 else None
         return None
 
     def find_exact(self, name: str | tuple[str, str]) -> Table | None:

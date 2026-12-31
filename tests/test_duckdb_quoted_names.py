@@ -50,3 +50,43 @@ def test_duckdb_describe_samples_the_exact_listed_table(shop_reports):
     assert table_rows(sample) == [["158.21"]]  # Order 1000's total in demo/shop.sql, not order 1001's.
     assert description.splitlines()[0] == WEST_REPORT
     assert [column[0] for column in table_rows(description)] == ["Order.Total"]
+
+
+@pytest.mark.parametrize("schemas", ['a, "a.b"', '"a.b", a'])
+def test_ambiguous_label_requires_exact_choice_before_sampling(tmp_path, monkeypatch, schemas):
+    import anyio
+    from mcp import Client
+    from pseudogate.server import build_server
+
+    db = tmp_path / "labels.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute('CREATE SCHEMA a')
+        con.execute('CREATE SCHEMA "a.b"')
+        con.execute("""CREATE TABLE a."b.c" AS SELECT 22 AS from_table_dot, 'east' AS region""")
+        con.execute("""CREATE TABLE "a.b".c AS SELECT 11 AS from_schema_dot, 'west' AS region""")
+    config = tmp_path / "pseudogate.yaml"
+    config.write_text(f"schemas: [{schemas}]\ndetect: names\nvalue_hints: true\nrefresh_minutes: 0\n")
+    gateway = open_gateway("duckdb", str(db), "--config", str(config), monkeypatch=monkeypatch)
+
+    async def check():
+        async with Client(build_server(gateway)) as client:
+            listing = (await client.call_tool("list_tables", {})).content[0].text
+            schema = (await client.call_tool("schema", {})).content[0].text
+            with monkeypatch.context() as patch:
+                patch.setattr(gateway.backend, "execute", lambda *a, **kw: pytest.fail("sampled ambiguous table"))
+                refusal = await client.call_tool("describe_table", {"table": "a.b.c"})
+                assert refusal.is_error and "ambiguous" in refusal.content[0].text
+            for label, bare, value in [('"a"."b.c"', "b.c", "22"), ('"a.b"."c"', "c", "11")]:
+                assert label in listing and label in schema and label in refusal.content[0].text
+                for choice in (label, bare):
+                    reply = await client.call_tool("describe_table", {"table": choice})
+                    assert not reply.is_error
+                    region = "east" if value == "22" else "west"
+                    assert table_rows(reply.content[0].text.partition("\n\n")[2]) == [[value, region]]
+                    line = next(line for line in schema.splitlines() if line.startswith(label + "("))
+                    assert f"values:{region}" in line
+
+    try:
+        anyio.run(check)
+    finally:
+        gateway.backend.close()

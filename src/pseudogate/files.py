@@ -211,7 +211,7 @@ class FilesBackend(DuckDBBackend):
         with self._hint_lock:
             try:
                 with self._hint_reader.query_scope(deadline):
-                    return self._hint_con.execute(sql).fetchmany(rows)
+                    return self._fetch_result(self._hint_con, sql, None, rows).rows
             except self._duckdb.Error as error:
                 if deadline.fired:
                     raise QueryTimeout(seconds) from None
