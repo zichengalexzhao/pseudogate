@@ -22,17 +22,17 @@ from .tokens import KEY_ENV
 
 SOURCE_ENV = "PSEUDOGATE_SOURCE"
 SOURCE_FORMS = (
-    "demo, duckdb:PATH, bigquery:PROJECT, a postgresql:// URL, a mysql:// or mariadb:// URL, "
+    "demo, duckdb:PATH, sqlite:PATH, bigquery:PROJECT, a postgresql:// URL, a mysql:// or mariadb:// URL, "
     "or postgres to connect with the PGHOST, PGUSER, PGDATABASE and other libpq variables"
 )
-SOURCE_OPTIONS = "--duckdb, --postgres, --mysql, --bigquery or --demo"
+SOURCE_OPTIONS = "--duckdb, --sqlite, --postgres, --mysql, --bigquery or --demo"
 SECRET_SETTINGS = "in this server's settings in the MCP client, marked secret, never in chat or a project file"
 
 # What every tool answers when no database is set. The agent reads it, so it says what to
 # ask the user for and where the user should put it.
 NO_DATABASE = (
     "No database is set for pseudogate. Ask the user to set one in this server's settings in their MCP "
-    f"client, never in this chat: {SOURCE_ENV} as duckdb:PATH, bigquery:PROJECT, a postgresql:// URL or a mysql:// URL, "
+    f"client, never in this chat: {SOURCE_ENV} as duckdb:PATH, sqlite:PATH, bigquery:PROJECT, a postgresql:// URL or a mysql:// URL, "
     f"with a Postgres password in PGPASSWORD or a MySQL password in {MYSQL_PWD_ENV} marked secret, then restart "
     "this server. To try pseudogate on "
     f"a made-up shop first, they can set {SOURCE_ENV} to demo or start pseudogate with --demo."
@@ -73,7 +73,7 @@ def from_args(args, environ: Mapping[str, str]) -> Source | None:
     """The database a command line option names, else the one PSEUDOGATE_SOURCE names, else None."""
     if getattr(args, "demo", None):
         return Source("demo", args.demo, "--demo")
-    for kind in ("duckdb", "postgres", "mysql", "bigquery"):
+    for kind in ("duckdb", "sqlite", "postgres", "mysql", "bigquery"):
         value = getattr(args, kind, None)
         if value is not None:
             return Source(kind, value, f"--{kind}")
@@ -93,10 +93,10 @@ def parse(text: str) -> Source:
     if lowered.startswith(("mysql://", "mariadb://")):
         return Source("mysql", text)
     scheme, colon, rest = text.partition(":")
-    if colon and scheme.lower() in ("duckdb", "bigquery") and rest.strip():
+    if colon and scheme.lower() in ("duckdb", "sqlite", "bigquery") and rest.strip():
         target = rest.strip()
         # An MCP client passes the value as typed; no shell has expanded a leading ~.
-        return Source(scheme.lower(), os.path.expanduser(target) if scheme.lower() == "duckdb" else target)
+        return Source(scheme.lower(), os.path.expanduser(target) if scheme.lower() in ("duckdb", "sqlite") else target)
     if parse_conninfo(text) is not None:
         return Source("postgres", text)
     raise ValueError(f"{SOURCE_ENV} is not in a form pseudogate reads; set it to {SOURCE_FORMS}")
@@ -178,6 +178,8 @@ def describe(source: Source, environ: Mapping[str, str], product: str | None = N
         text = "the demo clinic of made-up patients on DuckDB, served in PHI mode"
     elif source.kind == "demo":
         text = "the demo shop of made-up people on DuckDB"
+    elif source.kind == "sqlite":
+        text = "SQLite file, opened read-only"
     elif source.kind == "duckdb":
         text = f"DuckDB file {Path(source.target).absolute()}, opened read-only"
     elif source.kind == "postgres":
@@ -211,6 +213,8 @@ def explain(error: BaseException, source: Source, environ: Mapping[str, str], co
         return _google_auth(error, environ)
     if module.startswith("google.api_core"):
         return _bigquery_api(error, source)
+    if source.kind == "sqlite" and (module == "sqlite3" or isinstance(error, OSError)):
+        return "Could not read SQLite. Check the existing file, permissions and SQLite version (3.37 or later)."
     if source.kind in ("duckdb", "demo") and _is_duckdb_error(error):
         return _duckdb(error, source)
     return None

@@ -34,6 +34,7 @@ class Column:
     # MySQL and MariaDB: the text column's collation, such as utf8mb4_0900_ai_ci, which sets how
     # its LIKE compares letters (search.like_folds). Empty elsewhere.
     collation: str = ""
+    dynamic: bool = False  # SQLite can store text even in a numeric column.
     sample_as_json: bool = False  # Files can infer structured types that still need JSON value detection.
 
     @property
@@ -95,7 +96,7 @@ def normalize(identifier: exp.Identifier | str, dialect: str) -> str:
         name, quoted = identifier, False
     else:
         name, quoted = identifier.this, bool(identifier.args.get("quoted"))
-    if dialect == "duckdb":
+    if dialect in ("duckdb", "sqlite"):
         return ascii_lower(name)  # DuckDB matches names case-insensitively, quoted or not
     if dialect == "postgres":
         return name if quoted else ascii_lower(name)
@@ -118,9 +119,9 @@ class Catalog:
         self._index = {(self._fold(t.schema), self._fold(t.name)): t for t in self.tables}
 
     def _fold(self, stored_name: str) -> str:
-        # Names read from the database are stored as the database spells them; only
-        # DuckDB compares them case-insensitively.
-        return ascii_lower(stored_name) if self.dialect == "duckdb" else stored_name
+        # Names read from the database are stored as the database spells them.
+        # DuckDB and SQLite compare them case-insensitively.
+        return ascii_lower(stored_name) if self.dialect in ("duckdb", "sqlite") else stored_name
 
     def resolve(self, table: exp.Table) -> Table | None:
         """Find the catalog table a FROM item names, or None."""

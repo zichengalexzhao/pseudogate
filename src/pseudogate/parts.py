@@ -154,6 +154,8 @@ def _address(value: exp.Expression) -> exp.Expression:
 
 def domain_of(value: exp.Expression, dialect: str) -> exp.Expression:
     """Only DNS-style domains of addresses count. The last @ can follow a quoted local part."""
+    if dialect == "sqlite":
+        return exp.Anonymous(this="pseudogate_domain", expressions=[value])
     address = _address(value)
     chars = "[:alnum:]" if dialect == "postgres" else r"\p{L}\p{N}"
     label_middle = "*" if dialect == "duckdb" else "{0,61}"
@@ -412,5 +414,5 @@ def unheld_domain_index(whole: exp.Query, asked: list[tuple[str, int]]) -> exp.S
 def type_name(part: str, dialect: str) -> str:
     """The type a part comes back as, spelled as the database spells its own types in schema."""
     if part == YEAR:
-        return {"duckdb": "INTEGER", "postgres": "integer", "mysql": "bigint", "bigquery": "INT64"}[dialect]
-    return {"duckdb": "VARCHAR", "postgres": "text", "mysql": "varchar", "bigquery": "STRING"}[dialect]
+        return {"sqlite": "INTEGER", "duckdb": "INTEGER", "postgres": "integer", "mysql": "bigint", "bigquery": "INT64"}[dialect]
+    return {"sqlite": "TEXT", "duckdb": "VARCHAR", "postgres": "text", "mysql": "varchar", "bigquery": "STRING"}[dialect]

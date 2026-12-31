@@ -125,7 +125,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--databases", nargs="+", choices=DATABASES, default=None,
-        help="databases to run on (default: duckdb, and postgres and mysql when their test variables are set)",
+        help="databases to run on (default: duckdb, sqlite, and postgres and mysql when their test variables are set)",
     )
     parser.add_argument("--out", type=Path, default=Path("bench-results"), help="folder for the reports (default bench-results)")
     parser.add_argument("--baseline", type=Path, help="fail when a query's class is worse than this baseline file's")

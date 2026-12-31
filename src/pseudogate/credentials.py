@@ -239,10 +239,11 @@ def check(
         findings += _mysql_login_file_findings(Path(login) if login else home / MYSQL_LOGIN_FILE, shown)
     if source in (None, "bigquery"):
         findings += _google_findings(environ, file_entries, folder, home, shown, agent_shell)
-    if source == "duckdb" and target and _inside(Path(target).resolve(), folder):
+    if source in ("duckdb", "sqlite") and target and _inside(Path(target).resolve(), folder):
         findings.append(
             Finding(
                 f"the database file {shown(Path(target).resolve())}",
+                "the SQLite file is in the working folder and can be opened directly" if source == "sqlite" else
                 "it is the DuckDB file pseudogate serves, inside the working folder, "
                 "so the agent can open it with duckdb or Python",
             )
@@ -705,6 +706,7 @@ def report(findings: list[Finding], folder: Path, source: str | None) -> str:
             "mysql": f"this shell's environment, .env files in {folder}, ~/.my.cnf or ~/.mylogin.cnf",
             "bigquery": f"this shell's environment, .env files in {folder} or gcloud's credentials folder",
             "duckdb": f"{folder}",
+            "sqlite": f"{folder}",
         }.get(
             source,
             f"this shell's environment, .env files in {folder}, ~/.pgpass, ~/.my.cnf, ~/.mylogin.cnf or gcloud's credentials folder",

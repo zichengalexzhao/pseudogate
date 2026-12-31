@@ -48,7 +48,7 @@ _WROTE = {
     "codex": "Codex user config (~/.codex/config.toml)",
     "gemini": "Gemini CLI user settings (~/.gemini/settings.json)",
 }
-_NAMES = {"demo": "pseudogate", "duckdb": "pseudogate-duckdb", "postgres": "pseudogate-postgres", "mysql": "pseudogate-mysql"}
+_NAMES = {"sqlite": "pseudogate-sqlite", "demo": "pseudogate", "duckdb": "pseudogate-duckdb", "postgres": "pseudogate-postgres", "mysql": "pseudogate-mysql"}
 _NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 _HEADER = re.compile(r"^\s*\[\[?([^\[\]]+)\]\]?\s*(?:#.*)?$")
 _KEY_BYTES = 32
@@ -72,6 +72,7 @@ def parse_install_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--client", required=True, choices=CLIENTS, help="which client's user-level entry to write")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--demo", nargs="?", const="shop", choices=["shop"], help="the made-up demo shop")
+    source.add_argument("--sqlite", metavar="PATH", help="SQLite file, saved as an absolute path")
     source.add_argument("--duckdb", metavar="PATH", help="DuckDB file, saved as an absolute path")
     source.add_argument("--postgres", metavar="DSN", help="Postgres address with no password in it")
     source.add_argument("--mysql", metavar="URL", help="MySQL or MariaDB URL with no password in it")
@@ -137,6 +138,8 @@ def _source(args: argparse.Namespace, cwd: Path) -> tuple[str, str, Path | None]
     config = _absolute_file(args.config, cwd, "config file") if args.config else None
     if args.demo:
         return "demo", args.demo, config
+    if args.sqlite:
+        return "sqlite", str(_absolute_file(args.sqlite, cwd, "SQLite file")), config
     if args.duckdb:
         return "duckdb", str(_absolute_file(args.duckdb, cwd, "DuckDB file")), config
     kind, target = ("mysql", args.mysql) if args.mysql is not None else ("postgres", args.postgres)

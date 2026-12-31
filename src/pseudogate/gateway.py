@@ -278,6 +278,12 @@ class Gateway:
         self, search: str | list[str] = "", offset: int = 0, catalog: bool = False, version: str = "",
         scope: str = "", *, clean_table_notes: bool = False,
     ) -> str:
+        if self.catalog.dialect == "sqlite" and self.backend is not None:
+            try:
+                self.backend.check_catalog()
+            except DatabaseError:
+                raise GatewayError("SQLite catalog unavailable or changed. Reconnect before discovery.",
+                                   "catalog-changed") from None
         if catalog or version:
             if catalog is not True or search != "":
                 raise GatewayError("Use catalog=true without search for complete discovery.")
@@ -1418,7 +1424,7 @@ def _near_names(name: str, columns: list[str]) -> list[str]:
 
 def _selectable(table: Table, phi: bool) -> list[Column]:
     # PHI mode leaves removed and withheld columns out of what the database reads.
-    return [c for c in table.columns if not phi or c.change not in phi_rules.HIDDEN]
+    return [c for c in table.columns if not c.hidden and (not phi or c.change not in phi_rules.HIDDEN)]
 
 
 def _known_matches(matches: tuple[str, ...], tables: list[Table], listed: dict, query: Rewritten) -> list[str]:

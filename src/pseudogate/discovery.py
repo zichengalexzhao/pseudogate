@@ -45,7 +45,7 @@ def _mode(gateway: Gateway, column: Column, pending: bool) -> str:
         return "token:" + column.kind
     if column.clean_text:
         return "cleaned"
-    if pending and (gateway.phi or is_text_type(column.type) or is_json_type(column.type) or column.sample_as_json):
+    if pending and (column.dynamic or gateway.phi or is_text_type(column.type) or is_json_type(column.type) or column.sample_as_json):
         return "checking"
     if gateway.cleaner and (is_text_type(column.type) or is_json_type(column.type)):
         return "cleaned"

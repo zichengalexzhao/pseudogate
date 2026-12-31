@@ -68,7 +68,7 @@ It speaks [MCP](https://modelcontextprotocol.io), so any MCP client can use it,
 whatever language the agent or the client is written in, and with `pseudogate serve-pg`
 it also speaks the Postgres protocol, so psql, psycopg and other Postgres clients can too.
 
-It works with DuckDB, Postgres, MySQL, MariaDB and BigQuery, and it is read-only. Text selected
+It works with DuckDB, SQLite, Postgres, MySQL, MariaDB and BigQuery, and it is read-only. Text selected
 for cleaning can hold tokenized emails, phone numbers, addresses, card numbers, IP addresses,
 secrets, and birth dates and IDs with explicit cues. Names in text need the presidio extra
 (see [Free text](#free-text)).
@@ -78,6 +78,7 @@ Every way to connect, each with an install form and the one setting that names t
 | Database | Option, or `PSEUDOGATE_SOURCE` | Install with |
 | --- | --- | --- |
 | The made-up demo shop | `--demo`, or `demo` | `uvx --python 3.12 pseudogate` |
+| SQLite file, opened read-only | `--sqlite PATH`, or `sqlite:PATH` | `uvx --python 3.12 pseudogate` |
 | DuckDB file, opened read-only | `--duckdb PATH`, or `duckdb:PATH` | `uvx --python 3.12 pseudogate` |
 | Postgres | `--postgres DSN`, or `postgresql://USER@HOST:5432/DB` | `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate` |
 | MySQL or MariaDB | `--mysql URL`, or `mysql://USER@HOST:3306/DB` (`mariadb://` too) | `uvx --python 3.12 --from 'pseudogate[mysql]' pseudogate` |
@@ -85,7 +86,35 @@ Every way to connect, each with an install form and the one setting that names t
 
 ## For AI agents
 
-- **When to use it.** Your user wants answers from a Postgres, MySQL, MariaDB, BigQuery or DuckDB database, and names, emails or phone numbers must not reach the model. You send one read-only `SELECT` at a time; personal columns come back as tokens you can still join, group and count on.
+- **When to use it.** To answer a database question, inspect the authorized catalog, choose
+  tables and joins, and send one read-only SQL query at a time. Personal columns come back
+  as tokens that still support joins and counts. The owner supplies access and definitions.
+- **From a terminal**, use `pseudogate agent init` for a JSON launch plan. It reads the host's
+  source setting or offers the demo. It writes no files and prints no credentials. Run
+  `pseudogate agent doctor --demo` to verify setup. For a real database the owner sets
+  `PSEUDOGATE_SOURCE` and any `PSEUDOGATE_CONFIG` in the host. Omit `--demo` and use the
+  same settings throughout. The host must isolate credentials and files from the agent.
+  A terminal with direct file or credential access can also read outside Gateway.
+
+```sh
+printf '%s\n' '{"op":"query","sql":"SELECT count(*) FROM customers"}' | pseudogate agent session --demo
+```
+
+The first line contains the authorized catalog. When `complete` is false, request
+`{"op":"catalog","offset":N,"version":"V"}` with the returned `next` and `version` until
+`next` is null. Restart retrieval after a catalog change. To revalidate, send the version
+without an offset. The response can say `unchanged`, supply a fresh page or include an
+`update` with a replacement or indexed protection-mode changes for the given base version.
+Reuse a snapshot only within its session. A query returns `columns`, `rows`, `truncated`
+and `hidden_groups`. Decimals, dates and nonfinite floats are strings, binary cells are
+base64 objects. Errors include a code, message and next step. The session accepts another
+request after a refusal. Close stdin to finish.
+
+For one operation, `pseudogate agent catalog --demo` assembles all pages and
+`printf 'SELECT count(*) FROM orders' | pseudogate agent query --demo` reads SQL from stdin.
+One-shot commands exit 0 on success, 1 on failure and 2 for usage errors. Keep one session
+for follow-ups, especially with a temporary token key.
+
 - **A masked, SELECT-only database role** fits when the database itself should enforce the masking for every client. To combine both, connect pseudogate as that role: the role limits what the database returns, and pseudogate limits what you can send.
 - **Tokens are made in the database** by a keyed hash (`PSEUDOGATE_TOKEN_KEY`). Raw values of tokenized columns never reach the agent. Columns tokenized by name or label never leave the database; value detection and free-text cleaning, and PHI mode's cleaning of text, JSON and binary columns, with the phi extra, read raw values inside pseudogate's own process. Without the presidio extra, value detection and cleaning find email addresses, phone numbers and other fixed patterns inside text, and no names. `pseudogate reveal` reads the value behind a token and prints it to a person in their own terminal, and `pseudogate token` prints the token of a value that person already knows, so you can filter on it.
 - **Read-only is tested:** [69 bypass cases](https://github.com/zichengalexzhao/pseudogate/blob/main/docs/read-only-bypass-tests.md), each refused before the database is called.
@@ -100,7 +129,7 @@ code --add-mcp '{"name":"pseudogate","command":"uvx","args":["--python","3.12","
 
 Cursor: [add pseudogate](https://cursor.com/en/install-mcp?name=pseudogate&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyItLXB5dGhvbiIsIjMuMTIiLCJwc2V1ZG9nYXRlIiwiLS1kZW1vIl19), or put this in `~/.cursor/mcp.json` or Claude Desktop's `claude_desktop_config.json` (restart the app): `{"mcpServers":{"pseudogate":{"command":"uvx","args":["--python","3.12","pseudogate","--demo"]}}}`
 
-- **One install command.** `pseudogate install --client claude-code`, `codex` or `gemini`, with `--demo`, `--duckdb PATH`, `--postgres DSN` or `--mysql URL`, writes that client's user-level entry. Without a `pseudogate` on the path, run it as `uvx --python 3.12 pseudogate install ...`, for Postgres as `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate install ...` and for MySQL or MariaDB as `uvx --python 3.12 --from 'pseudogate[mysql]' pseudogate install ...`, so the check can open the database. Saved paths are absolute. Every `uvx` command here passes `--python 3.12`: without it, a default uv Python older than 3.11 silently runs pseudogate 0.2.1, which has no `install`, and `uvx --python 3.12 pseudogate --version` shows which version runs. The token key is written into the entry and is not printed. A database password is not written into the entry or the shell.
+- **One install command.** `pseudogate install --client claude-code`, `codex` or `gemini`, with `--demo`, `--sqlite PATH`, `--duckdb PATH`, `--postgres DSN` or `--mysql URL`, writes that client's user-level entry. Without a `pseudogate` on the path, run it as `uvx --python 3.12 pseudogate install ...`, for Postgres as `uvx --python 3.12 --from 'pseudogate[postgres]' pseudogate install ...` and for MySQL or MariaDB as `uvx --python 3.12 --from 'pseudogate[mysql]' pseudogate install ...`, so the check can open the database. Saved paths are absolute. Every `uvx` command here passes `--python 3.12`: without it, a default uv Python older than 3.11 silently runs pseudogate 0.2.1, which has no `install`, and `uvx --python 3.12 pseudogate --version` shows which version runs. The token key is written into the entry and is not printed. A database password is not written into the entry or the shell.
 - **A new session is required.** A client does not load a server added during the session that added it. Start a new session.
 - **Before adding it,** run `uvx --python 3.12 pseudogate check --demo` (for a real database, the same options or `PSEUDOGATE_SOURCE`). It lists what would be served and which columns become tokens, prints no value or secret, and exits 0 when ready.
 - **Secrets for a manually added server.** Give it the database address and `--connection NAME`. Ask the user to save the token key and, for a database that needs one, its password in their own terminal with `pseudogate secret set`. See [Secret store](#secret-store). BigQuery still uses `GOOGLE_APPLICATION_CREDENTIALS` or application-default credentials. Where there is no secret store, use the server's environment or the client's secret settings. Never put a password in chat or a project file.
@@ -438,6 +467,20 @@ claude mcp add pseudogate-bigquery -e PSEUDOGATE_TOKEN_KEY="$(openssl rand -hex 
   uvx --python 3.12 --from 'pseudogate[bigquery]' pseudogate \
   --bigquery YOUR_PROJECT --schema shop --config src/pseudogate/demo/shop.yaml
 ```
+
+### SQLite
+
+Use `pseudogate --sqlite PATH` with an existing file and SQLite 3.37 or later.
+The Python SQLite driver opens the file read-only. Query-only mode and a statement
+authorizer restrict execution. Regular tables and views in `main` are available,
+including generated columns and declared keys. Virtual tables, shadow tables,
+extensions and attached databases are outside this scope. Reconnect after a schema
+change. Keep the file outside the agent workspace.
+
+SQLite computes tokens through a connection-local function inside the Gateway process.
+A SQLite declared type does not ensure a particular storage type. Value scans also
+check dynamically typed columns. Strict mode tokenizes every unlabelled SQLite column
+unless the owner marks it public. Review labels for views separately.
 
 ### DuckDB
 
@@ -2065,7 +2108,7 @@ while pseudogate holds it, so a DuckDB catalog is read only at startup.
 Command line options override the file:
 
 ```
-pseudogate [--duckdb PATH | --postgres DSN | --mysql URL | --bigquery PROJECT | --demo [shop|clinic]]
+pseudogate [--duckdb PATH | --sqlite PATH | --postgres DSN | --mysql URL | --bigquery PROJECT | --demo [shop|clinic]]
         [--connection NAME] [--config FILE] [--dbt-manifest FILE] [--schema NAME]...
         [--max-rows N] [--max-bytes N] [--query-timeout SECONDS] [--clean-free-text] [--phi]
         [--rescan] [--detected-file FILE] [--audit-log FILE]
@@ -2073,14 +2116,16 @@ pseudogate serve-http <same options> --issuer URL --public-url URL
         [--audience VALUE] [--scope NAME]... [--host ADDRESS] [--port N]
 pseudogate serve-pg <same options> [--host ADDRESS] [--port N]
         [--tls-cert FILE --tls-key FILE]
+pseudogate agent init [--demo [shop|clinic]]
+pseudogate agent doctor|catalog|query|session <same options as the server>
 pseudogate check <same options as the server> [--json]
 pseudogate setup <same options as the server> [--no-browser]
 pseudogate reveal TOKEN [TOKEN ...] <same options as the server>
 pseudogate token KIND [VALUE ...] <same options as the server>
 pseudogate install --client claude-code|codex|gemini
-        (--demo | --duckdb PATH | --postgres DSN | --mysql URL) [--name NAME] [--config FILE]
+        (--demo | --duckdb PATH | --sqlite PATH | --postgres DSN | --mysql URL) [--name NAME] [--config FILE]
 pseudogate suggest <same source options> [--rows N]
-pseudogate check-env [--duckdb PATH | --postgres DSN | --mysql URL | --bigquery PROJECT] [--folder DIR]
+pseudogate check-env [--duckdb PATH | --sqlite PATH | --postgres DSN | --mysql URL | --bigquery PROJECT] [--folder DIR]
 pseudogate flow [--manifest FILE] [--base-manifest FILE] [--config FILE] [--ai-tag TAG]...
              [--mask-function NAME]... [--path-prefix DIR] [--strict]
              [--sarif FILE] [--comment FILE] [--graph FILE]
@@ -2117,6 +2162,7 @@ An option on the command line wins over the variable.
 | --- | --- |
 | `demo` | The made-up demo shop (the clinic needs `--demo clinic`) |
 | `duckdb:PATH` | A DuckDB file, opened read-only |
+| `sqlite:PATH` | An existing SQLite file, opened read-only |
 | `bigquery:PROJECT` | BigQuery, running queries in `PROJECT` |
 | `postgresql://USER@HOST:PORT/DATABASE`, or `host=HOST dbname=DATABASE user=USER` | Postgres |
 | `postgres` | Postgres, from libpq's `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE` |

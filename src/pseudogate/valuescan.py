@@ -129,7 +129,7 @@ def candidate_columns(table: Table, public: list[Label], *, json: bool = True) -
         for c in table.columns
         if not c.kind
         and not c.hidden
-        and ((is_text_type(c.type) and not is_nested_type(c.type)) or (json and (is_json_type(c.type) or c.sample_as_json)))
+        and (c.dynamic or (is_text_type(c.type) and not is_nested_type(c.type)) or (json and (is_json_type(c.type) or c.sample_as_json)))
         and not any(label.matches(table, c.name) for label in public)
     ]
 

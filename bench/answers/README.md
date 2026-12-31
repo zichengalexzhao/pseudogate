@@ -1,5 +1,12 @@
 # Answer bench
 
+The default local run includes DuckDB and SQLite. SQLite loads the same shop and
+clinic without SQL comments on columns. It runs 89 comparisons. The six omitted
+queries need ordered-set percentiles, regular expression extraction or MD5, which
+the standard SQLite connection lacks. Run only SQLite with
+`uv run python -m bench.answers --databases sqlite --baseline bench/answers/baseline.json`.
+
+
 The bench checks that pseudogate gives an agent the answer the database gives, or refuses and
 says what to send instead. It runs each query of a fixed list straight on the database and
 through pseudogate, and puts each pair in one class:
