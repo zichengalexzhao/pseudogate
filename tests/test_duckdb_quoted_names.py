@@ -62,10 +62,10 @@ def test_ambiguous_label_requires_exact_choice_before_sampling(tmp_path, monkeyp
     with duckdb.connect(str(db)) as con:
         con.execute('CREATE SCHEMA a')
         con.execute('CREATE SCHEMA "a.b"')
-        con.execute('CREATE TABLE a."b.c" AS SELECT 22 AS from_table_dot')
-        con.execute('CREATE TABLE "a.b".c AS SELECT 11 AS from_schema_dot')
+        con.execute("""CREATE TABLE a."b.c" AS SELECT 22 AS from_table_dot, 'east' AS region""")
+        con.execute("""CREATE TABLE "a.b".c AS SELECT 11 AS from_schema_dot, 'west' AS region""")
     config = tmp_path / "pseudogate.yaml"
-    config.write_text(f"schemas: [{schemas}]\ndetect: names\nvalue_hints: false\nrefresh_minutes: 0\n")
+    config.write_text(f"schemas: [{schemas}]\ndetect: names\nvalue_hints: true\nrefresh_minutes: 0\n")
     gateway = open_gateway("duckdb", str(db), "--config", str(config), monkeypatch=monkeypatch)
 
     async def check():
@@ -81,7 +81,10 @@ def test_ambiguous_label_requires_exact_choice_before_sampling(tmp_path, monkeyp
                 for choice in (label, bare):
                     reply = await client.call_tool("describe_table", {"table": choice})
                     assert not reply.is_error
-                    assert table_rows(reply.content[0].text.partition("\n\n")[2]) == [[value]]
+                    region = "east" if value == "22" else "west"
+                    assert table_rows(reply.content[0].text.partition("\n\n")[2]) == [[value, region]]
+                    line = next(line for line in schema.splitlines() if line.startswith(label + "("))
+                    assert f"values:{region}" in line
 
     try:
         anyio.run(check)

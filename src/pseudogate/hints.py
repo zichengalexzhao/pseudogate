@@ -103,7 +103,7 @@ class ValueHints:
         self._catalog = catalog
         self._phi = phi
         self._lock = threading.Lock()
-        self._ready: dict[str, dict[str, Hint]] = {}
+        self._ready: dict[tuple[str, str], dict[str, Hint]] = {}
         self._done = threading.Event()
         self._stopped = threading.Event()
         self._rereads: list[threading.Thread] = []  # add()'s threads
@@ -116,7 +116,7 @@ class ValueHints:
     def get(self, table: Table) -> dict[str, Hint] | None:
         """Each column's hint, by column name, once the table's hints are all read; None until then."""
         with self._lock:
-            return self._ready.get(table.display_name)
+            return self._ready.get((table.schema, table.name))
 
     def join(self, timeout: float | None = None) -> bool:
         """Wait for startup's hints and every add() so far; ``timeout`` applies to each wait."""
@@ -167,8 +167,10 @@ class ValueHints:
     def forget(self, names) -> None:
         """Drop the hints of tables the database no longer has."""
         with self._lock:
-            for name in names:
-                self._ready.pop(name, None)
+            dropped = set(names)
+            for schema, table in list(self._ready):
+                if f"{schema}.{table}" in dropped:
+                    del self._ready[schema, table]
 
     def _read_table(self, table: Table) -> dict[str, Hint] | None:
         """Read and keep one table's hints; None when stop() was called."""
@@ -180,7 +182,7 @@ class ValueHints:
             if hint is not None:
                 found[column.name] = hint
         with self._lock:
-            self._ready[table.display_name] = found
+            self._ready[table.schema, table.name] = found
         return found
 
     def _read(self, table: Table, column: Column) -> Hint | None:
