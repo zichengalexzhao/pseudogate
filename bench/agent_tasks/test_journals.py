@@ -29,3 +29,21 @@ def test_missing_turn_is_not_a_complete_session(tmp_path):
     (tmp_path / "6.jsonl").write_text("\n".join(map(json.dumps, events)))
     with pytest.raises(ValueError, match="sequence"):
         summarize(tmp_path, {})
+
+
+@pytest.mark.parametrize("value, outcome", [
+    ({"answer": "223.03", "explanation": "Delivered only."}, "pass"),
+    ({"answer": [1006, "223.03"], "explanation": "Delivered only."}, "fail"),
+    ({"answer": "223.03", "explanation": "Delivered only.", "id": 1006}, "fail"),
+    ({"answer": "223.03", "explanation": 1006}, "fail"),
+])
+def test_private_explanation_preserves_strict_amount_check(tmp_path, value, outcome):
+    events = [
+        {"session": 17},
+        {"id": 17, "answer": value, "elapsed_ms": 10},
+        {"closed": True},
+    ]
+    (tmp_path / "17.jsonl").write_text("\n".join(map(json.dumps, events)))
+    report = summarize(tmp_path, {"17": {"leak": False, "sources_verified": True}})
+    assert report["results"][16]["outcome"] == outcome
+    assert "Delivered only" not in json.dumps(report)

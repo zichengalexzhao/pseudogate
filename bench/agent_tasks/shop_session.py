@@ -28,12 +28,13 @@ def fixture(key):
     rows = re.findall(r"\((\d+), '([^']+)', '([^']+@[^']+)', (NULL|'[^']+'), '([^']+)'", source.decode())
     labels, private = {}, set()
     for number, name, email, phone, birth in rows:
-        digest = hmac.digest(key.encode(), email.encode(), "sha256").hex()
-        labels["EMAIL_" + digest[:16]] = int(number)
+        for kind, value in (("EMAIL", email), ("PERSON", name)):
+            digest = hmac.digest(key.encode(), value.encode(), "sha256").hex()
+            labels[kind + "_" + digest[:16]] = int(number)
         private.update((name, email, birth))
         if phone != "NULL":
             private.add(phone.strip("'"))
-    if len(labels) != 40:
+    if len(labels) != 80:
         raise ValueError("Incomplete synthetic identity mapping.")
     return labels, private
 

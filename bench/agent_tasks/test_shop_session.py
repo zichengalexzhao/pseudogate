@@ -10,6 +10,17 @@ def rows(text):
     return [[field.strip() for field in line[1:-1].split("|")] for line in lines[2:]]
 
 
+def test_fixture_maps_both_protected_labels_independently():
+    async def check():
+        async with shop() as (call, labels, _):
+            reply = await call("run_query", {"sql": "SELECT id, full_name, email FROM customers"})
+            assert reply["ok"]
+            assert {label: int(i) for i, person, email in rows(reply["text"])
+                    for label in (person, email)} == labels
+
+    anyio.run(check)
+
+
 def test_protected_revenue_and_refusal():
     async def check():
         async with shop() as (call, labels, _):
