@@ -28,6 +28,7 @@ from .extras import MissingExtra
 from .labels import GENERIC_KIND
 from .refusal import Refused
 from .rewrite import Rewritten, digest_parameter
+from .temporal import TemporalInfinity
 from .tokens import BIGQUERY_PARAM_NAMES, MYSQL_PARAM_NAMES, TokenKey
 
 logger = logging.getLogger("pseudogate")
@@ -432,21 +433,41 @@ class DuckDBBackend:
     def _query_scope(self, deadline: _Deadline) -> AbstractContextManager[_Deadline]:
         return deadline
 
+    @staticmethod
+    def _fetch_result(connection, sql: str, params, max_rows: int) -> Result:
+        # DuckDB converts +/- infinity to Python's finite endpoints on fetch.
+        # Attach flags by position to the same result before conversion. This keeps
+        # duplicate aliases, ordering and bound values out of the generated syntax.
+        relation = connection.sql(sql, params=params)
+        columns = relation.columns
+        types = [str(t) for t in relation.types]
+        indices = [i for i, t in enumerate(types) if t in ("DATE", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE")]
+        if indices:
+            flags = [f"CASE WHEN isinf(#{i+1}) THEN CAST(#{i+1} AS VARCHAR) END" for i in indices]
+            relation = relation.project("*, " + ", ".join(flags))
+        # Bound the fetch even for queries supplied directly to the backend.
+        rows = relation.limit(max_rows + 1).fetchall()
+        if indices:
+            width = len(columns)
+            for n, row in enumerate(rows):
+                cells = list(row[:width])
+                for i, marker in zip(indices, row[width:], strict=True):
+                    if marker is not None:
+                        cells[i] = TemporalInfinity(marker)
+                rows[n] = tuple(cells)
+        return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
+
     def execute(self, query: Rewritten, key: TokenKey, max_rows: int) -> Result:
         params = query.params(key)
         deadline = _Deadline(self._con, self.timeout)
         with self._lock:
             try:
                 with self._query_scope(deadline):
-                    cursor = self._con.execute(query.sql, params)
-                    columns = [d[0] for d in cursor.description]
-                    types = [str(d[1]) for d in cursor.description]
-                    rows = cursor.fetchmany(max_rows + 1)
+                    return self._fetch_result(self._con, query.sql, params, max_rows)
             except self._duckdb.Error as error:
                 if deadline.fired:
                     raise QueryTimeout(self.timeout) from None
                 raise self._database_error(error, query=True) from None
-        return Result(columns, rows[:max_rows], truncated=len(rows) > max_rows, types=types)
 
     def _database_error(self, error, *, query: bool = False) -> DatabaseError:
         return DatabaseError(
@@ -511,7 +532,7 @@ class DuckDBBackend:
             cursor = self._con.cursor()
             try:
                 with _Deadline(cursor, min(HINT_SECONDS, self.timeout)):
-                    return cursor.execute(sql).fetchmany(rows)
+                    return self._fetch_result(cursor, sql, None, rows).rows
             except self._duckdb.Error as error:
                 raise self._database_error(error) from None
             finally:

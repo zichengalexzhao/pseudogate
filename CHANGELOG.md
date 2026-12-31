@@ -7,6 +7,8 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Fixed
 
+- DuckDB DATE and TIMESTAMP infinities remain distinct from finite dates and NULL in query results, schema ranges, MCP replies and PostgreSQL text and binary results.
+
 - When two tables share a dotted label, `list_tables` and `schema` show separately quoted names. `describe_table` refuses the ambiguous label before sampling and offers exact choices.
 
 ## [0.5.0] - 2026-12-30

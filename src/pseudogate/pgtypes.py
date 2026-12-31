@@ -21,6 +21,8 @@ from dataclasses import dataclass
 
 from sqlglot import exp
 
+from .temporal import TemporalInfinity
+
 TEXT = 25
 
 
@@ -191,6 +193,8 @@ def column_oid(dialect: str, database_type, values) -> int:
 
 
 def fits(value, oid: int) -> bool:
+    if isinstance(value, TemporalInfinity):
+        return oid in (1082, 1114, 1184)
     if oid in ARRAYS:
         return isinstance(value, (list, tuple)) and all(
             v is None or fits(v, ARRAYS[oid]) for v in _flatten(value)
@@ -451,6 +455,11 @@ def _array_binary(values, element: int) -> bytes:
 
 def binary_value(value, oid: int) -> bytes:
     """A non-null value in PostgreSQL's binary form for the type."""
+    if isinstance(value, TemporalInfinity) and oid in (1082, 1114, 1184):
+        size = 4 if oid == 1082 else 8
+        boundary = 1 << (size * 8 - 1)
+        code = -boundary if value is TemporalInfinity.NEGATIVE else boundary - 1
+        return code.to_bytes(size, "big", signed=True)
     if oid in ARRAYS:
         return _array_binary(value, ARRAYS[oid])
     if oid == 16:
