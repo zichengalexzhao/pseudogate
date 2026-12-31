@@ -1,6 +1,7 @@
 """VEIL-486: a refused demo preview must not run; separate whole-token previews may answer."""
 
 import json
+import shutil
 from collections import Counter
 
 import psycopg
@@ -10,9 +11,14 @@ from leakfuzz import preview_leaks
 from preview_cases import PREVIEWS, Shop, assert_previews
 from test_pg_endpoint import serve
 
+
 @pytest.fixture(scope="module")
-def shop(demo_duckdb):
-    return Shop.read(demo_duckdb)
+def shop(demo_duckdb, tmp_path_factory):
+    # The gateway may already hold the shared demo open with locked settings.
+    # Read expected rows independently of connection lifetime and test order.
+    control = tmp_path_factory.mktemp("preview-control") / "shop.duckdb"
+    shutil.copyfile(demo_duckdb, control)
+    return Shop.read(control)
 
 
 @pytest.fixture
