@@ -362,7 +362,7 @@ class Session:
         """The type Postgres would give each parameter the client left untyped, where it can be told.
 
         A parameter compared with a served column takes the column's type, one in a cast the
-        cast's type, one in LIMIT or OFFSET bigint. pgjdbc sends a date with no type and its
+        cast's type, one in LIMIT, OFFSET or FETCH bigint. pgjdbc sends a date with no type and its
         zone offset, which DuckDB refuses as text but reads as a date.
         """
         dialect = self._dialect(prepared)

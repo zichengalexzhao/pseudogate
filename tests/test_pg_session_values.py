@@ -118,6 +118,8 @@ def test_session_zone(session):
     stmt = session.prepare(sql, extended=True)
     assert stmt.param_oids == [1184]
     assert session.settings["timezone"] == "UTC"
+    assert session.describe(stmt) == [("id", 23)]
+    assert session.run(stmt, session.bind(stmt, [None], [0])).rows == []
     for zone, key in [(b"", 11), (b"+00:00", 11), (b"-08:00", 43)]:
         bound = session.bind(stmt, [b"2025-01-15 23:59:59.123456" + zone], [0])
         assert session.run(stmt, bound).rows == [(key,)]
@@ -199,3 +201,13 @@ def test_protocol_reuse_and_binary_results(session):
             assert result.ftype(0) == 1266 and result.get_value(0, 0) == b"12:34:56.123456+05:45:17"
     finally:
         endpoint.server.close()
+
+
+@pytest.mark.parametrize("wire", [b"1e-38", b"2e-38"])
+def test_last_fractional_digit_is_exact(session, wire):
+    sql = "SELECT CAST('0.00000000000000000000000000000000000001' AS DECIMAL(38,38)) = $1"
+    assert run(session, sql, [wire], [1700]).rows == [(wire == b"1e-38",)]
+    stmt = session.prepare("SELECT $1 AS amount", [1700], extended=True)
+    result = session.run(stmt, session.bind(stmt, [wire], [0]))
+    assert result.fields == [("amount", 1700)]
+    assert result.rows == [(decimal.Decimal(wire.decode()),)]

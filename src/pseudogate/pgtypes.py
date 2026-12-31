@@ -575,11 +575,15 @@ def _literal(value, oid: int, dialect: str) -> exp.Expression:
         text = text.strip()
         if _NUMBER.fullmatch(text):
             if oid == 1700 and dialect == "duckdb":
-                # Exponent notation is a DOUBLE in DuckDB. A wide integer can
-                # also widen a mixed-scale array to DECIMAL(38, s), losing
-                # fractional digits during equality comparisons.
+                # Exponent notation and a leading zero plus 38 fractional
+                # digits both become DOUBLE when parsed as bare SQL literals.
                 number = _duck_number(text)
-                return exp.Literal.number(format(number, "f"))
+                fixed = format(number, "f")
+                scale = max(0, -number.as_tuple().exponent)
+                if scale == 38 or (not scale and number.adjusted() >= 18):
+                    width = max(scale, number.adjusted() + 1)
+                    return exp.cast(exp.Literal.string(fixed), f"DECIMAL({width},{scale})")
+                return exp.Literal.number(fixed)
             if oid in (700, 701):
                 # A bare 3.5 is a decimal in DuckDB; the client sent a float.
                 return exp.cast(exp.Literal.number(text), "REAL" if oid == 700 else "DOUBLE")
@@ -676,12 +680,18 @@ def _duck_numeric_array(items):
     if width > 38:
         raise BadParameter("numeric array exceeds DuckDB's exact decimal precision")
 
+    # Traverse in the same order as _flatten, retaining NULLs and dimensions.
+    ordered = iter(numbers)
+
     def build(values):
-        return exp.Array(expressions=[
-            build(value) if isinstance(value, list) else
-            exp.cast(exp.Null() if value is None else exp.Literal.string(str(value)), f"DECIMAL({width},{scale})")
-            for value in values
-        ])
+        expressions = []
+        for value in values:
+            if isinstance(value, list):
+                expressions.append(build(value))
+            else:
+                cell = exp.Null() if value is None else exp.Literal.string(format(next(ordered), "f"))
+                expressions.append(exp.cast(cell, f"DECIMAL({width},{scale})"))
+        return exp.Array(expressions=expressions)
 
     return build(items)
 
