@@ -5,6 +5,8 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
 ### Added
 
 - Agents can search table and column names with `schema(search="customer")` over MCP and the editor gateway. For joins, one search can match up to four names. Results include declared keys and omit samples and value hints.

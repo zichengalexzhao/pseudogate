@@ -24,35 +24,19 @@ as the work does. It holds no dates and makes no promise about when something sh
 | Works first try | Someone new to the project times the README from its first line to the first tokens on the demo shop. A daily run, the first-run check, installs pseudogate into an agent's MCP client and lists the tables. |
 | Easy to find | Once a day, agents are given the five fixed prompts without being told the project's name. The check counts how many of the five lead them to pseudogate. |
 
-## Shipped through 0.5.0
+## Shipped through 0.5.1
 
 An agent can discover tables and declared keys, query five database engines, work
 with CSV and Parquet files, and follow a customer across questions using a stable
 token in one session. PostgreSQL connections can use an owner-selected agent role.
-The editor API records protected reads. See the [release notes](CHANGELOG.md) for
-the exact coverage and upgrade steps.
-
-## Next patch — 0.5.1
-
-An agent needs to know which table it read and whether the values mean what
-the database returned. Two [patch issues](https://github.com/zichengalexzhao/pseudogate/milestone/1)
-come first.
-
-- [#166](https://github.com/zichengalexzhao/pseudogate/issues/166) — Give tables
-  distinct names in discovery. Refuse an ambiguous name before sampling. An agent
-  must be able to pass either listed name back to `describe_table`.
-- [#172](https://github.com/zichengalexzhao/pseudogate/issues/172) — Keep infinite
-  dates and timestamps distinct from finite endpoints and NULL. Check both signs,
-  microseconds, typed results, MCP replies and PostgreSQL result encoding.
-
-Run the regressions against the installed package. Keep the existing answer,
-privacy and read-only checks. Review PostgreSQL grouping and MySQL diagnostics
-separately so they can ship when ready.
+The editor API records protected reads. Version 0.5.1 distinguishes ambiguous
+table names and preserves infinite dates and timestamps. See the
+[release notes](CHANGELOG.md) for coverage and upgrade steps.
 
 ## 0.6.0 — Agent usability
 
-The [next feature release](https://github.com/zichengalexzhao/pseudogate/milestone/2)
-should help an agent finish a question in fewer calls.
+The [0.6.0 milestone](https://github.com/zichengalexzhao/pseudogate/milestone/2)
+focuses on helping an agent finish a question in fewer calls.
 
 - Find the relevant tables and join keys in a large catalog without requesting
   every column. Ask for clarification when a business definition is missing.
