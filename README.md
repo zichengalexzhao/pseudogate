@@ -893,12 +893,12 @@ addresses and phone numbers by the fixed patterns listed under Free text, and no
 `detect: values` without them keeps pseudogate from serving the database, and it says what
 to install. To skip the startup value scan, set `detect: names`.
 
-For each table it samples 20 rows into memory, spread through the table. On DuckDB it uses
-`USING SAMPLE`. On Postgres it picks about 100 pages of a table with `TABLESAMPLE SYSTEM`
-and takes 20 rows from them at random; a view, or a table whose sample comes back short
-because most of its rows were deleted, is sampled with `ORDER BY random() LIMIT 20`, which
-reads all of it. MySQL and MariaDB have no `TABLESAMPLE`, so there every table is sampled
-with `ORDER BY RAND() LIMIT 20`, which also reads all of it. On BigQuery it reads the first
+For each table it samples 20 rows into memory, spread through the table. DuckDB, Postgres,
+MySQL and MariaDB rank rows with a repeatable pseudorandom order, so a fresh scan of unchanged
+rows picks the same sample. On Postgres the scan first picks about 100 pages of a table with
+`TABLESAMPLE SYSTEM REPEATABLE`; it ranks every row for a view or when the page sample comes
+back short. A change to a Postgres table's storage layout can change which pages are picked.
+DuckDB, MySQL and MariaDB rank rows across the whole table. On BigQuery it reads the first
 10 rows and the last 10 through the table data API, which bills no bytes; rows added later
 usually sit at the end. A table whose rows cannot be read, such as a BigQuery view, is
 skipped and logged. It checks only unlabelled text and JSON columns that you have not listed
@@ -991,11 +991,10 @@ text columns and 1,000 rows each is ready to serve in 0.9 seconds and fully chec
 29; the second start takes 1.6. Without the extra there is no model to load, and the fixed
 patterns are quick: the demo shop is ready in 0.2 seconds, as with no scan, and fully checked
 0.03 seconds later, and the 200 tables are fully checked in 0.6 seconds. On Postgres, a
-table's sample reads about 100 pages (800 kB) whatever its size: on a made-up table of 3
-million rows (317 MB, 40,576 pages) it took under 20 milliseconds, where sorting the whole
-table by `random()` read every page and took about 1 second. A Postgres view is still read whole, and on DuckDB the spread sample
-reads each whole table, so a view over a large join or a very large DuckDB table can hit
-`query_timeout` (30 seconds by default). The scan then checks the table's first rows instead,
+table's spread sample reads about 100 pages (800 kB) unless it comes back short. A Postgres
+view is read whole, as is each table on DuckDB, MySQL and MariaDB. A spread sample over a
+large join or a very large table can hit `query_timeout` (30 seconds by default). The scan
+then checks the table's first rows instead,
 and skips the table only when those also take longer, as for a view that aggregates a large
 join; label its columns, or list them under `public:`.
 

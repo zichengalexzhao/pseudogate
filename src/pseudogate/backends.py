@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+import zlib
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 
@@ -293,10 +294,14 @@ def _sample_sql(
         cells.append(cell)
     if cell_chars:
         cells = [exp.Substring(this=c, start=exp.Literal.number(1), length=exp.Literal.number(cell_chars)) for c in cells]
+    seed = zlib.crc32(f"{table.schema}\0{table.name}".encode()) if spread and not newest else None
     query = exp.select(*cells)
     ref = exp.Table(this=exp.to_identifier(table.name, quoted=True), db=exp.to_identifier(table.schema, quoted=True))
     if percent is not None:
-        ref.set("sample", exp.TableSample(method=exp.var("SYSTEM"), percent=exp.Literal.number(repr(percent))))
+        ref.set("sample", exp.TableSample(
+            method=exp.var("SYSTEM"), percent=exp.Literal.number(repr(percent)),
+            seed=exp.Literal.number(seed) if seed is not None else None,
+        ))
     query = query.from_(ref)
     key = _row_key(table)
     if newest and key:
@@ -306,15 +311,34 @@ def _sample_sql(
         # order is NULLS FIRST, and Postgres then sorts every row instead.
         ordered = exp.Ordered(this=exp.column(key, quoted=True), desc=True, nulls_first=dialect == "postgres")
         return query.order_by(ordered).limit(rows).sql(dialect=dialect)
-    if spread and dialect in ("postgres", "mysql"):
-        # MySQL has no TABLESAMPLE, so its spread sample sorts by a random number, as a Postgres
-        # view's does.
-        query = query.order_by(exp.Rand()).limit(rows)
-        return query.sql(dialect=dialect)
-    sql = query.sql(dialect=dialect)
+    if seed is not None:
+        return _spread_sample_sql(query, rows, dialect, seed)
     if spread:
-        return f"{sql} USING SAMPLE reservoir({int(rows)} ROWS)"
+        return query.order_by(exp.Rand()).limit(rows).sql(dialect=dialect)
     return query.limit(rows).sql(dialect=dialect)
+
+
+def _spread_sample_sql(query: exp.Select, rows: int, dialect: str, seed: int) -> str:
+    # A seeded RNG still assigns different draws when a plan reads rows in a different order.
+    # Number only identical sampled tuples together, so each copy gets its own chance without
+    # needing a row ID (which a view may not have) or reading any extra columns.
+    names = [f"cell_{i}" for i in range(len(query.expressions))]
+    query.set("expressions", [exp.alias_(cell, name) for cell, name in zip(query.expressions, names)])
+    cells = ", ".join(names)
+    if dialect == "postgres":
+        key = f'CAST(ROW({cells}) AS TEXT) COLLATE "C"'
+        priority = f"pg_catalog.hashtextextended(sample_key || ':' || occurrence, {seed})"
+    elif dialect == "mysql":
+        # A fixed-width key avoids collation or long-sort-key limits on the sampled cells.
+        key = f"SHA2(JSON_ARRAY({cells}), 256)"
+        priority = f"SHA2(CONCAT(sample_key, ':', occurrence, ':{seed}'), 256)"
+    else:
+        key = f"CAST(to_json(ROW({cells})) AS VARCHAR)"
+        priority = f"hash(sample_key, occurrence, {seed})"
+    return f"""SELECT {cells} FROM (
+    SELECT {cells}, sample_key, ROW_NUMBER() OVER (PARTITION BY sample_key) AS occurrence
+    FROM (SELECT {cells}, {key} AS sample_key FROM ({query.sql(dialect=dialect)}) AS sample_cells) AS sample_keys
+) AS sample_rows ORDER BY {priority}, sample_key, occurrence LIMIT {int(rows)}"""
 
 
 class _Deadline:
@@ -886,13 +910,12 @@ class PostgresBackend:
         """Rows of the given columns, raw: the first ones, with ``spread`` ones from across the
         table, or with ``newest`` the last ones by primary key.
 
-        A spread sample of a table reads about SAMPLE_PAGES_PER_ROW pages per row asked, picked
-        at random with TABLESAMPLE SYSTEM, and takes its rows at random from those pages. A
-        view cannot take TABLESAMPLE, and pages of deleted rows can leave the sample short,
-        so then every row is sorted by a random number instead, which reads the whole table.
-        A newest sample never does: a table without a one-column integer primary key gives the
-        rows of its TABLESAMPLE pages, however few, and a view its first rows. ``capped_query``
-        matters only on BigQuery.
+        A spread sample reads about SAMPLE_PAGES_PER_ROW pages per row asked, picked with
+        repeatable TABLESAMPLE SYSTEM, then ranks rows at a stable pseudorandom priority.
+        A view cannot take TABLESAMPLE, and pages of deleted rows can leave the sample short,
+        so those cases rank every row instead. A newest sample never does: a table without a
+        one-column integer primary key gives rows from randomly selected pages, however few,
+        and a view its first rows. ``capped_query`` matters only on BigQuery.
         """
         keyed = newest and _row_key(table) is not None
         with self._lock:
@@ -902,7 +925,10 @@ class PostgresBackend:
                     percent = self._sample_percent(cursor, table, rows) if (spread or newest) and not keyed else None
                     if percent is not None:
                         cursor.execute(
-                            _sample_sql(table, columns, rows, self.dialect, spread=True, cell_chars=cell_chars, percent=percent)
+                            _sample_sql(
+                                table, columns, rows, self.dialect, spread=True, newest=newest,
+                                cell_chars=cell_chars, percent=percent,
+                            )
                         )
                         found = cursor.fetchall()
                         if newest or len(found) >= rows or percent >= 100:
