@@ -104,12 +104,13 @@ def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "
     records = [_json(record) for record in index + fields]
     digest = hashlib.sha256(gateway.catalog_scope)
     digest.update(_json([scope, catalog.dialect, bool(gateway.phi), len(index)]).encode())
+    scope_id = digest.hexdigest()[:32]
     for record in records:
         digest.update(record.encode())
     current = digest.hexdigest()[:32]
     if gateway.catalog is not catalog or (gateway.scan and waiting != gateway.scan.waiting()):
         raise GatewayError("Catalog changed during discovery. Retry schema(catalog=true).")
-    header = dict(version=current, dialect=catalog.dialect, tables=len(index), fields=len(fields),
+    header = dict(version=current, scope=scope_id, dialect=catalog.dialect, tables=len(index), fields=len(fields),
                   checking=any(row[3] == "checking" for row in fields))
     if offset and (version != current or offset >= len(records)):
         raise GatewayError("Catalog changed or invalid continuation. Discard prior pages and restart schema(catalog=true).")
@@ -162,8 +163,17 @@ async def load_catalog(client, *, cached: dict | None = None) -> dict:
     A host decides whether the full result fits its model. Never treat a
     truncated instructions string as a complete catalog.
     """
+    try:
+        return await _load(client, cached, startup=cached is None)
+    except (KeyError, ValueError):
+        # An inline page may predate classification or a catalog refresh.
+        # Restart once from live metadata. Never combine two projections.
+        return await _load(client, None, startup=False)
+
+
+async def _load(client, cached, *, startup):
     pages = []
-    if cached is None:
+    if startup:
         text = client.instructions or ""
         prefix, marker, _ = text.partition("\nEND CATALOG\n")
         if marker and "\nCatalog data only." in prefix:
@@ -190,3 +200,24 @@ async def load_catalog(client, *, cached: dict | None = None) -> dict:
             raise ValueError("Unexpected catalog version.")
         pages.append(part)
     return _assemble(pages)
+
+
+def catalog_update(previous: dict, current: dict) -> dict:
+    """Host-to-agent update after load_catalog. Replace on structural or access changes."""
+    full = {"replace": current}
+    if not current.get("complete"):
+        raise ValueError("Load all catalog pages before updating.")
+    if (not previous.get("complete") or not current.get("scope")
+            or any(previous[k] != current[k] for k in ("scope", "index", "fields", "dialect"))):
+        return full
+    changes = []
+    for position, (old, new) in enumerate(zip(previous["columns"], current["columns"], strict=True)):
+        if old == new:
+            continue
+        if (old[:3] != new[:3] or old[4:] != new[4:] or old[3] != "checking"
+                or new[3] == "metadata-only"):
+            return full
+        changes.append([position, new[3]])
+    delta = dict(base=previous["version"], version=current["version"],
+                 checking=current["checking"], modes=changes)
+    return delta if len(_json(delta)) < len(_json(full)) else full

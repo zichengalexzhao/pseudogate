@@ -436,11 +436,19 @@ class Gateway:
         return self._checked("\n".join(lines))
 
     def run_query(
-        self, sql: str, client: str | None = None, user: dict | None = None, *, entry: Entry | None = None,
+        self, sql: str, client: str | None = None, user: dict | None = None,
+        estimate_only: bool = False, *, entry: Entry | None = None,
     ) -> str:
         """``client`` is the name the MCP client gave and ``user`` who signed in over HTTP, for the audit log."""
         entry = entry or Entry("run_query", sql, client, user, phi=self.phi is not None)
+        if type(estimate_only) is not bool:
+            raise GatewayError("estimate_only requires a boolean.")
+        entry.estimate_only = estimate_only
         result = self._run(sql, entry.tool, entry=entry)
+        if estimate_only:
+            size = entry.estimated_bytes
+            estimate = "unknown" if size is None else f"{size} bytes (limit {self.backend.settings.max_bytes} bytes)"
+            return self._checked(f"Estimated scan: {estimate}. Query was not executed.")
         lines = [STORED_TEXT_NOTE] if entry.stored_text else []
         shown: set[str] = set()
         lines.append(_table(result, shown))
@@ -605,6 +613,12 @@ class Gateway:
             # column the query builds, even from typed pieces or cut letters, and in a database
             # error shows PERSONAL_MARK, never a token or stand-in.
             self._refuse_typed_personal_data(query, self.phi_cleaner if self.phi else cleaner)
+            if entry.estimate_only:
+                # Matching cleaned text requires a real read. Never dispatch it for a preview.
+                if catalog.dialect == "bigquery" and not query.searches:
+                    entry.estimated_bytes = self.backend.estimate_bytes(query, self.key)
+                entry.outcome = "estimated"
+                return Result([], [], False)
             read_bytes = None
             if query.searches:
                 query, read_bytes = self._match_searches(query, catalog, entry, max_rows)

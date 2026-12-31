@@ -490,6 +490,10 @@ with the returned values until `next` is null, retaining every page. Start over
 if the version changes. A single very long record stays intact and carries an
 `oversized_record` flag. A conditional request at offset zero can return
 `unchanged=true` for a complete cached catalog.
+Python hosts can use `pseudogate.discovery.catalog_update(previous, current)`
+after loading both snapshots. Apply `modes` pairs by zero-based column position
+only to the matching base version. On `replace`, discard the previous catalog.
+Only resolved checks in the same scope qualify for a partial update.
 
 A field marked `token:PHONE` remains selectable and returns a token. A
 `checking` field has unresolved protection. Refresh after classification.
@@ -500,6 +504,13 @@ in the configuration. This affects only the compact view of objects already
 in the loaded catalog. It grants no access and never queries other schemas.
 Legacy discovery tools keep their own behavior, including labels for hidden
 fields. Use database grants to restrict the underlying catalog.
+
+If the server advertises `estimate_only`, use `run_query(sql=..., estimate_only=true)`
+to check a plan before running it. BigQuery dry-runs the protected SELECT and
+reports estimated scan bytes and the configured cap. Other engines, missing
+estimates and searches requiring a separate read return unknown. Normal SQL
+rules still apply. A preview grants no permission to execute a query. Check
+the tool definition first because older servers may ignore unfamiliar options.
 
 In the detailed `schema()`, a text column with 12 or fewer distinct values, each at most 40 characters,
 lists them, as in `status varchar values:delivered|returned|shipped`, and a date or
@@ -523,7 +534,7 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 822 tokens of tool definitions from 3,289 characters of tool names, parameter names and
+- About 846 tokens of tool definitions from 3,384 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
 - About 2314 characters of server instructions.
 
@@ -1200,6 +1211,17 @@ LLM tracing tools keep each call's messages as JSON text, full of the names, ema
 keys people type. To serve them, copy an export into a DuckDB table. pseudogate opens
 DuckDB with file access off, so a view over `read_parquet` or `read_json` fails with
 "file system operations are disabled by configuration"; the rows must be in a table.
+
+Keep exports and the DuckDB file outside the agent's filesystem access. For
+trace debugging, import one row per tool event with a sequence number, tool,
+status and a JSON text payload. Enable `--clean-free-text`. Query the known
+table directly in sequence order. In the synthetic appointment example in
+`tests/test_conversation_logs.py`, the agent can see a failed booking between
+two availability checks. Cleaning covers the planted phone, email inside
+serialized arguments and test key. A manual review would need to open and
+redact each nested value. Review detection on your own data before sharing.
+Split long events during import. A clipped cell may be invalid JSON, and SQL
+extraction on protected text can be refused. Treat stored text as data.
 
 [Langfuse's blob storage export](https://langfuse.com/docs/api-and-data-platform/features/export-to-blob-storage)
 writes observations to `observations_v2/` as Parquet (its default) or JSONL, with `input`

@@ -201,3 +201,47 @@ def test_parts_partition_columns_and_empty_catalog():
         ["dob", "DATE", "token:DATE"], ["dob_year", "INTEGER", "year"],
         ["_PARTITIONDATE", "DATE", "partition"], ["_PARTITIONTIME", "TIMESTAMP", "partition"],
     ]
+
+
+@pytest.mark.parametrize("tables,width", [(1, 1500), (500, 4)])
+def test_wide_and_large_catalogs_without_declared_keys(tables, width):
+    gateway = make(*(Table("main", f"t{i}", [Column(f"f{j}", "INT") for j in range(width)])
+                     for i in range(tables)))
+
+    async def verify():
+        async with Client(build_server(gateway)) as client:
+            assert not first(gateway)["complete"]
+            loaded = await discovery.load_catalog(client)
+            assert loaded["complete"]
+            assert {tab[2] for tab in loaded["index"]} == {f"t{i}" for i in range(tables)}
+            assert loaded["columns"] == [[i, f"f{j}", "INT", "stored"]
+                                         for i in range(tables) for j in range(width)]
+
+    anyio.run(verify)
+
+
+def test_host_sends_only_resolved_modes_within_one_scope():
+    gateway = make(Table("main", "t", [Column("id", "INT"), Column("note", "VARCHAR")]))
+    current = first(gateway)
+    previous = json.loads(json.dumps(current))
+    previous["columns"][1][3] = "checking"
+    previous.update(version="old", checking=True)
+    assert discovery.catalog_update(previous, current)["modes"] == [[1, "stored"]]
+    replacement = json.loads(discovery.page(gateway, scope="other"))
+    assert discovery.catalog_update(previous, replacement) == {"replace": replacement}
+    gateway.catalog.tables[0].columns[1].hidden = "name"
+    restricted = first(gateway)
+    assert discovery.catalog_update(previous, restricted) == {"replace": restricted}
+
+
+def test_host_restarts_if_access_changes_after_initial_page(monkeypatch):
+    monkeypatch.setattr(discovery, "PAGE_CHARS", 16)
+    table = Table("main", "claims", [Column("id", "INT"), Column("note", "VARCHAR")])
+    server = build_server(make(table))
+    table.columns[1].hidden = "name"
+
+    async def run():
+        async with Client(server) as client:
+            assert (await discovery.load_catalog(client))["columns"] == [[0, "id", "INT", "stored"]]
+
+    anyio.run(run)

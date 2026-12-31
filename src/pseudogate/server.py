@@ -145,8 +145,10 @@ LIST_TABLES_ROUTES = (
 SCHEMA_ROUTES = (
     "Search shows up to 8 matches per page with 10 visible fields each and declared keys. No notes or values."
 )
-FOLLOW_UP = (
+NAVIGATION = (
     "Reuse the catalog. For missing or stale data call schema(catalog=true). Optional navigation: schema(search='order') or schema(search=['order','customer']). "
+)
+FOLLOW_UP = NAVIGATION + (
     "For ambiguous metrics, ask which definition to use or state the filters with the answer. "
     "Say which statuses count toward revenue. If categories are unknown, group by category to check them. "
     "If blocked, offer a supported alternative. "
@@ -442,6 +444,7 @@ def build_server(
     )
     if gateway is not None and not failure:
         opening, _, details = guidance.partition("\n\n")
+        details = details.removeprefix(NAVIGATION)
         guidance = opening + "\n" + _startup_catalog(gateway, http=checker is not None) + "\n" + details
     return MCPServer(
         name="pseudogate",
@@ -508,8 +511,11 @@ def _gateway_tools(serving: Serving, *, http: bool = False) -> list[Tool]:
     def describe_table(table: TableName, ctx: Context) -> str:
         return _call(serving, "describe_table", table, _client_name(ctx), _caller())
 
-    def run_query(sql: SelectSql, ctx: Context) -> str:
-        return _call(serving, "run_query", sql, _client_name(ctx), _caller())
+    def run_query(
+        sql: SelectSql, ctx: Context,
+        estimate_only: Annotated[bool, Field(strict=True, description="Estimate scan bytes without execution. Unknown unless BigQuery supports a dry run.")] = False,
+    ) -> str:
+        return _call(serving, "run_query", sql, _client_name(ctx), _caller(), estimate_only)
 
     tools = []
     for fn in (schema, list_tables, describe_table, run_query):
@@ -532,6 +538,8 @@ def _editor_tool_specs(gateway: Gateway, *, schema_search: bool) -> list[dict]:
     ]
     if not schema_search:
         # Studio v1 validates the exact set of arguments before starting a session.
+        query = next(spec for spec in specs if spec["name"] == "run_query")
+        query["inputSchema"]["properties"].pop("estimate_only")
         schema = next(spec for spec in specs if spec["name"] == "schema")
         schema["inputSchema"] = {"type": "object", "properties": {}}
         schema["description"] = (schema["description"].replace("Without search, return", "Return")

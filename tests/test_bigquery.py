@@ -1266,3 +1266,21 @@ def test_live_a_zip_part_gives_the_first_3_digits_and_000_for_a_small_area(bigqu
         ["PT-0005", "100"], ["PT-0006", "974"], ["PT-0007", "021"], ["PT-0008", "NULL"],
     ]
     assert offices == [["PR-01", "974"], ["PR-02", "021"], ["PR-03", "000"]]
+
+
+@pytest.mark.parametrize("size", [0, None, 5 * GIGABYTE])
+def test_estimate_only_never_dispatches_a_paid_job(stand_in_gateway, size):
+    client = DryRunOnly(scanned=size)
+    gateway = stand_in_gateway(client)
+    answer = gateway.run_query("SELECT * FROM orders", estimate_only=True)
+    assert ("unknown" if size is None else f"{size} bytes") in answer
+    assert "not executed" in answer
+    with pytest.raises(GatewayError):
+        gateway.run_query("DELETE FROM orders", estimate_only=True)
+    assert [job.dry_run for job in client.jobs] == [True]
+
+
+def test_search_estimate_never_reads_the_search_column(search_gateway):
+    gateway, client = search_gateway(lambda notes: SearchesNotes(notes, read=2000, scanned=3000))
+    answer = gateway.run_query("SELECT count(*) FROM support_notes WHERE note LIKE '%Refund%'", estimate_only=True)
+    assert "unknown" in answer and not client.sent

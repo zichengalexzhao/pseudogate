@@ -89,10 +89,14 @@ class EditorGateway:
     def describe_table(self, table: str) -> ToolReply:
         return self._call("describe_table", table)
 
-    def run_query(self, sql: str) -> ToolReply:
+    def run_query(self, sql: str, *, estimate_only: bool = False) -> ToolReply:
+        if type(estimate_only) is not bool:
+            raise ValueError("estimate_only requires a boolean")
+        if estimate_only:
+            return self._call("run_query", sql, None, None, True)
         return self._call("run_query", sql)
 
-    def _call(self, tool: str, *args: str | list[str] | int) -> ToolReply:
+    def _call(self, tool: str, *args: str | list[str] | int | None) -> ToolReply:
         if self.__gateway is None:
             return {"ok": False, "reason": None, "message": "The editor gateway is closed."}
         try:

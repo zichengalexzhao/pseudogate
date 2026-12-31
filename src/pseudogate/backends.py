@@ -1567,12 +1567,15 @@ class BigQueryBackend:
         return dry
 
     def scan_bytes(self, query: Rewritten, key: TokenKey) -> int:
+        return self.estimate_bytes(query, key) or 0
+
+    def estimate_bytes(self, query: Rewritten, key: TokenKey) -> int | None:
         """The bytes ``query`` would scan, as a dry run, which is not billed, says; refuse a
         statement other than SELECT."""
         from google.api_core.exceptions import GoogleAPICallError
 
         try:
-            return self._dry_run(query, key).total_bytes_processed or 0
+            return self._dry_run(query, key).total_bytes_processed
         except GoogleAPICallError as error:
             raise _bigquery_error(error) from None
 
