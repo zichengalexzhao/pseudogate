@@ -5,6 +5,18 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Agents can search table and column names with `schema(search="customer")` over MCP and the editor gateway. For joins, one search can match up to four names. Results include declared keys and omit samples and value hints.
+
+- When a simple preview of a token is refused, the reply can offer a separate query counting distinct whole tokens. The agent decides whether the different metric helps. Follow-up guidance covers ambiguous definitions and people with zero activity.
+
+- Outside PHI mode, aggregate replies flag a required WHERE filter on a list of two or more text values, including comparisons using `LOWER` or `UPPER`. The note helps agents distinguish examples from an exclusive list without echoing the values.
+
+### Fixed
+
+- A typed query asking for more rows than the configured limit now respects that limit and reports truncation when more rows exist.
+
 ## [0.5.1] - 2026-12-30
 
 ### Fixed

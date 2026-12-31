@@ -69,18 +69,26 @@ def test_instructions_tell_the_agent_to_start_with_schema():
 
     assert shop.startswith("pseudogate gives read-only SQL access to its demo shop on DuckDB. The data is made up. Start with schema.")
     assert "Start with schema." in shop[:SELF_CONTAINED_CHARS]
+    assert "schema(search='order')" in shop[:1024]
+    assert "which statuses count toward revenue" in shop[:1024]
+    assert "schema(search=['order','customer'])" in shop[:1024]
+    assert "group by category to check them" in shop[:1024]
     assert "Start with schema." in clinic[:SELF_CONTAINED_CHARS]
 
 
 @pytest.mark.parametrize("phi", [False, True])
 def test_discovery_guidance_for_large_catalogs_and_follow_ups(phi):
     text = instructions("postgres", phi=phi, large_catalog=True)
-    assert "Start with list_tables, then describe_table." in text[:SELF_CONTAINED_CHARS]
+    assert "Start with schema(search=" in text[:SELF_CONTAINED_CHARS]
+    assert "schema(search=['order','customer'])" in text[:1024]
     assert 'You can tell the user: "' in text[:SELF_CONTAINED_CHARS]
     assert len(text.split("\n\n")[0]) <= SELF_CONTAINED_CHARS
     assert "Reuse current schema details" in text
-    assert "Clarify ambiguous metrics or state filters" in text[:2048]
+    assert "ask which definition to use or state the filters with the answer" in text[:2048]
+    assert "which statuses count toward revenue" in text[:2048]
     assert "offer a supported alternative" in text[:2048]
+    assert "schema(search='order')" in text[:2048]
+    assert "LEFT JOIN" in text[:2048] and "filters in ON" in text[:2048]
     if not phi:
         assert "Rank by measures, never by tokens." in text[:2048]
         assert "keep all categories by default" in text[:2048]

@@ -718,6 +718,12 @@ def test_setting_statements_are_still_refused_as_read_only(gateway, sql):
 
 def test_row_cap_cuts_results_with_a_note(backend_source, monkeypatch):
     gateway = open_gateway(*backend_source, "--max-rows", "10", monkeypatch=monkeypatch)
+    oversized = gateway.query("SELECT id FROM orders ORDER BY id", "run_query", max_rows=200)
+    assert len(oversized.rows) == 10 and oversized.truncated
+    exact = gateway.query("SELECT id FROM orders ORDER BY id LIMIT 10", "run_query", max_rows=200)
+    assert len(exact.rows) == 10 and not exact.truncated
+    with pytest.raises(ValueError, match="max_rows"):
+        gateway.query("SELECT id FROM orders", "run_query", max_rows=-1)
     capped = gateway.run_query("SELECT id FROM orders ORDER BY id")
     small = gateway.run_query("SELECT id FROM orders ORDER BY id LIMIT 4")
     gateway.backend.close()

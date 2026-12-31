@@ -268,8 +268,10 @@ class Gateway:
         logger.info("list_tables ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
-    def schema(self, *, clean_table_notes: bool = False) -> str:
+    def schema(self, search: str | list[str] = "", offset: int = 0, *, clean_table_notes: bool = False) -> str:
         catalog = self.catalog
+        if search != "" or offset != 0 or type(offset) is not int:
+            return self._checked(_schema_matches(self, catalog, search, offset))
         if not catalog.tables:
             return "No tables you can read."
         waiting = self.scan.waiting() if self.scan else frozenset()
@@ -437,6 +439,11 @@ class Gateway:
             )
         else:
             lines.append(f"{len(result.rows)} row{'s' if len(result.rows) != 1 else ''}.")
+        if entry.query and entry.query.aggregate_in_list:
+            lines.append(
+                "The IN filter excludes unlisted values. If the user gave examples, "
+                "rerun without that filter before answering."
+            )
         if result.hidden_groups:
             lines.append(group_rules.left_out(result.hidden_groups, entry.query.group_counts))
         if entry.built_marks:
@@ -461,6 +468,12 @@ class Gateway:
 
         ``max_rows`` 0 asks for the columns only: BigQuery then stops after its dry run.
         """
+        if max_rows is not None:
+            if type(max_rows) is not int or max_rows < 0:
+                raise ValueError("max_rows must be a nonnegative integer")
+            # The rewrite fetches one extra row to detect truncation. It must
+            # never become a result row when the caller requests a larger page.
+            max_rows = min(max_rows, self.max_rows)
         result = self._run(sql, tool, client, max_rows=max_rows, deliver_errors=False)
         pending = [*result.columns, *(value for row in result.rows for value in row)]
         while pending:
@@ -1083,15 +1096,71 @@ def search_note(columns: tuple[str, ...], *, phi: bool = False) -> str:
     return f"{names} {verb} matched after cleaning: only common English words and whole {pieces} are searched."
 
 
+def _visible(column: Column) -> bool:
+    return not column.hidden and column.change not in phi_rules.HIDDEN
+
+
+def _schema_matches(gateway: Gateway, catalog: Catalog, search: str | list[str], offset: int) -> str:
+    """Search served identifiers only. No hints, descriptions, sampling or SQL."""
+    terms = search if isinstance(search, list) else [search]
+    if not 1 <= len(terms) <= 4 or any(
+        not isinstance(term, str) or not term.strip() or len(term) > 128 for term in terms
+    ):
+        raise GatewayError("Search for one to four table or column names of 1 to 128 characters each.")
+    if type(offset) is not int or offset < 0:
+        raise GatewayError("Use a nonnegative integer offset with the same search.")
+    needles = {term.strip().casefold() for term in terms}
+    matches = []
+    for table in catalog.tables:
+        label = catalog.discovery_name(table)
+        visible = [c for c in table.columns if _visible(c)]
+        if not visible:
+            continue
+        names = (table.name.casefold(), label.casefold())
+        if needles.intersection(names):
+            rank, columns = 0, visible
+        elif any(needle in name for name in names for needle in needles):
+            rank, columns = 1, visible
+        else:
+            rank = 2
+            columns = [c for c in visible if any(needle in c.name.casefold() for needle in needles)]
+            if not columns:
+                continue
+        matches.append((rank, label, table, columns))
+    if not matches:
+        return "No matching table or visible column. Try a shorter name or call list_tables."
+    if offset >= len(matches):
+        return "No more matches. Restart the same search at offset 0."
+    matches.sort(key=lambda item: (item[0], item[1]))
+    page = matches[offset:offset + 8]
+    lines = [f"Matches {offset+1}-{offset+len(page)} of {len(matches)}. Declared key pairs only. Check all join columns."]
+    waiting = gateway.scan.waiting() if gateway.scan else frozenset()
+    for _, label, table, columns in page:
+        # The key formatter checks both ends and omits partial primary keys.
+        fields = [
+            _schema_column(table, replace(c, primary=False, references=None, description=""), gateway,
+                           searchable=gateway.searchable(table, c))
+            for c in columns[:10]
+        ]
+        line = f"{label}({', '.join(fields)})"
+        if len(columns) > len(fields):
+            line += f" and {len(columns)-len(fields)} more columns. Use describe_table for details."
+        if table.display_name in waiting:
+            line += " (still checking)"
+        lines.append(line)
+        if keys := _table_keys(table, catalog):
+            lines.append(keys)
+    if offset + len(page) < len(matches):
+        lines.append(f"Repeat the same schema search with offset={offset+len(page)} for more.")
+    return "\n".join(lines)
+
+
 def _table_keys(table: Table, catalog: Catalog) -> str:
     """Show declared key columns without another read or an inferred join.
 
     The catalog stores column pairs, not constraint names or key order. Do not
     turn a list of pairs into a join condition or suggest a partial primary key.
     """
-    def visible(column: Column) -> bool:
-        return not column.hidden and column.change not in phi_rules.HIDDEN
-
     def name(identifier: str) -> str:
         if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", identifier):
             return identifier
@@ -1099,15 +1168,15 @@ def _table_keys(table: Table, catalog: Catalog) -> str:
 
     primary = [column for column in table.columns if column.primary]
     lines = []
-    if primary and all(visible(column) for column in primary):
+    if primary and all(_visible(column) for column in primary):
         lines.append("Primary key columns: " + ", ".join(name(column.name) for column in primary))
     pairs = []
     for column in table.columns:
-        if not column.references or not visible(column):
+        if not column.references or not _visible(column):
             continue
         schema, relation, field = column.references
         target = catalog.find_exact((schema, relation))
-        if target is None or not any(c.name == field and visible(c) for c in target.columns):
+        if target is None or not any(c.name == field and _visible(c) for c in target.columns):
             continue
         pairs.append(f"{name(column.name)} -> " + ".".join(map(name, column.references)))
     if pairs:
