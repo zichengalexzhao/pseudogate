@@ -570,14 +570,18 @@ def test_same_cohort_and_zero_activity_over_editor_and_stdio(shop):
     assert all(e["rewritten_sql"] and TEST_KEY not in str(e) for e in entries)
 
 
-def test_aggregate_scope_note_is_the_same_in_editor_and_mcp(shop):
+@pytest.mark.parametrize("field", ["status", "LOWER(status)", "UPPER(status)"])
+def test_aggregate_scope_note_is_the_same_in_editor_and_mcp(shop, field):
     from conftest import table_rows
 
     # The wrong population happens to give the same winner and amount.
     base = """SELECT customer_id, SUM(total) AS amount FROM orders
               WHERE ordered_on >= DATE '2025-06-01' AND ordered_on < DATE '2025-07-01'"""
     rank = " GROUP BY customer_id ORDER BY amount DESC LIMIT 1"
-    limited = base + " AND (status IN ('shipped', 'returned'))" + rank
+    values = "'shipped', 'returned'"
+    if field == "UPPER(status)":
+        values = values.upper()
+    limited = base + f" AND ({field} IN ({values}))" + rank
     queries = [limited, base + rank]
     with editor.open_gateway() as gateway:
         replies = [gateway.run_query(sql)["text"] for sql in queries]
@@ -585,7 +589,7 @@ def test_aggregate_scope_note_is_the_same_in_editor_and_mcp(shop):
     assert replies == [r.content[0].text for r in results]
     assert table_rows(replies[0]) == table_rows(replies[1]) == [["27", "234.48"]]
     assert "IN filter excludes unlisted values" in replies[0]
-    assert "shipped" not in replies[0] and "returned" not in replies[0]
+    assert "shipped" not in replies[0].lower() and "returned" not in replies[0].lower()
     assert "IN filter" not in replies[1]
     assert len(shop.with_name("audit.jsonl").read_text().splitlines()) == 4
 

@@ -147,9 +147,10 @@ SCHEMA_ROUTES = (
     "Search shows up to 8 matches per page with 10 visible fields each and declared keys. No notes or values."
 )
 FOLLOW_UP = (
-    "Reuse current schema details. For a known topic, use schema(search='order') with a relevant name. "
+    "Reuse current schema details. For one topic try schema(search='order'). "
     "For ambiguous metrics, ask which definition to use or state the filters with the answer. "
-    "For example, say which statuses count toward revenue. If blocked, offer a supported alternative. "
+    "Say which statuses count toward revenue. If categories are unknown, group by category to check them. "
+    "If blocked, offer a supported alternative. "
     "Keep the requested cohort. For zero activity use LEFT JOIN, activity filters in ON and COALESCE for sums."
 )
 DESCRIBE_TABLE_ROUTES = (
@@ -340,6 +341,8 @@ def instructions(
         route = "Start with schema(search=...) by name."
     text = f"{opening} {route} {rules}\n\n"
     if not failed and (dialect or demo):
+        if not large_catalog:
+            text += "Use one schema() for joins across topics. "
         text += f"{FOLLOW_UP}\n"
     text += usage
     if not names_in_text and not phi:

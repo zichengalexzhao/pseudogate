@@ -263,10 +263,15 @@ def _aggregate_in_list(tree: exp.Expression) -> bool:
         term = pending.pop().unnest()
         if isinstance(term, exp.And):
             pending.extend((term.this, term.expression))
-        elif (isinstance(term, exp.In) and isinstance(term.this, exp.Column)
-              and len(term.expressions) >= 2
-              and all(isinstance(v, exp.Literal) and v.is_string and not TOKEN_PATTERN.fullmatch(v.this)
-                      for v in term.expressions)):
+            continue
+        if not isinstance(term, exp.In):
+            continue
+        field = term.this.unnest()
+        if isinstance(field, (exp.Lower, exp.Upper)):
+            field = field.this.unnest()
+        if (isinstance(field, exp.Column) and len(term.expressions) >= 2
+                and all(isinstance(v, exp.Literal) and v.is_string and not TOKEN_PATTERN.fullmatch(v.this)
+                        for v in term.expressions)):
             # Ignore aggregates inside nested queries. The outer filter need
             # not limit the input rows of those aggregates.
             return any(isinstance(node, exp.AggFunc) for item in tree.expressions

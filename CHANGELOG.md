@@ -11,7 +11,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 - When a simple preview of a token is refused, the reply can offer a separate query counting distinct whole tokens. The agent decides whether the different metric helps. Follow-up guidance covers ambiguous definitions and people with zero activity.
 
-- Outside PHI mode, aggregate replies flag a required WHERE filter on a list of two or more text values. The note helps agents distinguish examples from an exclusive list without echoing the values.
+- Outside PHI mode, aggregate replies flag a required WHERE filter on a list of two or more text values, including comparisons using `LOWER` or `UPPER`. The note helps agents distinguish examples from an exclusive list without echoing the values.
 
 ### Fixed
 
