@@ -36,6 +36,8 @@ class Entry:
     # ok; refused, before the database except for a keyword search refused after its first query;
     # error, by the database or query_timeout; or withheld
     outcome: str = "error"
+    estimate_only: bool = False
+    estimated_bytes: int | None = None
     reason: str | None = None  # why pseudogate refused it, or timeout for an error at query_timeout
     query: Rewritten | None = None  # set once the query is sent to the database
     result: Result | None = None  # the rows the agent receives
@@ -90,6 +92,8 @@ class Entry:
         if query is not None and query.group_counts:
             # How many groups were left out for holding too few people; never what they held.
             fields["hidden_groups"] = result.hidden_groups if result else None
+        if self.estimate_only:
+            fields.update(estimate_only=True, estimated_bytes=self.estimated_bytes)
         if self.phi:
             fields["phi"] = "safe_harbor"
         if self.token is not None:

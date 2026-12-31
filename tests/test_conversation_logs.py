@@ -368,3 +368,46 @@ def test_text_repeated_across_rows_is_read_once(detector):
     calls = len(analyzer.texts)
     assert cleaner.clean(Result(["input"], rows, truncated=False)) == first
     assert len(analyzer.texts) == calls
+
+
+def test_healthcare_trace_through_mcp(tmp_path, monkeypatch, detector):
+    """Reconstruct a failed synthetic appointment lookup from an export without sampling."""
+    import anyio
+    from mcp import Client
+
+    from pseudogate.server import build_server
+
+    events = [
+        ("lookup_slots", "ok", {"calls": [{"arguments": json.dumps({"email": INES_EMAIL})}]}),
+        ("book_visit", "error", {"error": f"Slot expired. Call {INES_PHONE}.", "key": OPENAI_KEY}),
+        ("lookup_slots", "ok", {"retry": True}),
+    ]
+    export = tmp_path / "observations.jsonl"
+    export.write_text("".join(json.dumps(dict(step=i, tool=tool, status=status, payload=json.dumps(data))) + "\n"
+                              for i, (tool, status, data) in enumerate(events)), encoding="utf-8")
+    path = tmp_path / "events.duckdb"
+    with duckdb.connect(str(path)) as db:
+        db.execute("CREATE TABLE observations AS SELECT * FROM read_json(?, format='newline_delimited')", [str(export)])
+    monkeypatch.setattr("pseudogate.cli.Detector", lambda: detector)
+    gateway = open_gateway("duckdb", str(path), "--clean-free-text", monkeypatch=monkeypatch)
+
+    async def inspect():
+        async with Client(build_server(gateway)) as client:
+            assert raw_left(client.instructions) == []
+            result = await client.call_tool("run_query", {"sql": "SELECT * FROM observations ORDER BY step"})
+            assert not result.is_error
+            text = result.content[0].text
+            assert raw_left(text) == []
+            rows = table_rows(text)
+            assert [(t, s) for _, t, s, _ in rows] == [(t, s) for t, s, _ in events]
+            args = json.loads(rows[0][3].replace("\\\\", "\\"))["calls"][0]["arguments"]
+            assert json.loads(args)["email"] == expected_token("EMAIL", INES_EMAIL)
+            assert "expired" in rows[1][3] and "SECRET_" in rows[1][3] and "PHONE_" in rows[1][3]
+            gateway.max_rows = 2
+            partial = await client.call_tool("run_query", {"sql": "SELECT * FROM observations ORDER BY step"})
+            assert "more rows were cut" in partial.content[0].text and not raw_left(partial.content[0].text)
+
+    try:
+        anyio.run(inspect)
+    finally:
+        gateway.backend.close()

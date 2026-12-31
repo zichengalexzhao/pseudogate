@@ -8,7 +8,7 @@ from pseudogate.backends import Result
 from pseudogate.catalog import Catalog, Column, Table
 from pseudogate.editor import EditorGateway
 from pseudogate.gateway import Gateway, _table_keys
-from pseudogate.server import COMPACT_SCHEMA_COLUMNS, build_server
+from pseudogate.server import build_server
 from pseudogate.tokens import TokenKey
 
 
@@ -112,12 +112,13 @@ def test_lookup_size_is_independent_of_unrelated_tables(monkeypatch):
     print(f"102 tables, reply characters: describe_table={len(local)}, list_tables={len(listing)}, schema={len(full)}")
 
 
-@pytest.mark.parametrize("extra, first", [(0, "schema"), (1, "schema(search=")])
-def test_discovery_hint_uses_catalog_width_without_reading_rows(extra, first):
-    columns = [Column(f"field_{i}", "INTEGER") for i in range(COMPACT_SCHEMA_COLUMNS + extra)]
+@pytest.mark.parametrize("width", [200, 201])
+def test_catalog_includes_every_column_across_old_search_threshold(width):
+    columns = [Column(f"field_{i}", "INTEGER") for i in range(width)]
     catalog = Catalog("postgres", [Table("main", "orders", columns)], ["main"])
     gateway = Gateway(None, catalog, TokenKey(b"k" * 32))
-    assert f"Start with {first}" in build_server(gateway).instructions
+    startup = build_server(gateway).instructions
+    assert columns[-1].name in startup and "END CATALOG" in startup
     assert columns[-1].name in gateway.schema()
 
 

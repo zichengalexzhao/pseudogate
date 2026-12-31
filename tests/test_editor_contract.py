@@ -77,6 +77,7 @@ def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop, monkeypatch
     with editor.open_gateway() as gateway:
         tools = asyncio.run(gateway.tool_specs())
         searchable_tools = asyncio.run(gateway.tool_specs(schema_search=True))
+        assert "unknown" in gateway.run_query("SELECT 1", estimate_only=True)["text"]
         replies = [getattr(gateway, name)(**args) for name, args in requests[:4]]
 
         def observe(call):
@@ -99,9 +100,12 @@ def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop, monkeypatch
         assert replies[-1]["text"].count("main.orders(") == 1
     assert engine_calls == []
     assert searchable_tools == mcp_tools
-    assert tools[1:] == mcp_tools[1:]
+    assert [t for t in tools[1:] if t["name"] != "run_query"] == [
+        t for t in mcp_tools[1:] if t["name"] != "run_query"
+    ]
+    assert set(next(t for t in tools if t["name"] == "run_query")["inputSchema"]["properties"]) == {"sql"}
     assert "Without search" not in tools[0]["description"]
-    assert set(searchable_tools[0]["inputSchema"]["properties"]) == {"search", "offset"}
+    assert set(searchable_tools[0]["inputSchema"]["properties"]) == {"search", "offset", "catalog", "version"}
     assert [{"name": tool["name"], "inputSchema": tool["inputSchema"]} for tool in tools] == expected["tools"]
     assert "customers" in replies[0]["text"]
     assert "token:EMAIL" in replies[1]["text"]

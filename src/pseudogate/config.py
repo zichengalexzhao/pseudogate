@@ -15,7 +15,7 @@ from .parts import KINDS as PART_KINDS
 from .search import owner_word
 from .tokens import check_kind
 
-KNOWN_KEYS = {"postgres_agent_role", "schemas", "personal", "parts", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes", "search_words", "search", "search_rows"}
+KNOWN_KEYS = {"catalog_metadata", "postgres_agent_role", "schemas", "personal", "parts", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes", "search_words", "search", "search_rows"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 DEFAULT_MAX_ROWS = 100
 # Seconds: well under the minute after which MCP clients give up on a tool call and leave
@@ -61,6 +61,7 @@ class Settings:
     bigquery_location: str | None = None
     bigquery_policy_tags: dict[str, str] = field(default_factory=dict)
     postgres_agent_role: str | None = None
+    catalog_metadata: frozenset[tuple[str, str, str]] = frozenset()
 
 
 class ConfigReadError(OSError):
@@ -148,6 +149,7 @@ def _load_settings(path: str | Path | None) -> Settings:
             value_hints=_flag(data.get("value_hints", True), "value_hints"),
             refresh_minutes=_minutes(data.get("refresh_minutes", DEFAULT_REFRESH_MINUTES), "refresh_minutes"),
             search_words=_search_words(data.get("search_words")),
+            catalog_metadata=_metadata(data.get("catalog_metadata", [])),
             search=_search(data.get("search", True)),
             search_rows=positive_int(data.get("search_rows", DEFAULT_SEARCH_ROWS), "search_rows"),
             bigquery_datasets=_strings(bigquery.get("datasets"), "bigquery.datasets"),
@@ -176,6 +178,17 @@ def _strings(value, name: str) -> list[str]:
         label = name if name in {"schemas", "allow_functions", "public", "bigquery.datasets"} else "configuration entry"
         raise ValidationError(f"{name} must be a list, such as [{value}]", safe=f"{label} must be a list")
     return [str(item) for item in value]
+
+
+def _metadata(value) -> frozenset[tuple[str, str, str]]:
+    if not isinstance(value, list) or any(
+        not isinstance(row, list) or len(row) != 3 or
+        any(not isinstance(name, str) or not name.strip() or name == "*" for name in row)
+        for row in value
+    ):
+        raise ValidationError("catalog_metadata requires exact [schema, table, column] entries",
+                              safe="invalid catalog_metadata entries")
+    return frozenset((schema, table, column) for schema, table, column in value)
 
 
 def _search_words(value) -> frozenset[str]:

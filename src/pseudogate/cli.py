@@ -1257,6 +1257,7 @@ def _build_normal_gateway(
         search_words=settings.search_words,
         search_rows=settings.search_rows,
         search_columns=_search_columns(settings),
+        catalog_metadata=settings.catalog_metadata,
     )
     gateway.refresh = _refresh(gateway, args, settings)
     return gateway
@@ -1371,6 +1372,7 @@ def _build_phi_gateway(
         search_words=settings.search_words,
         search_rows=settings.search_rows,
         search_columns=_search_columns(settings),
+        catalog_metadata=settings.catalog_metadata,
     )
     gateway.refresh = _refresh(gateway, args, settings, phi_clean_text=clean_text, phi_fix=fix)
     return gateway

@@ -7,10 +7,13 @@ import decimal
 import difflib
 import logging
 import re
+import secrets
 import time
 from collections.abc import Iterator
 from dataclasses import replace
 
+from . import discovery
+from .discovery import visible as _visible
 from . import parts as part_rules
 from . import groups as group_rules
 from . import phi as phi_rules
@@ -149,7 +152,10 @@ class Gateway:
         search_rows: int = DEFAULT_SEARCH_ROWS,
         search_columns: list[Label] | None = None,
         groups_only: dict[str, group_rules.Rule] | None = None,
+        catalog_metadata: frozenset[tuple[str, str, str]] = frozenset(),
     ):
+        self.catalog_metadata = catalog_metadata
+        self.catalog_scope = secrets.token_bytes(16)
         self.backend = backend
         self.catalog = catalog
         self.key = key
@@ -268,7 +274,14 @@ class Gateway:
         logger.info("list_tables ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
 
-    def schema(self, search: str | list[str] = "", offset: int = 0, *, clean_table_notes: bool = False) -> str:
+    def schema(
+        self, search: str | list[str] = "", offset: int = 0, catalog: bool = False, version: str = "",
+        scope: str = "", *, clean_table_notes: bool = False,
+    ) -> str:
+        if catalog or version:
+            if catalog is not True or search != "":
+                raise GatewayError("Use catalog=true without search for complete discovery.")
+            return discovery.page(self, offset, version, scope=scope)
         catalog = self.catalog
         if search != "" or offset != 0 or type(offset) is not int:
             return self._checked(_schema_matches(self, catalog, search, offset))
@@ -423,11 +436,19 @@ class Gateway:
         return self._checked("\n".join(lines))
 
     def run_query(
-        self, sql: str, client: str | None = None, user: dict | None = None, *, entry: Entry | None = None,
+        self, sql: str, client: str | None = None, user: dict | None = None,
+        estimate_only: bool = False, *, entry: Entry | None = None,
     ) -> str:
         """``client`` is the name the MCP client gave and ``user`` who signed in over HTTP, for the audit log."""
         entry = entry or Entry("run_query", sql, client, user, phi=self.phi is not None)
+        if type(estimate_only) is not bool:
+            raise GatewayError("estimate_only requires a boolean.")
+        entry.estimate_only = estimate_only
         result = self._run(sql, entry.tool, entry=entry)
+        if estimate_only:
+            size = entry.estimated_bytes
+            estimate = "unknown" if size is None else f"{size} bytes (limit {self.backend.settings.max_bytes} bytes)"
+            return self._checked(f"Estimated scan: {estimate}. Query was not executed.")
         lines = [STORED_TEXT_NOTE] if entry.stored_text else []
         shown: set[str] = set()
         lines.append(_table(result, shown))
@@ -592,6 +613,12 @@ class Gateway:
             # column the query builds, even from typed pieces or cut letters, and in a database
             # error shows PERSONAL_MARK, never a token or stand-in.
             self._refuse_typed_personal_data(query, self.phi_cleaner if self.phi else cleaner)
+            if entry.estimate_only:
+                # Matching cleaned text requires a real read. Never dispatch it for a preview.
+                if catalog.dialect == "bigquery" and not query.searches:
+                    entry.estimated_bytes = self.backend.estimate_bytes(query, self.key)
+                entry.outcome = "estimated"
+                return Result([], [], False)
             read_bytes = None
             if query.searches:
                 query, read_bytes = self._match_searches(query, catalog, entry, max_rows)
@@ -1094,10 +1121,6 @@ def search_note(columns: tuple[str, ...], *, phi: bool = False) -> str:
     verb = "was" if len(columns) == 1 else "were"
     pieces = "stand-ins" if phi else "tokens"
     return f"{names} {verb} matched after cleaning: only common English words and whole {pieces} are searched."
-
-
-def _visible(column: Column) -> bool:
-    return not column.hidden and column.change not in phi_rules.HIDDEN
 
 
 def _schema_matches(gateway: Gateway, catalog: Catalog, search: str | list[str], offset: int) -> str:

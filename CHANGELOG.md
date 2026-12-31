@@ -5,6 +5,13 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
+### Added
+
+- Local MCP startup supplies a value-free catalog with declared relationships, protection modes and explicit page boundaries. MCP and opt-in editors can request `schema(catalog=true)`, revalidate a version and retrieve every page. Owners can opt restricted fields into metadata-only discovery with `catalog_metadata`.
+- Agents can request `run_query(..., estimate_only=true)` for a BigQuery scan estimate without executing the query. Unsupported estimates report unknown.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added
