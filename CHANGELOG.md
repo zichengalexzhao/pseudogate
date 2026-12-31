@@ -5,6 +5,10 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- When two tables share a dotted label, `list_tables` and `schema` show separately quoted names. `describe_table` refuses the ambiguous label before sampling and offers exact choices.
+
 ## [0.5.0] - 2026-12-30
 
 ### Upgrading

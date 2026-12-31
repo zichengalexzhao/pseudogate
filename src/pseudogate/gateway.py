@@ -241,7 +241,7 @@ class Gateway:
         ]
         waiting = self.scan.waiting() if self.scan else frozenset()
         for table in catalog.tables:
-            line = f"- {table.display_name} ({len(table.columns)} columns)"
+            line = f"- {catalog.discovery_name(table)} ({len(table.columns)} columns)"
             if table.personal:
                 line += "; tokens: " + ", ".join(_listed(column) for column in table.columns if column.kind)
             if table.parts:
@@ -275,7 +275,7 @@ class Gateway:
         waiting = self.scan.waiting() if self.scan else frozenset()
         shown: set[str] = set()
         lines = [
-            _schema_line(table, self, waiting, self._note, self._hints(table, waiting), shown, clean_table_notes=clean_table_notes)
+            _schema_line(table, catalog.discovery_name(table), self, waiting, self._note, self._hints(table, waiting), shown, clean_table_notes=clean_table_notes)
             for table in catalog.tables
         ]
         if self._cleans_text(catalog) and not self.names_in_text:
@@ -297,6 +297,12 @@ class Gateway:
         def find(catalog: Catalog) -> Table | None:
             if isinstance(table, tuple) or (entry is not None and entry.executions is not None):
                 return catalog.find_exact(table)
+            choices = catalog.ambiguous_names(table)
+            if choices:
+                raise GatewayError(
+                    "That table name is ambiguous. Call describe_table with one exact name from list_tables: "
+                    + " or ".join(choices), editor_code="unknown_table",
+                )
             return catalog.find(table)
 
         catalog = self.catalog
@@ -320,7 +326,7 @@ class Gateway:
         # The table as the sample query read it: a reload while it waited can have changed its columns.
         found = entry.query.tables[0] if entry.query is not None and entry.query.tables else found
         description = self._note(found.description) if clean_table_notes else found.description
-        lines = [f"{found.display_name}" + (f": {description}" if description else "")]
+        lines = [catalog.discovery_name(found) + (f": {description}" if description else "")]
         lines.append("| column | type | comes back as | description |")
         lines.append("| --- | --- | --- | --- |")
         cutoff = self.phi.cutoff() if self.phi else 0
@@ -398,7 +404,7 @@ class Gateway:
         )
         waiting = self.scan.waiting() if self.scan else frozenset()
         for table in catalog.tables:
-            line = f"- {table.display_name} ({len(table.columns)} columns)"
+            line = f"- {catalog.discovery_name(table)} ({len(table.columns)} columns)"
             for change, words, shown in groups:
                 found = [shown(c) for c in table.columns if c.change == change]
                 if found:
@@ -1045,7 +1051,7 @@ _PHI_MARK = {
 
 
 def _schema_line(
-    table, gateway: Gateway, waiting: frozenset[str], note=lambda text: text, hints=None, shown=None, *,
+    table, label: str, gateway: Gateway, waiting: frozenset[str], note=lambda text: text, hints=None, shown=None, *,
     clean_table_notes: bool = False,
 ) -> str:
     hints = hints or {}
@@ -1058,7 +1064,7 @@ def _schema_line(
         if column in served:
             part_type = part_rules.type_name(column.part, gateway.catalog.dialect).lower()
             columns.append(f"{column.part_name} {part_type} part-of:{column.name}")
-    line = f"{table.display_name}({', '.join(columns)})"
+    line = f"{label}({', '.join(columns)})"
     if table.pseudo_columns and not gateway.phi:
         line += f" ({_load_time_note(table)})"
     if waiting and table.display_name in waiting:
