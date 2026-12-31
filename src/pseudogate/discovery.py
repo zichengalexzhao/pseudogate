@@ -7,7 +7,7 @@ import json
 import re
 from typing import TYPE_CHECKING
 
-from . import phi
+from . import parts, phi
 from .catalog import Column
 from .detect import is_json_type, is_text_type
 
@@ -60,7 +60,7 @@ def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "
         raise GatewayError("Use a nonnegative catalog offset and a string version.")
     catalog = gateway.catalog
     waiting = gateway.scan.waiting() if gateway.scan else frozenset()
-    index, fields = [], []
+    index, fields, domain_limits = [], [], []
     selected = []
     targets = {}
     for table in sorted(catalog.tables, key=lambda t: (t.schema, t.name)):
@@ -89,7 +89,9 @@ def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "
             fields.append(row)
         for c in table.parts:
             if visible(c):
-                fields.append([number, c.part_name, "INTEGER" if c.part == "year" else "VARCHAR", c.part])
+                fields.append([number, c.part_name, parts.type_name(c.part, catalog.dialect), c.part])
+                if c.part == parts.DOMAIN:
+                    domain_limits.append((number, c.part_name, c.part_min_rows))
         for name in table.pseudo_columns:
             fields.append([number, name, "DATE" if name == "_PARTITIONDATE" else "TIMESTAMP", "partition"])
         access = "select"
@@ -103,7 +105,7 @@ def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "
     # background. A page made across a reload must not describe the old grants.
     records = [_json(record) for record in index + fields]
     digest = hashlib.sha256(gateway.catalog_scope)
-    digest.update(_json([scope, catalog.dialect, bool(gateway.phi), len(index)]).encode())
+    digest.update(_json([scope, catalog.dialect, bool(gateway.phi), len(index), domain_limits]).encode())
     scope_id = digest.hexdigest()[:32]
     for record in records:
         digest.update(record.encode())

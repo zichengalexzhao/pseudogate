@@ -849,3 +849,9 @@ def test_a_column_added_after_startup_gets_its_part(postgres_demo, tmp_path, mon
         as_owner("DROP TABLE gift_cards")
         gateway.backend.close()
     assert rows == [[expected_token("DATE", "2024-05-17"), "2024"]]
+
+
+def test_lowercase_domain_alias_keeps_the_same_threshold(duckdb_with_domains):
+    sql = ("WITH grouped AS (SELECT lower(email_domain) AS d FROM newsletter_signups) "
+           "SELECT count(*) FROM grouped WHERE d = 'example.com'")
+    assert refusal(duckdb_with_domains, sql).reason == "small-domain"

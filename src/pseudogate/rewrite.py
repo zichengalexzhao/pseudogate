@@ -1611,6 +1611,9 @@ def _domain_tests(
 
     def resolve(side: exp.Expression, scope: Scope) -> _DomainOrigin | None:
         side = side.unnest()
+        # Domain values are already lowercase. LOWER preserves their origin.
+        while isinstance(side, exp.Lower):
+            side = side.this.unnest()
         if not isinstance(side, exp.Column) or not isinstance(side.this, exp.Identifier):
             return None
         key = name(side.this)

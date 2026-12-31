@@ -777,7 +777,9 @@ parts:
   a null-safe comparison against a domain the part does not hold, such as
   `email_domain = 'gmail.com'`, is refused (`small-domain`). A domain shared by too few
   addresses and a domain that no address holds get the same refusal. Compare with `'other'`
-  to count the small domains together. A domain typed with a capital letter is refused with
+  to count the small domains together. Use the named field, a simple alias or `LOWER` for
+  literal comparisons. More complex expressions can hide the field's origin and return
+  no matches instead of a refusal. A domain typed with a capital letter is refused with
   its lowercase spelling. The domain check and user result are computed in one read-only
   statement. BigQuery refuses domain reads on external tables or when their source table is
   sampled; read the domain part from a native BigQuery table without `TABLESAMPLE` instead.
@@ -2734,7 +2736,7 @@ says how it loads and compares.
 - A token column allows only uses that need nothing but the token (see What the agent can
   and cannot do), so a question that needs the stored value, such as each email's domain,
   cannot be answered from it: `split_part(email, '@', 2)` and the like are refused, since
-  they would read the token.
+  they would read the token. Use `email_domain` when the owner enables that part.
 - A keyword search on a BigQuery column with a collation, such as `und:ci`, fails with
   BigQuery's own error, since BigQuery's `MD5` does not take a collated value. The digests of a
   search's second query travel in its statement on MySQL and MariaDB, and in its job's

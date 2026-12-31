@@ -1403,9 +1403,20 @@ def test_live_the_year_part_gives_the_average_age_and_stays_out_of_select_star(b
 
 
 def test_live_the_email_domain_part_groups_addresses_and_stays_out_of_select_star(bigquery_demo, demo_duckdb):
-    gateway = live_gateway_with_parts(bigquery_demo, {
+    gateway = live_gateway(bigquery_demo, max_bytes=GIGABYTE)
+    before = json.loads(gateway.schema(catalog=True))
+    assert all(row[1] != "email_domain" for row in before["columns"])
+    with pytest.raises(GatewayError):
+        gateway.run_query("SELECT email_domain FROM customers")
+    apply_parts(gateway.catalog.tables, rules_from_config({
         "customers.email": "domain", "newsletter_signups.email": "domain",
-    })
+    }))
+    after = json.loads(gateway.schema(catalog=True))
+    assert after["version"] != before["version"]
+    assert [row[1:] for row in after["columns"] if row[1] == "email_domain"] == [
+        ["email_domain", "STRING", "domain"],
+        ["email_domain", "STRING", "domain"],
+    ]
     with duckdb.connect(str(demo_duckdb), read_only=True) as shop:
         customer_counts = shop.execute(
             "SELECT split_part(email, '@', 2) AS domain, count(*) FROM customers GROUP BY 1 ORDER BY 1"
@@ -1414,6 +1425,7 @@ def test_live_the_email_domain_part_groups_addresses_and_stays_out_of_select_sta
             "SELECT split_part(email, '@', 2), count(*) FROM newsletter_signups GROUP BY 1 ORDER BY 1"
         ).fetchall()
         customer_columns = [column[0] for column in shop.execute("SELECT * FROM customers LIMIT 0").description]
+        emails = shop.execute("SELECT email FROM customers WHERE email LIKE '%@example.com'").fetchall()
 
     customers = gateway.run_query("SELECT email_domain, count(*) FROM customers GROUP BY 1 ORDER BY 1")
     signups = gateway.run_query("SELECT email_domain, count(*) FROM newsletter_signups GROUP BY 1 ORDER BY 1")
@@ -1423,9 +1435,20 @@ def test_live_the_email_domain_part_groups_addresses_and_stays_out_of_select_sta
     assert table_rows(signups) == [[domain, str(count)] for domain, count in signup_counts]
     assert star.columns == customer_columns
     assert len(star.rows) == dict(customer_counts)["example.com"]
+    assert {row[star.columns.index("email")] for row in star.rows} == {
+        expected_token("EMAIL", address) for address, in emails
+    }
     apply_parts(gateway.catalog.tables, rules_from_config({"newsletter_signups.email": "domain"}), min_rows=10)
     small = gateway.run_query("SELECT email_domain, count(*) FROM newsletter_signups GROUP BY 1")
     assert table_rows(small) == [["other", str(sum(count for _, count in signup_counts))]]
+    other = gateway.run_query("SELECT count(*) FROM newsletter_signups WHERE email_domain = 'other'")
+    assert table_rows(other) == [[str(sum(count for _, count in signup_counts))]]
+    with pytest.raises(GatewayError) as alias:
+        gateway.run_query(
+            "WITH cohort AS (SELECT LOWER(email_domain) AS d FROM newsletter_signups) "
+            "SELECT count(*) FROM cohort WHERE d = 'example.com'"
+        )
+    assert alias.value.reason == "small-domain"
     for domain in ("example.com", "example.invalid"):
         with pytest.raises(GatewayError) as refusal:
             gateway.run_query(f"SELECT count(*) FROM newsletter_signups WHERE email_domain = '{domain}'")
