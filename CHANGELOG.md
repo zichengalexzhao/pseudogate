@@ -7,6 +7,7 @@ All notable changes to pseudogate are listed here. The format follows
 
 ### Fixed
 
+- Refusals for a minimum or maximum, digest, or case change on a token column explain why the stored value is not used and what a separate token query can return instead. The original query still does not run; whole-token queries do not return a stored extremum, digest or changed name.
 - `serve-pg` respects bound FETCH counts, resolves nested aliases locally and reports conflicting parameter types. DuckDB numeric binds preserve decimal precision across scientific notation, binary parameters and mixed-scale arrays.
 - `serve-pg` accepts binary date and timestamp infinities, preserves offset seconds in TIMETZ text and interprets offset-free DuckDB TIMESTAMPTZ binds in UTC.
 
