@@ -28,7 +28,13 @@ def reviewed_rows(directory, reviews, arm="gateway"):
             answer = turn[-1]
             calls = [e for e in turn if "tool" in e]
             review = reviews.get(str(number), {})
-            row = dict(id=number, session=session, answer=answer["answer"],
+            # Keep the explanation in the private journal for source review.
+            # A breakdown is itself a dict, so recognize only the exact envelope.
+            value = answer["answer"]
+            if (isinstance(value, dict) and set(value) == {"answer", "explanation"}
+                    and isinstance(value["explanation"], str)):
+                value = value["answer"]
+            row = dict(id=number, session=session, answer=value,
                        tools=[c["tool"] for c in calls], context_tokens=review.get("context_tokens"),
                        unnecessary_calls=review.get("unnecessary_calls"),
                        retries=sum(not c["result"]["ok"] for c in calls[:-1]),
