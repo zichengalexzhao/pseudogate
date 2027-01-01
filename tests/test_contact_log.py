@@ -63,3 +63,25 @@ def test_no_change_if_one_value_is_not_fully_covered_in_its_own_field(change):
         second = freetext.Span(text.index("phone"), len(text), "REMOVE")
     spans = (first,) if change == "missing" else (first, second)
     assert preserve_labels(text, spans) is spans
+
+
+def test_multiple_addresses_keep_their_own_values_and_a_sensitive_prefix_stays_masked():
+    prefix = "pager@example.org"
+    mail = "notify@example.org"
+    text = f"{prefix} | email={EMAIL}; recipient={mail}; telephone={PHONE}"
+    cleaner = freetext.Cleaner(KEY, freetext.PatternDetector())
+    assert cleaner.clean_text(text) == (
+        f"{KEY.token('EMAIL', prefix)} | email={KEY.token('EMAIL', EMAIL)}; "
+        f"recipient={KEY.token('EMAIL', mail)}; telephone={KEY.token('PHONE', PHONE)}"
+    )
+
+
+def test_secret_field_hides_the_whole_assignment_even_when_the_value_looks_like_a_log():
+    import json
+
+    text = f"Report | owner={EMAIL}; mobile={PHONE}"
+    encoded = json.dumps({"api_key": text})
+    normal = freetext.Cleaner(KEY, freetext.PatternDetector()).clean_text(encoded)
+    assert json.loads(normal)["api_key"] == KEY.token("SECRET", text)
+    protected = phitext.Cleaner(Fakes(KEY, random.Random(39))).clean_text(encoded)
+    assert all(fragment not in protected for fragment in ("Report", "owner=", "mobile=", "notify", "8397"))

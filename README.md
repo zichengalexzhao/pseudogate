@@ -1671,7 +1671,9 @@ ending with a contact group, such as
 `Dispatch | email=…; phone=…`. This applies only to recognized keys with
 email and phone values in separate, fully masked fields. The log prefix
 still goes through cleaning. Unknown fields, extra prose and ambiguous
-assignments continue through the existing masking rules.
+assignments continue through the existing masking rules. This is a format
+heuristic. An email local part can itself contain `=`. Mark a whole column
+as sensitive when its keys must also stay hidden.
 
 Cleaned text protects HTTP and HTTPS links including their paths. PHI mode
 also removes a clock time following a date, including the next table cell.
