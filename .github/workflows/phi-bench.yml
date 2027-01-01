@@ -39,6 +39,8 @@ jobs:
       - name: Gate both frozen trace samples by family
         shell: bash
         run: uv run --extra phi python -m bench.phi.operational | tee bench-results-phi/operational.log
+      - name: Check residence fragments, absent contacts and phone continuity
+        run: uv run --extra phi python -m bench.phi.residence
       - name: Verify protected tool traces and diagnostic context
         run: uv run --extra phi python -m bench.phi.trace_utility
       - name: Check mixed-sensitive retries under both label policies

@@ -1568,3 +1568,36 @@ def test_dynamic_and_metadata_only_columns_cannot_enable_label_disclosure():
         field.sample_as_json = True
         assert not trace_labels.observation_columns(table, "duckdb")
         field.sample_as_json = False
+
+
+@pytest.mark.parametrize("place", [
+    "New York", "St. Louis", "Port-au-Prince", "Isle of Wight", "Montréal", "São Paulo",
+])
+def test_unqualified_residence_protects_full_place_when_finder_misses_or_splits(place):
+    text = f"Patient resides in {place}. Check completed."
+    for finder in (Marks(), Marks(**{place.split()[-1]: "REMOVE"})):
+        assert cleaner(finder).clean_text(text) == "Patient resides in . Check completed."
+
+
+def test_residence_boundaries_and_nested_content():
+    clean = cleaner(Marks())
+    assert clean.clean_text("They live in Las Cruces, NM.") == "They live in , NM."
+    assert clean.clean_text("She lives in Milton and works remotely.") == "She lives in  and works remotely."
+    for text in ("The state of residence is New York.", "They live in a group home.", "Service is live in production."):
+        assert clean.clean_text(text) == text
+    text = json.dumps({"content": "The patient resides in San Juan."})
+    assert json.loads(clean.clean_text(text)) == {"content": "The patient resides in ."}
+
+
+@pytest.mark.parametrize("status", ["Not Listed", "Not provided", "Not available", "Not recorded"])
+def test_absent_contact_is_not_a_fabricated_person(status):
+    clean = cleaner(Marks())
+    for text in (f"Caregiver Name: {status}", f"| Patient Name | {status} |"):
+        assert clean.clean_text(text) == text
+    assert "Fielding" not in clean.clean_text(f"Patient Name: {status} Fielding")
+    assert status not in cleaner(Marks(**{status: "PERSON"})).clean_text(f"Patient Name: {status}")
+
+
+def test_repeated_uppercase_residence_cues_are_a_single_span():
+    text = "LIVES IN " * 5000 + "SANTA FE."
+    assert phitext.residence_spans(text) == [Span(9, len(text) - 1, "REMOVE")]

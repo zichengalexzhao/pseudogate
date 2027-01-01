@@ -36,3 +36,15 @@ as a confirmed disclosure or as a false positive on the basis of this check.
 Only the default monitor results contribute to the frozen loss calculation.
 The block arm never substitutes for a missing row. CI records SHA-256 hashes
 of the manifest, scorer, runner and this check alongside the counts.
+
+## Residence and contact regressions
+
+Run `uv run --extra phi python -m bench.phi.residence`. Five of the nine
+notes reuse the initial geography probe. This is a regression test. Five
+city and ambiguous cases check fragments, two state cases report literal
+retention and three missing-name markers check whether absence is still clear.
+One note combines an absent caregiver, a synthetic patient and a capitalized retry outcome. The unit tests cover all four markers. City fragments are checked in the designated note bodies. Each note has a nested contact with
+one of two distinct synthetic phone suffixes outside the stand-in range.
+Check the last seven digits of either source across all rows and fields,
+plus identity splits and merges. The oracle does not establish protection
+of arbitrary locations, other phone formats or shorter fragments.

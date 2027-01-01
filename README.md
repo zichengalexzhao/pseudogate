@@ -1623,8 +1623,17 @@ a column's name is, is a name field: `Patient Name: ...`, `- **Last Name:** ...`
 the model misses it, as it can miss a surname that is also a common word. `Test Name` and
 `Medication Name` name no person, so they are not name fields. A title before the name, such
 as `Dr.`, stays. A table's header row, a value in brackets such as `[Provider Name]` and a value
-holding a digit are left to the model and the other rules. A phrase in a name field, such as
-`Not Provided`, also comes back as a made-up name.
+holding a digit are left to the model and the other rules. The name field rule leaves four
+whole-field missing-value markers alone, ignoring case. They are `Not Provided`,
+`Not Listed`, `Not Available` and `Not Recorded`. Independent model findings
+still apply. Other phrases may come back as made-up names.
+
+In PHI text, a capitalized place after “resides in” or “lives in” can be both
+a city and a state. The cleaner removes the unqualified place, including
+compound names. This can hide a state or other capitalized phrase. Explicit
+state fields still use the existing rules. Lowercase place names, other
+languages and different wording can escape this English fallback. The
+independent output patterns do not identify geographic meaning.
 
 The model cannot tell an employer from another company, so a company name it finds in text or
 JSON, such as a hospital, clinic, insurer or pharmacy, also comes back as a company stand-in.
@@ -1670,11 +1679,12 @@ Cleaned text protects HTTP and HTTPS links including their paths. PHI mode
 also removes a clock time following a date, including the next table cell.
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
-Nemotron-PII and on 200 made-up agent traces. PHI mode left 45 of 6,143 identifiers raw on the
-health records (0.7%) and 0 of 6,002 on the traces. Of the 45, 7 are years alone (a year 90 or more years back is grouped, a later year is kept), 35 are labels in the test set that are not
-identifiers in the text, such as `Date of Service`, `Dr.` or a blank string, and 3 are labeled
-as cities: `New York`, which the model read as the state, and two rooms, `Medical Clinic` and
-`Nurse's Office`. The
+Nemotron-PII and on 200 made-up agent traces. PHI mode had 44 of 6,143 exact label matches on the
+health records (0.7%) and 0 of 6,002 on the traces. The health matches include
+seven standalone years, two facility areas labeled as cities and 35 other
+matches such as headings, placeholders, titles and a substring. An ambiguous
+residence previously counted as a city miss is now removed. Exact matching
+can miss partial disclosures. The
 bench fails when a change leaves more raw than that (`bench/phi/phi-ceiling.json`). Per kind,
 the share removed on the health records by free-text cleaning (`clean_free_text`), then by PHI
 mode:
@@ -1682,7 +1692,7 @@ mode:
 | Identifier | In a column | In text and JSON | Removed by free-text cleaning → by PHI mode |
 | --- | --- | --- | --- |
 | Names, company names | stand-in | model, name field rule | 82% → 99.6% |
-| Places smaller than a state | street, city and county removed; ZIP to 3 digits | model | 49% → 99% |
+| Places smaller than a state | street, city and county removed; ZIP to 3 digits | model and residence rule | 49% → 99.4% |
 | Dates other than the year, ages over 89 | year; a year 90 or more years back grouped; age over 89 grouped | model; a year 90 or more years back grouped | 1% → 97% |
 | Phone | stand-in | pattern, model | 99.5% → 100% |
 | Fax | stand-in | pattern, model | 100% → 100% |
