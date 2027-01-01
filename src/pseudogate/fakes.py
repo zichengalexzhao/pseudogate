@@ -268,12 +268,12 @@ class Fakes:
         with self._lock:
             self._seen.add(digest)
 
-    def for_value(self, kind: str, value: str, *, track: bool = False) -> str:
+    def for_value(self, kind: str, value: str, *, track: bool = False, avoid=()) -> str:
         """The fake for a value found in text: the one the same value gets in a column of that kind."""
         token = self._key.token(kind, value)
         with self._lock:
             self._seen.add(token[-TOKEN_HEX_DIGITS:])
-            fake = self._fake(token)
+            fake = self._fake(token, value, avoid)
         return StandInText(fake, [(0, len(fake), token)]) if track else fake
 
     def keyed(self, kind: str, value: str) -> str:
@@ -352,7 +352,7 @@ class Fakes:
             return {self._swap(k): self._swap(v) for k, v in value.items()}
         return value
 
-    def _fake(self, token: str) -> str:
+    def _fake(self, token: str, source: str = "", avoid=()) -> str:
         found = self._fake_by_token.get(token)
         if found is not None:
             return found
@@ -360,6 +360,9 @@ class Fakes:
         self._seen.add(digest)
         if digest in self._issued:
             self.late_matches += 1
+        # A different full name can repeat a real first or last name. Redraw
+        # when the source is known, without retaining the original name.
+        words = (avoid or source[:256].casefold().split()) if kind in ("PERSON", "FIRST_NAME", "LAST_NAME") else ()
         shape = SHAPES.get(kind, DEFAULT_SHAPE)
         attempt = 0
         while True:
@@ -367,6 +370,12 @@ class Fakes:
             attempt += 1
             # A fake must not stand for two values, and must not equal a value already read
             # from the database: that value's keyed token has the fake's digest.
+            # Documentation ranges can also appear in source logs. A longer
+            # generated address must not embed the complete original address.
+            if kind == "IP" and source.count(".") == 3 and source in fake:
+                continue
+            if words and attempt <= DRAWS_PER_WIDTH and any(len(w) >= 3 and w in fake.casefold() for w in words):
+                continue
             if (kind, fake) in self._token_by_fake:
                 continue
             fake_digest = self._key.token(kind, fake)[-TOKEN_HEX_DIGITS:]

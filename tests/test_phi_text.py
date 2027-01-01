@@ -1351,3 +1351,55 @@ def test_a_database_error_never_gives_a_typed_value_its_stand_in(notes_db, tmp_p
         assert "Ada Lovelace" not in message, sql
         assert PERSONAL_MARK in message, sql
 
+
+
+def test_adjacent_times_and_partial_links_are_protected():
+    clean = cleaner(Marks(**{"192.0.2.1": "IP"}))
+    for separator in (" | ", " ", ", "):
+        text = f"02/19/2025{separator}08:21:30 PM | approved"
+        assert clean.clean_text(text) == f"2025{separator} | approved"
+    assert clean.clean_text("Dose 20 mg | 90 bpm") == "Dose 20 mg | 90 bpm"
+    link = "https://192.0.2.1:8080/visits/2024-07-07/patient-123"
+    assert clean.clean_text("See " + link + ".", mark="[X]") == "See [X]."
+
+
+def test_trace_structure_and_owner_approved_names_survive_without_exposing_arguments(tmp_path):
+    from pseudogate.config import load_settings
+
+    config = tmp_path / "clinic.yaml"
+    config.write_text("phi_tool_names: [book_visit]\n")
+    tools = load_settings(config).phi_tool_names
+    finder = Marks(book_visit="PERSON", user_email="ID", tool_call="PERSON", client_ip="PERSON")
+    clean = Cleaner(fakes(), finder, tool_names=tools)
+    data = {"type": "tool_call", "name": "book_visit", "status": "error", "status_code": 409,
+            "arguments": json.dumps({"user_email": "sample@example.org", "client_ip": "192.0.2.1"}),
+            "error": "Time slot already booked"}
+    for value in (data, json.dumps(data)):
+        result = clean.clean_value(value)
+        if isinstance(result, str):
+            result = json.loads(result)
+        assert result["name"] == "book_visit" and result["type"] == "tool_call"
+        assert result["status"] == "error" and result["status_code"] == 409
+        assert result["error"] == data["error"]
+        args = json.loads(result["arguments"])
+        assert set(args) == {"user_email", "client_ip"}
+        assert args["user_email"] != "sample@example.org" and args["client_ip"] != "192.0.2.1"
+    assert json.loads(clean.clean_value({"name": "book_visit"}))["name"] != "book_visit"
+    assert json.loads(cleaner(finder).clean_value(data))["name"] != "book_visit"
+    config.write_text("phi_tool_names: ['*']\n")
+    with pytest.raises(ValueError):
+        load_settings(config)
+
+
+def test_fresh_stand_in_avoids_repeating_first_name(monkeypatch):
+    picks = iter(["Dale Example", "Elin Example"])
+    monkeypatch.setitem(phitext.SHAPES, "PERSON", lambda rng, wide: next(picks))
+    store = fakes()
+    assert store.for_value("PERSON", "Dale West") == "Elin Example"
+    assert store.for_value("PERSON", "Dale West") == "Elin Example"
+
+
+def test_fake_ip_does_not_repeat_the_original_as_a_prefix(monkeypatch):
+    picks = iter(["192.0.2.101", "203.0.113.22"])
+    monkeypatch.setitem(phitext.SHAPES, "IP", lambda rng, wide: next(picks))
+    assert fakes().for_value("IP", "192.0.2.10") == "203.0.113.22"

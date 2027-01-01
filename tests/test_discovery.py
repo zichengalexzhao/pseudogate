@@ -266,3 +266,34 @@ def test_domain_catalog_tracks_native_type_and_owner_threshold(dialect, native):
     assert first(gateway)["version"] != enabled["version"]
     email.kind = None
     assert first(gateway)["fields"] == 1
+
+
+def test_protection_report_tracks_only_authorized_fields_and_policy():
+    code = Column("code", "TEXT", kind="EMAIL", labelled="config")
+    cols = [code, Column("phone", "TEXT", detected="name", kind="PHONE"),
+            Column("amount", "INT", labelled="public"), Column("omit_me", "TEXT", hidden="name"),
+            Column("restricted", "INT", change=phi.WITHHELD)]
+    gateway = make(Table("main", "demo", cols), strict=True,
+                   catalog_metadata=frozenset({("main", "demo", "restricted")}))
+    start = first(gateway)
+    report = json.loads(gateway.schema(protection=True))
+    assert "omit_me" not in json.dumps(report) and "restricted" not in json.dumps(report)
+    assert report["fields"] == 4 and report["stored_selectable"] == 1
+    assert report["access"] == {"select": 3, "metadata-only": 1}
+    assert report["unclassified_withheld"] == 1 and report["next"]
+    summary = report["protection"]
+    assert summary == start["protection"] and report["version"] == start["version"]
+    assert summary["mode"] == "strict" and summary["independent_output_inspection"] == "inactive"
+    assert summary["automatic"] == summary["explicit"] == summary["public"] == 1
+    assert json.loads(gateway.schema(protection=True, scope="different"))["version"] != report["version"]
+    code.labelled, code.detected = "", "values"
+    assert first(gateway)["version"] != start["version"]
+    assert first(gateway)["protection"]["automatic"] == 2
+    with pytest.raises(GatewayError):
+        gateway.schema(protection=True, catalog=True)
+
+    async def check():
+        async with Client(build_server(gateway)) as client:
+            reply = await client.call_tool("schema", {"protection": True})
+            assert json.loads(reply.content[0].text)["protection"] == first(gateway)["protection"]
+    anyio.run(check)

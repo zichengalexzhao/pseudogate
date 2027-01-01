@@ -152,8 +152,14 @@ class Gateway:
         search_rows: int = DEFAULT_SEARCH_ROWS,
         search_columns: list[Label] | None = None,
         groups_only: dict[str, group_rules.Rule] | None = None,
+        strict: bool = False,
+        clean_text_configured: bool = False,
+        detection: str | None = None,
         catalog_metadata: frozenset[tuple[str, str, str]] = frozenset(),
     ):
+        self.strict = strict
+        self.clean_text_configured = clean_text_configured
+        self.detection = detection
         self.catalog_metadata = catalog_metadata
         self.catalog_scope = secrets.token_bytes(16)
         self.backend = backend
@@ -276,7 +282,7 @@ class Gateway:
 
     def schema(
         self, search: str | list[str] = "", offset: int = 0, catalog: bool = False, version: str = "",
-        scope: str = "", *, clean_table_notes: bool = False,
+        scope: str = "", protection: bool = False, *, clean_table_notes: bool = False,
     ) -> str:
         if self.catalog.dialect == "sqlite" and self.backend is not None:
             try:
@@ -284,6 +290,10 @@ class Gateway:
             except DatabaseError:
                 raise GatewayError("SQLite catalog unavailable or changed. Reconnect before discovery.",
                                    "catalog-changed") from None
+        if protection:
+            if search != "" or catalog or version or offset != 0:
+                raise GatewayError("Use protection=true alone for the current protection report.")
+            return discovery.page(self, scope=scope, protection=True)
         if catalog or version:
             if catalog is not True or search != "":
                 raise GatewayError("Use catalog=true without search for complete discovery.")

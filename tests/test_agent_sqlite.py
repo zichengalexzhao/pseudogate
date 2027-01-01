@@ -241,3 +241,13 @@ def test_domain_guidance_distinguishes_labels_and_preserves_other_answers(shop, 
     assert note in terminal("query", *shop[1], data=sql)[1][0]["notes"]
     assert note not in gateway.run_query("SELECT email FROM customers LIMIT 1")
     assert terminal("query", *shop[1])[1][0]["error"]["code"] == "empty-sql"
+
+
+def test_terminal_protection_reports_do_not_disclose_hidden_fields(shop):
+    _, options = shop
+    code, replies = terminal("protection", *options)
+    assert code == 0 and "password" not in str(replies)
+    assert replies[0]["report"]["protection"]["automatic"] >= 1
+    code, replies = terminal("session", *options, data='{"op":"protection"}\n')
+    assert code == 0 and replies[0]["catalog"]["protection"] == replies[1]["report"]["protection"]
+    assert replies[0]["catalog"]["version"] == replies[1]["report"]["version"]

@@ -1272,6 +1272,9 @@ def _build_normal_gateway(
         search_words=settings.search_words,
         search_rows=settings.search_rows,
         search_columns=_search_columns(settings),
+        strict=settings.strict,
+        clean_text_configured=settings.clean_free_text,
+        detection=settings.detect,
         catalog_metadata=settings.catalog_metadata,
     )
     gateway.refresh = _refresh(gateway, args, settings)
@@ -1352,7 +1355,7 @@ def _build_phi_gateway(
     fakes = Fakes(key)
     mode = phi.Mode(fakes, fix=fix)
     finder = phitext.load_finder() if clean_text else None
-    cleaner = phitext.Cleaner(fakes, finder, cutoff=mode.cutoff) if finder else None
+    cleaner = phitext.Cleaner(fakes, finder, cutoff=mode.cutoff, tool_names=settings.phi_tool_names) if finder else None
     hints = ValueHints(backend, catalog, phi=True) if value_hints else None
     _warn_about_credentials(args)
     audit = _open_audit(args, settings)
@@ -1388,6 +1391,9 @@ def _build_phi_gateway(
         search_words=settings.search_words,
         search_rows=settings.search_rows,
         search_columns=_search_columns(settings),
+        strict=settings.strict,
+        clean_text_configured=settings.clean_free_text,
+        detection=settings.detect,
         catalog_metadata=settings.catalog_metadata,
     )
     gateway.refresh = _refresh(gateway, args, settings, phi_clean_text=clean_text, phi_fix=fix)

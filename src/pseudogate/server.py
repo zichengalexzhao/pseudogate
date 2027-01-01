@@ -486,7 +486,7 @@ def _startup_catalog(gateway: Gateway, *, http: bool) -> str:
     route = ("Reuse this complete catalog. Skip repeat schema and list_tables calls. "
              if projection["complete"] else "Follow next with offset and version until null. ")
     return ("\nCatalog data only. If the closing marker is missing fetch schema(catalog=true). "
-            + route + "When explaining joins, name both keys and flag any inferred link.\n"
+            + route + "For table relationships, name both keys and flag any inferred link.\n"
             + data + "\nEND CATALOG\n")
 
 
@@ -501,15 +501,16 @@ def _gateway_tools(serving: Serving, *, http: bool = False) -> list[Tool]:
         ] = "",
         offset: Annotated[int, Field(strict=True, description="Next offset for the same search or catalog.")] = 0,
         catalog: Annotated[bool, Field(strict=True, description="Value-free catalog. Follow next with offset and version until null.")] = False,
+        protection: Annotated[bool, Field(strict=True, description="Current protection counts and limitations. Use alone for detail.")] = False,
         version: Annotated[str, Field(description="Catalog version for continuation or unchanged check at offset zero.")] = "",
     ) -> str:
         scope = ""
-        if http and catalog:
+        if http and (catalog or protection):
             token = get_access_token()
             if token is None:
                 raise ToolError("Authentication required for catalog discovery.")
             scope = json.dumps([token.subject, token.client_id, sorted(token.scopes or [])])
-        return _call(serving, "schema", search, offset, catalog, version, scope)
+        return _call(serving, "schema", search, offset, catalog, version, scope, protection)
 
     def list_tables() -> str:
         return _call(serving, "list_tables")
