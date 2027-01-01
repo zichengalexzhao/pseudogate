@@ -1601,7 +1601,7 @@ claude mcp add pseudogate-clinic -- uvx --python 3.12 --from 'pseudogate[phi]' p
 
 The finder is [OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1](https://huggingface.co/OpenMed/OpenMed-PII-SuperClinical-Small-44M-v1)
 (Apache-2.0), pinned to revision `a2360d3f42526fc660ac3b2b2301e1c2d94eba61`, run on the CPU
-through transformers as a Presidio recognizer, plus Presidio's pattern recognizers, plus five
+through transformers, plus Presidio's pattern recognizers, plus five
 rules: a word with 5 or more digits, or 3 or more digits and a letter, except a year or a unit;
 a name written as the value of a name field, described below; a date kept as its year, and a year 90 or more years back kept as one group such as `1936 or earlier`; an age over 89 kept as `90 or older`; a cell or JSON string that is a
 short code alone, kept as it is. A short code is one letter, such as a sex code `F`; two

@@ -1,7 +1,7 @@
 """Clean text, JSON and checkpoint blobs in PHI mode, in this process, before a reply leaves.
 
-The finder is OpenMed's clinical token classifier, pinned and run on the CPU as a Presidio
-recognizer, plus Presidio's pattern recognizers. Our rules sit on top: a catch-all code
+The finder is OpenMed's clinical token classifier, pinned and run on the CPU,
+plus Presidio's pattern recognizers. Our rules sit on top: a catch-all code
 rule, the name a line or table row labeled as a name field holds, dates kept as their year, a
 year 90 or more years back shown as one group, ages over 89 shown as "90 or older", and a text
 that is a short code alone (one letter, two letters in one case, or three letters in one case
@@ -936,10 +936,9 @@ def _timestamp_year(payload: bytes) -> str:
 class PhiFinder:
     """OpenMed on the CPU, batched, plus Presidio's pattern recognizers."""
 
-    def __init__(self, pipe=None, recognizers=None, recognizer=None):
+    def __init__(self, pipe=None, recognizers=None):
         self._pipe = pipe
         self._recognizers = recognizers
-        self._recognizer = recognizer
         self._lock = threading.Lock()
 
     def find_batch(self, texts: list[str]) -> list[list[Span]]:
@@ -1045,11 +1044,15 @@ def load_finder() -> PhiFinder:
     whose message is the one line the server and `pseudogate check` print.
     """
     try:
-        recognizer = _openmed_recognizer()
+        from transformers import pipeline
+
+        # Label every flagged piece. _whole_words widens each to the full word.
+        pipe = pipeline("token-classification", model=MODEL, revision=REVISION,
+                        aggregation_strategy="simple", device=-1)
     except Exception as error:
         detail = (str(error).strip().splitlines() or [""])[0]
         raise RuntimeError(f"PHI mode could not load its text finder {MODEL}: {type(error).__name__}: {detail}") from error
-    return PhiFinder(pipe=recognizer.pipeline, recognizers=_pattern_recognizers(), recognizer=recognizer)
+    return PhiFinder(pipe=pipe, recognizers=_pattern_recognizers())
 
 
 def _pattern_recognizers():
@@ -1062,41 +1065,3 @@ def _pattern_recognizers():
     # Phone numbers are a local recognizer, not a pattern class, and still need no NLP engine.
     found.append(PhoneRecognizer(supported_regions=["US"], supported_language="en"))
     return found
-
-
-def _openmed_recognizer():
-    """OpenMed as a Presidio recognizer. analyze() reads one string; the finder batches."""
-    from presidio_analyzer import EntityRecognizer, RecognizerResult
-
-    class OpenMedRecognizer(EntityRecognizer):
-        def __init__(self):
-            self.pipeline = None
-            # EntityRecognizer.__init__ calls load(), so the pipeline exists once this returns.
-            super().__init__(
-                supported_entities=sorted(set(_LABEL_KIND.values())),
-                name="OpenMed",
-                supported_language="en",
-            )
-
-        def load(self) -> None:
-            from transformers import pipeline
-
-            self.pipeline = pipeline(
-                "token-classification",
-                model=MODEL,
-                revision=REVISION,
-                # "simple" labels every piece the model flags, so a word whose first piece it
-                # missed is still found; _whole_words widens each piece to its whole word.
-                aggregation_strategy="simple",
-                device=-1,
-            )
-
-        def analyze(self, text, entities, nlp_artifacts=None):
-            spans = PhiFinder(pipe=self.pipeline, recognizers=[]).find_batch([text])[0]
-            return [
-                RecognizerResult(entity_type=span.kind, start=span.start, end=span.end, score=0.85) for span in spans
-            ]
-
-    return OpenMedRecognizer()
-
-
