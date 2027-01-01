@@ -100,7 +100,18 @@ Every way to connect, each with an install form and the one setting that names t
 printf '%s\n' '{"op":"query","sql":"SELECT count(*) FROM customers"}' | pseudogate agent session --demo
 ```
 
-The first line contains the authorized catalog. When `complete` is false, request
+The first line contains the authorized catalog and a compact `protection`
+summary. Use it before requesting more detail. For counts and limitations use
+`pseudogate agent protection`, send `{"op":"protection"}` in a session, or call
+`schema(protection=true)` in MCP. The same version and permission scope apply.
+The report counts only visible metadata. A metadata-only column cannot be
+queried. A tokenized column is selectable but its stored value stays private.
+Public is an owner label. The per-column mode shows the actual transformation.
+Stored fields may contain identifiers. Pending checks can change the report.
+A separate inspection for personal data in every outgoing result is inactive.
+Reconnect after changing owner configuration.
+
+When paging the catalog, if `complete` is false, request
 `{"op":"catalog","offset":N,"version":"V"}` with the returned `next` and `version` until
 `next` is null. Restart retrieval after a catalog change. To revalidate, send the version
 without an offset. The response can say `unchanged`, supply a fresh page or include an
@@ -581,7 +592,7 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 846 tokens of tool definitions from 3,384 characters of tool names, parameter names and
+- About 865 tokens of tool definitions from 3,458 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
 - About 2314 characters of server instructions.
 
@@ -1607,6 +1618,15 @@ clinical values and numbers no rule names come back as stored, except a whole-nu
 not named like a measure whose values differ in nearly every row, such as a record number, a
 code or a row number, and number columns of its name, which come back as made-up stand-ins.
 It is not a promise that none is missed.
+
+For tool traces in PHI mode, owners can list exact public tool names in
+`phi_tool_names: [check_slot, book_visit]`. Only list names safe for all users.
+This applies to JSON tool and tool_name values and name fields on tool call
+objects with arguments or a tool type. It never makes the arguments public.
+Recognized trace keys and fixed call status words stay readable. Other keys,
+free text and error details can still change. No tool names are listed by default.
+Cleaned text protects HTTP and HTTPS links including their paths. PHI mode
+also removes a clock time following a date, including the next table cell.
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
 Nemotron-PII and on 200 made-up agent traces. PHI mode left 45 of 6,143 identifiers raw on the

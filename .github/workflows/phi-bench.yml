@@ -32,6 +32,8 @@ jobs:
         run: |
           uv sync --extra phi
           uv run python -m bench.phi --systems phi --baseline bench/phi/phi-ceiling.json --out bench-results-phi
+      - name: Verify protected tool traces and diagnostic context
+        run: uv run --extra phi python -m bench.phi.trace_utility
       - name: Add the report to the job summary
         if: always() && hashFiles('bench-results/phi-bench.md') != ''
         run: |

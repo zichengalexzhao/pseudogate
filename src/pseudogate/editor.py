@@ -83,8 +83,11 @@ class EditorGateway:
 
     def schema(
         self, search: str | list[str] = "", offset: int = 0, *, catalog: bool = False, version: str = "",
+        protection: bool = False,
     ) -> ToolReply:
-        return self._call("schema", search, offset, catalog, version)
+        if type(protection) is not bool:
+            raise ValueError("protection requires a boolean")
+        return self._call("schema", search, offset, catalog, version, "", protection)
 
     def describe_table(self, table: str) -> ToolReply:
         return self._call("describe_table", table)

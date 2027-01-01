@@ -422,6 +422,11 @@ def baseline_of(report: dict) -> dict:
     """The counts a later run may not exceed: each held system's leaks per set, with what each set was."""
     keep = ("seed", "records", "traces", "revision", "digest", "identifiers")
     return {
+        "removed_other_max": {
+            system: {name: result["removed_not_identifier_chars"] for name, result in sets.items()
+                     if "removed_not_identifier_chars" in result}
+            for system, sets in report["results"].items() if system in HELD
+        },
         "sets": {name: {k: v for k, v in about.items() if k in keep} for name, about in report["sets"].items()},
         "leaked": {
             system: {name: result["leaked"] for name, result in sets.items()}
@@ -459,6 +464,11 @@ def compare(report: dict, baseline: dict) -> tuple[list[str], list[str]]:
                     f"{system} on {name}: {result['leaked']} identifiers left raw, fewer than the baseline's {allowed}; "
                     "write a new baseline with --write-baseline to keep the gain"
                 )
+            ceiling = baseline.get("removed_other_max", {}).get(system, {}).get(name)
+            if ceiling is not None:
+                removed = result.get("removed_not_identifier_chars")
+                if removed is None or removed > ceiling:
+                    problems.append(f"{system} on {name}: removed {removed} unrelated characters, limit {ceiling}")
     return problems, gains
 
 

@@ -227,3 +227,62 @@ the planted values. A mismatch fails the run. Only counts go to stdout.
 This tests explicit marks in two synthetic terminal sessions. It does not
 measure automatic detection recall or establish coverage of other clients,
 policies, SQL shapes or engines. The same data runs on both engines.
+
+### Trace diagnosis and overmasking
+
+CI compares each held system and dataset against both the exact-match
+ceiling and the count of unrelated letters and digits removed. Preserve
+both gates. Review changes to the underlying labels and fixtures separately.
+The historical character metric counts removal of unlabeled trace IDs,
+versions and image bytes in text, even when removal is intentional.
+
+Run `uv run --extra phi python -m bench.phi.trace_utility` to check a synthetic
+booking conflict through DuckDB and a real JSON session. This separate fixture
+explicitly lists two safe tool names. It checks argument names, tool order,
+statuses, error details, pseudonym continuity and the absence of planted
+identifiers. It does not change the original trace fixture or its scores.
+
+#### 0.9 development measurements
+
+The same synthetic inputs ran before and after the changes. The standard
+run isolates the free-text cleaner with column detection disabled.
+
+| Mode and dataset | Exact labels found before → after | Other letters and digits removed before → after |
+| --- | ---: | ---: |
+| Standard health | 2,142 → 1,920 of 6,143 | 3,394 → 3,380 of 429,466 |
+| Standard traces | 4,386 → 4,248 of 6,002 | 11,803 → 11,791 of 419,811 |
+| PHI health | 45 → 45 of 6,143 | 2,380 → 2,405 of 429,466 |
+| PHI traces | 0 → 0 of 6,002 | 220,107 → 204,012 of 419,811 |
+
+Four health table timestamps retained a clock after the date changed.
+Protecting both parts fixes those cases without changing the exact count.
+Year retention, ambiguous annotations and incidental matches need separate
+review. Of 1,545 possible PHI health fragments, 406 had all matching pieces
+also outside annotated spans. Nine additional possible reformattings remain
+flagged. These are screening counts, not confirmed disclosure counts.
+
+A disjoint sample from the same sources used 200 health records and 50
+traces. A replacement IP contained the original IP as a prefix. This led
+to a fix, so the following numbers are a recheck on that sample. PHI exact
+matches were 4 of 1,261 health labels and 0 of 1,508 trace labels.
+Other character removal was 553 of 86,472 and 52,709 of 106,697 respectively.
+Trace removal remains far above the 5% goal. Do not restore identifiers to
+improve this metric.
+
+Review of the 45 exact PHI matches found 33 date-category labels (seven
+years plus headings, placeholders and relative times), nine name labels
+(seven titles, a placeholder and a two-letter string in an unrelated word)
+and three place labels (two generic room descriptions and an ambiguous
+city/state name). The counts retain all of these. Span review also found a
+generic organization suffix and part of a field heading. This review does
+not resolve every possible fragment in the output.
+
+After the fixes, a fresh draw with seed 20270112 excluded health text from
+the pinned set, the first 160-record sample and the earlier 3,000-record
+candidate pool. It used 200 records and 50 newly generated traces. PHI
+matched 7 of 1,264 health labels (three headings, two missing-value markers,
+one age band and a substring of a year) and 0 of 1,491 trace labels.
+It removed 480 of 90,497 other health characters and 52,552 of 106,565 trace
+characters. Standard matched 415 and 1,072 labels and removed 561 and
+1,760 other characters respectively. Both samples use the same generators
+as the original benchmark. Independent cross-domain validation is still due.

@@ -169,6 +169,16 @@ and usable answers when a value must stay protected.
   finance, commerce, support, logs and multilingual sets. Include sparse
   columns and misleading names. Use synthetic or explicitly authorized data.
 
+### Protection reports and overmasking
+
+Show the agent a compact summary at startup and structured details on demand
+through MCP and the CLI. Distinguish configured rules, active transformations,
+pending checks and missing inspection. Bind reports to catalog permissions.
+Measure non-identifier removal separately in each mode and dataset. Start
+from 52.4% in PHI traces and 0.5% in health records. Aim below 5% and 1%
+respectively. Preserve diagnosis, order, status, safe error detail and protected
+identity relationships. Keep trace IDs protected when measuring utility.
+
 ### P1 — Reliability in real investigations
 
 Recheck the shipped catalog reuse and join guidance in fresh paired sessions.

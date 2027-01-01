@@ -196,3 +196,32 @@ check on 14 as useful because a zero sum need not mean no activity. The
 unnecessary-call target was missed despite fewer overall calls. The later
 startup guidance on catalog reuse and inferred joins has automated coverage
 only. Its effect on agent behavior remains unmeasured.
+
+### 0.9 development comparison
+
+Runtime `da4ed6b` used 42 fresh low-effort Luna sessions on the same synthetic
+DuckDB shop, 21 per path. Related follow-ups shared a session. Each question
+allowed eight calls. No retries replaced answers.
+
+| Measure | Gateway | Direct SQL |
+| --- | ---: | ---: |
+| Analytical | 23/23 | 19/23 |
+| Policy | 2/2 | 2/2 |
+| Total calls | 22 | 43 |
+| Unnecessary calls on 19 paired successes | 3 | 4 |
+| Model context tokens | unavailable | unavailable |
+
+Gateway repeated discovery on 6, 12 and 19. On 16 it corrected an overly
+narrow filter. Direct SQL kept that filter and got the same amount by
+coincidence. It also omitted the join keys on 1, returned an undefined
+revenue total on 22 and used the order date for arrival on 23. On shared
+successes it guessed missing columns on 6, 20 and 21 and looked up tables
+before checking a known table's columns on 17. The 25% saving in unnecessary
+calls is one call in one run. Startup catalog bytes are outside the call
+count. No token saving can be inferred.
+
+A separate blind Luna session read a protected synthetic booking trace.
+It linked the three calls, diagnosed the 409 conflict and correctly
+distinguished a subsequent availability check from a completed booking.
+This single case tests diagnostic usefulness, with two owner-approved tool
+names. It does not estimate general trace accuracy.

@@ -310,3 +310,13 @@ def test_fragment_overlap_is_reported_only_with_source_spans():
     case.spans.clear()
     unknown = audit("West clinic saw [X]")
     assert unknown["fragment"] == 1 and unknown["fragment_checked"] == 0
+
+
+def test_unrelated_text_regression_fails_even_when_leak_count_improves():
+    report = _report(2)
+    measured = report["results"]["pseudogate"]["nemotron"]
+    measured["removed_not_identifier_chars"] = 12
+    baseline = run.baseline_of(report)
+    measured.update(leaked=1, removed_not_identifier_chars=13)
+    errors, gains = run.compare(report, baseline)
+    assert len(errors) == len(gains) == 1 and "unrelated" in errors[0]
