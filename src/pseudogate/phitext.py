@@ -272,6 +272,10 @@ def field_spans(text: str, finder: list[Span] = ()) -> list[Span]:
                 start += 1
             while end > start and text[end - 1] in " \t\r*_":
                 end -= 1
+            # A missing name must not become a plausible contact. Match the entire
+            # field before stripping a title. Never discard an independent finder span.
+            if text[start:end].lower() in {"not listed", "not provided", "not available", "not recorded"}:
+                continue
             title = _TITLE.match(text, start, end)
             if title:
                 start = title.end()
@@ -399,6 +403,38 @@ def _is_short_code(text: str) -> bool:
     return len(code) == 2 or (code.isascii() and code.upper() not in _three_letter_names())
 
 
+_RESIDENCE = re.compile(r"\b(?:resides?|lives?)[ \t]+in[ \t]+", re.I)
+_PLACE_WORD = re.compile(r"[^\W\d_]+(?:[-'’][^\W\d_]+)*")
+
+
+def residence_spans(text: str) -> list[Span]:
+    """Cover an unqualified proper place after a residence cue, even if it could be a state.
+
+    The model can leave a whole city or just part of a compound place. Stop at
+    clause boundaries, keeping surrounding events and explicit state fields.
+    """
+    spans = []
+    for cue in _RESIDENCE.finditer(text):
+        start = pos = cue.end()
+        end = start
+        while word := _PLACE_WORD.match(text, pos):
+            value = word[0]
+            if value[0].isupper():
+                end = word.end()
+                if value.lower() in {"st", "ste", "ft", "mt"} and text.startswith(".", end):
+                    end += 1
+            elif pos == start or value not in {"de", "del", "la", "of", "the", "upon", "van"}:
+                break
+            pos = max(end, word.end())
+            if pos == len(text) or text[pos] not in " \t":
+                break
+            while pos < len(text) and text[pos] in " \t":
+                pos += 1
+        if end > start:
+            spans.append(Span(start, end, "REMOVE"))
+    return spans
+
+
 def spans_in(text: str, found: list[Span]) -> list[Span]:
     """The finder's spans for a text with our rules added, ready to replace.
 
@@ -416,6 +452,7 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     # The finder's spans come first, so where a field's span is the same span the model named,
     # the model's kind stays: a company under Provider Name keeps the company stand-in.
     spans = list(found) + field_spans(text, found) + code_spans(text) + date_spans(text) + year_spans(text) + age_spans(text)
+    spans.extend(residence_spans(text))
     # A model may identify only a host or a piece of a URL path.
     spans.extend(Span(*m.span(), "URL") for m in WEB_LINK.finditer(text))
     # LangGraph pull paths start with a literal protocol marker. A model

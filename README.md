@@ -1623,8 +1623,17 @@ a column's name is, is a name field: `Patient Name: ...`, `- **Last Name:** ...`
 the model misses it, as it can miss a surname that is also a common word. `Test Name` and
 `Medication Name` name no person, so they are not name fields. A title before the name, such
 as `Dr.`, stays. A table's header row, a value in brackets such as `[Provider Name]` and a value
-holding a digit are left to the model and the other rules. A phrase in a name field, such as
-`Not Provided`, also comes back as a made-up name.
+holding a digit are left to the model and the other rules. The name field rule leaves four
+whole-field missing-value markers alone, ignoring case. They are `Not Provided`,
+`Not Listed`, `Not Available` and `Not Recorded`. Independent model findings
+still apply. Other phrases may come back as made-up names.
+
+In PHI text, a capitalized place after “resides in” or “lives in” can be both
+a city and a state. The cleaner removes the unqualified place, including
+compound names. This can hide a state or other capitalized phrase. Explicit
+state fields still use the existing rules. Lowercase place names, other
+languages and different wording can escape this English fallback. The
+independent output patterns do not identify geographic meaning.
 
 The model cannot tell an employer from another company, so a company name it finds in text or
 JSON, such as a hospital, clinic, insurer or pharmacy, also comes back as a company stand-in.
