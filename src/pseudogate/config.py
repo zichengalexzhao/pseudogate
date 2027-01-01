@@ -18,7 +18,7 @@ from .parts import KINDS as PART_KINDS
 from .search import owner_word
 from .tokens import check_kind
 
-KNOWN_KEYS = {"phi_tool_names", "catalog_metadata", "postgres_agent_role", "schemas", "personal", "parts", "parts_min_rows", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes", "search_words", "search", "search_rows"}
+KNOWN_KEYS = {"block_sensitive_output", "phi_tool_names", "catalog_metadata", "postgres_agent_role", "schemas", "personal", "parts", "parts_min_rows", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes", "search_words", "search", "search_rows"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 DEFAULT_MAX_ROWS = 100
 # Seconds: well under the minute after which MCP clients give up on a tool call and leave
@@ -48,6 +48,7 @@ class Settings:
     max_bytes: int = 1_000_000_000
     query_timeout: float = DEFAULT_QUERY_TIMEOUT
     allow_functions: frozenset[str] = frozenset()
+    block_sensitive_output: bool = False
     clean_free_text: bool = False
     public: list[str] = field(default_factory=list)
     detect: str | None = None  # None: values, by Presidio when it is installed, else by fixed patterns
@@ -146,6 +147,7 @@ def _load_settings(path: str | Path | None) -> Settings:
             max_bytes=positive_int(data.get("max_bytes", 1_000_000_000), "max_bytes"),
             query_timeout=query_seconds(data.get("query_timeout", DEFAULT_QUERY_TIMEOUT), "query_timeout"),
             allow_functions=frozenset(f.lower() for f in _strings(data.get("allow_functions"), "allow_functions")),
+            block_sensitive_output=_flag(data.get("block_sensitive_output", False), "block_sensitive_output"),
             clean_free_text=_flag(data.get("clean_free_text", False), "clean_free_text"),
             public=_strings(data.get("public"), "public"),
             detect=_detect(data.get("detect")),

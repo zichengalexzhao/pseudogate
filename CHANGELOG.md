@@ -5,6 +5,10 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+- Inspect outgoing query and sample results independently of the text cleaner.
+  Warn by default and allow owners to withhold flagged or incomplete results
+  with `block_sensitive_output: true`.
+
 - Added a protection summary to the authorized catalog and scoped details via
   `schema(protection=true)` and `pseudogate agent protection`.
 - Protect entire web links, additional labeled numbers and adjacent date/time

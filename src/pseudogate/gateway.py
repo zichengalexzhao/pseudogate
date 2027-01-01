@@ -12,7 +12,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import replace
 
-from . import discovery, trace_labels
+from . import discovery, inspection, trace_labels
 from .discovery import visible as _visible
 from . import parts as part_rules
 from . import groups as group_rules
@@ -153,11 +153,13 @@ class Gateway:
         search_columns: list[Label] | None = None,
         groups_only: dict[str, group_rules.Rule] | None = None,
         strict: bool = False,
+        block_sensitive_output: bool = False,
         clean_text_configured: bool = False,
         detection: str | None = None,
         catalog_metadata: frozenset[tuple[str, str, str]] = frozenset(),
     ):
         self.strict = strict
+        self.block_sensitive_output = block_sensitive_output
         self.clean_text_configured = clean_text_configured
         self.detection = detection
         self.catalog_metadata = catalog_metadata
@@ -275,7 +277,7 @@ class Gateway:
             if waiting and table.display_name in waiting:
                 line += "; " + self.scan.status(table)
             if table.description:
-                line += f". {table.description}"
+                line += ". " + (self._note(table.description) if self.block_sensitive_output else table.description)
             lines.append(line)
         logger.info("list_tables ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
@@ -306,7 +308,7 @@ class Gateway:
         waiting = self.scan.waiting() if self.scan else frozenset()
         shown: set[str] = set()
         lines = [
-            _schema_line(table, catalog.discovery_name(table), self, waiting, self._note, self._hints(table, waiting), shown, clean_table_notes=clean_table_notes)
+            _schema_line(table, catalog.discovery_name(table), self, waiting, self._note, self._hints(table, waiting), shown, clean_table_notes=clean_table_notes or self.block_sensitive_output)
             for table in catalog.tables
         ]
         if self._cleans_text(catalog) and not self.names_in_text:
@@ -356,7 +358,7 @@ class Gateway:
         result = self._run(sql, entry.tool, entry=entry)
         # The table as the sample query read it: a reload while it waited can have changed its columns.
         found = entry.query.tables[0] if entry.query is not None and entry.query.tables else found
-        description = self._note(found.description) if clean_table_notes else found.description
+        description = self._note(found.description) if clean_table_notes or self.block_sensitive_output else found.description
         lines = [catalog.discovery_name(found) + (f": {description}" if description else "")]
         lines.append("| column | type | comes back as | description |")
         lines.append("| --- | --- | --- | --- |")
@@ -394,6 +396,8 @@ class Gateway:
         if keys:
             lines += ["", keys]
         lines += ["", heading]
+        if entry.inspection in inspection.WARNINGS:
+            lines.append(inspection.WARNINGS[entry.inspection])
         if entry.stored_text:
             lines.append(STORED_TEXT_NOTE)
         lines.append(_table(result, stand_ins))
@@ -446,7 +450,7 @@ class Gateway:
             if waiting and table.display_name in waiting:
                 line += "; " + self.scan.status(table)
             if table.description:
-                line += f". {table.description}"
+                line += ". " + (self._note(table.description) if self.block_sensitive_output else table.description)
             lines.append(line)
         logger.info("list_tables ok tables=%d", len(catalog.tables))
         return self._checked("\n".join(lines))
@@ -484,6 +488,8 @@ class Gateway:
     def result_notes(self, entry: Entry, result: Result) -> list[str]:
         """Factual qualifications shared by MCP and the JSON terminal."""
         lines = []
+        if entry.inspection in inspection.WARNINGS:
+            lines.append(inspection.WARNINGS[entry.inspection])
         if entry.query and any(c.part == part_rules.DOMAIN for _, c in entry.query.parts):
             lines.append(discovery.DOMAIN_GUIDANCE)
         if entry.query and entry.query.aggregate_in_list:
@@ -745,6 +751,8 @@ class Gateway:
                     message = self.phi.fakes.swap_text(message)
                 else:
                     message = self._clean_error(message, cleaner)
+            if self.block_sensitive_output and not self._inspect_detail(message):
+                message = "(details withheld by output inspection)"
             failure = GatewayError(
                 self._checked(f"The database rejected the query: {message}"),
                 sqlstate=error.sqlstate, editor_code=error.editor_code,
@@ -753,6 +761,16 @@ class Gateway:
             raise failure from None
         if query.searches:
             result = replace(result, searched=tuple(dict.fromkeys(search.column.name for search in query.searches)))
+        try:
+            entry.inspection = inspection.inspect_result(result)
+        except Exception:
+            entry.inspection = "failed"
+        if entry.inspection == "failed" or (self.block_sensitive_output and entry.inspection != "no-match"):
+            entry.outcome, entry.reason = "withheld", "output-inspection"
+            raise GatewayError(
+                "Output inspection withheld this result. Ask the owner to review data protection "
+                "or use an aggregate if it answers the question.", entry.reason,
+            )
         if entry.executions is None:
             logger.info(
                 "%s ok rows=%d cut=%s tables=%s ms=%d",
@@ -1050,7 +1068,16 @@ class Gateway:
         except Exception as error:
             logger.error("free-text cleaning failed error=%s", type(error).__name__)
             return "(note withheld because pseudogate could not clean it)"
+        if self.block_sensitive_output and not self._inspect_detail(text):
+            return "(note withheld by output inspection)"
         return text
+
+    @staticmethod
+    def _inspect_detail(text: str) -> bool:
+        try:
+            return inspection.inspect_result(Result([], [(text,)], False)) == "no-match"
+        except Exception:
+            return False
 
     def _hints(self, table, waiting: frozenset[str]) -> dict[str, str]:
         """The table's value hints as schema shows them, by column name; none while it waits for its check."""

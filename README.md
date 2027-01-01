@@ -113,7 +113,28 @@ uses its own rules and reports `ignored-phi` for that global request.
 `text_detector` describes the available finder. `cleaned_fields` counts
 authorized fields currently assigned to text cleaning. A loaded finder can
 have zero such fields.
-A separate inspection for personal data in every outgoing result is inactive.
+An independent pattern check scans query and sample headers and cells after
+protection. The catalog reports `independent_output_inspection` as `monitor`
+by default. **Monitoring still returns flagged rows.** MCP warns on a match
+or incomplete scan. Terminal query JSON also reports `inspection` as
+`no-match`, `possible-match` or `incomplete`. Row clients such as Postgres
+do not receive these warnings. Audit logs record exceptions to `no-match`.
+
+Set `block_sensitive_output: true` in the owner's YAML to withhold the
+entire result on a match or incomplete scan, including public columns,
+in standard, strict and PHI modes. The catalog then reports `block`.
+A refusal with code `output-inspection` means the agent should ask the
+owner to review protection or use an aggregate if it answers the question.
+Blocking also filters database comments, value hints and quoted database
+error details. Internal scanner failures withhold results in either mode.
+
+The check recognizes email-like text, formatted US phone and Social Security
+numbers, bearer strings and selected credential assignments. It skips only
+tracked stand-in spans. It can miss personal names, fragments, other formats,
+encoded data and values split across cells. Non-UTF-8 binary, unsupported types
+and exhausted budgets (4 million input characters, 250,000 visited items,
+24 nesting levels) can yield incomplete scans. A pattern miss cannot establish
+anonymity. Keep column protections and text cleaning enabled where needed.
 Reconnect after changing owner configuration.
 
 When paging the catalog, if `complete` is false, request

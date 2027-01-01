@@ -85,7 +85,7 @@ def _protection(gateway, index, fields, sources):
         cleaning = "inactive"
     summary = dict(mode=active, explicit=sources["explicit"], automatic=sources["automatic"],
                    public=sources["public"], pending=modes["checking"], text=cleaning,
-                   independent_output_inspection="inactive")
+                   independent_output_inspection="block" if gateway.block_sensitive_output else "monitor")
     access = Counter(index[row[0]][4] if row[3] != "metadata-only" else "metadata-only" for row in fields)
     raw = sum(row[3] in ("stored", "partition") and index[row[0]][4] == "select" for row in fields)
     steps = []
@@ -104,6 +104,7 @@ def _protection(gateway, index, fields, sources):
                          global_cleaning="ignored-phi" if gateway.phi and gateway.clean_text_configured
                          else "enabled" if gateway.cleaner and not gateway.phi else "off",
                          text_detector=detector, cleaned_fields=covered if cleaner is not None else 0,
+                         inspection_scope="Query and sample headers and cells after protection. Pattern matches only.",
                          output_checks="token key and unswapped PHI tokens" if gateway.phi else "token key",
                          detection=gateway.detection or "default",
                          unclassified_withheld=sources["withheld"], unknown_origin=sources["unknown"],
