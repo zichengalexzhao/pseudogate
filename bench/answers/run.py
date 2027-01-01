@@ -6,16 +6,15 @@ import argparse
 import json
 import logging
 import os
-import platform
-import subprocess
 import sys
 import tempfile
 from collections import Counter
 from dataclasses import dataclass
-from importlib import metadata
 from pathlib import Path
 
 import yaml
+
+from bench.phi.run import versions
 
 from .classify import (
     CHANGED,
@@ -310,25 +309,9 @@ def build_report(queries: list[Query], results: dict[str, dict[str, dict]]) -> d
                    "follow_up": q.follow_up, "before": q.before}
             for q in queries
         },
-        "versions": _versions(),
+        "versions": versions(PACKAGES),
         "databases": databases,
     }
-
-
-def _versions() -> dict:
-    found = {"python": platform.python_version(), "platform": platform.platform(terse=True)}
-    for package in PACKAGES:
-        try:
-            found[package] = metadata.version(package)
-        except metadata.PackageNotFoundError:
-            found[package] = None
-    try:
-        found["commit"] = subprocess.run(
-            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True, cwd=Path(__file__).parent
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        found["commit"] = None
-    return found
 
 
 def write_baseline(path: Path, report: dict) -> None:

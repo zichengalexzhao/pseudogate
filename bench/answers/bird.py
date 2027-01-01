@@ -15,17 +15,15 @@ is set.
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 import re
 import sqlite3
-import tempfile
-import urllib.request
 import zipfile
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+
+from bench.phi.nemotron import default_cache, fetch
 
 DATASET = "birdsql/bird_mini_dev"
 REVISION = "5b256b5a9c17478f06ed6912612e9a14d17065c8"
@@ -63,47 +61,14 @@ class Source:
     package: Path
 
 
-def default_cache() -> Path:
-    from bench.phi.nemotron import default_cache as phi_cache
-
-    return phi_cache()
-
-
 def download(cache: Path) -> Source:
     """The question files and the database package, each downloaded once into ``cache`` and checked."""
     questions = {}
     for dialect, (file, sha256) in QUESTIONS.items():
         url = f"https://huggingface.co/datasets/{DATASET}/resolve/{REVISION}/{file}"
-        questions[dialect] = _fetch(url, sha256, cache / f"bird-mini-dev-{REVISION[:12]}-{Path(file).name}")
-    package = _fetch(PACKAGE_URL, PACKAGE_SHA256, cache / f"bird-mini-dev-{PACKAGE_SHA256[:12]}.zip")
+        questions[dialect] = fetch(url, sha256, cache / f"bird-mini-dev-{REVISION[:12]}-{Path(file).name}")
+    package = fetch(PACKAGE_URL, PACKAGE_SHA256, cache / f"bird-mini-dev-{PACKAGE_SHA256[:12]}.zip")
     return Source(questions, package)
-
-
-def _fetch(url: str, sha256: str, path: Path) -> Path:
-    if path.exists() and _sha256(path) == sha256:
-        return path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle, partial = tempfile.mkstemp(dir=path.parent, suffix=".partial")
-    try:
-        with os.fdopen(handle, "wb") as out, urllib.request.urlopen(url, timeout=120) as response:
-            while chunk := response.read(1 << 20):
-                out.write(chunk)
-        found = _sha256(Path(partial))
-        if found != sha256:
-            raise RuntimeError(f"{url} has SHA-256 {found}, expected {sha256}; the file was not kept")
-        os.replace(partial, path)
-    finally:
-        if os.path.exists(partial):
-            os.remove(partial)
-    return path
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        while chunk := file.read(1 << 20):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def load_questions(files: dict[str, Path]) -> list[Question]:
