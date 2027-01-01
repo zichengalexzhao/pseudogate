@@ -40,12 +40,12 @@ jobs:
       - name: Gate both frozen trace samples by family
         shell: bash
         run: uv run --extra phi python -m bench.phi.operational | tee bench-results-phi/operational.log
-      - name: Verify contact keys and whole-field restrictions
-        run: uv run --extra phi python -m bench.phi.contact_log
       - name: Verify protected tool traces and diagnostic context
         run: uv run --extra phi python -m bench.phi.trace_utility
       - name: Check mixed-sensitive retries under both label policies
         run: uv run --extra phi python -m bench.phi.trace_mixed
+      - name: Verify contact keys and whole-field restrictions
+        run: uv run --extra phi python -m bench.phi.contact_log
       - name: Add the report to the job summary
         if: always() && hashFiles('bench-results/phi-bench.md') != ''
         run: |
