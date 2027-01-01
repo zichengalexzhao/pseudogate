@@ -61,12 +61,26 @@ def _protection(gateway, index, fields, sources):
     """Only count facts already authorized for the calling catalog projection."""
     modes = Counter(row[3].split(":")[0] for row in fields)
     active = "phi" if gateway.phi else "strict" if gateway.strict else "standard"
-    if gateway.phi:
-        cleaning = "active" if gateway.phi_cleaner else "unavailable"
-    elif gateway.cleaner:
-        cleaning = "active"
-    elif gateway.column_cleaner or modes["cleaned"]:
-        cleaning = "column-dependent"
+    # A loaded finder may serve the value scan alone. Count only fields
+    # whose authorized catalog mode actually routes text through a cleaner.
+    cleaner = gateway.phi_cleaner if gateway.phi else gateway.cleaner or gateway.column_cleaner
+    covered = modes[phi.CLEAN] if gateway.phi else modes["cleaned"]
+    if not gateway.phi and cleaner is None and sources["json_keys"]:
+        cleaner = gateway._json_cleaner
+        covered = sources["json_keys"]
+    detector = "none"
+    if cleaner is not None:
+        if gateway.phi:
+            detector = "phi-model"
+        else:
+            names = getattr(cleaner, "finds_names", None)
+            detector = "unknown" if names is None else "model" if names else "patterns"
+    if cleaner is None and (covered or gateway.phi or gateway.clean_text_configured):
+        cleaning = "unavailable"
+    elif covered:
+        cleaning = "active" if gateway.phi or gateway.cleaner else "column-dependent"
+    elif modes["checking"] and cleaner is not None:
+        cleaning = "pending"
     else:
         cleaning = "inactive"
     summary = dict(mode=active, explicit=sources["explicit"], automatic=sources["automatic"],
@@ -77,12 +91,15 @@ def _protection(gateway, index, fields, sources):
     steps = []
     if summary["pending"]:
         steps.append("Refresh the catalog after pending checks finish.")
-    if cleaning == "unavailable":
+    if cleaning == "unavailable" and gateway.phi:
         steps.append("Ask the owner to install the PHI extra to clean withheld text.")
     if sources["withheld"]:
         steps.append("Ask the owner to review withheld fields.")
     return summary, dict(access=dict(access), modes=dict(modes), stored_selectable=raw,
                          strict_configured=gateway.strict, free_text_configured=gateway.clean_text_configured,
+                         global_cleaning="ignored-phi" if gateway.phi and gateway.clean_text_configured
+                         else "enabled" if gateway.cleaner and not gateway.phi else "off",
+                         text_detector=detector, cleaned_fields=covered if cleaner is not None else 0,
                          output_checks="token key and unswapped PHI tokens" if gateway.phi else "token key",
                          detection=gateway.detection or "default",
                          unclassified_withheld=sources["withheld"], unknown_origin=sources["unknown"],
@@ -120,6 +137,8 @@ def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "
         primary = all(visible(c) for c in table.columns if c.primary)
         for c in columns:
             row = [number, c.name, _type(c.type), _mode(gateway, c, pending)]
+            if row[3] == "cleaned" and c.detected == "json-keys":
+                sources["json_keys"] += 1
             origins.append((c.labelled, c.detected) if visible(c) else None)
             if row[3] == "metadata-only":
                 if c.change == phi.WITHHELD:

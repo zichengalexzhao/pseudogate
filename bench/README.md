@@ -237,7 +237,8 @@ The historical character metric counts removal of unlabeled trace IDs,
 versions and image bytes in text, even when removal is intentional.
 
 Run `uv run --extra phi python -m bench.phi.trace_utility` to check a synthetic
-booking conflict through DuckDB and a real JSON session. This separate fixture
+booking conflict and a service failure across two interleaved identities
+through DuckDB and a real JSON session. This expanded CI fixture
 explicitly lists two safe tool names. It checks argument names, tool order,
 statuses, error details, pseudonym continuity and the absence of planted
 identifiers. It does not change the original trace fixture or its scores.

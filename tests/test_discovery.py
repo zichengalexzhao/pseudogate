@@ -184,9 +184,10 @@ def test_pending_protection_is_explicit_without_losing_known_tokens():
     scan = Scan()
     col = Column("note", "VARCHAR")
     gateway = make(Table("main", "clients", [Column("phone", "VARCHAR", kind="PHONE"), col,
-                                              Column("id", "INTEGER")]), scan=scan)
+                                              Column("id", "INTEGER")]), scan=scan, column_cleaner=object())
     before = first(gateway)
     assert before["checking"]
+    assert before["protection"]["text"] == "pending" and before["protection"]["pending"] == 1
     assert [r[3] for r in before["columns"]] == ["token:PHONE", "checking", "stored"]
     col.clean_text = True
     scan.pending = False
@@ -297,3 +298,76 @@ def test_protection_report_tracks_only_authorized_fields_and_policy():
             reply = await client.call_tool("schema", {"protection": True})
             assert json.loads(reply.content[0].text)["protection"] == first(gateway)["protection"]
     anyio.run(check)
+
+
+@pytest.mark.parametrize("source", ["cli", "config", "phi"])
+def test_report_global_request_and_effective_text_policy(tmp_path, monkeypatch, source):
+    import duckdb
+    from pseudogate import cli, phitext
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PSEUDOGATE_SOURCE", raising=False)
+    monkeypatch.setattr(phitext, "available", lambda: False)
+
+    class Model:
+        finds_names = True
+
+    monkeypatch.setattr(cli, "Detector", Model)
+    with duckdb.connect("local.duckdb") as db:
+        db.execute("CREATE TABLE docs(note VARCHAR, flag BOOLEAN)")
+    config = 'detect: "off"\nrefresh_minutes: 0\n'
+    if source == "config":
+        config += "clean_free_text: true\n"
+    if source == "phi":
+        config += "phi: safe_harbor\n"
+    (tmp_path / "rules.yaml").write_text(config)
+    args = ["--duckdb", "local.duckdb", "--config", "rules.yaml"]
+    if source != "config":
+        args.append("--clean-free-text")
+    gateway = cli.build_gateway(cli.parse_args(args), value_hints=False)
+    try:
+        report = json.loads(gateway.schema(protection=True))
+        assert report["free_text_configured"] is True
+        if source == "phi":
+            assert report["global_cleaning"] == "ignored-phi"
+            assert report["text_detector"] == "none" and report["cleaned_fields"] == 0
+            assert report["protection"]["text"] == "unavailable"
+            assert report["unclassified_withheld"] == 0  # Hidden metadata excluded.
+        else:
+            assert report["global_cleaning"] == "enabled"
+            assert report["text_detector"] == "model" and report["cleaned_fields"] == 1
+            assert report["protection"]["text"] == "active"
+    finally:
+        cli._close(gateway, drain_workers=True)
+
+
+def test_loaded_finder_is_not_coverage():
+    class Patterns:
+        finds_names = False
+
+    col = Column("note", "VARCHAR")
+    gateway = make(Table("main", "docs", [col]), column_cleaner=Patterns())
+    report = json.loads(gateway.schema(protection=True))
+    assert report["text_detector"] == "patterns" and report["cleaned_fields"] == 0
+    assert report["protection"]["text"] == "inactive"
+    col.clean_text = True
+    active = json.loads(gateway.schema(protection=True))
+    assert active["cleaned_fields"] == 1 and active["version"] != report["version"]
+    assert active["protection"]["text"] == "column-dependent"
+    col.change = phi.CLEAN
+    gateway = make(Table("main", "docs", [col]), phi=object(), phi_cleaner=object())
+    report = json.loads(gateway.schema(protection=True))
+    assert report["text_detector"] == "phi-model" and report["cleaned_fields"] == 1
+
+
+def test_names_only_json_cleaning_and_empty_global_scope():
+    col = Column("payload", "JSON", clean_text=True, detected="json-keys")
+    gateway = make(Table("main", "logs", [col]), detection="names")
+    report = json.loads(gateway.schema(protection=True))
+    assert report["text_detector"] == "patterns" and report["cleaned_fields"] == 1
+    assert report["global_cleaning"] == "off"
+    gateway = make(Table("main", "metrics", [Column("n", "INTEGER")]),
+                   cleaner=object(), clean_text_configured=True)
+    report = json.loads(gateway.schema(protection=True))
+    assert report["global_cleaning"] == "enabled" and report["cleaned_fields"] == 0
+    assert report["protection"]["text"] == "inactive"

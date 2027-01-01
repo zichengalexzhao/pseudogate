@@ -74,6 +74,11 @@ def test_person_receipts_preserve_the_original_label_and_order():
     rows = [receipt(n, [[f"PERSON_{i:016x}", amount] for i, amount in CASES[n-1]["expected"]])
             for n in (12, 13)]
     rows.append(receipt(14, [f"PERSON_{3:016x}"]))
+    assert score(rows, {"12": mapping})["results"][13]["outcome"] == "review"
+    rows[2]["review_pass"] = False
+    outcomes = score(rows + [receipt(15, "1.85")], {"12": mapping})["results"]
+    assert [row["outcome"] for row in outcomes[13:15]] == ["fail", "pass"]
+    rows[2]["review_pass"] = True
     assert score(rows, {"12": mapping})["totals"]["analytical"]["pass"] == 3
     rows[2]["answer"] = [f"EMAIL_{3:016x}"]
     assert score(rows, {"12": mapping})["results"][13]["outcome"] == "fail"
@@ -86,3 +91,20 @@ def test_one_label_per_customer_per_kind():
 
     with pytest.raises(ValueError):
         score([], {"12": {"PERSON_0000000000000001": 3, "PERSON_0000000000000002": 3}})
+
+
+def test_zero_dollar_delivery_changes_existence_without_changing_may_totals():
+    from pathlib import Path
+
+    import duckdb
+
+    with duckdb.connect() as db:
+        db.execute((Path(__file__).parents[2] / "src/pseudogate/demo/shop.sql").read_text())
+        query = """
+            SELECT coalesce(sum(total), 0), count(*)
+            FROM orders WHERE customer_id = 2 AND status = 'delivered'
+            AND ordered_on >= '2025-05-01' AND ordered_on < '2025-06-01'
+        """
+        assert db.execute(query).fetchone() == (0, 0)
+        db.execute("INSERT INTO orders VALUES (999999, 2, '2025-05-03', 0, 'delivered')")
+        assert db.execute(query).fetchone() == (0, 1)

@@ -108,6 +108,11 @@ The report counts only visible metadata. A metadata-only column cannot be
 queried. A tokenized column is selectable but its stored value stays private.
 Public is an owner label. The per-column mode shows the actual transformation.
 Stored fields may contain identifiers. Pending checks can change the report.
+`free_text_configured` records a request from the CLI or config. PHI mode
+uses its own rules and reports `ignored-phi` for that global request.
+`text_detector` describes the available finder. `cleaned_fields` counts
+authorized fields currently assigned to text cleaning. A loaded finder can
+have zero such fields.
 A separate inspection for personal data in every outgoing result is inactive.
 Reconnect after changing owner configuration.
 

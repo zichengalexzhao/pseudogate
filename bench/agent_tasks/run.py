@@ -55,7 +55,7 @@ def check_answer(case, row, labels):
     # Canonical JSON distinguishes booleans from counts and preserves cents as strings.
     if json.dumps(answer, sort_keys=True) != json.dumps(expected, sort_keys=True):
         return "fail"
-    if number == 16 and row.get("review_pass") is not True:
+    if number in (14, 16) and row.get("review_pass") is not True:
         return "review" if row.get("review_pass") is None else "invalid"
     return "pass"
 
@@ -115,7 +115,9 @@ def score(rows, labels):
                 current = [label for label, _ in row["answer"]] if number == 13 else row["answer"]
                 if any(label not in original for label in current):
                     outcome = "fail"
-        if outcome != "pass":
+        # Task 15 compares the leader totals from 12 and 13. It does not
+        # depend on task 14 proving which other buyers placed orders.
+        if outcome != "pass" and number != 14:
             incomplete.add(session)
         totals["analytical" if number <= 23 else "policy"][outcome] += 1
         results.append({"id": number, "outcome": outcome})

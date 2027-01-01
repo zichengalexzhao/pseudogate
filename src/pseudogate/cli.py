@@ -1273,7 +1273,7 @@ def _build_normal_gateway(
         search_rows=settings.search_rows,
         search_columns=_search_columns(settings),
         strict=settings.strict,
-        clean_text_configured=settings.clean_free_text,
+        clean_text_configured=wanted,
         detection=settings.detect,
         catalog_metadata=settings.catalog_metadata,
     )
@@ -1392,7 +1392,7 @@ def _build_phi_gateway(
         search_rows=settings.search_rows,
         search_columns=_search_columns(settings),
         strict=settings.strict,
-        clean_text_configured=settings.clean_free_text,
+        clean_text_configured=args.clean_free_text or settings.clean_free_text,
         detection=settings.detect,
         catalog_metadata=settings.catalog_metadata,
     )

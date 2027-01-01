@@ -12,47 +12,52 @@ import duckdb
 
 from pseudogate.agent_cli import run
 
-TOOLS = ("check_slot", "book_visit", "check_slot")
-STATUS = ("success", "error", "success")
-CODES = (200, 409, 200)
-MESSAGE = "Time slot already booked"
+TOOLS = ("check_slot", "book_visit", "check_slot", "check_slot", "check_slot")
+STATUS = ("success", "error", "error", "success", "success")
+CODES = (200, 409, 503, 200, 200)
+MESSAGES = {409: "Time slot already booked", 503: "Service unavailable"}
 PATIENT = "Miriam Testwell"
+SECOND = "Lucas Meadowcroft"
+PATIENTS = (PATIENT, PATIENT, SECOND, PATIENT, SECOND)
 BIRTH = "1977-04-22"
 SECRET = "synthetic-private-test-value"
 
 
 def fixture():
-    arguments = json.dumps({"patient_name": PATIENT, "date_of_birth": BIRTH, "api_key": SECRET})
     return json.dumps([
         dict(type="tool_call", name=tool, status=status, status_code=code,
-             arguments=arguments, error=MESSAGE if code == 409 else None)
-        for tool, status, code in zip(TOOLS, STATUS, CODES, strict=True)
+             arguments=json.dumps({"patient_name": patient, "date_of_birth": BIRTH, "api_key": SECRET}),
+             error=MESSAGES.get(code))
+        for tool, status, code, patient in zip(TOOLS, STATUS, CODES, PATIENTS, strict=True)
     ])
 
 
 def inspect_wire(text):
     """Check protection before making anything available for a diagnosis trial."""
-    if any(value in text for value in (SECRET, *PATIENT.split(), BIRTH, "04-22")):
+    if any(value in text for value in (SECRET, *PATIENT.split(), *SECOND.split(), BIRTH, "04-22")):
         raise ValueError("Planted identifier or secret in reply")
     catalog, result = map(json.loads, text.splitlines())
     if not catalog["ok"] or not result["ok"] or result["truncated"] or len(result["rows"]) != 1:
         raise ValueError("Incomplete trace")
     events = json.loads(result["rows"][0][0])
-    identities = set()
+    if len(events) != len(TOOLS):
+        raise ValueError("Trace length changed")
+    identities = {}
     for i, tool in enumerate(TOOLS):
         event = events[i]
         args = json.loads(event["arguments"])
         if set(args) != {"patient_name", "date_of_birth", "api_key"}:
             raise ValueError("Argument structure lost")
         if (not args["patient_name"] or args["date_of_birth"] != "1977" or
-                any(v in json.dumps(args, ensure_ascii=False) for v in (SECRET, *PATIENT.split(), BIRTH))):
+                any(v in json.dumps(args, ensure_ascii=False) for v in (SECRET, *PATIENT.split(), *SECOND.split(), BIRTH))):
             raise ValueError("Protected arguments changed unexpectedly")
-        identities.add(args["patient_name"])
+        if identities.setdefault(PATIENTS[i], args["patient_name"]) != args["patient_name"]:
+            raise ValueError("One patient split across multiple stand-ins")
         if (event["type"], event["name"], event["status"], event["status_code"], event["error"]) != (
-            "tool_call", tool, STATUS[i], CODES[i], MESSAGE if CODES[i] == 409 else None
+            "tool_call", tool, STATUS[i], CODES[i], MESSAGES.get(CODES[i])
         ):
             raise ValueError("Tool order, status or diagnostic context lost")
-    if len(events) != len(TOOLS) or len(identities) != 1:
+    if len(set(identities.values())) != len(set(PATIENTS)):
         raise ValueError("Trace continuity lost")
     return events
 
