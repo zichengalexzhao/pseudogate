@@ -5,6 +5,8 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+- Retain fixed contact keys in delimited log messages when both the email
+  and phone values are fully covered by the text cleaner.
 - Inspect outgoing query and sample results independently of the text cleaner.
   Warn by default and allow owners to withhold flagged or incomplete results
   with `block_sensitive_output: true`.
