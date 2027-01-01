@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import re
 from typing import TYPE_CHECKING
 
-from . import parts, phi
+from . import parts, phi, trace_labels
 from .catalog import Column
 from .detect import is_json_type, is_text_type
 
@@ -56,7 +57,61 @@ def _mode(gateway: Gateway, column: Column, pending: bool) -> str:
     return "stored"
 
 
-def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "") -> str:
+def _protection(gateway, index, fields, sources):
+    """Only count facts already authorized for the calling catalog projection."""
+    modes = Counter(row[3].split(":")[0] for row in fields)
+    active = "phi" if gateway.phi else "strict" if gateway.strict else "standard"
+    # A loaded finder may serve the value scan alone. Count only fields
+    # whose authorized catalog mode actually routes text through a cleaner.
+    cleaner = gateway.phi_cleaner if gateway.phi else gateway.cleaner or gateway.column_cleaner
+    covered = modes[phi.CLEAN] if gateway.phi else modes["cleaned"]
+    if not gateway.phi and cleaner is None and sources["json_keys"]:
+        cleaner = gateway._json_cleaner
+        covered = sources["json_keys"]
+    detector = "none"
+    if cleaner is not None:
+        if gateway.phi:
+            detector = "phi-model"
+        else:
+            names = getattr(cleaner, "finds_names", None)
+            detector = "unknown" if names is None else "model" if names else "patterns"
+    if cleaner is None and (covered or gateway.phi or gateway.clean_text_configured):
+        cleaning = "unavailable"
+    elif covered:
+        cleaning = "active" if gateway.phi or gateway.cleaner else "column-dependent"
+    elif modes["checking"] and cleaner is not None:
+        cleaning = "pending"
+    else:
+        cleaning = "inactive"
+    summary = dict(mode=active, explicit=sources["explicit"], automatic=sources["automatic"],
+                   public=sources["public"], pending=modes["checking"], text=cleaning,
+                   independent_output_inspection="inactive")
+    access = Counter(index[row[0]][4] if row[3] != "metadata-only" else "metadata-only" for row in fields)
+    raw = sum(row[3] in ("stored", "partition") and index[row[0]][4] == "select" for row in fields)
+    steps = []
+    if summary["pending"]:
+        steps.append("Refresh the catalog after pending checks finish.")
+    if cleaning == "unavailable" and gateway.phi:
+        steps.append("Ask the owner to install the PHI extra to clean withheld text.")
+    if sources["withheld"]:
+        steps.append("Ask the owner to review withheld fields.")
+    trace_policy = "inactive"
+    if gateway.phi and gateway.phi_cleaner:
+        allowed = getattr(gateway.phi_cleaner, "tool_names", None)
+        trace_policy = "operational" if allowed is None else "owner-list" if allowed else "restricted"
+    return summary, dict(trace_labels=trace_policy, access=dict(access), modes=dict(modes), stored_selectable=raw,
+                         strict_configured=gateway.strict, free_text_configured=gateway.clean_text_configured,
+                         global_cleaning="ignored-phi" if gateway.phi and gateway.clean_text_configured
+                         else "enabled" if gateway.cleaner and not gateway.phi else "off",
+                         text_detector=detector, cleaned_fields=covered if cleaner is not None else 0,
+                         output_checks="token key and unswapped PHI tokens" if gateway.phi else "token key",
+                         detection=gateway.detection or "default",
+                         unclassified_withheld=sources["withheld"], unknown_origin=sources["unknown"],
+                         scope_note="Authorized fields only. Hidden fields excluded. Stored values may contain identifiers.",
+                         next=steps)
+
+
+def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "", protection=False) -> str:
     """Index records precede field records. A continuation binds to this exact projection."""
     from .gateway import GatewayError
 
@@ -66,6 +121,8 @@ def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "
     waiting = gateway.scan.waiting() if gateway.scan else frozenset()
     index, fields, domain_limits = [], [], []
     selected = []
+    sources = Counter()
+    origins = []
     targets = {}
     for table in sorted(catalog.tables, key=lambda t: (t.schema, t.name)):
         columns = [c for c in table.columns if visible(c) or
@@ -81,9 +138,26 @@ def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "
     for number, (table, columns) in enumerate(selected):
         start = len(fields)
         pending = table.display_name in waiting
+        observation = getattr(gateway.phi, "trace_labels", False) and trace_labels.observation_columns(table, catalog.dialect)
         primary = all(visible(c) for c in table.columns if c.primary)
         for c in columns:
             row = [number, c.name, _type(c.type), _mode(gateway, c, pending)]
+            if observation and c.name == "name" and row[3] == "stand-in":
+                row[3] = "stand-in:operational-labels"
+            if row[3] == "cleaned" and c.detected == "json-keys":
+                sources["json_keys"] += 1
+            origins.append((c.labelled, c.detected) if visible(c) else None)
+            if row[3] == "metadata-only":
+                if c.change == phi.WITHHELD:
+                    sources["withheld"] += 1
+            elif c.labelled == "public" or c.change == phi.PUBLIC:
+                sources["public"] += 1
+            elif c.labelled:
+                sources["explicit"] += 1
+            elif c.detected or (gateway.phi and c.change not in ("", phi.VALUE)):
+                sources["automatic"] += 1
+            elif row[3] not in ("stored", "checking"):
+                sources["unknown"] += 1
             ref = c.references if visible(c) else None
             pk = bool(primary and c.primary)
             if ref in targets:
@@ -111,6 +185,8 @@ def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "
     digest = hashlib.sha256(gateway.catalog_scope)
     digest.update(_json([scope, catalog.dialect, bool(gateway.phi), len(index), domain_limits]).encode())
     scope_id = digest.hexdigest()[:32]
+    summary, detail = _protection(gateway, index, fields, sources)
+    digest.update(_json([summary, detail, origins]).encode())
     for record in records:
         digest.update(record.encode())
     current = digest.hexdigest()[:32]
@@ -118,6 +194,10 @@ def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "
         raise GatewayError("Catalog changed during discovery. Retry schema(catalog=true).")
     header = dict(version=current, scope=scope_id, dialect=catalog.dialect, tables=len(index), fields=len(fields),
                   checking=any(row[3] == "checking" for row in fields))
+    if protection:
+        return gateway._checked(_json(dict(header, protection=summary, **detail)))
+    if not offset:
+        header["protection"] = summary
     if offset and (version != current or offset >= len(records)):
         raise GatewayError("Catalog changed or invalid continuation. Discard prior pages and restart schema(catalog=true).")
     if not offset and version == current:
@@ -228,4 +308,6 @@ def catalog_update(previous: dict, current: dict) -> dict:
         changes.append([position, new[3]])
     delta = dict(base=previous["version"], version=current["version"],
                  checking=current["checking"], modes=changes)
+    if previous.get("protection") != current.get("protection"):
+        delta["protection"] = current.get("protection")
     return delta if len(_json(delta)) < len(_json(full)) else full

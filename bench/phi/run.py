@@ -18,16 +18,17 @@ from pathlib import Path
 
 from pseudogate.backends import Result
 
-from . import nemotron, traces
+from . import attribution, nemotron, traces
 from .kinds import KINDS
-from .score import Tally, leaks
+from .score import Tally
 
 SETS = ("nemotron", "traces")
-SYSTEMS = ("none", "pseudogate", "presidio-all", "phi")
+SYSTEMS = ("none", "pseudogate", "presidio-all", "phi", "phi-tools")
 SYSTEM_NOTES = {
     "none": "no cleaning: the reply as stored, which shows the oracle finds every identifier",
     "pseudogate": "pseudogate's free-text cleaning (clean_free_text: true), as it ships",
     "presidio-all": "reference: every Presidio entity at score 0.35 or more, JSON walked, replaced by [X]",
+    "phi-tools": "PHI with owner-approved lookup_patient in tool slots only",
     "phi": "PHI mode: the pinned OpenMed finder, Presidio pattern recognizers, and the code, name field, date and age rules",
 }
 # Systems a baseline holds to their counts. "none" and "presidio-all" are references.
@@ -265,11 +266,13 @@ def _json_container(text: str):
 def measure(database: Path, datasets: list[Dataset], systems: list[str], seed: int = traces.SEED) -> dict[str, dict[str, dict]]:
     """Each system's tallies, per set, from replies read through pseudogate's gateway."""
     results: dict[str, dict[str, dict]] = {}
-    text_systems = [system for system in systems if system != "phi"]
+    text_systems = [system for system in systems if system not in ("phi", "phi-tools")]
     if text_systems:
         results.update(_measure_text(database, datasets, text_systems))
     if "phi" in systems:
         results.update(_measure_phi(database, datasets, seed))
+    if "phi-tools" in systems:
+        results["phi-tools"] = _measure_phi(database, datasets, seed, tools=True)["phi"]
     return results
 
 
@@ -301,7 +304,7 @@ def _measure_text(database: Path, datasets: list[Dataset], systems: list[str]) -
     return _run_systems(gateway, datasets, systems, cleaners)
 
 
-def _measure_phi(database: Path, datasets: list[Dataset], seed: int) -> dict[str, dict[str, dict]]:
+def _measure_phi(database: Path, datasets: list[Dataset], seed: int, *, tools=False) -> dict[str, dict[str, dict]]:
     from pseudogate.cli import build_gateway, parse_args as gateway_args
     from pseudogate.fakes import Fakes
 
@@ -310,7 +313,8 @@ def _measure_phi(database: Path, datasets: list[Dataset], seed: int) -> dict[str
     # bench_row is the bench's own row number, which PHI mode would withhold as a record number;
     # the score matches each reply row to its stored row by it.
     public = "".join(f"  - {table}.bench_row\n" for d in datasets for table in d.tables)
-    config.write_text(f"detect: \"off\"\nmax_rows: {max(rows, 1)}\npublic:\n{public}", encoding="utf-8")
+    names = "phi_tool_names: [lookup_patient]\n" if tools else ""
+    config.write_text(f"{names}detect: \"off\"\nmax_rows: {max(rows, 1)}\npublic:\n{public}", encoding="utf-8")
     gateway = build_gateway(gateway_args(["--duckdb", str(database), "--config", str(config), "--phi"]))
     if gateway.phi_cleaner is None:
         gateway.backend.close()
@@ -354,16 +358,31 @@ def score(dataset: Dataset, replies: dict[str, dict[int, tuple]]) -> Tally:
     """Count, per case, the identifiers still in its reply cells and the characters removed from them."""
     stored = {table: {row[0]: row for row in rows} for table, rows in dataset.tables.items()}
     tally = Tally()
+    audit = attribution.Attribution() if dataset.name == "traces" else None
     for case in dataset.cases:
         texts = [text for _, text in case.identifiers]
-        cells = []
+        cells, source, annotated, background = [], [], [], []
         for table, row in case.rows:
             before, after = stored[table][row][1:], replies[table][row][1:]
             cells += after
-            for column, (old, new) in enumerate(zip(before, after)):
-                tally.cell(old, new, texts, case.spans.get((table, row, column), ()))
-        for kind, text in case.identifiers:
-            tally.identifier(kind, text, case.group, leaks(text, cells))
+            source += before
+            for column, (old, new) in enumerate(zip(before, after, strict=True)):
+                spans = case.spans.get((table, row, column), ())
+                if case.spans and isinstance(old, str):
+                    masked = list(old)
+                    for a, b in spans:
+                        annotated.append(old[a:b])
+                        masked[a:b] = "*" * (b - a)
+                    background.append("".join(masked))
+                tally.cell(old, new, texts, spans)
+                if audit is not None:
+                    audit.cell(case.group, table + "." + dataset.columns[table][column][0], old, new, texts)
+        exact = tally.exposure.record(case.identifiers, source, cells, annotated,
+                                      background if case.spans else None)
+        for (kind, text), raw in zip(case.identifiers, exact, strict=True):
+            tally.identifier(kind, text, case.group, raw)
+    if audit is not None:
+        tally.attribution = audit.result(tally)
     return tally
 
 
@@ -411,7 +430,14 @@ def _versions() -> dict:
 def baseline_of(report: dict) -> dict:
     """The counts a later run may not exceed: each held system's leaks per set, with what each set was."""
     keep = ("seed", "records", "traces", "revision", "digest", "identifiers")
+    families = report["results"].get("phi", {}).get("traces", {}).get("attribution", {}).get("families")
     return {
+        **({"phi_trace_limits": attribution.limits(families)} if families else {}),
+        "removed_other_max": {
+            system: {name: result["removed_not_identifier_chars"] for name, result in sets.items()
+                     if "removed_not_identifier_chars" in result}
+            for system, sets in report["results"].items() if system in HELD
+        },
         "sets": {name: {k: v for k, v in about.items() if k in keep} for name, about in report["sets"].items()},
         "leaked": {
             system: {name: result["leaked"] for name, result in sets.items()}
@@ -449,6 +475,14 @@ def compare(report: dict, baseline: dict) -> tuple[list[str], list[str]]:
                     f"{system} on {name}: {result['leaked']} identifiers left raw, fewer than the baseline's {allowed}; "
                     "write a new baseline with --write-baseline to keep the gain"
                 )
+            ceiling = baseline.get("removed_other_max", {}).get(system, {}).get(name)
+            if ceiling is not None:
+                removed = result.get("removed_not_identifier_chars")
+                if removed is None or removed > ceiling:
+                    problems.append(f"{system} on {name}: removed {removed} unrelated characters, limit {ceiling}")
+    if "phi_trace_limits" in baseline:
+        actual = report["results"].get("phi", {}).get("traces", {}).get("attribution", {}).get("families", {})
+        problems.extend(attribution.regressions(baseline["phi_trace_limits"], actual))
     return problems, gains
 
 
@@ -465,6 +499,8 @@ def render_markdown(report: dict) -> str:
     lines.append(
         "Leak rate: the share of identifiers still raw in the reply, with its 95% Wilson interval in brackets. "
         + report["oracle"]
+        + " Additional matches flag shared sequences for review. Common text may match by chance."
+        + " A missing flag does not establish complete protection."
     )
     lines += ["", "Systems: " + "; ".join(f"`{s}`: {report['systems'][s]}" for s in systems) + ".", ""]
     for name, about in report["sets"].items():
@@ -481,6 +517,21 @@ def render_markdown(report: dict) -> str:
         totals = [report["results"][s][name] for s in systems]
         lines.append(f"| **All kinds** | **{about['identifiers']:,}** | " + " | ".join(f"**{_percent(r)}**" for r in totals) + " |")
         lines.append("| Left raw | | " + " | ".join(f"{r['leaked']:,} of {r['identifiers']:,}" for r in totals) + " |")
+        audits = [r["exposure"] for r in totals]
+        for title, section, key in (
+            ("Possible reformatted matches", "labels", "reformatted"),
+            ("Possible fragments", "labels", "fragment"),
+            ("Unmatched labels without a four-character run", "labels", "short"),
+            ("Labels absent verbatim from source", "labels", "missing_from_source"),
+            ("Label and span disagree", "labels", "span_mismatch"),
+            ("Records with any match", "records", "flagged"),
+        ):
+            lines.append(f"| {title} | | " + " | ".join(
+                f"{a[section][key]:,} of {a[section]['total']:,}" for a in audits) + " |")
+        if any(a["labels"]["fragment_checked"] for a in audits):
+            lines.append("| All matched fragments also outside spans | | " + " | ".join(
+                f"{a['labels']['fragment_in_background']:,} of {a['labels']['fragment_checked']:,}"
+                if a["labels"]["fragment_checked"] else "–" for a in audits) + " |")
         lines.append(
             "| Other letters and digits removed | | "
             + " | ".join(f"{r['removed_not_identifier_chars']:,} of {r['not_identifier_chars']:,} ({100 * (r['removed_not_identifier_share'] or 0):.1f}%)" for r in totals)
@@ -496,6 +547,7 @@ def render_markdown(report: dict) -> str:
             for group in groups:
                 n = totals[0]["per_group"][group]["identifiers"]
                 lines.append(f"| {group} | {n:,} | " + " | ".join(_percent(r["per_group"].get(group)) for r in totals) + " |")
+        lines.extend(attribution.markdown(systems, totals))
         lines.append("")
     versions = report["versions"]
     lines.append("Measured with " + ", ".join(f"{k} {v}" for k, v in versions.items() if v) + ".")

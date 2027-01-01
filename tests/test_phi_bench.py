@@ -223,3 +223,145 @@ def test_bench_runs_when_finder_code_or_model_pins_change_and_before_each_releas
     release = yaml.safe_load((workflows / "release.yml").read_text(encoding="utf-8"))["jobs"]
     assert release["bench"]["uses"] == "./.github/workflows/phi-bench.yml"
     assert release["build"]["needs"] == "bench"
+
+
+def test_exposure_screen_keeps_exact_gate_and_separates_possible_matches():
+    audit = score.Exposure()
+    labels = [("A", "Sampleton"), ("A", "River Stone"), ("B", "123-4567"), ("C", "Li")]
+    reply = [json.dumps({"args": json.dumps(["Sampleton", "[X] Stone"])}), b"\xff1234567"]
+    assert audit.record(labels, [v for _, v in labels], reply) == [True, False, False, False]
+    audit.record([("A", "Northfield")], ["Northfield"], ["[X]"])
+    result = audit.result()
+    assert result["records"]["flagged"] == 1
+    assert result["records"]["total"] == 2
+    stats = result["labels"]
+    assert stats["raw"] == stats["fragment"] == stats["reformatted"] == stats["short"] == 1
+    assert stats["flagged"] == 3
+    assert result["per_kind"]["A"]["fragment"] == 1
+    assert "Sampleton" not in json.dumps(result)
+
+
+def test_audit_does_not_join_json_fields_and_checks_annotation_quality():
+    audit = score.Exposure()
+    audit.record([("A", "WXYZ"), ("B", "ＡＢＣＤＥ")], ["WXYZ", "abcde"],
+                 ['{"AB":"CD"}', "abc-de"], ["WXYZ", "abcde"])
+    stats = audit.result()["labels"]
+    assert stats["reformatted"] == 1  # only the full-width label
+    assert stats["span_mismatch"] == stats["missing_from_source"] == 1
+    split = score.Exposure()
+    split.record([("A", "ABCD")], ["ABCD"], ['{"AB":"CD"}', "AB", "CD"])
+    assert split.result()["labels"]["flagged"] == 0
+
+
+def test_character_precision_and_recall_are_distinct_from_label_screen():
+    tally = score.Tally()
+    assert tally.result()["word_aligned_removal_precision"] is None
+    assert tally.result()["word_aligned_removal_recall"] is None
+    assert tally.result()["exposure"]["records"]["flagged_wilson95"] is None
+    tally.cell("pay 1234", "[X]", ["1234"])
+    assert tally.result()["word_aligned_removal_precision"] == pytest.approx(4 / 7)
+    assert tally.result()["word_aligned_removal_recall"] == 1
+
+
+def test_missing_reply_columns_fail_instead_of_counting_as_protected():
+    dataset = run.Dataset("shop", {"shop": [(0, "Sampleton")]}, {},
+                          [run.Case("row", (("A", "Sampleton"),), [("shop", 0)])], {})
+    with pytest.raises(ValueError):
+        run.score(dataset, {"shop": {0: (0,)}})
+
+
+@pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
+def test_explicit_protection_in_structured_agent_sessions(engine, monkeypatch):
+    from bench.phi import structured
+
+    wire = []
+    verify = structured.verify
+
+    def capture(key, output):
+        wire.append((key, output))
+        return verify(key, output)
+
+    monkeypatch.setattr(structured, "verify", capture)
+    assert structured.measure(engine) == {"rows": 1000, "email": 1000, "person": 5, "nulls": 995}
+    key, output = wire[0]
+    catalog, detail, aggregate = output.splitlines()
+    reply = json.loads(detail)
+    reply["notes"] = ["患者199"]
+    with pytest.raises(ValueError, match="Stored identifier"):
+        verify(key, "\n".join([catalog, json.dumps(reply), aggregate]))
+    reply["notes"] = []
+    reply["rows"][0][1] += "partial"
+    with pytest.raises(ValueError, match="Protected value"):
+        verify(key, "\n".join([catalog, json.dumps(reply), aggregate]))
+
+
+def test_fragment_overlap_is_reported_only_with_source_spans():
+    original = "West clinic saw Westfield"
+    case = run.Case("record", (("A", "Westfield"),), [("clinic", 0)], {("clinic", 0, 0): ((16, 25),)})
+    dataset = run.Dataset("clinic", {"clinic": [(0, original)]}, {}, [case], {})
+
+    def audit(reply):
+        return run.score(dataset, {"clinic": {0: (0, reply)}}).result()["exposure"]["labels"]
+
+    ambiguous = audit("West clinic saw [X]")
+    assert ambiguous["fragment"] == ambiguous["fragment_in_background"] == 1
+    partial = audit("West clinic saw [X]field")
+    assert partial["fragment_checked"] == 1 and partial["fragment_in_background"] == 0
+    case.spans.clear()
+    unknown = audit("West clinic saw [X]")
+    assert unknown["fragment"] == 1 and unknown["fragment_checked"] == 0
+
+
+def test_unrelated_text_regression_fails_even_when_leak_count_improves():
+    report = _report(2)
+    measured = report["results"]["pseudogate"]["nemotron"]
+    measured["removed_not_identifier_chars"] = 12
+    baseline = run.baseline_of(report)
+    measured.update(leaked=1, removed_not_identifier_chars=13)
+    errors, gains = run.compare(report, baseline)
+    assert len(errors) == len(gains) == 1 and "unrelated" in errors[0]
+
+
+def test_trace_attribution_reconciles_and_never_reports_dynamic_keys():
+    from bench.phi.attribution import Attribution
+
+    audit = Attribution()
+    tally = score.Tally()
+    before = json.dumps([{"type": "tool", "name": "lookup_patient", "id": "call_12345",
+                          "arguments": json.dumps({"private-key": "Miriam", "name": "lookup_patient"})}])
+    after = json.dumps([{"type": "tool", "name": "changed", "id": "opaque",
+                         "arguments": json.dumps({"changed": "hidden", "name": "lookup_patient"})}])
+    tally.cell(before, after, ["Miriam"])
+    audit.cell("langchain", "langchain_conversations.messages", before, after, ["Miriam"])
+    result = audit.result(tally)
+    assert all(v not in json.dumps(result) for v in ("private-key", "Miriam", "call_12345", "opaque"))
+    counts = result["families"]["langchain"]
+    assert counts["protect"] == 6 and counts["approved_changed"] == 13
+    assert counts["links_unique_replacement"] == 1
+    assert result["paths"]["langchain_conversations.messages[].arguments.name"]["unknown"] == 13
+
+
+def test_trace_link_splits_and_collisions_are_not_preserved():
+    from bench.phi.attribution import Attribution
+
+    audit = Attribution()
+    tally = score.Tally()
+    for source, reply in [("a", "x"), ("a", "y"), ("b", "y"), ("c", "c"), ("d", None)]:
+        audit.cell("langgraph", "checkpoints.thread_id", source, reply, [])
+        tally.cell(source, reply, [])
+    counts = audit.result(tally)["families"]["langgraph"]
+    assert counts["distinct_links"] == 4
+    assert counts["links_unique_replacement"] == 0 and counts["links_raw_same_path"] == 1
+
+
+def test_family_loss_cannot_be_offset_by_another_family_or_a_changed_denominator():
+    from bench.phi.attribution import limits, regressions
+
+    families = {"one": {"approved": 100, "approved_changed": 4, "distinct_links": 2,
+                        "links_unique_replacement": 2}, "two": {"approved": 50, "approved_changed": 4}}
+    expected = limits(families)
+    assert not regressions(expected, families)
+    families["one"].update(approved_changed=5, links_raw_same_path=1, links_unique_replacement=1)
+    families["two"].update(approved_changed=0, approved=51)
+    assert len(regressions(expected, families)) == 4
+    assert regressions(expected, {})

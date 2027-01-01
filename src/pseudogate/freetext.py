@@ -270,7 +270,12 @@ _STREET_SUFFIX = (
     r"|Way|Circle|Cir|Parkway|Pkwy|Highway|Hwy|Square|Sq|Trail|Trl|Crescent|Close|Row|Alley|Plaza|Loop)"
 )
 _DIRECTION = r"(?:N|S|E|W|NE|NW|SE|SW|North|South|East|West)"
+# An IP address or ID inside a link is only part of the identifier.
+# Keep a sentence's final punctuation outside the replacement.
+WEB_LINK = re.compile(r"""(?i)\bhttps?://[^\s<>"'|`]*[^\s<>"'|`.,;:!?]""")
 _PATTERNS: list[tuple[str, re.Pattern]] = [
+    ("URL", WEB_LINK),
+    ("CARD", re.compile(r"(?i)\b(?:card(?: number)?|amex)\s*(?:is\s+|[:#=]\s*)?(?P<v>\d{4}[ -]\d{6}[ -]\d{5})\b")),
     (
         "SECRET",  # a private key block, or everything after its first line when the text cuts it off
         re.compile(r"-----BEGIN[A-Z ]*PRIVATE KEY-----.*?(?:-----END[A-Z ]*PRIVATE KEY-----|$)", re.DOTALL),
@@ -307,7 +312,7 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
             r"(?:(?:[A-Z][A-Za-z'.-]*|\d{1,3}(?:st|nd|rd|th))\s+){1,4}"  # street name
             rf"{_STREET_SUFFIX}\b\.?"
             rf"(?:\s+{_DIRECTION}\b\.?)?"
-            r"(?:,?\s+(?:Apt|Apartment|Suite|Ste|Unit|Floor|Fl|Room|Rm|#)\.?\s*#?[A-Za-z0-9-]+)?"
+            r"(?:,?\s+(?:(?:Apt|Apartment|Suite|Ste|Unit|Floor|Fl|Room|Rm|#)\.?\s*#?[A-Za-z0-9-]+|\d{1,4}[A-Z]\b))?"
             r"(?:,\s*[A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+){0,2})?"  # city, without a sentence's last period
             r"(?:,?\s+[A-Z]{2}\b)?"  # state
             r"(?:,?\s+\d{5}(?:-\d{4})?)?"  # ZIP code
@@ -339,7 +344,7 @@ _BIRTH_DATE = (
     rf"|[0-9]{{1,2}}(?:st|nd|rd|th)?[ \t]+{_MONTH}\.?[ \t]+[0-9]{{4}}"
 )
 _ID_LABEL = rf"{_LABEL_SPACE}(?:ID|number|no\.?)(?!\w)"
-_ID_CUE = rf"(?:member{_ID_LABEL}|medical{_LABEL_SPACE}record{_ID_LABEL}|MRN\b|insurance(?:{_LABEL_SPACE}policy)?{_ID_LABEL})"
+_ID_CUE = rf"(?:(?:health{_LABEL_SPACE}plan{_LABEL_SPACE})?beneficiary{_ID_LABEL}|member{_ID_LABEL}|medical{_LABEL_SPACE}record{_ID_LABEL}|MRN\b|insurance(?:{_LABEL_SPACE}policy)?{_ID_LABEL})"
 # A bounded code with at least one digit keeps prose such as “member ID pending” out.
 _ID_VALUE = r"(?a:(?=[A-Z0-9-]{5,24}(?![A-Z0-9-]))(?=[A-Z0-9-]*[0-9])[A-Z0-9]+(?:-[A-Z0-9]+)*)"
 # Use one scan so the full cue-and-value ranges are ordered and never overlap.
@@ -608,7 +613,7 @@ def _text_size(value) -> int:
 WALK_ON = object()
 
 
-def walk(value, clean, keyed=None, *, every_key: bool = False, keep_key=None, dump=None, suffix=None):
+def walk(value, clean, keyed=None, *, every_key: bool = False, keep_key=None, dump=None, suffix=None, keep_field=None):
     """``value`` with each string in it passed through ``clean(text, secret)``.
 
     Lists, tuples and dicts are walked, and a string that holds a JSON object or array is
@@ -622,7 +627,7 @@ def walk(value, clean, keyed=None, *, every_key: bool = False, keep_key=None, du
     span information when JSON is written or a colliding key is numbered.
     """
     hook = None if keyed is None else lambda key, value, walk_value: keyed(key, value)
-    return _Walk(clean, hook, every_key, keep_key, False, dump, suffix).cell(value)
+    return _Walk(clean, hook, every_key, keep_key, False, dump, suffix, keep_field=keep_field).cell(value)
 
 
 _JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
@@ -676,11 +681,13 @@ def _entries(pairs, suffix) -> dict:
 
 
 class _Walk:
-    def __init__(self, clean, keyed, every_key: bool, keep_key, normalize_json: bool, dump=None, suffix=None, *, preserve_json=False):
+    def __init__(self, clean, keyed, every_key: bool, keep_key, normalize_json: bool, dump=None, suffix=None, *, preserve_json=False, keep_field=None):
         self.clean = clean
         self.keyed = keyed
         self.every_key = every_key
         self.keep_key = keep_key
+        self.keep_field = keep_field
+        self.field_path = []
         self.normalize_json = normalize_json
         self.preserve_json = preserve_json
         self.dump = dump or (lambda value: json.dumps(value, ensure_ascii=False))
@@ -696,7 +703,7 @@ class _Walk:
             return type(value)(self.cell(v) for v in value)
         if isinstance(value, dict):
             return _entries(
-                ((k if self.kept(k) else self.cell(k), self.field(k, v, self.cell)) for k, v in value.items()), self.suffix
+                ((k if self.kept(k) else self.cell(k), self.field(k, v, self.cell, value)) for k, v in value.items()), self.suffix
             )
         return value
 
@@ -726,7 +733,7 @@ class _Walk:
                     (
                         k if (not self.every_key and _FIELD_NAME.fullmatch(k)) or self.kept(k)
                         else self.text(k) if self.preserve_json else self.clean(k, False),
-                        self.field(k, v, self.parsed),
+                        self.field(k, v, self.parsed, value),
                     )
                     for k, v in value.items()
                 ),
@@ -734,14 +741,22 @@ class _Walk:
             )
         return value
 
-    def field(self, key, value, walk_value):
+    def field(self, key, value, walk_value, parent):
+        if self.keep_field and self.keep_field(parent, key, value, self.field_path):
+            return value
         if self.keyed is not None:
             found = self.keyed(key, value, walk_value)
             if found is not WALK_ON:
                 return found
         if _is_secret_field(key) and isinstance(value, str) and value.strip():
             return self.clean(value, True)
-        return walk_value(value)
+        if not self.keep_field:
+            return walk_value(value)
+        self.field_path.append(key)
+        try:
+            return walk_value(value)
+        finally:
+            self.field_path.pop()
 
 
 class Cleaner:
@@ -922,8 +937,8 @@ class Cleaner:
         if contextual:
             # A wide hit can sweep up a cue, as when an address recognizer treats an MRN as a ZIP.
             # Keep secrets whole even when a cue looks like part of one.
-            found = [span for span in found if span.kind == "SECRET"] + _outside_ranges(
-                (span for span in found if span.kind != "SECRET"), text, [cue for cue, _ in contextual]
+            found = [span for span in found if span.kind in {"SECRET", "URL"}] + _outside_ranges(
+                (span for span in found if span.kind not in {"SECRET", "URL"}), text, [cue for cue, _ in contextual]
             )
             found.extend(span for _, span in contextual)
         return _merge(found, text)

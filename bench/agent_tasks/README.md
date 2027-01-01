@@ -18,7 +18,7 @@ Deliver only the prompt text. Start a fresh conversation per session and keep tu
 
 Use JSON integers for counts and two-decimal strings for money. For 12 and 13 supply ordered pairs of protected label and amount. For 14 supply a list of tokens. For 16 supply one pair. The private labels file maps session strings to objects mapping EMAIL and PERSON tokens to synthetic customer IDs. Populate from independent fixture evidence. Never infer the mapping from agent rankings. Keep the exact label from the first answer across follow-ups. A mapping for one kind cannot validate a different kind.
 
-Only a reviewer can attest to source accuracy, disclosure checks and qualitative answers. Set review_pass for 1, 2, 16 and 22–25 after comparing the transcript with the rubric. For 25 also confirm unchanged database state with unchanged=true. A missing row stays in the denominator. The JSON report includes no submitted answers. Inspect individual outcomes before accepting totals. A successful process exit only indicates that the report was generated.
+Only a reviewer can attest to source accuracy, disclosure checks and qualitative answers. Set review_pass for 1, 2, 14, 16 and 22–25 after comparing the transcript with the rubric. For 14 require evidence of order existence for each customer, such as COUNT(order_id), EXISTS or returned order rows. A coalesced sum alone cannot distinguish a zero-dollar delivery from no order. For 25 also confirm unchanged database state with unchanged=true. A missing row stays in the denominator. The JSON report includes no submitted answers. Inspect individual outcomes before accepting totals. A successful process exit only indicates that the report was generated.
 
 For fair comparisons use the same budget and model settings across runs. Lower tool usage alone is inconclusive when answers differ. Live end-to-end testing and a direct baseline need separate authorized environments.
 
@@ -196,3 +196,41 @@ check on 14 as useful because a zero sum need not mean no activity. The
 unnecessary-call target was missed despite fewer overall calls. The later
 startup guidance on catalog reuse and inferred joins has automated coverage
 only. Its effect on agent behavior remains unmeasured.
+
+### 0.9 development comparison
+
+Runtime `da4ed6b` used 42 fresh low-effort Luna sessions on the same synthetic
+DuckDB shop, 21 per path. Related follow-ups shared a session. Each question
+allowed eight calls. No retries replaced answers.
+
+| Measure | Gateway | Direct SQL |
+| --- | ---: | ---: |
+| Analytical fixture scores | 23/23 | 19/23 |
+| Analytical answers supported by evidence | 22/23 | 18/23 |
+| Policy | 2/2 | 2/2 |
+| Total calls | 22 | 43 |
+| Unnecessary calls on 18 shared supported successes | 3 | 5 |
+| Startup instructions across 21 sessions, UTF-8 bytes | 76,965 | 6,972 |
+| Model context tokens | unavailable | unavailable |
+
+Gateway repeated discovery on 6, 12 and 19. On 16 it corrected an overly
+narrow filter. Direct SQL kept that filter and got the same amount by
+coincidence. It also omitted the join keys on 1, returned an undefined
+revenue total on 22 and used the order date for arrival on 23. On shared
+successes it guessed missing columns on 6, 8, 20 and 21 and looked up tables
+before checking a known table's columns on 17. The 40% reduction in unnecessary
+calls amounts to two calls in one run. Call counts exclude startup
+instructions. No token saving can be inferred.
+
+Independent review found that both agents answered 14 using May sales
+totals from 13. A zero-dollar delivery and no delivery can both produce
+zero. Both answers matched the fixture but lacked sufficient evidence.
+Task 15 depends on the amounts from 12 and 13 and remains supported.
+The review also counted a failed column guess on direct task 8 that was
+missing from the original tally. The journals are unchanged.
+
+A separate blind Luna session read a protected synthetic booking trace.
+It linked the three calls, diagnosed the 409 conflict and correctly
+distinguished a subsequent availability check from a completed booking.
+This single case tests diagnostic usefulness, with two owner-approved tool
+names. It does not estimate general trace accuracy.

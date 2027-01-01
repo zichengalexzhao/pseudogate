@@ -109,7 +109,7 @@ proceed while unrelated client compatibility work continues.
 Repeatable detection, database and parameter fixes, clearer refusals and owner-enabled
 email domains shipped in 0.7.1.
 
-## 0.8.0 — An agent can get to a correct answer on its own
+## 0.8.0 — Shipped · Agent setup and native SQLite
 
 After the owner grants access, an agent should be able to find, install, configure
 and verify Gateway, understand the authorized schema and answer a question. Test
@@ -147,9 +147,59 @@ and a fresh measurement of the revised discovery guidance remain open.
 Evaluate Codex, Claude Code, Cursor, Gemini CLI and terminal-only installs by
 demand. Defer dedicated trace connectors, dashboards and semantic inference.
 
+## 0.9.0 — Verifiable data protection and agent reliability
+
+Give agents the full authorized catalog. Owners set permissions and business
+definitions. Agents pick tables, joins and SQL. Preserve read-only execution
+and usable answers when a value must stay protected.
+
+### P0 — Measure what reaches the agent
+
+- Keep the 0.8 exact-match baseline. Audit labels and count partial exposures,
+  affected records and failures by category. Measure precision, recall,
+  uncertainty, overmasking and analytical utility together.
+- Aim for 100% enforcement on explicitly protected columns, zero observed
+  partial leaks and at least 99.99% recall **separately** on independent
+  structured-field and free-text evaluations. These are goals. Report sample
+  size and limitations before making claims.
+- Compare policy, schema and value detection, local models and an independent
+  inspection of every outgoing data result. Evaluate withholding uncertain
+  content and a maximum-protection option alongside standard, strict and PHI.
+- Grow toward one million labeled occurrences across independent healthcare,
+  finance, commerce, support, logs and multilingual sets. Include sparse
+  columns and misleading names. Use synthetic or explicitly authorized data.
+
+### Protection reports and overmasking
+
+Show the agent a compact summary at startup and structured details on demand
+through MCP and the CLI. Distinguish configured rules, active transformations,
+pending checks and missing inspection. Bind reports to catalog permissions.
+Measure non-identifier removal separately in each mode and dataset. Start
+from 52.4% in PHI traces and 0.5% in health records. Aim below 5% and 1%
+respectively. Preserve diagnosis, order, status, safe error detail and protected
+identity relationships. Keep trace IDs protected when measuring utility.
+
+### P1 — Reliability in real investigations
+
+Recheck the shipped catalog reuse and join guidance in fresh paired sessions.
+Preserve at least 22/23 analytical answers and both policy checks. Aim for
+23/23 with no silent errors, 20% fewer unnecessary calls and 30% fewer actual
+context tokens than direct SQL. Instrument the host or mark usage unavailable.
+Grow toward 100 questions, 5–5,000 tables and 10–30 turns across industries.
+Measure voluntary choice without privacy cues, recovery, session continuity,
+cost estimates and invalidation after schema and permission changes.
+
+### P1 — Measure before adopting Rust
+
+Keep Python primary. Profile startup, first protected answer, CPU, elapsed
+time and peak memory at 1K, 100K and 1M values. Prototype one measured hot
+path with optional Rust bindings. Weigh packaging, install and maintenance
+costs against 3× masking throughput, 30% lower end-to-end latency and 40%
+lower peak memory. Require MCP compatibility and no SQL or protection
+regressions before considering broader migration.
+
 ## Later releases
 
-- **0.9** — Test recovery, performance and policy behavior under sustained use.
 - **1.0** — Stabilize the MCP contract, configuration keys, token format and
   refusal reasons.
 

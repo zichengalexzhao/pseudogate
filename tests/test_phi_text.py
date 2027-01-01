@@ -1351,3 +1351,220 @@ def test_a_database_error_never_gives_a_typed_value_its_stand_in(notes_db, tmp_p
         assert "Ada Lovelace" not in message, sql
         assert PERSONAL_MARK in message, sql
 
+
+
+def test_adjacent_times_and_partial_links_are_protected():
+    clean = cleaner(Marks(**{"192.0.2.1": "IP"}))
+    for separator in (" | ", " ", ", "):
+        text = f"02/19/2025{separator}08:21:30 PM | approved"
+        assert clean.clean_text(text) == f"2025{separator} | approved"
+    assert clean.clean_text("Dose 20 mg | 90 bpm") == "Dose 20 mg | 90 bpm"
+    link = "https://192.0.2.1:8080/visits/2024-07-07/patient-123"
+    assert clean.clean_text("See " + link + ".", mark="[X]") == "See [X]."
+
+
+def test_trace_structure_and_owner_approved_names_survive_without_exposing_arguments(tmp_path):
+    from pseudogate.config import load_settings
+
+    config = tmp_path / "clinic.yaml"
+    config.write_text("phi_tool_names: [book_visit]\n")
+    tools = load_settings(config).phi_tool_names
+    finder = Marks(book_visit="PERSON", user_email="ID", tool_call="PERSON", client_ip="PERSON")
+    clean = Cleaner(fakes(), finder, tool_names=tools)
+    data = {"type": "tool_call", "name": "book_visit", "status": "error", "status_code": 409,
+            "arguments": json.dumps({"user_email": "sample@example.org", "client_ip": "192.0.2.1"}),
+            "error": "Time slot already booked"}
+    for value in (data, json.dumps(data)):
+        result = clean.clean_value(value)
+        if isinstance(result, str):
+            result = json.loads(result)
+        assert result["name"] == "book_visit" and result["type"] == "tool_call"
+        assert result["status"] == "error" and result["status_code"] == 409
+        assert result["error"] == data["error"]
+        args = json.loads(result["arguments"])
+        assert set(args) == {"user_email", "client_ip"}
+        assert args["user_email"] != "sample@example.org" and args["client_ip"] != "192.0.2.1"
+    assert json.loads(clean.clean_value({"name": "book_visit"}))["name"] != "book_visit"
+    assert json.loads(cleaner(finder).clean_value(data))["name"] == "book_visit"
+    assert json.loads(Cleaner(fakes(), finder, tool_names=frozenset()).clean_value(data))["name"] != "book_visit"
+    config.write_text("phi_tool_names: ['*']\n")
+    with pytest.raises(ValueError):
+        load_settings(config)
+
+
+def test_fresh_stand_in_avoids_repeating_first_name(monkeypatch):
+    picks = iter(["Dale Example", "Elin Example"])
+    monkeypatch.setitem(phitext.SHAPES, "PERSON", lambda rng, wide: next(picks))
+    store = fakes()
+    assert store.for_value("PERSON", "Dale West") == "Elin Example"
+    assert store.for_value("PERSON", "Dale West") == "Elin Example"
+
+
+def test_fake_ip_does_not_repeat_the_original_as_a_prefix(monkeypatch):
+    picks = iter(["192.0.2.101", "203.0.113.22"])
+    monkeypatch.setitem(phitext.SHAPES, "IP", lambda rng, wide: next(picks))
+    assert fakes().for_value("IP", "192.0.2.10") == "203.0.113.22"
+
+
+def test_pull_marker_does_not_exempt_dynamic_nodes_or_overlapping_spans():
+    masked = cleaner(Marks(pregel="ID", Meadowcroft="PERSON"))
+    assert masked.clean_value("~__pregel_pull, queue") == "~__pregel_pull, queue"
+    reply = masked.clean_value("~__pregel_pull, Meadowcroft")
+    assert reply.startswith("~__pregel_pull, ") and "Meadowcroft" not in reply
+    assert "pregel" not in masked.clean_value("~__pregel_other, queue")
+    assert "pregel" not in masked.clean_value("pregel")
+    assert phitext.spans_in("~__pregel_pull, flag", [phitext.Span(3, 20, "SECRET")])
+
+
+def test_trace_location_keys_and_session_start_never_approve_their_values():
+    fields = dict(street="Meadowcroft", city="Elderton", zip="48219",
+                  url="https://example.org/patient/123", session_start="2025-02-17T16:43:22")
+    finder = Marks(session_start="ID", Meadowcroft="PERSON", Elderton="CITY",
+                   **{"48219": "ID", "session_start_Meadowcroft": "SECRET"})
+    masked = cleaner(finder)
+    payload = dict(fields, session_start_Meadowcroft="Meadowcroft")
+    for raw in (payload, json.dumps(payload), {"arguments": json.dumps(payload)}):
+        result = masked.clean_value(raw)
+        if isinstance(result, str):
+            result = json.loads(result)
+        if isinstance(result, dict) and "arguments" in result:
+            result = result["arguments"]
+        if isinstance(result, str):
+            result = json.loads(result)
+        assert fields.keys() <= result.keys()
+        rendered = json.dumps(result)
+        assert not any(v in rendered for v in (*fields.values(), "16:43", "02-17", "example.org"))
+        assert "session_start_Meadowcroft" not in result
+
+
+def test_fixed_envelopes_keep_the_whole_field_protection():
+    clean = cleaner(Marks())
+    address = {"city": "Elderton", "street": "3718 Cobalt Lane", "zip": "80216"}
+    photo = {"url": "https://example.org/a-private-image"}
+    data = {"address": address, "image_url": photo}
+    wire = json.loads(clean.clean_value(json.dumps(data)))
+    assert wire["address"] == dict.fromkeys(address)
+    assert set(wire["image_url"]) == {"url"}
+    assert wire["image_url"]["url"] and "private-image" not in json.dumps(wire)
+    assert json.loads(clean.clean_value(json.dumps(data))) == wire
+    unexpected = {"address": {**address, "Elderton": "private"}, "image_url": {**photo, "Elderton": "secret"}}
+    reply = json.loads(clean.clean_value(json.dumps(unexpected)))
+    assert reply["address"] is None and not isinstance(reply["image_url"], dict)
+    assert all(word not in json.dumps(reply) for word in ["Elderton", "Cobalt", "80216", "private-image"])
+
+
+def test_default_trace_labels_require_context_and_closed_vocabulary():
+    clean = cleaner(Marks(search_invoices="PERSON", getWeather="PERSON", validate_stock="PERSON"))
+    calls = [
+        {"type": "function", "function": {"name": "search_invoices", "arguments": json.dumps({
+            "type": "tool_call", "name": "validate_stock", "api_key": "synthetic-credential-value",
+        })}},
+        {"type": "tool_call", "name": "getWeather", "status": "error", "status_code": 503},
+        {"type": "tool", "name": "validate_stock"},
+    ]
+    output = json.loads(clean.clean_value(json.dumps({"tool_calls": calls})))["tool_calls"]
+    assert output[0]["function"]["name"] == "search_invoices"
+    assert output[1]["name"] == "getWeather" and output[1]["status_code"] == 503
+    assert output[2]["name"] == "validate_stock"
+    assert "validate_stock" not in output[0]["function"]["arguments"]
+    assert "synthetic-credential-value" not in json.dumps(output)
+    for ambiguous in ({"name": "getWeather"}, {"name": "getWeather", "arguments": "{}"},
+                      {"type": "patient", "name": "getWeather"}):
+        assert "getWeather" not in clean.clean_value(ambiguous)
+    for sensitive in ("fetch_Jonathan", "get_order_987654", "api_key_abcd1234", "get_user@example.org",
+                      "search_invoices-private", "Bearer synthetic-credential", "check_slot\nprivate"):
+        for key in ("name", "tool_name", "function_name"):
+            row = {"type": "tool_call", key: sensitive}
+            a, b = (json.loads(clean.clean_value(row))[key] for _ in range(2))
+            assert a == b and a and sensitive not in a
+    restricted = Cleaner(fakes(), Marks(), tool_names=frozenset({"custom_dispatch"}))
+    assert "getWeather" not in restricted.clean_value(calls[1])
+    assert "custom_dispatch" in restricted.clean_value({"type": "tool", "name": "custom_dispatch"})
+
+
+@pytest.mark.parametrize("policy", ["", "phi_tool_names: []", "strict: true", "personal:\n  observations.name: PERSON"])
+def test_standalone_observations_require_real_columns_and_owner_permission(tmp_path, monkeypatch, policy):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(phitext, "available", lambda: True)
+    monkeypatch.setattr(phitext, "load_finder", lambda: Marks(SPAN="PERSON", confidential="PERSON"))
+    with duckdb.connect("events.duckdb") as con:
+        con.execute("CREATE TABLE observations(trace_id VARCHAR, type VARCHAR COLLATE NOCASE, name VARCHAR COLLATE NOCASE, input VARCHAR, output VARCHAR)")
+        con.execute("""INSERT INTO observations VALUES
+            ('visit-a','SPAN','list_invoices','{"api_key":"synthetic-private-value"}',NULL),
+            ('visit-b','TOOL','search_records',NULL,NULL),
+            ('visit-c','GENERATION','chat',NULL,NULL),
+            ('visit-d','PERSON','list_invoices',NULL,NULL),
+            ('visit-e','SPAN','check_private_123456',NULL,NULL),
+            ('visit-f','SPAN','get_user@example.org',NULL,NULL),
+            ('visit-g','SPAN','get_customer_secret',NULL,NULL),
+            ('visit-h','span','list_invoices',NULL,NULL),
+            ('visit-i','SPAN','LIST_INVOICES',NULL,NULL)""")
+        con.execute("CREATE TABLE people AS SELECT * FROM observations")
+    (tmp_path / "config.yaml").write_text('phi: safe_harbor\ndetect: "off"\nrefresh_minutes: 0\n' + policy + '\n')
+    gateway = build_gateway(parse_args(["--duckdb", "events.duckdb", "--config", "config.yaml"]), value_hints=False)
+    try:
+        report = json.loads(gateway.schema(protection=True))
+        assert report["trace_labels"] == ("restricted" if policy in ("phi_tool_names: []", "strict: true") else "operational")
+        catalog = json.loads(gateway.schema(catalog=True))
+        assert ("stand-in:operational-labels" in json.dumps(catalog)) == (not policy)
+        text = gateway.run_query("SELECT * FROM observations")
+        for label in ("list_invoices", "search_records", "chat"):
+            assert text.count(label) == (0 if policy else 1)
+        assert "LIST_INVOICES" not in text
+        projected = gateway.run_query("SELECT type, name FROM observations")
+        assert projected.count("list_invoices") == (0 if policy else 1)
+        if not policy:
+            assert "| SPAN | list_invoices |" in text
+        assert all(value not in text for value in ("synthetic-private-value", "private_123456", "example.org",
+                                                   "get_customer_secret", "visit-a"))
+        assert "list_invoices" not in gateway.run_query("SELECT type, name FROM people")
+        assert "list_invoices" not in gateway.run_query("SELECT type, name AS name FROM observations")
+    finally:
+        _close(gateway, drain_workers=True)
+
+
+@pytest.mark.parametrize("field", ["name", "type"])
+@pytest.mark.parametrize("physical", ["INTEGER", "UUID", "JSON", "BLOB", "VARCHAR[]", "STRUCT(value VARCHAR)"])
+def test_non_scalar_observation_labels_use_original_projection(tmp_path, monkeypatch, field, physical):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(phitext, "available", lambda: True)
+    monkeypatch.setattr(phitext, "load_finder", lambda: Marks())
+    types = {"name": "VARCHAR", "type": "VARCHAR", field: physical}
+    with duckdb.connect("events.duckdb") as con:
+        con.execute(f"""CREATE TABLE observations(
+            trace_id VARCHAR, type {types['type']}, name {types['name']}, input VARCHAR, output VARCHAR)""")
+    (tmp_path / "rules.yaml").write_text('phi: safe_harbor\ndetect: "off"\nrefresh_minutes: 0\n')
+    gateway = build_gateway(parse_args(["--duckdb", "events.duckdb", "--config", "rules.yaml"]), value_hints=False)
+    try:
+        assert "operational-labels" not in gateway.schema(catalog=True)
+        for projections in ("type, name", "*"):
+            query = "SELECT " + projections + " FROM observations"
+            assert gateway._run(query, "run_query", "test").rows == []
+    finally:
+        _close(gateway, drain_workers=True)
+
+
+def test_dynamic_and_metadata_only_columns_cannot_enable_label_disclosure():
+    from pseudogate import phi, trace_labels
+    from pseudogate.catalog import Table
+
+    fields = [Column(key, "VARCHAR") for key in ("trace_id", "type", "name", "input", "output")]
+    table = Table("main", "observations", fields)
+    phi.classify([table], [], clean_text=True)
+    assert trace_labels.observation_columns(table, "duckdb")
+    assert not trace_labels.observation_columns(table, "sqlite")
+    for field in fields:
+        change = field.change
+        field.change = phi.WITHHELD
+        assert not trace_labels.observation_columns(table, "duckdb")
+        field.change = change
+        field.hidden = "owner"
+        assert not trace_labels.observation_columns(table, "duckdb")
+        field.hidden = ""
+    for field in fields[1:3]:
+        field.dynamic = True
+        assert not trace_labels.observation_columns(table, "duckdb")
+        field.dynamic = False
+        field.sample_as_json = True
+        assert not trace_labels.observation_columns(table, "duckdb")
+        field.sample_as_json = False

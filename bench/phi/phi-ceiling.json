@@ -1,4 +1,10 @@
 {
+  "removed_other_max": {
+    "phi": {
+      "nemotron": 2405,
+      "traces": 204012
+    }
+  },
   "sets": {
     "nemotron": {
       "revision": "b70ffaf5ff39e079776134c5bf4381f00a9fd1ed",
@@ -17,6 +23,36 @@
     "phi": {
       "nemotron": 45,
       "traces": 0
+    }
+  },
+  "phi_trace_limits": {
+    "langchain": {
+      "approved": 26750,
+      "approved_changed": 1950,
+      "distinct_links": 350,
+      "links_raw_same_path": 0,
+      "links_unique_replacement": 350
+    },
+    "langgraph": {
+      "approved": 52400,
+      "approved_changed": 0,
+      "distinct_links": 750,
+      "links_raw_same_path": 0,
+      "links_unique_replacement": 750
+    },
+    "langfuse": {
+      "approved": 16300,
+      "approved_changed": 2550,
+      "distinct_links": 251,
+      "links_raw_same_path": 0,
+      "links_unique_replacement": 251
+    },
+    "note": {
+      "approved": 754,
+      "approved_changed": 0,
+      "distinct_links": 50,
+      "links_raw_same_path": 0,
+      "links_unique_replacement": 50
     }
   }
 }

@@ -71,6 +71,7 @@ def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop, monkeypatch
         ("run_query", {"sql": TOTAL_SQL}),
         ("schema", {"search": "customer"}),
         ("schema", {"search": ["order", "customer"]}),
+        ("schema", {"protection": True}),
     ]
     mcp_tools, mcp_replies = asyncio.run(_mcp(shop, requests))
     engine_calls = []
@@ -98,6 +99,8 @@ def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop, monkeypatch
         replies.append(gateway.schema(search=["order", "customer"]))
         assert "full_name" in replies[-1]["text"] and "ordered_on" in replies[-1]["text"]
         assert replies[-1]["text"].count("main.orders(") == 1
+        replies.append(gateway.schema(protection=True))
+        assert json.loads(replies[-1]["text"])["protection"]["mode"] == "standard"
     assert engine_calls == []
     assert searchable_tools == mcp_tools
     assert [t for t in tools[1:] if t["name"] != "run_query"] == [
@@ -105,7 +108,9 @@ def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop, monkeypatch
     ]
     assert set(next(t for t in tools if t["name"] == "run_query")["inputSchema"]["properties"]) == {"sql"}
     assert "Without search" not in tools[0]["description"]
-    assert set(searchable_tools[0]["inputSchema"]["properties"]) == {"search", "offset", "catalog", "version"}
+    assert set(searchable_tools[0]["inputSchema"]["properties"]) == {
+        "search", "offset", "catalog", "version", "protection",
+    }
     assert [{"name": tool["name"], "inputSchema": tool["inputSchema"]} for tool in tools] == expected["tools"]
     assert "customers" in replies[0]["text"]
     assert "token:EMAIL" in replies[1]["text"]
@@ -116,10 +121,16 @@ def test_gateway_v1_matches_mcp_and_keeps_the_original_refusal(shop, monkeypatch
                    'SELECT COUNT(DISTINCT "email") FROM "main"."customers"')
     assert replies[4] == {**original, "message": original["message"] + alternative}
     assert replies[5] == {"ok": True, "text": "| orders | total |\n| --- | --- |\n| 5 | 737.43 |\n1 row."}
-    for (name, _), reply, mcp_reply in zip(requests, replies, mcp_replies, strict=True):
+    for (name, args), reply, mcp_reply in zip(requests, replies, mcp_replies, strict=True):
         assert reply["ok"] != bool(mcp_reply.is_error)
         mcp_text = "\n".join(block.text for block in mcp_reply.content)
-        if reply["ok"]:
+        if args.get("protection"):
+            # Each connection has its own scope and continuation version.
+            local, remote = json.loads(reply["text"]), json.loads(mcp_text)
+            for key in ("scope", "version"):
+                assert local.pop(key) != remote.pop(key)
+            assert local == remote
+        elif reply["ok"]:
             assert reply["text"] == mcp_text
         else:
             assert f"Error executing tool {name}: {reply['message']}" == mcp_text

@@ -954,3 +954,14 @@ def test_plain_literals_and_filters_still_run_with_cleaning_on(cleaning_gateway)
     assert table_rows(cleaning_gateway.run_query("SELECT 'hello' AS greeting")) == [["hello"]]
     assert table_rows(cleaning_gateway.run_query("SELECT DATE '2024-01-01' AS d")) == [["2024-01-01"]]
     assert table_rows(cleaning_gateway.run_query("SELECT 'x' AS tag FROM customers WHERE id = 1")) == [["x"]]
+
+
+def test_partial_matches_in_links_and_labeled_numbers_cover_the_whole_value():
+    clean = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    for label, value in (
+        ("See", "https://192.0.2.1:8000/patients/example?visit=9481"),
+        ("Health plan beneficiary number:", "PLAN-4381-9852-01"),
+        ("Card number:", "3723 394563 10006"),
+        ("Address:", "249 Fortuna Ave 102C"),
+    ):
+        assert clean.clean_text(f"{label} {value}.", mark="[X]") == f"{label} [X]."

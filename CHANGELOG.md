@@ -5,6 +5,12 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+- Added a protection summary to the authorized catalog and scoped details via
+  `schema(protection=true)` and `pseudogate agent protection`.
+- Protect entire web links, additional labeled numbers and adjacent date/time
+  fields. Keep trace structure and recognized operational labels in PHI mode.
+  Owners can restrict labels with `phi_tool_names` or turn them off with an empty list.
+
 ## [0.8.0] - 2026-12-31
 
 ### Added

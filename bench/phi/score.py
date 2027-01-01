@@ -6,6 +6,8 @@ import difflib
 import json
 import math
 import re
+import unicodedata
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 
 # The 97.5th percentile of the standard normal distribution.
@@ -137,10 +139,110 @@ def identifier_mask(text: str, identifiers: Iterable[str], spans: Iterable[tuple
     return mask
 
 
+WIDTH = 4
+
+
+def _fold(text):
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def _runs(text):
+    return re.findall(r"[^\W_]+", _fold(text))
+
+
+def _pieces(text):
+    for run in _runs(text):
+        for i in range(len(run) - WIDTH + 1):
+            yield run[i:i + WIDTH]
+
+
+def _values(cells):
+    for cell in cells:
+        if cell is None:
+            continue
+        if isinstance(cell, (bytes, bytearray, memoryview)):
+            cell = bytes(cell).decode("utf-8", "replace")
+        elif not isinstance(cell, str):
+            cell = json.dumps(cell, ensure_ascii=False, default=str)
+        # Keep JSON keys and values separate. A label must never bridge two fields.
+        yield from visible(cell).splitlines()
+
+
+def _summary(counts):
+    n = counts["total"]
+    hits = counts["raw"] + counts["reformatted"] + counts["fragment"]
+    return {key: counts[key] for key in ("total", "raw", "reformatted", "fragment", "short",
+                                         "blank", "missing_from_source", "span_mismatch",
+                                         "fragment_checked", "fragment_in_background")} | {
+        "flagged": hits,
+        "flagged_share": hits / n if n else None,
+        "flagged_wilson95": wilson(hits, n),
+    }
+
+
+class Exposure:
+    def __init__(self):
+        self.counts = Counter()
+        self.kinds = defaultdict(Counter)
+        self.records = Counter()
+
+    def record(self, labels, source, reply, annotated=(), background=None):
+        """One call per record. Return exact-match decisions for the legacy gate."""
+        values = list(_values(reply))
+        fragments = {part for value in values for part in _pieces(value)}
+        compact = ["".join(_runs(value)) for value in values]
+        outside = ({part for value in background for part in _pieces(value)}
+                   if background is not None else None)
+        decisions = []
+        flags = set()
+        for index, (kind, text) in enumerate(labels):
+            exact = leaks(text, reply)
+            decisions.append(exact)
+            marks = {"total"}
+            if not leaks(text, source):
+                marks.add("missing_from_source")
+            if annotated and annotated[index] != text:
+                marks.add("span_mismatch")
+            key = "".join(_runs(text))
+            if exact:
+                marks.add("raw")
+            elif not text.strip():
+                marks.add("blank")
+            elif len(key) >= WIDTH and any(key in value for value in compact):
+                marks.add("reformatted")
+            elif matches := fragments.intersection(_pieces(text)):
+                marks.add("fragment")
+                if outside is not None:
+                    marks.add("fragment_checked")
+                    if matches <= outside:
+                        marks.add("fragment_in_background")
+            elif not any(len(run) >= WIDTH for run in _runs(text)):
+                marks.add("short")
+            self.counts.update(marks)
+            self.kinds[kind].update(marks)
+            flags.update(marks & {"raw", "reformatted", "fragment"})
+        self.records["total"] += 1
+        self.records["flagged"] += bool(flags)
+        self.records.update(flags)
+        return decisions
+
+    def result(self):
+        n, hits = self.records["total"], self.records["flagged"]
+        return {
+            "minimum_run": WIDTH,
+            "labels": _summary(self.counts),
+            "per_kind": {k: _summary(v) for k, v in sorted(self.kinds.items())},
+            "records": {k: self.records[k] for k in ("total", "flagged", "raw", "fragment", "reformatted")}
+                       | {"flagged_wilson95": wilson(hits, n)},
+        }
+
+
 class Tally:
     """Counts for one system on one set."""
 
     def __init__(self):
+        self.exposure = Exposure()
+        self.attribution = None
         self.identifiers: dict[str, int] = {}
         self.leaked: dict[str, int] = {}
         self.examples: dict[str, list[str]] = {}
@@ -190,6 +292,15 @@ class Tally:
         total, leaked = sum(self.identifiers.values()), sum(self.leaked.values())
         return {
             **_rate(leaked, total),
+            "exposure": self.exposure.result(),
+            **({"attribution": self.attribution} if self.attribution else {}),
+            "word_aligned_removal_precision": (
+                self.removed_identifier_chars / (self.removed_identifier_chars + self.removed_other_chars)
+                if self.removed_identifier_chars + self.removed_other_chars else None
+            ),
+            "word_aligned_removal_recall": (
+                self.removed_identifier_chars / self.identifier_chars if self.identifier_chars else None
+            ),
             "per_kind": {
                 kind: {**_rate(self.leaked[kind], n), "examples": self.examples.get(kind, [])}
                 for kind, n in sorted(self.identifiers.items())

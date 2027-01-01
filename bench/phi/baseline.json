@@ -1,4 +1,10 @@
 {
+  "removed_other_max": {
+    "pseudogate": {
+      "nemotron": 3380,
+      "traces": 11791
+    }
+  },
   "sets": {
     "nemotron": {
       "revision": "b70ffaf5ff39e079776134c5bf4381f00a9fd1ed",
@@ -15,8 +21,8 @@
   },
   "leaked": {
     "pseudogate": {
-      "nemotron": 2142,
-      "traces": 4386
+      "nemotron": 1920,
+      "traces": 4248
     }
   }
 }

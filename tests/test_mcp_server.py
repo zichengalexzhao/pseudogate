@@ -468,7 +468,7 @@ def test_every_tool_parameter_has_a_description_in_the_input_schema(tmp_path, ar
         tool.name: {name: bool(schema.get("description", "").strip()) for name, schema in tool.input_schema["properties"].items()}
         for tool in session.tools
     }
-    assert described == {"schema": {"search": True, "offset": True, "catalog": True, "version": True}, "list_tables": {}, "describe_table": {"table": True}, "run_query": {"sql": True, "estimate_only": True}}
+    assert described == {"schema": {"search": True, "offset": True, "catalog": True, "protection": True, "version": True}, "list_tables": {}, "describe_table": {"table": True}, "run_query": {"sql": True, "estimate_only": True}}
 
 
 # Each cap is below its table's row count (146 orders, 7 visits), so the answer is cut.

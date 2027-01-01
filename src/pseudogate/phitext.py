@@ -24,10 +24,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 
+from . import trace_labels
 from .backends import Result
 from .detect import name_words
 from .fakes import SHAPES, Fakes, join_stand_in_text, names, stand_in_json
-from .freetext import MAX_CELL_CHARS, WALK_ON, WITHHELD, outside_tokens, walk
+from .freetext import MAX_CELL_CHARS, WALK_ON, WEB_LINK, WITHHELD, outside_tokens, walk
 from .phi import (
     AGE,
     BIRTH_YEAR,
@@ -126,7 +127,7 @@ _PATTERN_KIND = {
 # Where spans overlap, the joined span takes the kind listed first: a removal or a date's year
 # wins, a code span loses to a specific kind the model or a pattern named, and an age, then a year alone, rank last: an age of 89 or under is kept as it is and would
 # keep the rest with it.
-_PRIORITY = {"REMOVE": 0, "DATE": 1, "ZIP": 2, "ID": 8, "AGE": 9, "YEAR": 10}
+_PRIORITY = {"REMOVE": 0, "URL": 1, "DATE": 2, "ZIP": 3, "ID": 8, "AGE": 9, "YEAR": 10}
 _RULE_KINDS = frozenset({"DATE", "AGE", "ZIP", "REMOVE", "YEAR"})
 # A year the finder already marked keeps that mark. This span only groups a year the finder left,
 # so a recent year the finder replaced is not put back as a year.
@@ -216,9 +217,23 @@ def code_spans(text: str) -> list[Span]:
     return found
 
 
+# Permit a time in the next table cell without consuming the delimiter.
+_TIME_AFTER_DATE = re.compile(
+    r"(?i)(?:[ \t]*[|,T][ \t]*|[ \t]+)(?P<clock>(?:[01]?\d|2[0-3]):[0-5]\d"
+    r"(?::[0-5]\d(?:\.\d+)?)?(?:[ \t]*[AP]M|Z|[+-]\d\d:?\d\d)?)(?!\w)"
+)
+
+
 def date_spans(text: str) -> list[Span]:
     """Dates the year rule keeps as their year. A year alone is a year span, not a date span."""
-    return [Span(m.start(), m.end(), "DATE") for pattern in _DATES for m in pattern.finditer(text)]
+    spans = []
+    for pattern in _DATES:
+        for match in pattern.finditer(text):
+            spans.append(Span(*match.span(), "DATE"))
+            clock = _TIME_AFTER_DATE.match(text, match.end())
+            if clock:
+                spans.append(Span(*clock.span("clock"), "REMOVE"))
+    return spans
 
 
 def year_spans(text: str) -> list[Span]:
@@ -401,6 +416,13 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     # The finder's spans come first, so where a field's span is the same span the model named,
     # the model's kind stays: a company under Provider Name keeps the company stand-in.
     spans = list(found) + field_spans(text, found) + code_spans(text) + date_spans(text) + year_spans(text) + age_spans(text)
+    # A model may identify only a host or a piece of a URL path.
+    spans.extend(Span(*m.span(), "URL") for m in WEB_LINK.finditer(text))
+    # LangGraph pull paths start with a literal protocol marker. A model
+    # sometimes tags just "pregel" as an ID. Preserve only that exact word,
+    # never a span overlapping the node name or any other path component.
+    if text.startswith("~__pregel_pull, "):
+        spans = [s for s in spans if (s.start, s.end) != (3, 9)]
     return _join_names(text, _merge(outside_tokens(spans, text)))
 
 
@@ -464,10 +486,23 @@ def _key_change(key, value) -> tuple[str, str | None] | None:
     The age rule only groups a number, so any other value of an age key, such as
     "45, daughter Mary Jones" or a nested object, is cleaned like other text.
     """
+    if isinstance(value, str) and key in ("tool", "tool_name", "function_name"):
+        return FAKE, "PERSON"
     change = json_key_change(key) if isinstance(key, str) else None
     if change is not None and change[0] == AGE and not _is_number(value):
         return None
     return change
+
+
+# Exact protocol vocabulary only. A dynamic key still goes through the finder.
+_TRACE_KEYS = frozenset("""
+    additional_kwargs response_metadata usage_metadata tool_calls invalid_tool_calls tool_call_id
+    content type role status status_code error_code error_type arguments args function tool_name
+    input output data text name id message messages metadata artifact
+    channel_values channel_versions versions_seen updated_channels parents step source
+    date_of_birth patient_name plan_member_id portal_url last_visit client_ip user_email
+    trace_id session_id request_id span_id parent_id start_time end_time session_start
+""".split())
 
 
 def _field_key(key: str) -> bool:
@@ -477,7 +512,7 @@ def _field_key(key: str) -> bool:
     takes the field's change. A key of more words can hold a name or an ID beside the field's
     word, so it still goes through the finder.
     """
-    return len(name_words(key)) == 1 and json_key_change(key) is not None and not code_spans(key)
+    return key in _TRACE_KEYS or (len(name_words(key)) == 1 and json_key_change(key) is not None and not code_spans(key))
 
 
 def _is_number(value) -> bool:
@@ -502,8 +537,9 @@ class Cleaner:
     keys included, which the finder reads in one batch, then to replace what it found.
     """
 
-    def __init__(self, fakes: Fakes, finder=None, *, cutoff: Callable[[], int] | int | None = None):
+    def __init__(self, fakes: Fakes, finder=None, *, tool_names=None, cutoff: Callable[[], int] | int | None = None):
         self.fakes = fakes
+        self.tool_names = tool_names
         self.finder = finder
         # A callable is read for every value, so a server running across January 1 groups
         # years like the SQL path does on the day of each query.
@@ -577,6 +613,19 @@ class Cleaner:
             return WITHHELD
         return cell
 
+    def _trace_field(self, parent, key, value, path):
+        # Preserve fixed protocol words and permitted labels in tool slots.
+        # Never accept a generic name field or an arbitrary identifier-shaped string.
+        if not isinstance(value, str):
+            return False
+        if key == "type" and value in ("tool", "tool_call", "function", "tool_result"):
+            return True
+        if key == "status" and value in ("success", "error", "pending", "failed", "timeout"):
+            return True
+        if any(k in ("args", "arguments", "parameters", "error", "content", "metadata") for k in path):
+            return False
+        return trace_labels.slot(parent, key, path) and trace_labels.readable(value, self.tool_names)
+
     def _found(self, cells) -> dict[str, list[Span]]:
         """The spans in every distinct string of these cells, the model read in one batch."""
         texts: dict[str, None] = {}
@@ -600,7 +649,7 @@ class Cleaner:
 
         for cell in cells:
             if cell is not WITHHELD:
-                walk(cell, collect, keyed, every_key=True, keep_key=_field_key)
+                walk(cell, collect, keyed, every_key=True, keep_key=_field_key, keep_field=self._trace_field)
         unique = list(texts)
         model = self.finder.find_batch(unique) if self.finder is not None and unique else [[] for _ in unique]
         found = {text: spans_in(text, spans) for text, spans in zip(unique, model)}
@@ -630,10 +679,20 @@ class Cleaner:
 
         def keyed(key, value):
             change = _key_change(key, value)
-            return WALK_ON if change is None else self._keyed(change, value, mark)
+            if change is None:
+                return WALK_ON
+            protected = self._keyed(change, value, mark)
+            # Reconstruct only fixed envelopes after applying the whole-field
+            # rule. Never copy values or dynamic keys out of a protected object.
+            if isinstance(value, dict):
+                if key == "address" and value.keys() == {"street", "city", "zip"} and change[0] == REMOVED:
+                    return {"street": None, "city": None, "zip": None}
+                if key == "image_url" and value.keys() == {"url"} and change == (FAKE, "URL"):
+                    return {"url": protected}
+            return protected
 
         return walk(
-            cell, replace, keyed, every_key=True, keep_key=_field_key,
+            cell, replace, keyed, every_key=True, keep_key=_field_key, keep_field=self._trace_field,
             dump=stand_in_json if mark is _TRACKED else None,
             suffix=(lambda key, tail: join_stand_in_text((key, tail))) if mark is _TRACKED else None,
         )
@@ -655,14 +714,19 @@ class Cleaner:
 
     def _replace(self, text: str, spans: list[Span], mark: str | object | None = None) -> str:
         out, last = [], 0
+        # Avoid redrawing a name seen elsewhere in this note. Bound work on long cells.
+        avoid = set()
+        for s in spans:
+            if s.kind in ("PERSON", "FIRST_NAME", "LAST_NAME") and len(avoid) < 128:
+                avoid.update(text[s.start:s.end][:256].casefold().split())
         for span in spans:
             out.append(text[last : span.start])
-            out.append(self._replacement(text[span.start : span.end], span.kind, mark))
+            out.append(self._replacement(text[span.start : span.end], span.kind, mark, avoid))
             last = span.end
         out.append(text[last:])
         return join_stand_in_text(out) if mark is _TRACKED else "".join(out)
 
-    def _replacement(self, text: str, kind: str, mark: str | object | None = None) -> str:
+    def _replacement(self, text: str, kind: str, mark: str | object | None = None, avoid=()) -> str:
         if kind in ("DATE", "YEAR"):
             return birth_year_text(text, self.cutoff)
         if kind == "AGE":
@@ -671,12 +735,12 @@ class Cleaner:
             return zip3_text(text)
         if kind == "REMOVE":
             return ""
-        return self._stand_in(kind, text, mark)
+        return self._stand_in(kind, text, mark, avoid)
 
-    def _stand_in(self, kind: str, text: str, mark: str | object | None) -> str:
+    def _stand_in(self, kind: str, text: str, mark: str | object | None, avoid=()) -> str:
         """What an identifier found becomes: its stand-in, ``mark``, or with _KEYED its keyed token."""
         if mark is None or mark is _TRACKED:
-            return self.fakes.for_value(kind, text, track=mark is _TRACKED)
+            return self.fakes.for_value(kind, text, track=mark is _TRACKED, avoid=avoid)
         if mark is _KEYED:
             # A bare token can merge with adjoining prose and stop looking like a whole token.
             return MASK + self.fakes.keyed(kind, text) + MASK

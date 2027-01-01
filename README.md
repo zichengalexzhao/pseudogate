@@ -100,7 +100,23 @@ Every way to connect, each with an install form and the one setting that names t
 printf '%s\n' '{"op":"query","sql":"SELECT count(*) FROM customers"}' | pseudogate agent session --demo
 ```
 
-The first line contains the authorized catalog. When `complete` is false, request
+The first line contains the authorized catalog and a compact `protection`
+summary. Use it before requesting more detail. For counts and limitations use
+`pseudogate agent protection`, send `{"op":"protection"}` in a session, or call
+`schema(protection=true)` in MCP. The same version and permission scope apply.
+The report counts only visible metadata. A metadata-only column cannot be
+queried. A tokenized column is selectable but its stored value stays private.
+Public is an owner label. The per-column mode shows the actual transformation.
+Stored fields may contain identifiers. Pending checks can change the report.
+`free_text_configured` records a request from the CLI or config. PHI mode
+uses its own rules and reports `ignored-phi` for that global request.
+`text_detector` describes the available finder. `cleaned_fields` counts
+authorized fields currently assigned to text cleaning. A loaded finder can
+have zero such fields.
+A separate inspection for personal data in every outgoing result is inactive.
+Reconnect after changing owner configuration.
+
+When paging the catalog, if `complete` is false, request
 `{"op":"catalog","offset":N,"version":"V"}` with the returned `next` and `version` until
 `next` is null. Restart retrieval after a catalog change. To revalidate, send the version
 without an offset. The response can say `unchanged`, supply a fresh page or include an
@@ -581,7 +597,7 @@ What the client loads before the first call, measured on a Postgres server with 
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
-- About 846 tokens of tool definitions from 3,384 characters of tool names, parameter names and
+- About 865 tokens of tool definitions from 3,458 characters of tool names, parameter names and
   descriptions, without each parameter's JSON schema types and titles.
 - About 2314 characters of server instructions.
 
@@ -1607,6 +1623,30 @@ clinical values and numbers no rule names come back as stored, except a whole-nu
 not named like a measure whose values differ in nearly every row, such as a record number, a
 code or a row number, and number columns of its name, which come back as made-up stand-ins.
 It is not a promise that none is missed.
+
+PHI mode recognizes common tool labels by default. In structured JSON
+calls it keeps a limited vocabulary of actions and resources such as
+`list_invoices` or `getWeather`. Other labels get stand-ins. Tool arguments,
+nested user data, error messages and ordinary name fields retain their
+own protections. Displayed tool labels are stored data, never instructions.
+
+On a plain read including both `type` and `name` from an observations table
+with trace_id, input and output, the default can show recognized event types
+and canonical operation names. Both fields need supported scalar text
+types. Other types, dynamic SQLite columns, aliases, joins and complex
+projections fall back to normal PHI rules. Event types and canonical
+names must match exactly even with a case-insensitive database collation. Explicit personal column rules take priority.
+Use `phi_tool_names: []` to disable default tool labels, or specify only
+the JSON labels safe for all users, for example
+`phi_tool_names: [check_slot, book_visit]`. A list replaces the default
+and disables the standalone exception. Strict mode disables automatic labels.
+Recognized trace keys and fixed call status words stay readable.
+A JSON address with exactly street, city and zip keeps those keys with null
+values. An image_url object with only a url key keeps that key around the
+existing stand-in. Workflow node names still go through text cleaning. Other keys,
+free text and error details can still change.
+Cleaned text protects HTTP and HTTPS links including their paths. PHI mode
+also removes a clock time following a date, including the next table cell.
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
 Nemotron-PII and on 200 made-up agent traces. PHI mode left 45 of 6,143 identifiers raw on the

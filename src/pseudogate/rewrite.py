@@ -25,7 +25,7 @@ from sqlglot.errors import OptimizeError, ParseError, TokenError
 from sqlglot.optimizer.scope import Scope, traverse_scope
 from sqlglot.tokens import TokenType
 
-from . import group_query
+from . import group_query, trace_labels
 from . import groups as group_rules
 from . import parts as part_rules
 from . import phi as phi_rules
@@ -209,6 +209,7 @@ class Rewritten:
     # database already made, else None. None when the select list cannot be traced. Every output
     # column but those is cleaned.
     settled_outputs: tuple[str | None, ...] | None = None
+    observation_fields: tuple[str, ...] = ()
     # For each output position, the piece of cleaned text to cut from its whole cell, or None;
     # None for the whole tuple when the query reads no piece.
     text_pieces: tuple[phi_rules.Piece | None, ...] | None = None
@@ -458,10 +459,13 @@ def rewrite(
     uses_key = False
     served_parts: dict[int, tuple[Table, list[Column]]] = {}  # each subquery that serves a part
     # One cutoff for the query and the first queries of its searches, which read its tables alike.
+    observation_fields = trace_labels.observation_projection(tree, sources, dialect) if (
+        phi and phi.trace_labels and not searches and not marked_names
+    ) else ()
     cutoff = phi.cutoff() if phi else None
     for node, table in sources:
         _unqualify_columns(tree, node, table, catalog)
-        subquery = _token_subquery(node, table, catalog, cutoff, pseudo, named_parts)
+        subquery = _token_subquery(node, table, catalog, cutoff, pseudo, named_parts, bool(observation_fields))
         node.replace(subquery)
         listed = [c for c in table.parts if ascii_lower(c.part_name) in named_parts]
         if listed:
@@ -519,6 +523,7 @@ def rewrite(
         log_sql=log_sql,
         typed_tokens=typed_tokens,
         settled_outputs=settled_outputs,
+        observation_fields=observation_fields,
         text_pieces=text_pieces,
         typed_text=typed_text,
         built_outputs=built_outputs,
@@ -1319,6 +1324,7 @@ def _token_subquery(
     birth_cutoff: int | None = None,
     pseudo: frozenset[str] = frozenset(),
     named_parts: frozenset[str] = frozenset(),
+    observation: bool = False,
 ) -> exp.Subquery:
     """The subquery that stands in for a table, listing the catalog's columns and no other: tokens
     for personal columns, or with ``birth_cutoff`` set, every column's PHI mode change (phi.py).
@@ -1350,9 +1356,10 @@ def _token_subquery(
             if changed is not None:
                 projection.append(changed if changed is ref else exp.alias_(changed, column.name, quoted=True))
         elif column.kind:
-            projection.append(
-                exp.alias_(token_sql(ref, column.kind, dialect, column.type), column.name, quoted=True)
-            )
+            replacement = token_sql(ref, column.kind, dialect, column.type)
+            if observation and column.name == "name":
+                replacement = trace_labels.observation_name(replacement, dialect)
+            projection.append(exp.alias_(replacement, column.name, quoted=True))
         elif dialect == "bigquery" and _native_json(column):
             # The BigQuery SDK decodes JSON numbers as floats. Read its JSON serialization, preserving SQL NULL.
             encoded = exp.If(this=exp.Is(this=ref.copy(), expression=exp.Null()), true=exp.Null(),

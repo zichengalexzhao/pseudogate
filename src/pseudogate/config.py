@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from .parts import KINDS as PART_KINDS
 from .search import owner_word
 from .tokens import check_kind
 
-KNOWN_KEYS = {"catalog_metadata", "postgres_agent_role", "schemas", "personal", "parts", "parts_min_rows", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes", "search_words", "search", "search_rows"}
+KNOWN_KEYS = {"phi_tool_names", "catalog_metadata", "postgres_agent_role", "schemas", "personal", "parts", "parts_min_rows", "dbt_manifest", "max_rows", "max_bytes", "allow_functions", "clean_free_text", "bigquery", "public", "detect", "strict", "audit_log", "phi", "query_timeout", "value_hints", "refresh_minutes", "search_words", "search", "search_rows"}
 KNOWN_BIGQUERY_KEYS = {"datasets", "location", "policy_tags"}
 DEFAULT_MAX_ROWS = 100
 # Seconds: well under the minute after which MCP clients give up on a tool call and leave
@@ -50,6 +51,7 @@ class Settings:
     clean_free_text: bool = False
     public: list[str] = field(default_factory=list)
     detect: str | None = None  # None: values, by Presidio when it is installed, else by fixed patterns
+    phi_tool_names: frozenset[str] | None = None
     strict: bool = False
     audit_log: Path | None = None  # off unless set
     phi: bool = False  # PHI mode (phi.py): `phi: safe_harbor`
@@ -149,6 +151,7 @@ def _load_settings(path: str | Path | None) -> Settings:
             detect=_detect(data.get("detect")),
             strict=_flag(data.get("strict", False), "strict"),
             audit_log=(path.parent / audit_log) if audit_log else None,
+            phi_tool_names=_tool_names(data["phi_tool_names"]) if "phi_tool_names" in data else None,
             phi=_phi(data.get("phi")),
             value_hints=_flag(data.get("value_hints", True), "value_hints"),
             refresh_minutes=_minutes(data.get("refresh_minutes", DEFAULT_REFRESH_MINUTES), "refresh_minutes"),
@@ -182,6 +185,14 @@ def _strings(value, name: str) -> list[str]:
         label = name if name in {"schemas", "allow_functions", "public", "bigquery.datasets"} else "configuration entry"
         raise ValidationError(f"{name} must be a list, such as [{value}]", safe=f"{label} must be a list")
     return [str(item) for item in value]
+
+
+def _tool_names(value) -> frozenset[str]:
+    if not isinstance(value, list) or any(
+        not isinstance(item, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", item) for item in value
+    ):
+        raise ValidationError("phi_tool_names must be a list of exact public tool names")
+    return frozenset(value)
 
 
 def _metadata(value) -> frozenset[tuple[str, str, str]]:

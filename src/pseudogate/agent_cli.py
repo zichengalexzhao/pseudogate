@@ -46,6 +46,8 @@ def request(gateway, item):
         return _error("request", "Expected a JSON object.", "Send a catalog or query request.")
     op = item.get("op")
     try:
+        if item == {"op": "protection"}:
+            return {"ok": True, "report": json.loads(gateway.schema(protection=True))}
         if op == "catalog" and item.keys() <= {"op", "offset", "version"}:
             page = gateway.schema(catalog=True, offset=item.get("offset", 0), version=item.get("version", ""))
             return {"ok": True, "catalog": json.loads(page)}
@@ -80,12 +82,12 @@ def run(argv, stdin, stdout):
     parser = Parser(
         prog="pseudogate agent", allow_abbrev=False,
         description="JSON terminal access. Use init for a host launch plan, doctor to check settings, "
-                    "catalog to retrieve all fields or query to submit one SELECT on stdin.",
+                    "catalog to retrieve all fields, protection for policy counts or query to submit one SELECT on stdin.",
         epilog='Session gives the catalog first. Send one JSON line per request, for example '
                '{"op":"query","sql":"SELECT 1"} or {"op":"catalog","version":"V","offset":N}. '
                'Use next for N until it is null. Close stdin to finish.',
     )
-    parser.add_argument("action", choices=["init", "doctor", "catalog", "query", "session"])
+    parser.add_argument("action", choices=["init", "doctor", "catalog", "protection", "query", "session"])
     _add_gateway_options(parser)
     try:
         args = parser.parse_args(argv)
@@ -135,6 +137,8 @@ def run(argv, stdin, stdout):
                                    "Ask the owner to configure PSEUDOGATE_SOURCE in the host or use --demo."))
             gateway = build_gateway(args, value_hints=False, demo_folder=Path(folder))
             try:
+                if args.action == "protection":
+                    return send(request(gateway, {"op": "protection"}))
                 if args.action == "query":
                     sql = stdin.read()
                     if not sql.strip():

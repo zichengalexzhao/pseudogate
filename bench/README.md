@@ -119,6 +119,27 @@ rest of a cell with `substr`, which in PHI mode cuts a piece from the cleaned ce
   any cell of the reply for its record or trace. The escaped forms cover JSON inside JSON, such
   as tool-call arguments, with and without `\uXXXX` escapes. A bytes cell is searched for the
   UTF-8 bytes of each form.
+- **Additional screening.** After checking exact matches, the bench applies
+  Unicode NFKC normalization and case folding. It flags the full sequence
+  of at least four letters or digits ignoring punctuation and spacing, then
+  checks for a shared contiguous run of four letters or digits. The first
+  match wins per label. Short unmatched labels without such a run are
+  counted separately. JSON keys and values are checked separately. Shared
+  words, years and accidental matches can raise flags. Shorter fragments,
+  encoding changes and split values can escape this screen. Review flags
+  before interpreting them as exposures. The existing baseline gate uses
+  exact matches only. For records with annotated spans, the report also
+  counts labels where every matching four-character sequence occurs outside
+  those spans in the source. These ambiguous matches stay in the total.
+  Traces have no span offsets and skip this comparison.
+- **Coverage.** The JSON report includes per-kind label counts, records
+  with any match, Wilson intervals, source mismatches and annotation span
+  disagreements. One record may have multiple match types. The JSON
+  word-aligned character precision estimates the share of all removed
+  letters and digits inside labels. Recall estimates the share of labeled
+  letters and digits removed. Both are undefined for empty denominators.
+  A changed word counts as entirely removed, so these measures alone cannot
+  establish complete masking.
 - **Other letters and digits removed.** The bench aligns each stored text cell with its reply
   word by word and counts the letters and digits that are gone. Text holding JSON is read as
   its string values, so JSON written again with other spacing or escapes does not count as
@@ -192,3 +213,212 @@ change. A new finder module needs adding to the workflow's paths.
   a date-of-birth column, are not measured here.
 - Kind P is represented by biometric template IDs and kind Q by base64 pictures. The bench
   checks whether that text is left, not whether a picture shows a face.
+
+### Structured protection check
+
+Run `uv run python -m bench.phi.structured` for a separate owner-policy check.
+It creates temporary DuckDB and SQLite shops with automatic detection off.
+Each session receives the authorized catalog, 1,000 rows and an aggregate.
+A separate reference checks every expected token, including five sparse
+non-ASCII labels under a misleading column name. It checks nulls, order,
+distinct counts and public totals, then searches the decoded replies for
+the planted values. A mismatch fails the run. Only counts go to stdout.
+
+This tests explicit marks in two synthetic terminal sessions. It does not
+measure automatic detection recall or establish coverage of other clients,
+policies, SQL shapes or engines. The same data runs on both engines.
+
+### Trace diagnosis and overmasking
+
+CI compares each held system and dataset against both the exact-match
+ceiling and the count of unrelated letters and digits removed. Preserve
+both gates. Review changes to the underlying labels and fixtures separately.
+The historical character metric counts removal of unlabeled trace IDs,
+versions and image bytes in text, even when removal is intentional.
+
+Run `uv run --extra phi python -m bench.phi.trace_utility` to check a synthetic
+booking conflict and a service failure across two interleaved identities
+through DuckDB and a real JSON session. This expanded CI fixture
+explicitly lists two safe tool names. It checks argument names, tool order,
+statuses, error details, pseudonym continuity and the absence of planted
+identifiers. It does not change the original trace fixture or its scores.
+
+#### 0.9 development measurements
+
+The same synthetic inputs ran before and after the changes. The standard
+run isolates the free-text cleaner with column detection disabled.
+
+| Mode and dataset | Exact labels found before → after | Other letters and digits removed before → after |
+| --- | ---: | ---: |
+| Standard health | 2,142 → 1,920 of 6,143 | 3,394 → 3,380 of 429,466 |
+| Standard traces | 4,386 → 4,248 of 6,002 | 11,803 → 11,791 of 419,811 |
+| PHI health | 45 → 45 of 6,143 | 2,380 → 2,405 of 429,466 |
+| PHI traces | 0 → 0 of 6,002 | 220,107 → 204,012 of 419,811 |
+
+Four health table timestamps retained a clock after the date changed.
+Protecting both parts fixes those cases without changing the exact count.
+Year retention, ambiguous annotations and incidental matches need separate
+review. Of 1,545 possible PHI health fragments, 406 had all matching pieces
+also outside annotated spans. Nine additional possible reformattings remain
+flagged. These are screening counts, not confirmed disclosure counts.
+
+A disjoint sample from the same sources used 200 health records and 50
+traces. A replacement IP contained the original IP as a prefix. This led
+to a fix, so the following numbers are a recheck on that sample. PHI exact
+matches were 4 of 1,261 health labels and 0 of 1,508 trace labels.
+Other character removal was 553 of 86,472 and 52,709 of 106,697 respectively.
+Trace removal remains far above the 5% goal. Do not restore identifiers to
+improve this metric.
+
+Review of the 45 exact PHI matches found 33 date-category labels (seven
+years plus headings, placeholders and relative times), nine name labels
+(seven titles, a placeholder and a two-letter string in an unrelated word)
+and three place labels (two generic room descriptions and an ambiguous
+city/state name). The counts retain all of these. Span review also found a
+generic organization suffix and part of a field heading. This review does
+not resolve every possible fragment in the output.
+
+After the fixes, a fresh draw with seed 20270112 excluded health text from
+the pinned set, the first 160-record sample and the earlier 3,000-record
+candidate pool. It used 200 records and 50 newly generated traces. PHI
+matched 7 of 1,264 health labels (three headings, two missing-value markers,
+one age band and a substring of a year) and 0 of 1,491 trace labels.
+It removed 480 of 90,497 other health characters and 52,552 of 106,565 trace
+characters. Standard matched 415 and 1,072 labels and removed 561 and
+1,760 other characters respectively. Both samples use the same generators
+as the original benchmark. Independent cross-domain validation is still due.
+
+### Where trace content changes
+
+Run the optional comparison with the PHI extra installed.
+
+```sh
+uv run --extra phi python -m bench.phi --sets traces --systems phi phi-tools --out bench-results/traces
+uv run --extra phi python -m bench.phi --sets traces --systems phi phi-tools --seed 20270112 --traces 50 --out bench-results/traces-50
+```
+
+The two paths differ only in the second path's explicit owner approval for
+`lookup_patient` in tool slots. Neither makes the standalone observation
+name column public. The experiment changes no Gateway default.
+
+**Historical measure.** The pinned full PHI run removed 204,012 of 419,811
+non-label letters and digits (48.6%). Replaying its stored replies assigns
+183,162 removed characters to link candidates, 4,500 to approved content and
+16,350 to unknown content. This uses complete dotted channel versions,
+including their random suffixes. The metric counts letters and digits lost
+through word alignment, including intentional pseudonymization. Keep running
+the full benchmark for the baseline. With traces alone, the seeded stand-in
+stream starts without the preceding health records. We measured 204,454
+removed by default and 201,204 with the tool approved. On the 50-trace
+sample these counts were 52,552 and 51,733 of 106,565.
+
+**Approved-content measure.** The fixture vocabulary in `phi/attribution.py`
+labels source leaves before comparing replies. Planted labels take precedence.
+IDs and version strings are candidates for consistent replacement. Literal
+protocol keys, roles, channel names, note types and selected tool metadata
+are useful in these fixtures. Other text, including bodies and argument
+values, stays unknown unless labeled. These are benchmark annotations only.
+A changed or missing approved leaf loses all its alphanumeric characters.
+Match at the same parsed path and array position, including serialized JSON.
+Dynamic path segments are grouped under `*` in the JSON report. Binary cells
+are outside both character metrics. Word alignment and exact leaf comparison
+can disagree, so use the `_removed` counters to reconcile historical totals.
+
+| Family | Approved characters | Default changed | Tool approved, changed |
+| --- | ---: | ---: | ---: |
+| LangChain | 26,750 | 1,950 (7.29%) | 0 |
+| LangGraph | 52,400 | 0 | 0 |
+| Langfuse | 16,300 | 2,550 (15.64%) | 1,250 (7.67%) |
+| Clinical notes | 754 | 0 | 0 |
+| Overall | 96,204 | 4,500 (4.68%) | 1,250 (1.30%) |
+
+The 50-trace sample from the same generator gave 1,119 and 300 changes
+out of 24,681 approved characters. Langfuse again lost 7.67% with approval.
+The remaining paths were `langfuse_observations.name` and `.type`. The goal
+of less than 5% in **every** family remains open. The small approved portion
+of clinical notes says little about the usefulness of their bodies.
+
+Both paths had zero exact planted matches in both samples. Possible four-character
+fragments still need review (1,944 and 1,943 on 200 traces, 461 each on 50).
+The separate five-event diagnosis fixture checks order, errors and two
+protected identities. Neither fixture establishes independent generalization.
+For each family CI holds the approved denominator, change ceiling, distinct
+link count, raw same-path link ceiling and unique replacement floor. A unique
+replacement means one nonempty changed value at all corresponding paths
+without collisions in that family. This does not establish opacity, detect
+every partial exposure or prove ordering semantics.
+
+### Default PHI comparison with the broader operational measure
+
+The independent review expanded the retrospective source annotations to
+include all fixed JSON keys and generated workflow paths. These use the
+same exact path and whole-leaf rule as the narrower measure. The original
+scorer at `f866c1a`, the pre-change manifest and both fixture digests were
+held fixed. Neither arm enabled public tool names. The acceptance rule
+is strictly `20 * lost < operational` separately in each family and sample.
+
+| Family | Pinned 200, before → after | Second 50, before → after | Result |
+| --- | ---: | ---: | --- |
+| LangChain | 2,750 → 1,950 of 33,650 | 715 → 507 of 8,749 | Miss |
+| LangGraph | 3,700 → 0 of 61,850 | 962 → 0 of 16,081 | Pass |
+| Langfuse | 5,950 → 2,550 of 33,200 | 1,428 → 612 of 7,968 | Miss |
+| Note metadata | 0 → 0 of 754 | 0 → 0 of 190 | Pass |
+
+The largest remaining losses are tool names and observation labels.
+They remain protected under the default policy. The separate approved
+tool experiment above cannot substitute for a default pass.
+The historical full-run metric changed from 204,012 to 197,294 of
+419,811 and from 52,552 to 50,878 of 106,565 on the second sample.
+The narrow score stayed at 4,500 of 96,204 and 1,119 of 24,681.
+Planted exact trace matches stayed at zero. The new replies still
+flagged 1,948 and 457 possible fragments respectively. Shared words and
+digits in generated replacements require review.
+
+There were 851 repeated links and 550 singletons on the pinned set.
+The second sample had 220 repeated links and 139 singletons. No split,
+same-family collision or replacement equal to a source link was observed
+in the replay. The selected diagnostic phrase probe still lost 81 of
+20,338 characters and 21 of 4,971. It has no LangGraph denominator.
+Binary cells (600 and 156) are outside these character measures. Clinical
+note metadata covers only the note type. These results do not establish
+general note quality or protection on other sources.
+
+### Recognized operational labels by default
+
+The preceding sections describe earlier revisions. This comparison uses the
+same frozen manifest, scorer, inputs and thresholds as the broader operational
+measure. The starting commit is `10bbd20`. Both arms used the default PHI
+configuration. Neither configured an owner list. The earlier `phi-tools`
+experiment is separate.
+
+| Family | Pinned 200, before → after | Second 50, before → after |
+| --- | ---: | ---: |
+| LangChain | 1,950 → 0 of 33,650 | 507 → 0 of 8,749 |
+| LangGraph | 0 → 0 of 61,850 | 0 → 0 of 16,081 |
+| Langfuse | 2,550 → 0 of 33,200 | 612 → 0 of 7,968 |
+| Note metadata | 0 → 0 of 754 | 0 → 0 of 190 |
+
+All eight comparisons pass the strict per-family test on this generator.
+The narrow metric also fell to zero of 96,204 and 24,681. These operational
+subsets exclude unclassified text, most note content and binary cells.
+The original metric fell from 197,294 to 192,794 of 419,811 and from 50,878
+to 49,759 of 106,565. The selected diagnostic spans still lost 81 of 20,338
+and 21 of 4,971 characters. These measurements answer different questions.
+
+No exact planted trace match appeared in either run. Possible fragments
+rose from 1,948 to 1,955 on the pinned sample and from 457 to 458 on the
+second sample. A separate screen compared four-character runs at each
+changed leaf against all labels in its trace. Most newly matching runs
+occurred in a generic tool label containing the word patient. Other matches
+occurred in generated stand-ins. Seven-digit phone or fax suffix overlaps
+remained at 19 and 2 in the respective samples. The synthetic phone ranges
+overlap. No nine- or ten-digit matches appeared in that screen.
+No new confirmed exposure or link split was identified. This review cannot
+rule out partial disclosures on other inputs.
+
+Run `uv run --extra phi python -m bench.phi.trace_mixed` for a separate
+retry sequence under default and restricted policies. It checks event
+multiplicity, order, errors, protected argument shapes, two patient
+identities, distinct phone suffixes and mixed-sensitive tool names.
+The booking test still uses an explicit owner list. These are synthetic
+functional checks. The earlier Luna diagnosis used the earlier fixture.
