@@ -18,16 +18,17 @@ from pathlib import Path
 
 from pseudogate.backends import Result
 
-from . import nemotron, traces
+from . import attribution, nemotron, traces
 from .kinds import KINDS
 from .score import Tally
 
 SETS = ("nemotron", "traces")
-SYSTEMS = ("none", "pseudogate", "presidio-all", "phi")
+SYSTEMS = ("none", "pseudogate", "presidio-all", "phi", "phi-tools")
 SYSTEM_NOTES = {
     "none": "no cleaning: the reply as stored, which shows the oracle finds every identifier",
     "pseudogate": "pseudogate's free-text cleaning (clean_free_text: true), as it ships",
     "presidio-all": "reference: every Presidio entity at score 0.35 or more, JSON walked, replaced by [X]",
+    "phi-tools": "PHI with owner-approved lookup_patient in tool slots only",
     "phi": "PHI mode: the pinned OpenMed finder, Presidio pattern recognizers, and the code, name field, date and age rules",
 }
 # Systems a baseline holds to their counts. "none" and "presidio-all" are references.
@@ -265,11 +266,13 @@ def _json_container(text: str):
 def measure(database: Path, datasets: list[Dataset], systems: list[str], seed: int = traces.SEED) -> dict[str, dict[str, dict]]:
     """Each system's tallies, per set, from replies read through pseudogate's gateway."""
     results: dict[str, dict[str, dict]] = {}
-    text_systems = [system for system in systems if system != "phi"]
+    text_systems = [system for system in systems if system not in ("phi", "phi-tools")]
     if text_systems:
         results.update(_measure_text(database, datasets, text_systems))
     if "phi" in systems:
         results.update(_measure_phi(database, datasets, seed))
+    if "phi-tools" in systems:
+        results["phi-tools"] = _measure_phi(database, datasets, seed, tools=True)["phi"]
     return results
 
 
@@ -301,7 +304,7 @@ def _measure_text(database: Path, datasets: list[Dataset], systems: list[str]) -
     return _run_systems(gateway, datasets, systems, cleaners)
 
 
-def _measure_phi(database: Path, datasets: list[Dataset], seed: int) -> dict[str, dict[str, dict]]:
+def _measure_phi(database: Path, datasets: list[Dataset], seed: int, *, tools=False) -> dict[str, dict[str, dict]]:
     from pseudogate.cli import build_gateway, parse_args as gateway_args
     from pseudogate.fakes import Fakes
 
@@ -310,7 +313,8 @@ def _measure_phi(database: Path, datasets: list[Dataset], seed: int) -> dict[str
     # bench_row is the bench's own row number, which PHI mode would withhold as a record number;
     # the score matches each reply row to its stored row by it.
     public = "".join(f"  - {table}.bench_row\n" for d in datasets for table in d.tables)
-    config.write_text(f"detect: \"off\"\nmax_rows: {max(rows, 1)}\npublic:\n{public}", encoding="utf-8")
+    names = "phi_tool_names: [lookup_patient]\n" if tools else ""
+    config.write_text(f"{names}detect: \"off\"\nmax_rows: {max(rows, 1)}\npublic:\n{public}", encoding="utf-8")
     gateway = build_gateway(gateway_args(["--duckdb", str(database), "--config", str(config), "--phi"]))
     if gateway.phi_cleaner is None:
         gateway.backend.close()
@@ -354,6 +358,7 @@ def score(dataset: Dataset, replies: dict[str, dict[int, tuple]]) -> Tally:
     """Count, per case, the identifiers still in its reply cells and the characters removed from them."""
     stored = {table: {row[0]: row for row in rows} for table, rows in dataset.tables.items()}
     tally = Tally()
+    audit = attribution.Attribution() if dataset.name == "traces" else None
     for case in dataset.cases:
         texts = [text for _, text in case.identifiers]
         cells, source, annotated, background = [], [], [], []
@@ -370,10 +375,14 @@ def score(dataset: Dataset, replies: dict[str, dict[int, tuple]]) -> Tally:
                         masked[a:b] = "*" * (b - a)
                     background.append("".join(masked))
                 tally.cell(old, new, texts, spans)
+                if audit is not None:
+                    audit.cell(case.group, table + "." + dataset.columns[table][column][0], old, new, texts)
         exact = tally.exposure.record(case.identifiers, source, cells, annotated,
                                       background if case.spans else None)
         for (kind, text), raw in zip(case.identifiers, exact, strict=True):
             tally.identifier(kind, text, case.group, raw)
+    if audit is not None:
+        tally.attribution = audit.result(tally)
     return tally
 
 
@@ -421,7 +430,9 @@ def _versions() -> dict:
 def baseline_of(report: dict) -> dict:
     """The counts a later run may not exceed: each held system's leaks per set, with what each set was."""
     keep = ("seed", "records", "traces", "revision", "digest", "identifiers")
+    families = report["results"].get("phi", {}).get("traces", {}).get("attribution", {}).get("families")
     return {
+        **({"phi_trace_limits": attribution.limits(families)} if families else {}),
         "removed_other_max": {
             system: {name: result["removed_not_identifier_chars"] for name, result in sets.items()
                      if "removed_not_identifier_chars" in result}
@@ -469,6 +480,9 @@ def compare(report: dict, baseline: dict) -> tuple[list[str], list[str]]:
                 removed = result.get("removed_not_identifier_chars")
                 if removed is None or removed > ceiling:
                     problems.append(f"{system} on {name}: removed {removed} unrelated characters, limit {ceiling}")
+    if "phi_trace_limits" in baseline:
+        actual = report["results"].get("phi", {}).get("traces", {}).get("attribution", {}).get("families", {})
+        problems.extend(attribution.regressions(baseline["phi_trace_limits"], actual))
     return problems, gains
 
 
@@ -533,6 +547,7 @@ def render_markdown(report: dict) -> str:
             for group in groups:
                 n = totals[0]["per_group"][group]["identifiers"]
                 lines.append(f"| {group} | {n:,} | " + " | ".join(_percent(r["per_group"].get(group)) for r in totals) + " |")
+        lines.extend(attribution.markdown(systems, totals))
         lines.append("")
     versions = report["versions"]
     lines.append("Measured with " + ", ".join(f"{k} {v}" for k, v in versions.items() if v) + ".")

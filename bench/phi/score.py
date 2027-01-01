@@ -242,6 +242,7 @@ class Tally:
 
     def __init__(self):
         self.exposure = Exposure()
+        self.attribution = None
         self.identifiers: dict[str, int] = {}
         self.leaked: dict[str, int] = {}
         self.examples: dict[str, list[str]] = {}
@@ -292,6 +293,7 @@ class Tally:
         return {
             **_rate(leaked, total),
             "exposure": self.exposure.result(),
+            **({"attribution": self.attribution} if self.attribution else {}),
             "word_aligned_removal_precision": (
                 self.removed_identifier_chars / (self.removed_identifier_chars + self.removed_other_chars)
                 if self.removed_identifier_chars + self.removed_other_chars else None

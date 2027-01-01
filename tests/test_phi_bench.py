@@ -320,3 +320,48 @@ def test_unrelated_text_regression_fails_even_when_leak_count_improves():
     measured.update(leaked=1, removed_not_identifier_chars=13)
     errors, gains = run.compare(report, baseline)
     assert len(errors) == len(gains) == 1 and "unrelated" in errors[0]
+
+
+def test_trace_attribution_reconciles_and_never_reports_dynamic_keys():
+    from bench.phi.attribution import Attribution
+
+    audit = Attribution()
+    tally = score.Tally()
+    before = json.dumps([{"type": "tool", "name": "lookup_patient", "id": "call_12345",
+                          "arguments": json.dumps({"private-key": "Miriam", "name": "lookup_patient"})}])
+    after = json.dumps([{"type": "tool", "name": "changed", "id": "opaque",
+                         "arguments": json.dumps({"changed": "hidden", "name": "lookup_patient"})}])
+    tally.cell(before, after, ["Miriam"])
+    audit.cell("langchain", "langchain_conversations.messages", before, after, ["Miriam"])
+    result = audit.result(tally)
+    assert all(v not in json.dumps(result) for v in ("private-key", "Miriam", "call_12345", "opaque"))
+    counts = result["families"]["langchain"]
+    assert counts["protect"] == 6 and counts["approved_changed"] == 13
+    assert counts["links_unique_replacement"] == 1
+    assert result["paths"]["langchain_conversations.messages[].arguments.name"]["unknown"] == 13
+
+
+def test_trace_link_splits_and_collisions_are_not_preserved():
+    from bench.phi.attribution import Attribution
+
+    audit = Attribution()
+    tally = score.Tally()
+    for source, reply in [("a", "x"), ("a", "y"), ("b", "y"), ("c", "c"), ("d", None)]:
+        audit.cell("langgraph", "checkpoints.thread_id", source, reply, [])
+        tally.cell(source, reply, [])
+    counts = audit.result(tally)["families"]["langgraph"]
+    assert counts["distinct_links"] == 4
+    assert counts["links_unique_replacement"] == 0 and counts["links_raw_same_path"] == 1
+
+
+def test_family_loss_cannot_be_offset_by_another_family_or_a_changed_denominator():
+    from bench.phi.attribution import limits, regressions
+
+    families = {"one": {"approved": 100, "approved_changed": 4, "distinct_links": 2,
+                        "links_unique_replacement": 2}, "two": {"approved": 50, "approved_changed": 4}}
+    expected = limits(families)
+    assert not regressions(expected, families)
+    families["one"].update(approved_changed=5, links_raw_same_path=1, links_unique_replacement=1)
+    families["two"].update(approved_changed=0, approved=51)
+    assert len(regressions(expected, families)) == 4
+    assert regressions(expected, {})

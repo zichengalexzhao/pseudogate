@@ -287,3 +287,63 @@ It removed 480 of 90,497 other health characters and 52,552 of 106,565 trace
 characters. Standard matched 415 and 1,072 labels and removed 561 and
 1,760 other characters respectively. Both samples use the same generators
 as the original benchmark. Independent cross-domain validation is still due.
+
+### Where trace content changes
+
+Run the optional comparison with the PHI extra installed.
+
+```sh
+uv run --extra phi python -m bench.phi --sets traces --systems phi phi-tools --out bench-results/traces
+uv run --extra phi python -m bench.phi --sets traces --systems phi phi-tools --seed 20270112 --traces 50 --out bench-results/traces-50
+```
+
+The two paths differ only in the second path's explicit owner approval for
+`lookup_patient` in tool slots. Neither makes the standalone observation
+name column public. The experiment changes no Gateway default.
+
+**Historical measure.** The pinned full PHI run removed 204,012 of 419,811
+non-label letters and digits (48.6%). Replaying its stored replies assigns
+183,162 removed characters to link candidates, 4,500 to approved content and
+16,350 to unknown content. This uses complete dotted channel versions,
+including their random suffixes. The metric counts letters and digits lost
+through word alignment, including intentional pseudonymization. Keep running
+the full benchmark for the baseline. With traces alone, the seeded stand-in
+stream starts without the preceding health records. We measured 204,454
+removed by default and 201,204 with the tool approved. On the 50-trace
+sample these counts were 52,552 and 51,733 of 106,565.
+
+**Approved-content measure.** The fixture vocabulary in `phi/attribution.py`
+labels source leaves before comparing replies. Planted labels take precedence.
+IDs and version strings are candidates for consistent replacement. Literal
+protocol keys, roles, channel names, note types and selected tool metadata
+are useful in these fixtures. Other text, including bodies and argument
+values, stays unknown unless labeled. These are benchmark annotations only.
+A changed or missing approved leaf loses all its alphanumeric characters.
+Match at the same parsed path and array position, including serialized JSON.
+Dynamic path segments are grouped under `*` in the JSON report. Binary cells
+are outside both character metrics. Word alignment and exact leaf comparison
+can disagree, so use the `_removed` counters to reconcile historical totals.
+
+| Family | Approved characters | Default changed | Tool approved, changed |
+| --- | ---: | ---: | ---: |
+| LangChain | 26,750 | 1,950 (7.29%) | 0 |
+| LangGraph | 52,400 | 0 | 0 |
+| Langfuse | 16,300 | 2,550 (15.64%) | 1,250 (7.67%) |
+| Clinical notes | 754 | 0 | 0 |
+| Overall | 96,204 | 4,500 (4.68%) | 1,250 (1.30%) |
+
+The 50-trace sample from the same generator gave 1,119 and 300 changes
+out of 24,681 approved characters. Langfuse again lost 7.67% with approval.
+The remaining paths were `langfuse_observations.name` and `.type`. The goal
+of less than 5% in **every** family remains open. The small approved portion
+of clinical notes says little about the usefulness of their bodies.
+
+Both paths had zero exact planted matches in both samples. Possible four-character
+fragments still need review (1,944 and 1,943 on 200 traces, 461 each on 50).
+The separate five-event diagnosis fixture checks order, errors and two
+protected identities. Neither fixture establishes independent generalization.
+For each family CI holds the approved denominator, change ceiling, distinct
+link count, raw same-path link ceiling and unique replacement floor. A unique
+replacement means one nonempty changed value at all corresponding paths
+without collisions in that family. This does not establish opacity, detect
+every partial exposure or prove ordering semantics.
