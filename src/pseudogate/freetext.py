@@ -21,6 +21,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 
+from .contact_log import preserve_labels
 from .backends import Result
 from .detect import SECRET_FIELDS, kind_for_name
 from .extras import NLP_MODEL, MissingExtra
@@ -941,7 +942,7 @@ class Cleaner:
                 (span for span in found if span.kind not in {"SECRET", "URL"}), text, [cue for cue, _ in contextual]
             )
             found.extend(span for _, span in contextual)
-        return _merge(found, text)
+        return preserve_labels(text, _merge(found, text))
 
     def _replace(self, text: str, spans: tuple[Span, ...], names: _Names, mark: str | None = None) -> str:
         taken = [(s.start, s.end) for s in spans]

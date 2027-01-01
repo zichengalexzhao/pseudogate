@@ -13,6 +13,8 @@ All notable changes to pseudogate are listed here. The format follows
 
 - Added a protection summary to the authorized catalog and scoped details via
   `schema(protection=true)` and `pseudogate agent protection`.
+- Retain fixed contact keys in delimited log messages when both the email
+  and phone values are fully covered by the text cleaner.
 - Protect entire web links, additional labeled numbers and adjacent date/time
   fields. Keep trace structure and recognized operational labels in PHI mode.
   Owners can restrict labels with `phi_tool_names` or turn them off with an empty list.

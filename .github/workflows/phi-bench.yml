@@ -9,6 +9,7 @@ on:
       - src/pseudogate/gateway.py
       - src/pseudogate/config.py
       - src/pseudogate/inspection.py
+      - src/pseudogate/contact_log.py
       - src/pseudogate/freetext.py
       - src/pseudogate/phitext.py
       - src/pseudogate/trace_labels.py
@@ -45,6 +46,8 @@ jobs:
         run: uv run --extra phi python -m bench.phi.trace_utility
       - name: Check mixed-sensitive retries under both label policies
         run: uv run --extra phi python -m bench.phi.trace_mixed
+      - name: Verify contact keys and whole-field restrictions
+        run: uv run --extra phi python -m bench.phi.contact_log
       - name: Add the report to the job summary
         if: always() && hashFiles('bench-results/phi-bench.md') != ''
         run: |

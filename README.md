@@ -1675,6 +1675,15 @@ A JSON address with exactly street, city and zip keeps those keys with null
 values. An image_url object with only a url key keeps that key around the
 existing stand-in. Workflow node names still go through text cleaning. Other keys,
 free text and error details can still change.
+Standard and PHI text cleaning can preserve labels in a single-line log
+ending with a contact group, such as
+`Dispatch | email=…; phone=…`. This applies only to recognized keys with
+email and phone values in separate, fully masked fields. The log prefix
+still goes through cleaning. Unknown fields, extra prose and ambiguous
+assignments continue through the existing masking rules. This is a format
+heuristic. An email local part can itself contain `=`. Mark a whole column
+as sensitive when its keys must also stay hidden.
+
 Cleaned text protects HTTP and HTTPS links including their paths. PHI mode
 also removes a clock time following a date, including the next table cell.
 
