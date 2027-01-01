@@ -138,7 +138,7 @@ def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "
     for number, (table, columns) in enumerate(selected):
         start = len(fields)
         pending = table.display_name in waiting
-        observation = getattr(gateway.phi, "trace_labels", False) and trace_labels.observation_columns(table)
+        observation = getattr(gateway.phi, "trace_labels", False) and trace_labels.observation_columns(table, catalog.dialect)
         primary = all(visible(c) for c in table.columns if c.primary)
         for c in columns:
             row = [number, c.name, _type(c.type), _mode(gateway, c, pending)]

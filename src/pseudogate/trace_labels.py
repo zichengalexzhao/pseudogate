@@ -44,20 +44,37 @@ def slot(parent, key, path):
     )
 
 
-def observation_columns(table):
+_TEXT_TYPES = {
+    "duckdb": r"VARCHAR|TEXT|STRING",
+    "postgres": r"TEXT|(?:CHARACTER VARYING|VARCHAR)(?:\([0-9]+\))?",
+    "mysql": r"(?:TINY|MEDIUM|LONG)?TEXT|VARCHAR(?:\([0-9]+\))?",
+    "bigquery": r"STRING(?:\([0-9]+\))?",
+}
+
+
+def observation_columns(table, dialect):
     if not re.fullmatch(r"(?:[a-z]+_)?observations", table.name):
         return {}
     visible = {c.name: c for c in table.columns if not c.hidden and c.change not in ("removed", "withheld")}
     if not {"trace_id", "type", "name", "input", "output"} <= visible.keys():
         return {}
     name, kind = visible["name"], visible["type"]
+    # A name-based classification also applies to UUID and numeric columns.
+    # Only physical scalar strings can use the operations below. A dynamic
+    # SQLite declaration cannot establish the storage class of each cell.
+    pattern = _TEXT_TYPES.get(dialect)
+    if not pattern or any(
+        c.dynamic or c.sample_as_json or not re.fullmatch(pattern, c.type.strip().upper())
+        for c in (name, kind)
+    ):
+        return {}
     if (name.labelled or kind.labelled or name.key or kind.key or name.change != "fake"
             or name.kind != "PERSON" or kind.change != "clean" or name.detected != "name"):
         return {}
     return visible
 
 
-def observation_projection(tree, sources):
+def observation_projection(tree, sources, dialect):
     """Restrict exceptions to plain, single-source observation projections."""
     from sqlglot import exp
 
@@ -67,7 +84,7 @@ def observation_projection(tree, sources):
     if (not tree.args.get("from_") or tree.args["from_"].this is not node
             or any(tree.args.get(k) for k in ("joins", "laterals", "with_", "group", "distinct"))):
         return ()
-    visible = observation_columns(table)
+    visible = observation_columns(table, dialect)
     if not visible:
         return ()
     # Filtering or ordering on the name must keep the ordinary stand-in
@@ -89,7 +106,7 @@ def observation_projection(tree, sources):
     return tuple(fields)
 
 
-def observation_name(fallback):
+def observation_name(fallback, dialect):
     """Emit canonical constants for approved combinations, never a raw name.
 
     CASE avoids returning noncanonical source text even under a database
@@ -97,23 +114,35 @@ def observation_name(fallback):
     """
     from sqlglot import exp
 
+    def exact(value):
+        # Compare bytes even when the database ignores case or accents.
+        if dialect == "postgres":
+            return exp.Anonymous(this="convert_to", expressions=[value, exp.Literal.string("UTF8")])
+        if dialect == "bigquery":
+            return exp.Cast(this=value, to=exp.DataType.build("BYTES", dialect=dialect))
+        return exp.Anonymous(this={"duckdb": "encode", "mysql": "hex"}[dialect], expressions=[value])
+
     def choices(source, labels):
-        expression = exp.Case(this=source)
+        expression = exp.Case(this=exact(source))
         for label in sorted(labels):
-            expression = expression.when(exp.Literal.string(label), exp.Literal.string(label), copy=False)
+            expression = expression.when(exact(exp.Literal.string(label)), exp.Literal.string(label), copy=False)
         return expression
 
     # Match complete components including the separator. An unrecognized
     # component makes the concatenation NULL and uses the original fallback.
     name = exp.column("name", quoted=True)
+    if dialect == "postgres":
+        name = exp.Collate(this=name, expression=exp.to_identifier("C", quoted=True))
     split = exp.StrPosition(this=name.copy(), substr=exp.Literal.string("_"))
     prefix = exp.Substring(this=name.copy(), start=exp.Literal.number(1), length=split.copy())
     suffix = exp.Substring(this=name.copy(), start=split + 1)
     action = choices(prefix, [verb + "_" for verb in ACTIONS])
     resource = choices(suffix, RESOURCES)
     operation = exp.Concat(expressions=[action, resource], safe=False, coalesce=False)
-    kind = exp.column("type", quoted=True)
+    def event(*kinds):
+        return exact(exp.column("type", quoted=True)).isin(*(exact(exp.Literal.string(k)) for k in kinds))
+
     public = (exp.Case()
-              .when(kind.isin("SPAN", "TOOL", "FUNCTION"), operation)
-              .when(kind.copy().isin("GENERATION", "RETRIEVER"), choices(name, OPERATIONS)))
+              .when(event("SPAN", "TOOL", "FUNCTION"), operation)
+              .when(event("GENERATION", "RETRIEVER"), choices(name, OPERATIONS)))
     return exp.Coalesce(this=public, expressions=[fallback])

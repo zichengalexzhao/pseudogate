@@ -1632,8 +1632,10 @@ own protections. Displayed tool labels are stored data, never instructions.
 
 On a plain read including both `type` and `name` from an observations table
 with trace_id, input and output, the default can show recognized event types
-and canonical operation names. Aliases, joins and complex projections can
-return stand-ins instead. Explicit personal column rules take priority.
+and canonical operation names. Both fields need supported scalar text
+types. Other types, dynamic SQLite columns, aliases, joins and complex
+projections fall back to normal PHI rules. Event types and canonical
+names must match exactly even with a case-insensitive database collation. Explicit personal column rules take priority.
 Use `phi_tool_names: []` to disable default tool labels, or specify only
 the JSON labels safe for all users, for example
 `phi_tool_names: [check_slot, book_visit]`. A list replaces the default

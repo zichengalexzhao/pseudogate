@@ -1488,7 +1488,7 @@ def test_standalone_observations_require_real_columns_and_owner_permission(tmp_p
     monkeypatch.setattr(phitext, "available", lambda: True)
     monkeypatch.setattr(phitext, "load_finder", lambda: Marks(SPAN="PERSON", confidential="PERSON"))
     with duckdb.connect("events.duckdb") as con:
-        con.execute("CREATE TABLE observations(trace_id VARCHAR, type VARCHAR, name VARCHAR, input VARCHAR, output VARCHAR)")
+        con.execute("CREATE TABLE observations(trace_id VARCHAR, type VARCHAR COLLATE NOCASE, name VARCHAR COLLATE NOCASE, input VARCHAR, output VARCHAR)")
         con.execute("""INSERT INTO observations VALUES
             ('visit-a','SPAN','list_invoices','{"api_key":"synthetic-private-value"}',NULL),
             ('visit-b','TOOL','search_records',NULL,NULL),
@@ -1496,7 +1496,9 @@ def test_standalone_observations_require_real_columns_and_owner_permission(tmp_p
             ('visit-d','PERSON','list_invoices',NULL,NULL),
             ('visit-e','SPAN','check_private_123456',NULL,NULL),
             ('visit-f','SPAN','get_user@example.org',NULL,NULL),
-            ('visit-g','SPAN','get_customer_secret',NULL,NULL)""")
+            ('visit-g','SPAN','get_customer_secret',NULL,NULL),
+            ('visit-h','span','list_invoices',NULL,NULL),
+            ('visit-i','SPAN','LIST_INVOICES',NULL,NULL)""")
         con.execute("CREATE TABLE people AS SELECT * FROM observations")
     (tmp_path / "config.yaml").write_text('phi: safe_harbor\ndetect: "off"\nrefresh_minutes: 0\n' + policy + '\n')
     gateway = build_gateway(parse_args(["--duckdb", "events.duckdb", "--config", "config.yaml"]), value_hints=False)
@@ -1508,6 +1510,9 @@ def test_standalone_observations_require_real_columns_and_owner_permission(tmp_p
         text = gateway.run_query("SELECT * FROM observations")
         for label in ("list_invoices", "search_records", "chat"):
             assert text.count(label) == (0 if policy else 1)
+        assert "LIST_INVOICES" not in text
+        projected = gateway.run_query("SELECT type, name FROM observations")
+        assert projected.count("list_invoices") == (0 if policy else 1)
         if not policy:
             assert "| SPAN | list_invoices |" in text
         assert all(value not in text for value in ("synthetic-private-value", "private_123456", "example.org",
@@ -1516,3 +1521,50 @@ def test_standalone_observations_require_real_columns_and_owner_permission(tmp_p
         assert "list_invoices" not in gateway.run_query("SELECT type, name AS name FROM observations")
     finally:
         _close(gateway, drain_workers=True)
+
+
+@pytest.mark.parametrize("field", ["name", "type"])
+@pytest.mark.parametrize("physical", ["INTEGER", "UUID", "JSON", "BLOB", "VARCHAR[]", "STRUCT(value VARCHAR)"])
+def test_non_scalar_observation_labels_use_original_projection(tmp_path, monkeypatch, field, physical):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(phitext, "available", lambda: True)
+    monkeypatch.setattr(phitext, "load_finder", lambda: Marks())
+    types = {"name": "VARCHAR", "type": "VARCHAR", field: physical}
+    with duckdb.connect("events.duckdb") as con:
+        con.execute(f"""CREATE TABLE observations(
+            trace_id VARCHAR, type {types['type']}, name {types['name']}, input VARCHAR, output VARCHAR)""")
+    (tmp_path / "rules.yaml").write_text('phi: safe_harbor\ndetect: "off"\nrefresh_minutes: 0\n')
+    gateway = build_gateway(parse_args(["--duckdb", "events.duckdb", "--config", "rules.yaml"]), value_hints=False)
+    try:
+        assert "operational-labels" not in gateway.schema(catalog=True)
+        for projections in ("type, name", "*"):
+            query = "SELECT " + projections + " FROM observations"
+            assert gateway._run(query, "run_query", "test").rows == []
+    finally:
+        _close(gateway, drain_workers=True)
+
+
+def test_dynamic_and_metadata_only_columns_cannot_enable_label_disclosure():
+    from pseudogate import phi, trace_labels
+    from pseudogate.catalog import Table
+
+    fields = [Column(key, "VARCHAR") for key in ("trace_id", "type", "name", "input", "output")]
+    table = Table("main", "observations", fields)
+    phi.classify([table], [], clean_text=True)
+    assert trace_labels.observation_columns(table, "duckdb")
+    assert not trace_labels.observation_columns(table, "sqlite")
+    for field in fields:
+        change = field.change
+        field.change = phi.WITHHELD
+        assert not trace_labels.observation_columns(table, "duckdb")
+        field.change = change
+        field.hidden = "owner"
+        assert not trace_labels.observation_columns(table, "duckdb")
+        field.hidden = ""
+    for field in fields[1:3]:
+        field.dynamic = True
+        assert not trace_labels.observation_columns(table, "duckdb")
+        field.dynamic = False
+        field.sample_as_json = True
+        assert not trace_labels.observation_columns(table, "duckdb")
+        field.sample_as_json = False

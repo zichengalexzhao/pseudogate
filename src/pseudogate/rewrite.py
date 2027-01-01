@@ -459,7 +459,7 @@ def rewrite(
     uses_key = False
     served_parts: dict[int, tuple[Table, list[Column]]] = {}  # each subquery that serves a part
     # One cutoff for the query and the first queries of its searches, which read its tables alike.
-    observation_fields = trace_labels.observation_projection(tree, sources) if (
+    observation_fields = trace_labels.observation_projection(tree, sources, dialect) if (
         phi and phi.trace_labels and not searches and not marked_names
     ) else ()
     cutoff = phi.cutoff() if phi else None
@@ -1358,7 +1358,7 @@ def _token_subquery(
         elif column.kind:
             replacement = token_sql(ref, column.kind, dialect, column.type)
             if observation and column.name == "name":
-                replacement = trace_labels.observation_name(replacement)
+                replacement = trace_labels.observation_name(replacement, dialect)
             projection.append(exp.alias_(replacement, column.name, quoted=True))
         elif dialect == "bigquery" and _native_json(column):
             # The BigQuery SDK decodes JSON numbers as floats. Read its JSON serialization, preserving SQL NULL.
