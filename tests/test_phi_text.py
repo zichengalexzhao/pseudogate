@@ -1596,3 +1596,8 @@ def test_absent_contact_is_not_a_fabricated_person(status):
         assert clean.clean_text(text) == text
     assert "Fielding" not in clean.clean_text(f"Patient Name: {status} Fielding")
     assert status not in cleaner(Marks(**{status: "PERSON"})).clean_text(f"Patient Name: {status}")
+
+
+def test_repeated_uppercase_residence_cues_are_a_single_span():
+    text = "LIVES IN " * 5000 + "SANTA FE."
+    assert phitext.residence_spans(text) == [Span(9, len(text) - 1, "REMOVE")]

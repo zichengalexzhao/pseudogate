@@ -415,6 +415,10 @@ def residence_spans(text: str) -> list[Span]:
     """
     spans = []
     for cue in _RESIDENCE.finditer(text):
+        # An uppercase passage can itself include another cue. Only scan each
+        # covered run once, including when parsing a long pasted transcript.
+        if spans and cue.end() < spans[-1].end:
+            continue
         start = pos = cue.end()
         end = start
         while word := _PLACE_WORD.match(text, pos):

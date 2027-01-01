@@ -1679,11 +1679,12 @@ Cleaned text protects HTTP and HTTPS links including their paths. PHI mode
 also removes a clock time following a date, including the next table cell.
 
 The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
-Nemotron-PII and on 200 made-up agent traces. PHI mode left 45 of 6,143 identifiers raw on the
-health records (0.7%) and 0 of 6,002 on the traces. Of the 45, 7 are years alone (a year 90 or more years back is grouped, a later year is kept), 35 are labels in the test set that are not
-identifiers in the text, such as `Date of Service`, `Dr.` or a blank string, and 3 are labeled
-as cities: `New York`, which the model read as the state, and two rooms, `Medical Clinic` and
-`Nurse's Office`. The
+Nemotron-PII and on 200 made-up agent traces. PHI mode had 44 of 6,143 exact label matches on the
+health records (0.7%) and 0 of 6,002 on the traces. The health matches include
+seven standalone years, two facility areas labeled as cities and 35 other
+matches such as headings, placeholders, titles and a substring. An ambiguous
+residence previously counted as a city miss is now removed. Exact matching
+can miss partial disclosures. The
 bench fails when a change leaves more raw than that (`bench/phi/phi-ceiling.json`). Per kind,
 the share removed on the health records by free-text cleaning (`clean_free_text`), then by PHI
 mode:
@@ -1691,7 +1692,7 @@ mode:
 | Identifier | In a column | In text and JSON | Removed by free-text cleaning → by PHI mode |
 | --- | --- | --- | --- |
 | Names, company names | stand-in | model, name field rule | 82% → 99.6% |
-| Places smaller than a state | street, city and county removed; ZIP to 3 digits | model | 49% → 99% |
+| Places smaller than a state | street, city and county removed; ZIP to 3 digits | model and residence rule | 49% → 99.4% |
 | Dates other than the year, ages over 89 | year; a year 90 or more years back grouped; age over 89 grouped | model; a year 90 or more years back grouped | 1% → 97% |
 | Phone | stand-in | pattern, model | 99.5% → 100% |
 | Fax | stand-in | pattern, model | 100% → 100% |

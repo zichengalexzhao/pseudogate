@@ -1,8 +1,9 @@
-"""Independent synthetic notes. Check location loss, surrounding facts and identifier fragments."""
+"""Supplemental synthetic regression cases. Check location loss, surrounding facts and identifier fragments."""
 
 from __future__ import annotations
 
 import json
+import random
 import re
 import tempfile
 from pathlib import Path
@@ -11,6 +12,7 @@ import duckdb
 
 from pseudogate.agent_cli import request
 from pseudogate.cli import build_gateway, parse_args
+from pseudogate.fakes import Fakes
 
 NOTES = (
     "The patient's city of residence is New York.",
@@ -21,6 +23,8 @@ NOTES = (
     "Caregiver Name: Not Listed\nFollow-up completed.",
     "The patient resides in Cedar Rapids. Callback scheduled.",
     "Emergency Contact Name: Not Provided\nCallback pending.",
+    "Caregiver Name: Not Recorded\nPatient Name: Sylvia Brookstone\n"
+    "The patient lives in Port Arthur. Retry Completed.",
 )
 # Different local numbers from the synthetic phone generator's 555-01xx range.
 PHONES = ("+1 202 555 8327", "+1 202 555 9468")
@@ -29,17 +33,19 @@ PHONES = ("+1 202 555 8327", "+1 202 555 9468")
 def verify(rows):
     if [row[0] for row in rows] != list(range(len(NOTES))):
         raise ValueError("Lost or reordered note")
-    for index, parts in ((0, ("New", "York")), (2, ("New", "York")), (3, ("Albany",)), (6, ("Cedar", "Rapids"))):
+    for index, parts in ((0, ("New", "York")), (2, ("New", "York")), (3, ("Albany",)), (6, ("Cedar", "Rapids")),
+                         (8, ("Port", "Arthur", "Sylvia", "Brookstone"))):
         if any(part.casefold() in rows[index][1].casefold() for part in parts):
             raise ValueError("Residence fragment visible")
     for index, phrase in ((0, "city of residence"), (2, "resides in"), (3, "city of residence"),
                           (5, "Not Listed"), (5, "Follow-up completed"), (6, "Callback scheduled"),
-                          (7, "Not Provided"), (7, "Callback pending")):
+                          (7, "Not Provided"), (7, "Callback pending"), (8, "Not Recorded"),
+                          (8, "Patient Name:"), (8, "Retry Completed")):
         if phrase not in rows[index][1]:
             raise ValueError("Contact status or surrounding context lost")
     aliases = {}
     for index, note, details in rows:
-        # Check both identities in both fields, including a fragment moved to another row.
+        # Check both phone suffixes in both fields, including a fragment moved to another row.
         for cell in (note, details):
             digits = re.sub(r"\D", "", cell)
             if any(re.sub(r"\D", "", raw)[-7:] in digits for raw in PHONES):
@@ -68,6 +74,8 @@ def measure():
         try:
             if not gateway.phi_cleaner or not gateway.block_sensitive_output:
                 raise ValueError("Required protection unavailable")
+            # A random replacement could itself contain one of the source words.
+            gateway.phi.fakes = gateway.phi_cleaner.fakes = Fakes(gateway.key, random.Random(20270101))
             result = request(gateway, dict(op="query", sql="SELECT seq, body, details FROM notes ORDER BY seq"))
             if not result["ok"] or result["truncated"] or result["inspection"] != "no-match":
                 raise ValueError("Incomplete or flagged notes")

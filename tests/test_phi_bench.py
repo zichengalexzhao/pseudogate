@@ -372,8 +372,9 @@ def test_residence_controls_reject_fragments_even_in_other_records_and_identity_
 
     notes = [text.replace("New York", "").replace("Albany", "").replace("Cedar Rapids", "")
              for text in residence.NOTES]
+    notes[8] = notes[8].replace("Port Arthur", "").replace("Sylvia Brookstone", "alias")
     rows = [(i, note, json.dumps({"phone": f"alias{i % 2}"})) for i, note in enumerate(notes)]
-    assert residence.verify(rows)["notes"] == 8
+    assert residence.verify(rows)["notes"] == 9
     for note, details in (
         (notes[0] + " 555.9468", rows[0][2]),
         (notes[0] + " York", rows[0][2]),
