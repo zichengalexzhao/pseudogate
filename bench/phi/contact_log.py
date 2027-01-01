@@ -17,33 +17,38 @@ from pseudogate.agent_cli import run
 
 
 def verify(rows, result, *, nested_control):
-    if not result["ok"] or result["truncated"] or (not nested_control and result["inspection"] != "no-match"):
+    allowed = {"no-match", "possible-match"} if nested_control else {"no-match"}
+    if not result["ok"] or result["truncated"] or result["hidden_groups"] or result["inspection"] not in allowed:
         raise ValueError("Incomplete or flagged log projection")
     emails = {text.split("owner=")[1].split("@")[0] for _, text in rows}
     suffixes = {re.sub(r"\D", "", text.split("mobile=")[1])[-7:] for _, text in rows}
-    seen = {}
+    aliases = ({}, {})
     for (seq, source), (order, text, nested, *other) in zip(rows, result["rows"], strict=True):
         match = re.fullmatch(r"Queue retry \| owner=([^;\n]+); mobile=(.+)", text)
         if seq != order or not match:
             raise ValueError("Operation, order or assignment lost")
-        if seen.setdefault(source, match.groups()) != match.groups():
-            raise ValueError("Repeated contact changed")
+        email, phone = source.partition("owner=")[2].split("; mobile=")
+        for known, original, alias in zip(aliases, (email, phone), match.groups(), strict=True):
+            if known.setdefault(original, alias) != alias:
+                raise ValueError("Repeated contact changed")
         for cell in (text, nested, *other):
             if any(local in cell.casefold() for local in emails):
                 raise ValueError("Source mail fragment in log")
-            if any(digits in re.sub(r"\D", "", cell) for digits in suffixes):
+            if any(digits in re.sub(r"[ ().+-]", "", cell) for digits in suffixes):
                 raise ValueError("Source phone fragment in log")
         if nested_control and json.loads(nested)["api_key"] != other[0]:
             raise ValueError("Nested secret and owner-labeled copies did not get the same token")
         if any(label in cell for cell in (nested, *other) for label in ("Queue retry", "owner=", "mobile=")):
             raise ValueError("Whole-field masking lost")
-    if len({parts[0] for parts in seen.values()}) != len(emails):
-        raise ValueError("Distinct email identities merged")
+    for known in aliases:
+        if len(set(known.values())) != len(known):
+            raise ValueError("Distinct contact identities merged")
 
 
 def measure(phi, *, nested_control=False):
     rows = [(i, f"Queue retry | owner=case{71148+i}@example.org; mobile=+1 202 555 {8526+i}") for i in range(25)]
     rows.append((len(rows), rows[0][1]))
+    rows.append((len(rows), rows[0][1].replace("8526", "8527")))
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "log.duckdb"
         with duckdb.connect(str(path)) as db:
