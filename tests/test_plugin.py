@@ -142,10 +142,9 @@ def test_skills_are_the_same_files_for_every_client():
 
 def test_setup_skill_keeps_passwords_out_of_the_chat():
     text = (ROOT / "skills" / "pseudogate-setup" / "SKILL.md").read_text(encoding="utf-8")
-    assert f"pseudogate[postgres,bigquery]=={pinned_version()}" in text
-    assert f"pseudogate[postgres,bigquery]=={pinned_version()}' pseudogate install" in text
+    for command in ("install", "check"):
+        assert f"pseudogate[postgres,bigquery]=={pinned_version()}' pseudogate {command}" in text
     assert "PSEUDOGATE_SOURCE" in text
-    assert "pseudogate check" in text
     assert re.search(r"[Nn]ever ask for a password or key in the chat", text)
     assert "AGENTS.md" in text
 
