@@ -284,7 +284,7 @@ def test_protection_report_tracks_only_authorized_fields_and_policy():
     assert report["unclassified_withheld"] == 1 and report["next"]
     summary = report["protection"]
     assert summary == start["protection"] and report["version"] == start["version"]
-    assert summary["mode"] == "strict" and summary["independent_output_inspection"] == "inactive"
+    assert summary["mode"] == "strict" and summary["independent_output_inspection"] == "monitor"
     assert summary["automatic"] == summary["explicit"] == summary["public"] == 1
     assert json.loads(gateway.schema(protection=True, scope="different"))["version"] != report["version"]
     code.labelled, code.detected = "", "values"

@@ -56,11 +56,12 @@ def request(gateway, item):
             result = gateway.query(item["sql"], entry.tool, client=entry.client, entry=entry)
             notes = [STORED_TEXT_NOTE] if entry.stored_text else []
             notes.extend(gateway.result_notes(entry, result))
-            return dict(ok=True, columns=result.columns, rows=result.rows, truncated=result.truncated,
+            return dict(ok=True, inspection=entry.inspection, columns=result.columns, rows=result.rows, truncated=result.truncated,
                         hidden_groups=result.hidden_groups, bytes_scanned=result.bytes_scanned, notes=notes)
     except GatewayError as exc:
         code = exc.reason or ("catalog" if op == "catalog" else "query")
         step = {
+            "output-inspection": "Ask the owner to review protection before retrying.",
             "read-only": "Submit one SELECT.",
             "small-domain": "Only query the combined other group if that answers the question.",
             "catalog-changed": "Reconnect to reload the authorized catalog.",

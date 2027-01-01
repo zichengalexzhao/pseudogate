@@ -55,6 +55,8 @@ class Entry:
     at: datetime.datetime = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
     started: float = field(default_factory=time.monotonic)
 
+    inspection: str | None = None
+
     def fields(self) -> dict:
         query, result = self.query, self.result
         fields = {
@@ -99,6 +101,8 @@ class Entry:
             fields["token"] = self.token
         if self.search_sql:
             fields["search_sql"] = self.search_sql
+        if self.inspection and self.inspection != "no-match":
+            fields["inspection"] = self.inspection
         return fields
 
 
