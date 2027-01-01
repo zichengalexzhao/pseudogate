@@ -155,7 +155,9 @@ def test_benchmark_cleanup_uses_only_the_requested_schemas_and_role(present):
         if not present:
             assert len(remaining) == 1
         else:
-            assert remaining[1][1] == [role]
+            assert remaining[1] == (
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s", [role]
+            )
             assert [args[0].as_string() for args in remaining[2:]] == [
                 f'DROP OWNED BY "{role}"', f'DROP ROLE "{role}"'
             ]
