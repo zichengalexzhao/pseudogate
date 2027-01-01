@@ -268,3 +268,28 @@ def test_missing_reply_columns_fail_instead_of_counting_as_protected():
                           [run.Case("row", (("A", "Sampleton"),), [("shop", 0)])], {})
     with pytest.raises(ValueError):
         run.score(dataset, {"shop": {0: (0,)}})
+
+
+@pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
+def test_explicit_protection_in_structured_agent_sessions(engine, monkeypatch):
+    from bench.phi import structured
+
+    wire = []
+    verify = structured.verify
+
+    def capture(key, output):
+        wire.append((key, output))
+        return verify(key, output)
+
+    monkeypatch.setattr(structured, "verify", capture)
+    assert structured.measure(engine) == {"rows": 1000, "email": 1000, "person": 5, "nulls": 995}
+    key, output = wire[0]
+    catalog, detail, aggregate = output.splitlines()
+    reply = json.loads(detail)
+    reply["notes"] = ["患者199"]
+    with pytest.raises(ValueError, match="Stored identifier"):
+        verify(key, "\n".join([catalog, json.dumps(reply), aggregate]))
+    reply["notes"] = []
+    reply["rows"][0][1] += "partial"
+    with pytest.raises(ValueError, match="Protected value"):
+        verify(key, "\n".join([catalog, json.dumps(reply), aggregate]))

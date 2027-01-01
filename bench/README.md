@@ -210,3 +210,17 @@ change. A new finder module needs adding to the workflow's paths.
   a date-of-birth column, are not measured here.
 - Kind P is represented by biometric template IDs and kind Q by base64 pictures. The bench
   checks whether that text is left, not whether a picture shows a face.
+
+### Structured protection check
+
+Run `uv run python -m bench.phi.structured` for a separate owner-policy check.
+It creates temporary DuckDB and SQLite shops with automatic detection off.
+Each session receives the authorized catalog, 1,000 rows and an aggregate.
+A separate reference checks every expected token, including five sparse
+non-ASCII labels under a misleading column name. It checks nulls, order,
+distinct counts and public totals, then searches the decoded replies for
+the planted values. A mismatch fails the run. Only counts go to stdout.
+
+This tests explicit marks in two synthetic terminal sessions. It does not
+measure automatic detection recall or establish coverage of other clients,
+policies, SQL shapes or engines. The same data runs on both engines.
