@@ -223,3 +223,48 @@ def test_bench_runs_when_finder_code_or_model_pins_change_and_before_each_releas
     release = yaml.safe_load((workflows / "release.yml").read_text(encoding="utf-8"))["jobs"]
     assert release["bench"]["uses"] == "./.github/workflows/phi-bench.yml"
     assert release["build"]["needs"] == "bench"
+
+
+def test_exposure_screen_keeps_exact_gate_and_separates_possible_matches():
+    audit = score.Exposure()
+    labels = [("A", "Sampleton"), ("A", "River Stone"), ("B", "123-4567"), ("C", "Li")]
+    reply = [json.dumps({"args": json.dumps(["Sampleton", "[X] Stone"])}), b"\xff1234567"]
+    assert audit.record(labels, [v for _, v in labels], reply) == [True, False, False, False]
+    audit.record([("A", "Northfield")], ["Northfield"], ["[X]"])
+    result = audit.result()
+    assert result["records"]["flagged"] == 1
+    assert result["records"]["total"] == 2
+    stats = result["labels"]
+    assert stats["raw"] == stats["fragment"] == stats["reformatted"] == stats["short"] == 1
+    assert stats["flagged"] == 3
+    assert result["per_kind"]["A"]["fragment"] == 1
+    assert "Sampleton" not in json.dumps(result)
+
+
+def test_audit_does_not_join_json_fields_and_checks_annotation_quality():
+    audit = score.Exposure()
+    audit.record([("A", "WXYZ"), ("B", "ＡＢＣＤＥ")], ["WXYZ", "abcde"],
+                 ['{"AB":"CD"}', "abc-de"], ["WXYZ", "abcde"])
+    stats = audit.result()["labels"]
+    assert stats["reformatted"] == 1  # only the full-width label
+    assert stats["span_mismatch"] == stats["missing_from_source"] == 1
+    split = score.Exposure()
+    split.record([("A", "ABCD")], ["ABCD"], ['{"AB":"CD"}', "AB", "CD"])
+    assert split.result()["labels"]["flagged"] == 0
+
+
+def test_character_precision_and_recall_are_distinct_from_label_screen():
+    tally = score.Tally()
+    assert tally.result()["word_aligned_removal_precision"] is None
+    assert tally.result()["word_aligned_removal_recall"] is None
+    assert tally.result()["exposure"]["records"]["flagged_wilson95"] is None
+    tally.cell("pay 1234", "[X]", ["1234"])
+    assert tally.result()["word_aligned_removal_precision"] == pytest.approx(4 / 7)
+    assert tally.result()["word_aligned_removal_recall"] == 1
+
+
+def test_missing_reply_columns_fail_instead_of_counting_as_protected():
+    dataset = run.Dataset("shop", {"shop": [(0, "Sampleton")]}, {},
+                          [run.Case("row", (("A", "Sampleton"),), [("shop", 0)])], {})
+    with pytest.raises(ValueError):
+        run.score(dataset, {"shop": {0: (0,)}})

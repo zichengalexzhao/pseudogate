@@ -20,7 +20,7 @@ from pseudogate.backends import Result
 
 from . import nemotron, traces
 from .kinds import KINDS
-from .score import Tally, leaks
+from .score import Tally
 
 SETS = ("nemotron", "traces")
 SYSTEMS = ("none", "pseudogate", "presidio-all", "phi")
@@ -356,14 +356,17 @@ def score(dataset: Dataset, replies: dict[str, dict[int, tuple]]) -> Tally:
     tally = Tally()
     for case in dataset.cases:
         texts = [text for _, text in case.identifiers]
-        cells = []
+        cells, source, annotated = [], [], []
         for table, row in case.rows:
             before, after = stored[table][row][1:], replies[table][row][1:]
             cells += after
-            for column, (old, new) in enumerate(zip(before, after)):
+            source += before
+            for column, (old, new) in enumerate(zip(before, after, strict=True)):
+                annotated.extend(old[a:b] for a, b in case.spans.get((table, row, column), ()))
                 tally.cell(old, new, texts, case.spans.get((table, row, column), ()))
-        for kind, text in case.identifiers:
-            tally.identifier(kind, text, case.group, leaks(text, cells))
+        exact = tally.exposure.record(case.identifiers, source, cells, annotated)
+        for (kind, text), raw in zip(case.identifiers, exact, strict=True):
+            tally.identifier(kind, text, case.group, raw)
     return tally
 
 
@@ -465,6 +468,8 @@ def render_markdown(report: dict) -> str:
     lines.append(
         "Leak rate: the share of identifiers still raw in the reply, with its 95% Wilson interval in brackets. "
         + report["oracle"]
+        + " Additional matches flag shared sequences for review. Common text may match by chance."
+        + " A missing flag does not establish complete protection."
     )
     lines += ["", "Systems: " + "; ".join(f"`{s}`: {report['systems'][s]}" for s in systems) + ".", ""]
     for name, about in report["sets"].items():
@@ -481,6 +486,17 @@ def render_markdown(report: dict) -> str:
         totals = [report["results"][s][name] for s in systems]
         lines.append(f"| **All kinds** | **{about['identifiers']:,}** | " + " | ".join(f"**{_percent(r)}**" for r in totals) + " |")
         lines.append("| Left raw | | " + " | ".join(f"{r['leaked']:,} of {r['identifiers']:,}" for r in totals) + " |")
+        audits = [r["exposure"] for r in totals]
+        for title, section, key in (
+            ("Possible reformatted matches", "labels", "reformatted"),
+            ("Possible fragments", "labels", "fragment"),
+            ("Unmatched labels without a four-character run", "labels", "short"),
+            ("Labels absent verbatim from source", "labels", "missing_from_source"),
+            ("Label and span disagree", "labels", "span_mismatch"),
+            ("Records with any match", "records", "flagged"),
+        ):
+            lines.append(f"| {title} | | " + " | ".join(
+                f"{a[section][key]:,} of {a[section]['total']:,}" for a in audits) + " |")
         lines.append(
             "| Other letters and digits removed | | "
             + " | ".join(f"{r['removed_not_identifier_chars']:,} of {r['not_identifier_chars']:,} ({100 * (r['removed_not_identifier_share'] or 0):.1f}%)" for r in totals)

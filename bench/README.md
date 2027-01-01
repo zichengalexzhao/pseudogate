@@ -119,6 +119,24 @@ rest of a cell with `substr`, which in PHI mode cuts a piece from the cleaned ce
   any cell of the reply for its record or trace. The escaped forms cover JSON inside JSON, such
   as tool-call arguments, with and without `\uXXXX` escapes. A bytes cell is searched for the
   UTF-8 bytes of each form.
+- **Additional screening.** After checking exact matches, the bench applies
+  Unicode NFKC normalization and case folding. It flags the full sequence
+  of at least four letters or digits ignoring punctuation and spacing, then
+  checks for a shared contiguous run of four letters or digits. The first
+  match wins per label. Short unmatched labels without such a run are
+  counted separately. JSON keys and values are checked separately. Shared
+  words, years and accidental matches can raise flags. Shorter fragments,
+  encoding changes and split values can escape this screen. Review flags
+  before interpreting them as exposures. The existing baseline gate uses
+  exact matches only.
+- **Coverage.** The JSON report includes per-kind label counts, records
+  with any match, Wilson intervals, source mismatches and annotation span
+  disagreements. One record may have multiple match types. The JSON
+  word-aligned character precision estimates the share of all removed
+  letters and digits inside labels. Recall estimates the share of labeled
+  letters and digits removed. Both are undefined for empty denominators.
+  A changed word counts as entirely removed, so these measures alone cannot
+  establish complete masking.
 - **Other letters and digits removed.** The bench aligns each stored text cell with its reply
   word by word and counts the letters and digits that are gone. Text holding JSON is read as
   its string values, so JSON written again with other spacing or escapes does not count as
