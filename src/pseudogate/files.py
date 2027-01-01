@@ -270,7 +270,6 @@ class FilesBackend(DuckDBBackend):
             exports: dict[str, _Export] = {}
             con, self._reader = self._add_lane(stack, exports)
             self._hint_con, self._hint_reader = self._add_lane(stack, exports)
-            self.served_files: dict[str, Path] = {}
             for index, (table, export) in enumerate(candidates.items()):
                 suffix = export.path.suffix.lower()
                 # DuckDB gets exact reader addresses, not pathname patterns it could expand.
@@ -294,8 +293,6 @@ class FilesBackend(DuckDBBackend):
                         con.execute(f'DROP VIEW main."{table}"')
                     # Reader errors can quote rows from the file; only log the filename and error class.
                     logger.warning("Skipping %r: DuckDB could not read it (%s)", export.path.name, type(error).__name__)
-                else:
-                    self.served_files[table] = export.path
             for lane in (con, self._hint_con):
                 lane.execute("SET allowed_paths = $1", [list(exports)])
                 lane.execute("SET enable_external_access = false")

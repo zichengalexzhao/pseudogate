@@ -303,11 +303,18 @@ def test_phi_mode_with_the_phi_extra_says_text_is_cleaned_and_detects_by_values(
 def test_phi_mode_finder_that_cannot_load_is_one_problem_line(capsys, monkeypatch, made_up_records):
     # Intent: the server stops with one line when its model cannot load, as on a first start
     # with no network, so check gives that one line as a problem, not a traceback.
-    def offline():
+    import sys
+    from types import SimpleNamespace
+
+    def offline(task, **options):
+        from pseudogate import phitext
+
+        assert task == "token-classification"
+        assert options == dict(model=phitext.MODEL, revision=phitext.REVISION, aggregation_strategy="simple", device=-1)
         raise OSError("We couldn't connect to 'https://huggingface.co' to load this file.\nCheck your connection.")
 
     monkeypatch.setattr("pseudogate.phitext.available", lambda: True)
-    monkeypatch.setattr("pseudogate.phitext._openmed_recognizer", offline)
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(pipeline=offline))
     db, config = made_up_records
     code, out = check(capsys, "--duckdb", str(db), "--config", str(config), "--phi")
 
