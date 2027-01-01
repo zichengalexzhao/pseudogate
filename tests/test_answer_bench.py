@@ -134,3 +134,28 @@ def test_sqlite_baseline_has_all_portable_questions():
     portable = {q.id for q in run.load_queries() if q.sql_for("sqlite")}
     assert set(baseline["sqlite"]) == portable
     assert CHANGED not in baseline["sqlite"].values()
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_benchmark_cleanup_uses_only_the_requested_schemas_and_role(present):
+    from unittest.mock import Mock
+
+    from bench.answers import databases, public
+
+    for schemas, role in ((list(databases.PLACES.values()), databases.READER), ([public.SCHEMA], public.READER)):
+        conn = Mock()
+        conn.execute.return_value.fetchone.return_value = (1,) if present else None
+        databases._drop_postgres(conn, schemas, role)
+        calls = [call.args for call in conn.execute.call_args_list]
+        assert [args[0].as_string() for args in calls[:len(schemas)]] == [
+            f'DROP SCHEMA IF EXISTS "{schema}" CASCADE' for schema in schemas
+        ]
+        remaining = calls[len(schemas):]
+        assert remaining[0] == ("SELECT 1 FROM pg_roles WHERE rolname = %s", [role])
+        if not present:
+            assert len(remaining) == 1
+        else:
+            assert remaining[1][1] == [role]
+            assert [args[0].as_string() for args in remaining[2:]] == [
+                f'DROP OWNED BY "{role}"', f'DROP ROLE "{role}"'
+            ]
