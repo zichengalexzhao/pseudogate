@@ -63,17 +63,21 @@ def default_cache() -> Path:
 def download(cache: Path) -> Path:
     """The test split's file, downloaded once into ``cache`` and checked against its SHA-256."""
     path = cache / f"nemotron-pii-{REVISION[:12]}-test.parquet"
-    if path.exists() and _sha256(path) == SHA256:
+    return fetch(URL, SHA256, path)
+
+
+def fetch(url: str, sha256: str, path: Path) -> Path:
+    if path.exists() and _sha256(path) == sha256:
         return path
-    cache.mkdir(parents=True, exist_ok=True)
-    handle, partial = tempfile.mkstemp(dir=cache, suffix=".partial")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, partial = tempfile.mkstemp(dir=path.parent, suffix=".partial")
     try:
-        with os.fdopen(handle, "wb") as out, urllib.request.urlopen(URL, timeout=120) as response:
+        with os.fdopen(handle, "wb") as out, urllib.request.urlopen(url, timeout=120) as response:
             while chunk := response.read(1 << 20):
                 out.write(chunk)
         found = _sha256(Path(partial))
-        if found != SHA256:
-            raise RuntimeError(f"{URL} has SHA-256 {found}, expected {SHA256}; the file was not kept")
+        if found != sha256:
+            raise RuntimeError(f"{url} has SHA-256 {found}, expected {sha256}; the file was not kept")
         os.replace(partial, path)
     finally:
         if os.path.exists(partial):

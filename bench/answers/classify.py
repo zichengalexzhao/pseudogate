@@ -17,13 +17,13 @@ The classes, best first:
 from __future__ import annotations
 
 import datetime
-import json
 import math
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from decimal import Decimal
 
+from bench.phi.score import _json_container
 from pseudogate.tokens import TOKEN_IN_TEXT, TOKEN_PATTERN
 
 SAME = "same"
@@ -276,16 +276,6 @@ def _match_text(mine: str, theirs: str, tokens: Tokens) -> Tokens | None:
         if tokens is None:
             return None
     return tokens
-
-
-def _json_container(text: str):
-    if not text.lstrip().startswith(("{", "[")):
-        return None
-    try:
-        parsed = json.loads(text)
-    except ValueError:
-        return None
-    return parsed if isinstance(parsed, (dict, list)) else None
 
 
 def _match_row(mine: tuple, theirs: tuple, tokens: Tokens | None) -> Tokens | None:
