@@ -1353,9 +1353,12 @@ def _build_phi_gateway(
     phi.classify(catalog.tables, _public_labels(settings), clean_text=clean_text, fix=fix)
     phi.log_changes(catalog.tables)
     fakes = Fakes(key)
-    mode = phi.Mode(fakes, fix=fix)
+    tools = settings.phi_tool_names
+    if settings.strict and tools is None:
+        tools = frozenset()
+    mode = phi.Mode(fakes, fix=fix, trace_labels=clean_text and tools is None)
     finder = phitext.load_finder() if clean_text else None
-    cleaner = phitext.Cleaner(fakes, finder, cutoff=mode.cutoff, tool_names=settings.phi_tool_names) if finder else None
+    cleaner = phitext.Cleaner(fakes, finder, cutoff=mode.cutoff, tool_names=tools) if finder else None
     hints = ValueHints(backend, catalog, phi=True) if value_hints else None
     _warn_about_credentials(args)
     audit = _open_audit(args, settings)

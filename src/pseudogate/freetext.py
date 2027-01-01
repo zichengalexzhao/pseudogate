@@ -687,6 +687,7 @@ class _Walk:
         self.every_key = every_key
         self.keep_key = keep_key
         self.keep_field = keep_field
+        self.field_path = []
         self.normalize_json = normalize_json
         self.preserve_json = preserve_json
         self.dump = dump or (lambda value: json.dumps(value, ensure_ascii=False))
@@ -741,7 +742,7 @@ class _Walk:
         return value
 
     def field(self, key, value, walk_value, parent):
-        if self.keep_field and self.keep_field(parent, key, value):
+        if self.keep_field and self.keep_field(parent, key, value, self.field_path):
             return value
         if self.keyed is not None:
             found = self.keyed(key, value, walk_value)
@@ -749,7 +750,13 @@ class _Walk:
                 return found
         if _is_secret_field(key) and isinstance(value, str) and value.strip():
             return self.clean(value, True)
-        return walk_value(value)
+        if not self.keep_field:
+            return walk_value(value)
+        self.field_path.append(key)
+        try:
+            return walk_value(value)
+        finally:
+            self.field_path.pop()
 
 
 class Cleaner:

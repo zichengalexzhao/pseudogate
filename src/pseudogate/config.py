@@ -51,7 +51,7 @@ class Settings:
     clean_free_text: bool = False
     public: list[str] = field(default_factory=list)
     detect: str | None = None  # None: values, by Presidio when it is installed, else by fixed patterns
-    phi_tool_names: frozenset[str] = frozenset()
+    phi_tool_names: frozenset[str] | None = None
     strict: bool = False
     audit_log: Path | None = None  # off unless set
     phi: bool = False  # PHI mode (phi.py): `phi: safe_harbor`
@@ -151,7 +151,7 @@ def _load_settings(path: str | Path | None) -> Settings:
             detect=_detect(data.get("detect")),
             strict=_flag(data.get("strict", False), "strict"),
             audit_log=(path.parent / audit_log) if audit_log else None,
-            phi_tool_names=_tool_names(data.get("phi_tool_names", [])),
+            phi_tool_names=_tool_names(data["phi_tool_names"]) if "phi_tool_names" in data else None,
             phi=_phi(data.get("phi")),
             value_hints=_flag(data.get("value_hints", True), "value_hints"),
             refresh_minutes=_minutes(data.get("refresh_minutes", DEFAULT_REFRESH_MINUTES), "refresh_minutes"),

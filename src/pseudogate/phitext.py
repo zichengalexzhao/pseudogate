@@ -24,6 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 
+from . import trace_labels
 from .backends import Result
 from .detect import name_words
 from .fakes import SHAPES, Fakes, join_stand_in_text, names, stand_in_json
@@ -485,6 +486,8 @@ def _key_change(key, value) -> tuple[str, str | None] | None:
     The age rule only groups a number, so any other value of an age key, such as
     "45, daughter Mary Jones" or a nested object, is cleaned like other text.
     """
+    if isinstance(value, str) and key in ("tool", "tool_name", "function_name"):
+        return FAKE, "PERSON"
     change = json_key_change(key) if isinstance(key, str) else None
     if change is not None and change[0] == AGE and not _is_number(value):
         return None
@@ -534,7 +537,7 @@ class Cleaner:
     keys included, which the finder reads in one batch, then to replace what it found.
     """
 
-    def __init__(self, fakes: Fakes, finder=None, *, tool_names=frozenset(), cutoff: Callable[[], int] | int | None = None):
+    def __init__(self, fakes: Fakes, finder=None, *, tool_names=None, cutoff: Callable[[], int] | int | None = None):
         self.fakes = fakes
         self.tool_names = tool_names
         self.finder = finder
@@ -610,8 +613,8 @@ class Cleaner:
             return WITHHELD
         return cell
 
-    def _trace_field(self, parent, key, value):
-        # Preserve only fixed status vocabulary and owner-listed tool names in tool slots.
+    def _trace_field(self, parent, key, value, path):
+        # Preserve fixed protocol words and permitted labels in tool slots.
         # Never accept a generic name field or an arbitrary identifier-shaped string.
         if not isinstance(value, str):
             return False
@@ -619,12 +622,9 @@ class Cleaner:
             return True
         if key == "status" and value in ("success", "error", "pending", "failed", "timeout"):
             return True
-        if value not in self.tool_names:
+        if any(k in ("args", "arguments", "parameters", "error", "content", "metadata") for k in path):
             return False
-        return key in ("tool", "tool_name") or (key == "name" and (
-            parent.get("type") in ("tool", "tool_call", "function") or
-            isinstance(parent.get("arguments"), (dict, str)) or isinstance(parent.get("args"), dict)
-        ))
+        return trace_labels.slot(parent, key, path) and trace_labels.readable(value, self.tool_names)
 
     def _found(self, cells) -> dict[str, list[Span]]:
         """The spans in every distinct string of these cells, the model read in one batch."""

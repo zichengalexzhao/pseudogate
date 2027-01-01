@@ -382,3 +382,43 @@ in the replay. The selected diagnostic phrase probe still lost 81 of
 Binary cells (600 and 156) are outside these character measures. Clinical
 note metadata covers only the note type. These results do not establish
 general note quality or protection on other sources.
+
+### Recognized operational labels by default
+
+The preceding sections describe earlier revisions. This comparison uses the
+same frozen manifest, scorer, inputs and thresholds as the broader operational
+measure. The starting commit is `10bbd20`. Both arms used the default PHI
+configuration. Neither configured an owner list. The earlier `phi-tools`
+experiment is separate.
+
+| Family | Pinned 200, before → after | Second 50, before → after |
+| --- | ---: | ---: |
+| LangChain | 1,950 → 0 of 33,650 | 507 → 0 of 8,749 |
+| LangGraph | 0 → 0 of 61,850 | 0 → 0 of 16,081 |
+| Langfuse | 2,550 → 0 of 33,200 | 612 → 0 of 7,968 |
+| Note metadata | 0 → 0 of 754 | 0 → 0 of 190 |
+
+All eight comparisons pass the strict per-family test on this generator.
+The narrow metric also fell to zero of 96,204 and 24,681. These operational
+subsets exclude unclassified text, most note content and binary cells.
+The original metric fell from 197,294 to 192,794 of 419,811 and from 50,878
+to 49,759 of 106,565. The selected diagnostic spans still lost 81 of 20,338
+and 21 of 4,971 characters. These measurements answer different questions.
+
+No exact planted trace match appeared in either run. Possible fragments
+rose from 1,948 to 1,955 on the pinned sample and from 457 to 458 on the
+second sample. A separate screen compared four-character runs at each
+changed leaf against all labels in its trace. Most newly matching runs
+occurred in a generic tool label containing the word patient. Other matches
+occurred in generated stand-ins. Seven-digit phone or fax suffix overlaps
+remained at 19 and 2 in the respective samples. The synthetic phone ranges
+overlap. No nine- or ten-digit matches appeared in that screen.
+No new confirmed exposure or link split was identified. This review cannot
+rule out partial disclosures on other inputs.
+
+Run `uv run --extra phi python -m bench.phi.trace_mixed` for a separate
+retry sequence under default and restricted policies. It checks event
+multiplicity, order, errors, protected argument shapes, two patient
+identities, distinct phone suffixes and mixed-sensitive tool names.
+The booking test still uses an explicit owner list. These are synthetic
+functional checks. The earlier Luna diagnosis used the earlier fixture.

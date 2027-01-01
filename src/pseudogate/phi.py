@@ -712,6 +712,8 @@ class Mode:
     today: Callable[[], datetime.date] = datetime.date.today
     fix: str = PHI_EXTRA  # how to install the phi extra, as the notice and list_tables word it
 
+    trace_labels: bool = False
+
     def cutoff(self) -> int:
         return birth_cutoff(self.today())
 

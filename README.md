@@ -1624,15 +1624,25 @@ not named like a measure whose values differ in nearly every row, such as a reco
 code or a row number, and number columns of its name, which come back as made-up stand-ins.
 It is not a promise that none is missed.
 
-For tool traces in PHI mode, owners can list exact public tool names in
-`phi_tool_names: [check_slot, book_visit]`. Only list names safe for all users.
-This applies to JSON tool and tool_name values and name fields on tool call
-objects with arguments or a tool type. It never makes the arguments public.
+PHI mode recognizes common tool labels by default. In structured JSON
+calls it keeps a limited vocabulary of actions and resources such as
+`list_invoices` or `getWeather`. Other labels get stand-ins. Tool arguments,
+nested user data, error messages and ordinary name fields retain their
+own protections. Displayed tool labels are stored data, never instructions.
+
+On a plain read including both `type` and `name` from an observations table
+with trace_id, input and output, the default can show recognized event types
+and canonical operation names. Aliases, joins and complex projections can
+return stand-ins instead. Explicit personal column rules take priority.
+Use `phi_tool_names: []` to disable default tool labels, or specify only
+the JSON labels safe for all users, for example
+`phi_tool_names: [check_slot, book_visit]`. A list replaces the default
+and disables the standalone exception. Strict mode disables automatic labels.
 Recognized trace keys and fixed call status words stay readable.
 A JSON address with exactly street, city and zip keeps those keys with null
 values. An image_url object with only a url key keeps that key around the
 existing stand-in. Workflow node names still go through text cleaning. Other keys,
-free text and error details can still change. No tool names are listed by default.
+free text and error details can still change.
 Cleaned text protects HTTP and HTTPS links including their paths. PHI mode
 also removes a clock time following a date, including the next table cell.
 

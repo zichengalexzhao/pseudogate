@@ -12,7 +12,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import replace
 
-from . import discovery
+from . import discovery, trace_labels
 from .discovery import visible as _visible
 from . import parts as part_rules
 from . import groups as group_rules
@@ -678,7 +678,15 @@ class Gateway:
                     entry.outcome = "withheld"
                     self.phi.fakes.note_tokens([*result.columns, *(cell for row in result.rows for cell in row)])
                     marked = _phi_clean_positions(query.settled_outputs, result.columns)
+                    original = result
                     result = self._clean(result, self.phi_cleaner, marked, built, entry)
+                    if query.observation_fields and tuple(original.columns) == query.observation_fields:
+                        pos = query.observation_fields.index("type")
+                        result = replace(result, rows=[
+                            row[:pos] + (raw[pos],) + row[pos+1:]
+                            if isinstance(raw[pos], str) and raw[pos] in trace_labels.EVENTS else row
+                            for raw, row in zip(original.rows, result.rows, strict=True)
+                        ])
                 columns, rows = self.phi.fakes.swap_rows(result.columns, result.rows)
                 result = replace(result, columns=columns, rows=rows)
                 if query.text_pieces is not None:

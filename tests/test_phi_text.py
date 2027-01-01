@@ -1385,7 +1385,8 @@ def test_trace_structure_and_owner_approved_names_survive_without_exposing_argum
         assert set(args) == {"user_email", "client_ip"}
         assert args["user_email"] != "sample@example.org" and args["client_ip"] != "192.0.2.1"
     assert json.loads(clean.clean_value({"name": "book_visit"}))["name"] != "book_visit"
-    assert json.loads(cleaner(finder).clean_value(data))["name"] != "book_visit"
+    assert json.loads(cleaner(finder).clean_value(data))["name"] == "book_visit"
+    assert json.loads(Cleaner(fakes(), finder, tool_names=frozenset()).clean_value(data))["name"] != "book_visit"
     config.write_text("phi_tool_names: ['*']\n")
     with pytest.raises(ValueError):
         load_settings(config)
@@ -1450,3 +1451,68 @@ def test_fixed_envelopes_keep_the_whole_field_protection():
     reply = json.loads(clean.clean_value(json.dumps(unexpected)))
     assert reply["address"] is None and not isinstance(reply["image_url"], dict)
     assert all(word not in json.dumps(reply) for word in ["Elderton", "Cobalt", "80216", "private-image"])
+
+
+def test_default_trace_labels_require_context_and_closed_vocabulary():
+    clean = cleaner(Marks(search_invoices="PERSON", getWeather="PERSON", validate_stock="PERSON"))
+    calls = [
+        {"type": "function", "function": {"name": "search_invoices", "arguments": json.dumps({
+            "type": "tool_call", "name": "validate_stock", "api_key": "synthetic-credential-value",
+        })}},
+        {"type": "tool_call", "name": "getWeather", "status": "error", "status_code": 503},
+        {"type": "tool", "name": "validate_stock"},
+    ]
+    output = json.loads(clean.clean_value(json.dumps({"tool_calls": calls})))["tool_calls"]
+    assert output[0]["function"]["name"] == "search_invoices"
+    assert output[1]["name"] == "getWeather" and output[1]["status_code"] == 503
+    assert output[2]["name"] == "validate_stock"
+    assert "validate_stock" not in output[0]["function"]["arguments"]
+    assert "synthetic-credential-value" not in json.dumps(output)
+    for ambiguous in ({"name": "getWeather"}, {"name": "getWeather", "arguments": "{}"},
+                      {"type": "patient", "name": "getWeather"}):
+        assert "getWeather" not in clean.clean_value(ambiguous)
+    for sensitive in ("fetch_Jonathan", "get_order_987654", "api_key_abcd1234", "get_user@example.org",
+                      "search_invoices-private", "Bearer synthetic-credential", "check_slot\nprivate"):
+        for key in ("name", "tool_name", "function_name"):
+            row = {"type": "tool_call", key: sensitive}
+            a, b = (json.loads(clean.clean_value(row))[key] for _ in range(2))
+            assert a == b and a and sensitive not in a
+    restricted = Cleaner(fakes(), Marks(), tool_names=frozenset({"custom_dispatch"}))
+    assert "getWeather" not in restricted.clean_value(calls[1])
+    assert "custom_dispatch" in restricted.clean_value({"type": "tool", "name": "custom_dispatch"})
+
+
+@pytest.mark.parametrize("policy", ["", "phi_tool_names: []", "strict: true", "personal:\n  observations.name: PERSON"])
+def test_standalone_observations_require_real_columns_and_owner_permission(tmp_path, monkeypatch, policy):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(phitext, "available", lambda: True)
+    monkeypatch.setattr(phitext, "load_finder", lambda: Marks(SPAN="PERSON", confidential="PERSON"))
+    with duckdb.connect("events.duckdb") as con:
+        con.execute("CREATE TABLE observations(trace_id VARCHAR, type VARCHAR, name VARCHAR, input VARCHAR, output VARCHAR)")
+        con.execute("""INSERT INTO observations VALUES
+            ('visit-a','SPAN','list_invoices','{"api_key":"synthetic-private-value"}',NULL),
+            ('visit-b','TOOL','search_records',NULL,NULL),
+            ('visit-c','GENERATION','chat',NULL,NULL),
+            ('visit-d','PERSON','list_invoices',NULL,NULL),
+            ('visit-e','SPAN','check_private_123456',NULL,NULL),
+            ('visit-f','SPAN','get_user@example.org',NULL,NULL),
+            ('visit-g','SPAN','get_customer_secret',NULL,NULL)""")
+        con.execute("CREATE TABLE people AS SELECT * FROM observations")
+    (tmp_path / "config.yaml").write_text('phi: safe_harbor\ndetect: "off"\nrefresh_minutes: 0\n' + policy + '\n')
+    gateway = build_gateway(parse_args(["--duckdb", "events.duckdb", "--config", "config.yaml"]), value_hints=False)
+    try:
+        report = json.loads(gateway.schema(protection=True))
+        assert report["trace_labels"] == ("restricted" if policy in ("phi_tool_names: []", "strict: true") else "operational")
+        catalog = json.loads(gateway.schema(catalog=True))
+        assert ("stand-in:operational-labels" in json.dumps(catalog)) == (not policy)
+        text = gateway.run_query("SELECT * FROM observations")
+        for label in ("list_invoices", "search_records", "chat"):
+            assert text.count(label) == (0 if policy else 1)
+        if not policy:
+            assert "| SPAN | list_invoices |" in text
+        assert all(value not in text for value in ("synthetic-private-value", "private_123456", "example.org",
+                                                   "get_customer_secret", "visit-a"))
+        assert "list_invoices" not in gateway.run_query("SELECT type, name FROM people")
+        assert "list_invoices" not in gateway.run_query("SELECT type, name AS name FROM observations")
+    finally:
+        _close(gateway, drain_workers=True)

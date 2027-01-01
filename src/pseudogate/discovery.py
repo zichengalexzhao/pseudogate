@@ -8,7 +8,7 @@ import json
 import re
 from typing import TYPE_CHECKING
 
-from . import parts, phi
+from . import parts, phi, trace_labels
 from .catalog import Column
 from .detect import is_json_type, is_text_type
 
@@ -95,7 +95,11 @@ def _protection(gateway, index, fields, sources):
         steps.append("Ask the owner to install the PHI extra to clean withheld text.")
     if sources["withheld"]:
         steps.append("Ask the owner to review withheld fields.")
-    return summary, dict(access=dict(access), modes=dict(modes), stored_selectable=raw,
+    trace_policy = "inactive"
+    if gateway.phi and gateway.phi_cleaner:
+        allowed = getattr(gateway.phi_cleaner, "tool_names", None)
+        trace_policy = "operational" if allowed is None else "owner-list" if allowed else "restricted"
+    return summary, dict(trace_labels=trace_policy, access=dict(access), modes=dict(modes), stored_selectable=raw,
                          strict_configured=gateway.strict, free_text_configured=gateway.clean_text_configured,
                          global_cleaning="ignored-phi" if gateway.phi and gateway.clean_text_configured
                          else "enabled" if gateway.cleaner and not gateway.phi else "off",
@@ -134,9 +138,12 @@ def page(gateway: Gateway, offset: int = 0, version: str = "", *, scope: str = "
     for number, (table, columns) in enumerate(selected):
         start = len(fields)
         pending = table.display_name in waiting
+        observation = getattr(gateway.phi, "trace_labels", False) and trace_labels.observation_columns(table)
         primary = all(visible(c) for c in table.columns if c.primary)
         for c in columns:
             row = [number, c.name, _type(c.type), _mode(gateway, c, pending)]
+            if observation and c.name == "name" and row[3] == "stand-in":
+                row[3] = "stand-in:operational-labels"
             if row[3] == "cleaned" and c.detected == "json-keys":
                 sources["json_keys"] += 1
             origins.append((c.labelled, c.detected) if visible(c) else None)
