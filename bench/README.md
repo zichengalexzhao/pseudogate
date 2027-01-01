@@ -347,3 +347,38 @@ link count, raw same-path link ceiling and unique replacement floor. A unique
 replacement means one nonempty changed value at all corresponding paths
 without collisions in that family. This does not establish opacity, detect
 every partial exposure or prove ordering semantics.
+
+### Default PHI comparison with the broader operational measure
+
+The independent review expanded the retrospective source annotations to
+include all fixed JSON keys and generated workflow paths. These use the
+same exact path and whole-leaf rule as the narrower measure. The original
+scorer at `f866c1a`, the pre-change manifest and both fixture digests were
+held fixed. Neither arm enabled public tool names. The acceptance rule
+is strictly `20 * lost < operational` separately in each family and sample.
+
+| Family | Pinned 200, before → after | Second 50, before → after | Result |
+| --- | ---: | ---: | --- |
+| LangChain | 2,750 → 1,950 of 33,650 | 715 → 507 of 8,749 | Miss |
+| LangGraph | 3,700 → 0 of 61,850 | 962 → 0 of 16,081 | Pass |
+| Langfuse | 5,950 → 2,550 of 33,200 | 1,428 → 612 of 7,968 | Miss |
+| Note metadata | 0 → 0 of 754 | 0 → 0 of 190 | Pass |
+
+The largest remaining losses are tool names and observation labels.
+They remain protected under the default policy. The separate approved
+tool experiment above cannot substitute for a default pass.
+The historical full-run metric changed from 204,012 to 197,294 of
+419,811 and from 52,552 to 50,878 of 106,565 on the second sample.
+The narrow score stayed at 4,500 of 96,204 and 1,119 of 24,681.
+Planted exact trace matches stayed at zero. The new replies still
+flagged 1,948 and 457 possible fragments respectively. Shared words and
+digits in generated replacements require review.
+
+There were 851 repeated links and 550 singletons on the pinned set.
+The second sample had 220 repeated links and 139 singletons. No split,
+same-family collision or replacement equal to a source link was observed
+in the replay. The selected diagnostic phrase probe still lost 81 of
+20,338 characters and 21 of 4,971. It has no LangGraph denominator.
+Binary cells (600 and 156) are outside these character measures. Clinical
+note metadata covers only the note type. These results do not establish
+general note quality or protection on other sources.

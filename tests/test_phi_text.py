@@ -1403,3 +1403,50 @@ def test_fake_ip_does_not_repeat_the_original_as_a_prefix(monkeypatch):
     picks = iter(["192.0.2.101", "203.0.113.22"])
     monkeypatch.setitem(phitext.SHAPES, "IP", lambda rng, wide: next(picks))
     assert fakes().for_value("IP", "192.0.2.10") == "203.0.113.22"
+
+
+def test_pull_marker_does_not_exempt_dynamic_nodes_or_overlapping_spans():
+    masked = cleaner(Marks(pregel="ID", Meadowcroft="PERSON"))
+    assert masked.clean_value("~__pregel_pull, queue") == "~__pregel_pull, queue"
+    reply = masked.clean_value("~__pregel_pull, Meadowcroft")
+    assert reply.startswith("~__pregel_pull, ") and "Meadowcroft" not in reply
+    assert "pregel" not in masked.clean_value("~__pregel_other, queue")
+    assert "pregel" not in masked.clean_value("pregel")
+    assert phitext.spans_in("~__pregel_pull, flag", [phitext.Span(3, 20, "SECRET")])
+
+
+def test_trace_location_keys_and_session_start_never_approve_their_values():
+    fields = dict(street="Meadowcroft", city="Elderton", zip="48219",
+                  url="https://example.org/patient/123", session_start="2025-02-17T16:43:22")
+    finder = Marks(session_start="ID", Meadowcroft="PERSON", Elderton="CITY",
+                   **{"48219": "ID", "session_start_Meadowcroft": "SECRET"})
+    masked = cleaner(finder)
+    payload = dict(fields, session_start_Meadowcroft="Meadowcroft")
+    for raw in (payload, json.dumps(payload), {"arguments": json.dumps(payload)}):
+        result = masked.clean_value(raw)
+        if isinstance(result, str):
+            result = json.loads(result)
+        if isinstance(result, dict) and "arguments" in result:
+            result = result["arguments"]
+        if isinstance(result, str):
+            result = json.loads(result)
+        assert fields.keys() <= result.keys()
+        rendered = json.dumps(result)
+        assert not any(v in rendered for v in (*fields.values(), "16:43", "02-17", "example.org"))
+        assert "session_start_Meadowcroft" not in result
+
+
+def test_fixed_envelopes_keep_the_whole_field_protection():
+    clean = cleaner(Marks())
+    address = {"city": "Elderton", "street": "3718 Cobalt Lane", "zip": "80216"}
+    photo = {"url": "https://example.org/a-private-image"}
+    data = {"address": address, "image_url": photo}
+    wire = json.loads(clean.clean_value(json.dumps(data)))
+    assert wire["address"] == dict.fromkeys(address)
+    assert set(wire["image_url"]) == {"url"}
+    assert wire["image_url"]["url"] and "private-image" not in json.dumps(wire)
+    assert json.loads(clean.clean_value(json.dumps(data))) == wire
+    unexpected = {"address": {**address, "Elderton": "private"}, "image_url": {**photo, "Elderton": "secret"}}
+    reply = json.loads(clean.clean_value(json.dumps(unexpected)))
+    assert reply["address"] is None and not isinstance(reply["image_url"], dict)
+    assert all(word not in json.dumps(reply) for word in ["Elderton", "Cobalt", "80216", "private-image"])

@@ -417,6 +417,11 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     spans = list(found) + field_spans(text, found) + code_spans(text) + date_spans(text) + year_spans(text) + age_spans(text)
     # A model may identify only a host or a piece of a URL path.
     spans.extend(Span(*m.span(), "URL") for m in WEB_LINK.finditer(text))
+    # LangGraph pull paths start with a literal protocol marker. A model
+    # sometimes tags just "pregel" as an ID. Preserve only that exact word,
+    # never a span overlapping the node name or any other path component.
+    if text.startswith("~__pregel_pull, "):
+        spans = [s for s in spans if (s.start, s.end) != (3, 9)]
     return _join_names(text, _merge(outside_tokens(spans, text)))
 
 
@@ -493,7 +498,7 @@ _TRACE_KEYS = frozenset("""
     input output data text name id message messages metadata artifact
     channel_values channel_versions versions_seen updated_channels parents step source
     date_of_birth patient_name plan_member_id portal_url last_visit client_ip user_email
-    trace_id session_id request_id span_id parent_id start_time end_time
+    trace_id session_id request_id span_id parent_id start_time end_time session_start
 """.split())
 
 
@@ -674,7 +679,17 @@ class Cleaner:
 
         def keyed(key, value):
             change = _key_change(key, value)
-            return WALK_ON if change is None else self._keyed(change, value, mark)
+            if change is None:
+                return WALK_ON
+            protected = self._keyed(change, value, mark)
+            # Reconstruct only fixed envelopes after applying the whole-field
+            # rule. Never copy values or dynamic keys out of a protected object.
+            if isinstance(value, dict):
+                if key == "address" and value.keys() == {"street", "city", "zip"} and change[0] == REMOVED:
+                    return {"street": None, "city": None, "zip": None}
+                if key == "image_url" and value.keys() == {"url"} and change == (FAKE, "URL"):
+                    return {"url": protected}
+            return protected
 
         return walk(
             cell, replace, keyed, every_key=True, keep_key=_field_key, keep_field=self._trace_field,

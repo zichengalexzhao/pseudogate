@@ -1628,7 +1628,10 @@ For tool traces in PHI mode, owners can list exact public tool names in
 `phi_tool_names: [check_slot, book_visit]`. Only list names safe for all users.
 This applies to JSON tool and tool_name values and name fields on tool call
 objects with arguments or a tool type. It never makes the arguments public.
-Recognized trace keys and fixed call status words stay readable. Other keys,
+Recognized trace keys and fixed call status words stay readable.
+A JSON address with exactly street, city and zip keeps those keys with null
+values. An image_url object with only a url key keeps that key around the
+existing stand-in. Workflow node names still go through text cleaning. Other keys,
 free text and error details can still change. No tool names are listed by default.
 Cleaned text protects HTTP and HTTPS links including their paths. PHI mode
 also removes a clock time following a date, including the next table cell.
