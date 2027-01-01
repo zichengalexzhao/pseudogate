@@ -6,6 +6,8 @@ name: phi-bench
 on:
   pull_request:
     paths:
+      - src/pseudogate/gateway.py
+      - src/pseudogate/config.py
       - src/pseudogate/inspection.py
       - src/pseudogate/freetext.py
       - src/pseudogate/phitext.py
@@ -35,7 +37,8 @@ jobs:
           uv sync --extra phi
           uv run python -m bench.phi --systems phi --baseline bench/phi/phi-ceiling.json --out bench-results-phi
       - name: Gate both frozen trace samples by family
-        run: uv run --extra phi python -m bench.phi.operational
+        shell: bash
+        run: uv run --extra phi python -m bench.phi.operational | tee bench-results-phi/operational.log
       - name: Verify protected tool traces and diagnostic context
         run: uv run --extra phi python -m bench.phi.trace_utility
       - name: Check mixed-sensitive retries under both label policies

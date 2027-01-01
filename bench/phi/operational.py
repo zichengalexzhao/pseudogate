@@ -9,6 +9,8 @@ import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from pseudogate.audit import Entry
+from pseudogate.gateway import GatewayError
 from pseudogate.cli import build_gateway, parse_args
 from pseudogate.fakes import Fakes
 
@@ -94,20 +96,12 @@ def check(folder, policy, seed, count, digest):
     config = folder / "phi.yaml"
     public = "".join(f"  - {table}.bench_row\n" for table in dataset.tables)
     limit = max(map(len, dataset.tables.values()))
-    config.write_text(f'detect: "off"\nmax_rows: {limit}\npublic:\n{public}')
-    gateway = build_gateway(parse_args(["--duckdb", str(database), "--config", str(config), "--phi"]))
-    replies = {}
-    try:
-        if gateway.phi_cleaner is None:
-            raise RuntimeError("Install the phi extra")
-        gateway.phi.fakes = gateway.phi_cleaner.fakes = Fakes(gateway.key, random.Random(int(seed)))
-        for table, rows in dataset.tables.items():
-            result = gateway.query(f"SELECT * FROM {table} ORDER BY bench_row", "phi-bench")
-            if result.truncated or [r[0] for r in result.rows] != sorted(r[0] for r in rows):
-                raise ValueError("Missing, extra or reordered events")
-            replies[table] = {r[0]: r for r in result.rows}
-    finally:
-        gateway.backend.close()
+    replies, monitor = query_tables(database, config, public, limit, dataset, seed, block=False)
+    _, blocking = query_tables(database, config, public, limit, dataset, seed, block=True)
+    for table, observation in monitor.items():
+        if observation["status"] != blocking[table]["status"]:
+            raise ValueError("Inspection differed between policies")
+    print(seed, json.dumps(dict(monitor=monitor, block=blocking), sort_keys=True))
     if sum(run.score(dataset, replies).leaked.values()):
         raise ValueError("Exact planted label match")
     groups = measure(dataset, replies, policy)
@@ -115,8 +109,51 @@ def check(folder, policy, seed, count, digest):
     validate(groups, count)
 
 
+def query_tables(database, config, public, limit, dataset, seed, *, block):
+    """One fresh gateway per policy. Status comes from the live query before serialization."""
+    families = {table: case.group for case in dataset.cases for table, _ in case.rows}
+    stats = {}
+    config.write_text(f'block_sensitive_output: {str(block).lower()}\ndetect: "off"\nmax_rows: {limit}\npublic:\n{public}')
+    gateway = build_gateway(parse_args(["--duckdb", str(database), "--config", str(config), "--phi"]))
+    replies = {}
+    try:
+        if gateway.phi_cleaner is None:
+            raise RuntimeError("Install the phi extra")
+        gateway.phi.fakes = gateway.phi_cleaner.fakes = Fakes(gateway.key, random.Random(int(seed)))
+        for table, rows in dataset.tables.items():
+            counts = stats[table] = dict(family=families[table], withheld=0, controls=1, control_withheld=0)
+            for control in (False, True):
+                sql = f"SELECT COUNT(*) FROM {table}" if control else f"SELECT * FROM {table} ORDER BY bench_row"
+                entry = Entry("phi-bench", sql, phi=True)
+                try:
+                    result = gateway.query(sql, entry.tool, entry=entry)
+                except GatewayError as exc:
+                    if not block or exc.reason != "output-inspection" or entry.outcome != "withheld":
+                        raise
+                    counts["control_withheld" if control else "withheld"] += 1
+                    result = None
+                if entry.inspection not in {"no-match", "possible-match", "incomplete"}:
+                    raise ValueError("Missing or failed live inspection")
+                if (result is None) != (block and entry.inspection != "no-match"):
+                    raise ValueError("Output policy did not match inspection")
+                if control:
+                    if result is None or entry.inspection != "no-match" or result.rows != [(len(rows),)]:
+                        raise ValueError("Safe count flagged, withheld or incorrect")
+                    continue
+                counts["status"] = entry.inspection
+                if result is not None:
+                    if result.truncated or [r[0] for r in result.rows] != sorted(r[0] for r in rows):
+                        raise ValueError("Missing, extra or reordered events")
+                    replies[table] = {r[0]: r for r in result.rows}
+    finally:
+        gateway.backend.close()
+    return replies, stats
+
+
 if __name__ == "__main__":
     policy = manifest()
+    print("Scorer SHA-256", {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+                             for name in ("operational.py", "score.py", "run.py", "manifest-v1.json")})
     for seed, (count, digest) in policy["fixtures"].items():
         with tempfile.TemporaryDirectory() as folder:
             check(Path(folder), policy, seed, count, digest)
