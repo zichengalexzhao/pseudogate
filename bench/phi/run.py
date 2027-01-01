@@ -20,7 +20,7 @@ from pseudogate.backends import Result
 
 from . import attribution, nemotron, traces
 from .kinds import KINDS
-from .score import Tally
+from .score import Tally, _json_container
 
 SETS = ("nemotron", "traces")
 SYSTEMS = ("none", "pseudogate", "presidio-all", "phi", "phi-tools")
@@ -253,16 +253,6 @@ class PresidioAll:
         return "".join(out)
 
 
-def _json_container(text: str):
-    if not text.lstrip().startswith(("{", "[")):
-        return None
-    try:
-        parsed = json.loads(text)
-    except ValueError:
-        return None
-    return parsed if isinstance(parsed, (dict, list)) else None
-
-
 def measure(database: Path, datasets: list[Dataset], systems: list[str], seed: int = traces.SEED) -> dict[str, dict[str, dict]]:
     """Each system's tallies, per set, from replies read through pseudogate's gateway."""
     results: dict[str, dict[str, dict]] = {}
@@ -405,15 +395,15 @@ def build_report(args: argparse.Namespace, datasets: list[Dataset], results: dic
         "kinds": KINDS,
         "oracle": ORACLE,
         "systems": {name: SYSTEM_NOTES[name] for name in args.systems},
-        "versions": _versions(),
+        "versions": versions(PACKAGES),
         "sets": about,
         "results": results,
     }
 
 
-def _versions() -> dict:
+def versions(packages) -> dict:
     found = {"python": platform.python_version(), "platform": platform.platform(terse=True)}
-    for package in PACKAGES:
+    for package in packages:
         try:
             found[package] = metadata.version(package)
         except metadata.PackageNotFoundError:

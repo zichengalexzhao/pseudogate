@@ -17,7 +17,7 @@ from __future__ import annotations
 import os
 import secrets
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -156,7 +156,7 @@ def _postgres(admin: str) -> Iterator[dict[str, Place]]:
     password = secrets.token_urlsafe(24)
     reader = sql.Identifier(READER)
     with psycopg.connect(admin, autocommit=True) as conn:
-        _drop_postgres(conn)
+        _drop_postgres(conn, PLACES.values(), READER)
         conn.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER PASSWORD {}").format(reader, password))
         for demo, schema in PLACES.items():
             conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
@@ -172,18 +172,18 @@ def _postgres(admin: str) -> Iterator[dict[str, Place]]:
         }
     finally:
         with psycopg.connect(admin, autocommit=True) as conn:
-            _drop_postgres(conn)
+            _drop_postgres(conn, PLACES.values(), READER)
 
 
-def _drop_postgres(conn) -> None:
+def _drop_postgres(conn, schemas: Iterable[str], reader: str) -> None:
     from psycopg import sql
 
-    for schema in PLACES.values():
+    for schema in schemas:
         conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
-    if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", [READER]).fetchone():
-        conn.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s", [READER])
-        conn.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(READER)))
-        conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(READER)))
+    if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", [reader]).fetchone():
+        conn.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s", [reader])
+        conn.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(reader)))
+        conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(reader)))
 
 
 class _MySQL(Direct):

@@ -22,10 +22,12 @@ from pathlib import Path
 
 import yaml
 
+from bench.phi.run import versions
+
 from . import bird
 from .classify import CHANGED, CLASSES, TITLES, AmbiguousPairing, Answer, Refusal, classify
-from .databases import VARIABLES, Place, _DuckDB, _Postgres
-from .run import _cell, _versions, answers_through
+from .databases import VARIABLES, Place, _DuckDB, _Postgres, _drop_postgres
+from .run import PACKAGES, _cell, answers_through
 
 DATABASES = ("duckdb", "postgres")
 BASELINE = Path(__file__).with_name("public-baseline.json")
@@ -158,7 +160,7 @@ def postgres(admin: str, package: Path) -> Iterator[Place]:
     reader = sql.Identifier(READER)
     logger.info("loading BIRD's PostgreSQL dump into %s", SCHEMA)
     with psycopg.connect(admin, autocommit=True) as conn:
-        _drop_postgres(conn)
+        _drop_postgres(conn, [SCHEMA], READER)
         conn.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER PASSWORD {}").format(reader, password))
         conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(SCHEMA)))
         for statement, data in bird.postgres_statements(bird.postgres_dump_lines(package), SCHEMA):
@@ -181,17 +183,7 @@ def postgres(admin: str, package: Path) -> Iterator[Place]:
         yield Place(["--postgres", dsn, "--schema", SCHEMA], lambda: _Postgres(dsn, SCHEMA))
     finally:
         with psycopg.connect(admin, autocommit=True) as conn:
-            _drop_postgres(conn)
-
-
-def _drop_postgres(conn) -> None:
-    from psycopg import sql
-
-    conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(SCHEMA)))
-    if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", [READER]).fetchone():
-        conn.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s", [READER])
-        conn.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(READER)))
-        conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(READER)))
+            _drop_postgres(conn, [SCHEMA], READER)
 
 
 def forms(question: bird.Question, database: str) -> list[tuple[str, str]]:
@@ -330,7 +322,7 @@ def build_report(questions: list[bird.Question], measured: dict[str, dict]) -> d
         },
         "settings": {"max_rows": MAX_ROWS, "query_timeout": QUERY_TIMEOUT, "rows_compared": "as a multiset"},
         "classes": STATUS_TITLES,
-        "versions": _versions(),
+        "versions": versions(PACKAGES),
         "databases": databases,
     }
 

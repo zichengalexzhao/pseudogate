@@ -383,3 +383,31 @@ def test_residence_controls_reject_fragments_even_in_other_records_and_identity_
     ):
         with pytest.raises(ValueError):
             residence.verify([(0, note, details), *rows[1:]])
+
+
+def test_shared_download_cache_checks_before_replacing(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import urllib.request
+
+    from bench.phi.nemotron import fetch
+
+    payload = b"synthetic benchmark fixture"
+    digest = hashlib.sha256(payload).hexdigest()
+    path = tmp_path / "cache" / "fixture"
+    calls = []
+
+    def download(url, timeout):
+        calls.append(url)
+        return io.BytesIO(payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", download)
+    for _ in range(2):
+        assert fetch("fixture", digest, path).read_bytes() == payload
+    assert calls == ["fixture"]
+    path.write_bytes(b"stale")
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        fetch("fixture", "0" * 64, path)
+    assert path.read_bytes() == b"stale"
+    assert list(path.parent.iterdir()) == [path]
+    assert fetch("fixture", digest, path).read_bytes() == payload
