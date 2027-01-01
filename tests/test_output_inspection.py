@@ -147,3 +147,47 @@ def test_gate_requires_each_family_strictly_below_five_percent():
     del groups["note"]
     with pytest.raises(ValueError, match="coverage"):
         validate(groups, 200)
+
+
+@pytest.mark.parametrize("engine", ["duckdb", "sqlite"])
+@pytest.mark.parametrize("block", [False, True])
+def test_terminal_paired_controls(tmp_path, engine, block, monkeypatch):
+    """Synthetic detector misses alongside safe controls, all on the same connection."""
+    import io
+    import sqlite3
+    from contextlib import closing
+
+    cases = [
+        ("Retorno a tienda@example.org", "Retorno a tienda"),
+        ("Callback (213) 555-0128", "Callback queued at 09:15"),
+        ("Tax identifier 000-11-2222", "Refund USD 123.40"),
+        ("連絡先：patient＠example.org", "診療予約：2027-01-05"),
+        (json.dumps({"events": [{"response": r'{"who":"user\u0040example.org"}'}]}),
+         json.dumps({"events": [{"response": '{"status":503}'}]})),
+        (json.dumps({"access_token": "synthetic-only"}), json.dumps({"status": "expired"})),
+    ]
+    path = tmp_path / ("control." + engine)
+    connect = duckdb.connect if engine == "duckdb" else sqlite3.connect
+    rows = [(i, value) for i, value in enumerate(v for pair in cases for v in pair)]
+    with closing(connect(str(path))) as con:
+        con.execute("CREATE TABLE events(seq INTEGER, title VARCHAR)")
+        con.executemany("INSERT INTO events VALUES (?, ?)", rows)
+        con.commit()
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    config = tmp_path / "control.yaml"
+    config.write_text(f'detect: "off"\nblock_sensitive_output: {str(block).lower()}\n')
+    queries = (dict(op="query", sql=f"SELECT title FROM events WHERE seq={i}") for i, _ in rows)
+    requests = io.StringIO("".join(json.dumps(q) + "\n" for q in queries))
+    out = io.StringIO()
+    args = ["session", "--" + engine, str(path), "--config", str(config)]
+    assert not agent_cli.run(args, requests, out)
+    catalog, *results = map(json.loads, out.getvalue().splitlines())
+    assert catalog["ok"] and len(results) == len(rows)
+    for i, (flagged, safe) in enumerate(cases):
+        first, second = results[i * 2:i * 2 + 2]
+        if block:
+            assert not first["ok"] and first["error"]["code"] == "output-inspection"
+            assert "rows" not in first and flagged not in json.dumps(first, ensure_ascii=False)
+        else:
+            assert first["inspection"] == "possible-match" and first["rows"] == [[flagged]]
+        assert second["inspection"] == "no-match" and second["rows"] == [[safe]]
