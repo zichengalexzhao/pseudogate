@@ -50,6 +50,7 @@ def test_pin_is_not_ahead_of_the_project_version():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     as_tuple = lambda v: tuple(int(n) for n in v.split("."))
     assert as_tuple(pinned_version()) <= as_tuple(project)
+    assert tomllib.loads((PLUGIN / "pyproject.toml").read_text())["project"]["version"] == pinned_version()
 
 
 @pytest.mark.parametrize(
@@ -64,8 +65,8 @@ def test_pin_is_not_ahead_of_the_project_version():
 )
 def test_every_manifest_names_the_pinned_release(path):
     data = load(path)
-    version = data["plugins"][0]["version"] if "plugins" in data else data["version"]
-    assert version == pinned_version()
+    entries = data.get("plugins", [data])
+    assert entries and all(entry["version"] == pinned_version() for entry in entries)
 
 
 def test_claude_plugin_starts_the_locked_server_and_keeps_secrets_in_secret_settings():
