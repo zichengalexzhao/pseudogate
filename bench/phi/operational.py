@@ -107,6 +107,9 @@ def check(folder, policy, seed, count, digest):
     groups = measure(dataset, replies, policy)
     print(seed, json.dumps(groups, sort_keys=True))
     validate(groups, count)
+    # Preserve the monitor score even if a newly detected signal needs review.
+    if any(item["status"] != "no-match" for item in monitor.values()):
+        raise ValueError("Review new inspection warnings or incomplete projections on the frozen fixtures")
 
 
 def query_tables(database, config, public, limit, dataset, seed, *, block):
@@ -117,6 +120,8 @@ def query_tables(database, config, public, limit, dataset, seed, *, block):
     gateway = build_gateway(parse_args(["--duckdb", str(database), "--config", str(config), "--phi"]))
     replies = {}
     try:
+        if gateway.block_sensitive_output is not block:
+            raise ValueError("Gateway did not activate the requested inspection policy")
         if gateway.phi_cleaner is None:
             raise RuntimeError("Install the phi extra")
         gateway.phi.fakes = gateway.phi_cleaner.fakes = Fakes(gateway.key, random.Random(int(seed)))

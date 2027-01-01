@@ -24,8 +24,11 @@ generator. It reads each table once in monitor mode and again with owner
 blocking enabled. A fresh audit entry captures each live inspection status
 before stand-in provenance is lost on the wire. The CI report gives the
 family and table, status of the full projection, actual withholding and
-control counts. A missing status, a mismatch between modes or a flagged,
-withheld or incorrect count fails the run. Each control is a separate
+control counts. The run checks that the requested policy was activated. Missing statuses,
+mode mismatches and flagged, withheld or incorrect counts fail the run.
+A new warning or incomplete full projection also requires review after
+the monitor score is recorded. Keep valid detections even when they
+interrupt this benchmark. Each control is a separate
 `COUNT(*)` on the same table. These controls exercise safe aggregates only.
 A warning on a full projection needs adjudication. It cannot be interpreted
 as a confirmed disclosure or as a false positive on the basis of this check.
