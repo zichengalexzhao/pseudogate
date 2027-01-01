@@ -5,6 +5,8 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+- In PHI text, protect ambiguous residence names and keep four missing-name
+  markers from turning into invented contacts under the name field rule.
 - Inspect outgoing query and sample results independently of the text cleaner.
   Warn by default and allow owners to withhold flagged or incomplete results
   with `block_sensitive_output: true`.

@@ -170,12 +170,16 @@ leaves more raw than that, or when the set differs from the baseline's.
 `bench/phi/phi-ceiling.json` does the same for the `phi` system: no more raw than its counts
 on the Nemotron-PII records, and none on the made-up traces.
 
-The `phi` system leaves 45 of 6,143 identifiers raw on the Nemotron-PII records and 0 of 6,002
-on the made-up traces. Of the 45, 7 are `date` labels that are years alone, which PHI mode
-keeps as Safe Harbor allows and the bench counts as raw; 35 are labels that are not
-identifiers in the text, such as `Date of Service`, `Dr.`, `[Insert Date]` and six blank
-strings; 3 are `city` labels the finder left: `New York`, which the model reads as the state,
-and two rooms, `Medical Clinic` and `Nurse's Office`.
+The `phi` system has 44 of 6,143 exact label matches on the Nemotron-PII records and 0 of 6,002
+on the synthetic traces. Seven are standalone years. Two are facility areas
+labeled as cities. The remaining 35 include titles, headings, placeholders,
+durations and a substring. The previous score of 45 included an ambiguous
+residence labeled as a city. PHI now removes that location. Other alphanumeric
+loss fell from 2,405 to 2,398 of 429,466 overall, including a tradeoff. Restoring
+three missing-name markers recovered 29 characters. The conservative rule
+removed 22 characters across two unqualified residences labeled as states.
+The second sample recovered nine characters from one missing-name marker. See [the additional trace checks](phi/README.md).
+Exact matches and partial exposures require separate review.
 
 The `phi-bench` workflow runs the bench against the baseline, and the `phi` system against its
 ceiling, on pull requests that change the finder code (`src/pseudogate/freetext.py`,

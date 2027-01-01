@@ -365,3 +365,21 @@ def test_family_loss_cannot_be_offset_by_another_family_or_a_changed_denominator
     families["two"].update(approved_changed=0, approved=51)
     assert len(regressions(expected, families)) == 4
     assert regressions(expected, {})
+
+
+def test_residence_controls_reject_fragments_even_in_other_records_and_identity_changes():
+    from bench.phi import residence
+
+    notes = [text.replace("New York", "").replace("Albany", "").replace("Cedar Rapids", "")
+             for text in residence.NOTES]
+    notes[8] = notes[8].replace("Port Arthur", "").replace("Sylvia Brookstone", "alias")
+    rows = [(i, note, json.dumps({"phone": f"alias{i % 2}"})) for i, note in enumerate(notes)]
+    assert residence.verify(rows)["notes"] == 9
+    for note, details in (
+        (notes[0] + " 555.9468", rows[0][2]),
+        (notes[0] + " York", rows[0][2]),
+        (notes[0], json.dumps({"phone": "alias1"})),
+        ("", rows[0][2]),
+    ):
+        with pytest.raises(ValueError):
+            residence.verify([(0, note, details), *rows[1:]])
