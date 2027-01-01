@@ -293,3 +293,20 @@ def test_explicit_protection_in_structured_agent_sessions(engine, monkeypatch):
     reply["rows"][0][1] += "partial"
     with pytest.raises(ValueError, match="Protected value"):
         verify(key, "\n".join([catalog, json.dumps(reply), aggregate]))
+
+
+def test_fragment_overlap_is_reported_only_with_source_spans():
+    original = "West clinic saw Westfield"
+    case = run.Case("record", (("A", "Westfield"),), [("clinic", 0)], {("clinic", 0, 0): ((16, 25),)})
+    dataset = run.Dataset("clinic", {"clinic": [(0, original)]}, {}, [case], {})
+
+    def audit(reply):
+        return run.score(dataset, {"clinic": {0: (0, reply)}}).result()["exposure"]["labels"]
+
+    ambiguous = audit("West clinic saw [X]")
+    assert ambiguous["fragment"] == ambiguous["fragment_in_background"] == 1
+    partial = audit("West clinic saw [X]field")
+    assert partial["fragment_checked"] == 1 and partial["fragment_in_background"] == 0
+    case.spans.clear()
+    unknown = audit("West clinic saw [X]")
+    assert unknown["fragment"] == 1 and unknown["fragment_checked"] == 0

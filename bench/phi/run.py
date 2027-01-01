@@ -356,15 +356,22 @@ def score(dataset: Dataset, replies: dict[str, dict[int, tuple]]) -> Tally:
     tally = Tally()
     for case in dataset.cases:
         texts = [text for _, text in case.identifiers]
-        cells, source, annotated = [], [], []
+        cells, source, annotated, background = [], [], [], []
         for table, row in case.rows:
             before, after = stored[table][row][1:], replies[table][row][1:]
             cells += after
             source += before
             for column, (old, new) in enumerate(zip(before, after, strict=True)):
-                annotated.extend(old[a:b] for a, b in case.spans.get((table, row, column), ()))
-                tally.cell(old, new, texts, case.spans.get((table, row, column), ()))
-        exact = tally.exposure.record(case.identifiers, source, cells, annotated)
+                spans = case.spans.get((table, row, column), ())
+                if case.spans and isinstance(old, str):
+                    masked = list(old)
+                    for a, b in spans:
+                        annotated.append(old[a:b])
+                        masked[a:b] = "*" * (b - a)
+                    background.append("".join(masked))
+                tally.cell(old, new, texts, spans)
+        exact = tally.exposure.record(case.identifiers, source, cells, annotated,
+                                      background if case.spans else None)
         for (kind, text), raw in zip(case.identifiers, exact, strict=True):
             tally.identifier(kind, text, case.group, raw)
     return tally
@@ -497,6 +504,10 @@ def render_markdown(report: dict) -> str:
         ):
             lines.append(f"| {title} | | " + " | ".join(
                 f"{a[section][key]:,} of {a[section]['total']:,}" for a in audits) + " |")
+        if any(a["labels"]["fragment_checked"] for a in audits):
+            lines.append("| All matched fragments also outside spans | | " + " | ".join(
+                f"{a['labels']['fragment_in_background']:,} of {a['labels']['fragment_checked']:,}"
+                if a["labels"]["fragment_checked"] else "–" for a in audits) + " |")
         lines.append(
             "| Other letters and digits removed | | "
             + " | ".join(f"{r['removed_not_identifier_chars']:,} of {r['not_identifier_chars']:,} ({100 * (r['removed_not_identifier_share'] or 0):.1f}%)" for r in totals)

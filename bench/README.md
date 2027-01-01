@@ -128,7 +128,10 @@ rest of a cell with `substr`, which in PHI mode cuts a piece from the cleaned ce
   words, years and accidental matches can raise flags. Shorter fragments,
   encoding changes and split values can escape this screen. Review flags
   before interpreting them as exposures. The existing baseline gate uses
-  exact matches only.
+  exact matches only. For records with annotated spans, the report also
+  counts labels where every matching four-character sequence occurs outside
+  those spans in the source. These ambiguous matches stay in the total.
+  Traces have no span offsets and skip this comparison.
 - **Coverage.** The JSON report includes per-kind label counts, records
   with any match, Wilson intervals, source mismatches and annotation span
   disagreements. One record may have multiple match types. The JSON

@@ -172,7 +172,8 @@ def _summary(counts):
     n = counts["total"]
     hits = counts["raw"] + counts["reformatted"] + counts["fragment"]
     return {key: counts[key] for key in ("total", "raw", "reformatted", "fragment", "short",
-                                         "blank", "missing_from_source", "span_mismatch")} | {
+                                         "blank", "missing_from_source", "span_mismatch",
+                                         "fragment_checked", "fragment_in_background")} | {
         "flagged": hits,
         "flagged_share": hits / n if n else None,
         "flagged_wilson95": wilson(hits, n),
@@ -185,11 +186,13 @@ class Exposure:
         self.kinds = defaultdict(Counter)
         self.records = Counter()
 
-    def record(self, labels, source, reply, annotated=()):
+    def record(self, labels, source, reply, annotated=(), background=None):
         """One call per record. Return exact-match decisions for the legacy gate."""
         values = list(_values(reply))
         fragments = {part for value in values for part in _pieces(value)}
         compact = ["".join(_runs(value)) for value in values]
+        outside = ({part for value in background for part in _pieces(value)}
+                   if background is not None else None)
         decisions = []
         flags = set()
         for index, (kind, text) in enumerate(labels):
@@ -207,8 +210,12 @@ class Exposure:
                 marks.add("blank")
             elif len(key) >= WIDTH and any(key in value for value in compact):
                 marks.add("reformatted")
-            elif fragments.intersection(_pieces(text)):
+            elif matches := fragments.intersection(_pieces(text)):
                 marks.add("fragment")
+                if outside is not None:
+                    marks.add("fragment_checked")
+                    if matches <= outside:
+                        marks.add("fragment_in_background")
             elif not any(len(run) >= WIDTH for run in _runs(text)):
                 marks.add("short")
             self.counts.update(marks)
