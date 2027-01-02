@@ -5,11 +5,18 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2027-01-02
+
+### Agent protection and inspection
+
 - Protect date-like medical record numbers in PHI text and recognize additional
   patient name fields in Arabic, Hindi, Greek, Thai, Russian and Hebrew.
   Coverage depends on the field and phrasing.
 
-- Add a 60-second demo to the README and label features coming in 0.9.0.
+- Keep recognized organization suffixes with their company alias in clinical
+  headings. New numeric aliases retry when they contain a recognized ZIP
+  from the same note.
+- Add a 60-second demo to the README.
 
 - In PHI text, protect ambiguous residence names and keep four missing-name
   markers from turning into invented contacts under the name field rule.
@@ -30,6 +37,14 @@ All notable changes to pseudogate are listed here. The format follows
 - Protect entire web links, additional labeled numbers and adjacent date/time
   fields. Keep trace structure and recognized operational labels in PHI mode.
   Owners can restrict labels with `phi_tool_names` or turn them off with an empty list.
+
+### Limitations
+
+Text cleaning and output inspection can miss identifiers. New wording needs
+validation, and dates can retain years or relative time information. The
+PHI cleaner can remove useful context such as weekdays. See the
+[benchmark report](https://github.com/zichengalexzhao/pseudogate/blob/v0.9.0/bench/README.md)
+for the measured outcomes and remaining limits.
 
 ## [0.8.0] - 2026-12-31
 
