@@ -598,6 +598,50 @@ The live run had 1,939 and 466 possible trace fragment matches and
 1,539 and 283 possible health fragment matches. By output path, 665 and
 135 newly matching four-character
 trace pieces and 28 and two health pieces all disappeared when tracked
-stand-ins were excluded. The earlier fragment cases remain unadjudicated.
+stand-ins were excluded. The next section covers the subsequent review.
 Replaying the original model spans on bf1c033 reproduced both live sets
 byte for byte, including copies with tracked stand-ins removed.
+
+### 0.9.0 candidate fragment review
+
+We reviewed the earlier four-character flags across both samples, including
+the eight additional normalized matches in health records. A flag counts a
+label with a matching piece anywhere in the same record or trace. It can
+come from another column, a generated alias or a fixed word. For each case
+we compared the original reply with a copy excluding tracked replacements,
+then examined surviving pieces against the source and the surrounding
+field. This is a screen for possible disclosure, not a recall estimate.
+
+- In health record 551 the company alias left the word “Health” from the
+  annotated name. We extended detected company names to cover selected
+  trailing terms. This also joined “Medical Group” to a company name in
+  three clinical notes and one in the second sample. A generic suffix
+  alone does not establish that someone could identify the organization.
+- “County” survived in a heading in record 933. The actual county name
+  was removed. Four-digit matches against record numbers in 852 and 934
+  came from dates of birth elsewhere. In trace messages, “case” remained
+  as a cue before the protected study code. Fixed labels such as
+  `patient_name` and `lookup_patient` also share pieces with identifiers.
+- For year-shaped matches without a direct source alignment we replayed
+  the cleaner with markers on years extracted from parseable dates.
+  Restoring the markers reproduced the original replies. The 48 and 17
+  unmatched health occurrences were accounted for by parsed dates.
+  Of 1,215 and 304 unmatched trace occurrences, 1,173 and 304 were
+  accounted for by dates. The other 42 occurred in cells containing the
+  age cutoff “1937 or earlier”. Occurrences repeat across calls and rows.
+  These checks do not establish that dates are safe in every context.
+
+| PHI measure | Pinned sample | Second draw |
+| --- | ---: | ---: |
+| Exact health matches | 44/6,143 | 7/1,264 |
+| Possible health fragments | 1,538 | 283 |
+| Exact trace matches | 0/6,002 | 0/1,491 |
+| Possible trace fragments | 1,939 | 467 |
+| Other health characters removed | 2,398/429,466 | 471/90,497 |
+| Other trace characters removed | 194,493/419,811 | 50,110/106,565 |
+| Designated operational characters lost | 0/129,454 | 0/32,988 |
+
+The additional 21 and seven removed characters in the historical trace
+measure are “Medical” in the affected notes. The designated operational
+measure covers note metadata only. Shorter fragments, unlabelled data,
+binary contents and new templates need separate evaluation.

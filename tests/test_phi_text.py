@@ -1649,3 +1649,13 @@ def test_company_suffix_does_not_consume_document_titles(title):
     made = cleaner(Marks(Northhaven="COMPANY"))
     assert made.clean_text(f"Northhaven {title}").endswith(" " + title)
     assert made.clean_text(title) == title
+
+
+def test_company_suffix_in_prose_and_ambiguous_heading():
+    made = cleaner(Marks(Westbridge="COMPANY"))
+    alias = made.fakes.for_value("COMPANY", "Westbridge Medical Group")
+    assert made.clean_text("Referred to Westbridge Medical Group, follow up soon.") == (
+        f"Referred to {alias}, follow up soon."
+    )
+    assert made.clean_text("Westbridge Health Plan Report").endswith(" Health Plan Report")
+    assert made.clean_text("Westbridge Health Records").endswith(" Health Records")
