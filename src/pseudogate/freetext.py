@@ -358,6 +358,15 @@ _CONTEXTUAL = re.compile(
 CLEANING_KINDS = frozenset(CLEANING_ENTITY_KINDS.values()) | frozenset(kind for kind, _ in _PATTERNS) | {"DATE", "ID"}
 
 
+# English entity recognition may miss a name directly after a full-width
+# label. Mask the entire field, including spaces and initials. Missing
+# markers receive no additional mask. Other detectors still run as usual.
+_NAME_FIELD = re.compile(
+    r"(?:担当者名?|氏名|お名前|患者名|姓名|联系人|聯絡人|患者姓名|负责人|負責人|성명|담당자|이름)"
+    r"[ \t　]*[:：=][ \t　]*(?P<name>[^。；;|｜、，\r\n]+)"
+)
+
+
 def contextual_spans(text: str, *, emails: Iterable[Span] = ()) -> list[tuple[tuple[int, int], Span]]:
     """Return each cue-and-value range and its value span, excluding cues inside recognized emails."""
     matches = list(_CONTEXTUAL.finditer(text))
@@ -947,6 +956,11 @@ class Cleaner:
             found.extend(self.detector._cleaning_spans(text))
         else:
             found.extend(_chunked_spans(text, self.detector.spans))
+        for match in _NAME_FIELD.finditer(text):
+            value = match["name"].rstrip()
+            if value and value.casefold() not in {"none", "null", "n/a", "なし", "未設定"}:
+                start = match.start("name")
+                found.append(Span(start, start + len(value), "PERSON"))
         contextual = contextual_spans(text, emails=(span for span in found if span.kind == "EMAIL"))
         if contextual:
             # A wide hit can sweep up a cue, as when an address recognizer treats an MRN as a ZIP.

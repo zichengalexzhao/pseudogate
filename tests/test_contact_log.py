@@ -205,10 +205,10 @@ def test_channel_versions_are_whole_opaque_identities():
     output = []
     for value in versions:
         spans = phitext.spans_in(value, [])
-        assert spans == [phitext.Span(0, len(value), "ID")]
+        assert spans == [phitext.Span(0, len(value), "VERSION")]
         output.append(cleaner._replace(value, spans))
     assert output[0] == output[2] != output[1]
-    assert all("." not in v for v in output)
+    assert all(v.isalpha() and len(v) >= 12 for v in output)
     assert phitext.spans_in("1.2.3", []) == []
 
 
@@ -235,3 +235,12 @@ def test_channel_identifier_respects_removal_and_leaves_ordinary_dotted_values_a
     ]
     assert phitext.spans_in("24.0.456", []) == []
     assert phitext.spans_in("Release " + scalar, []) != [phitext.Span(0, len(scalar), "ID")]
+
+
+@pytest.mark.parametrize("label", ["担当者", "氏名", "患者名", "姓名", "联系人", "성명", "담당자"])
+@pytest.mark.parametrize("value", ["Marlowe Whitaker", "山田 太郎", "王小明", "김민수", "S. Example"])
+def test_name_heading_protects_complete_values_without_english_name_detection(label, value):
+    cleaner = freetext.Cleaner(KEY, freetext.PatternDetector())
+    before = f"受付済。{label}：{value}。"
+    assert cleaner.clean_text(before) == f"受付済。{label}：{KEY.token('PERSON', value)}。"
+    assert cleaner.clean_text(f"{label}：none。") == f"{label}：none。"

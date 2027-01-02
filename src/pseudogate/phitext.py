@@ -456,7 +456,7 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     # them at dots can retain short numeric components or collapse aliases
     # for versions that share a counter. Only handle complete scalar values.
     if re.fullmatch(r"[0-9]{32}\.[0-9]+(?:\.[0-9]+)?", text):
-        kind = "REMOVE" if any(s.kind == "REMOVE" for s in found) else "ID"
+        kind = "REMOVE" if any(s.kind == "REMOVE" for s in found) else "VERSION"
         return [Span(0, len(text), kind)]
     if _is_short_code(text):
         return []
