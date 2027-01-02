@@ -5,6 +5,9 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+- Keep email-shaped PHI stand-ins for complete mailbox matches and preserve
+  contact assignment syntax when the paired field is missing.
+
 - Recognize newly issued whole-secret replacements during output inspection,
   including those in nested JSON. Untracked token-shaped input stays subject to inspection.
 

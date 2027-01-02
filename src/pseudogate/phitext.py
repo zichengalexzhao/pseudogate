@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 
-from .contact_log import preserve_labels
+from .contact_log import email_kinds, preserve_labels
 from . import trace_labels
 from .backends import Result
 from .detect import name_words
@@ -465,7 +465,8 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     # never a span overlapping the node name or any other path component.
     if text.startswith("~__pregel_pull, "):
         spans = [s for s in spans if (s.start, s.end) != (3, 9)]
-    return preserve_labels(text, _join_names(text, _merge(outside_tokens(spans, text))))
+    protected = preserve_labels(text, _join_names(text, _merge(outside_tokens(spans, text))))
+    return email_kinds(text, protected)
 
 
 def _is_pickle(data: bytes) -> bool:

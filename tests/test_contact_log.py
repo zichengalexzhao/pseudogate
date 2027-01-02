@@ -28,7 +28,7 @@ def test_phi_preserves_labels_when_masks_begin_on_different_parts_of_the_key():
     spans = [phitext.Span(text.index("owner"), text.index(";"), "URL"),
              phitext.Span(text.rindex("="), len(text), "SECRET")]
     found = phitext.spans_in(text, spans)
-    assert [(text[s.start:s.end], s.kind) for s in found] == [(EMAIL, "URL"), (PHONE, "SECRET")]
+    assert [(text[s.start:s.end], s.kind) for s in found] == [(EMAIL, "EMAIL"), (PHONE, "SECRET")]
     masked = phitext.Cleaner(Fakes(KEY, random.Random(37)))._replace(text, found)
     assert masked.startswith("Retry | owner=") and "; mobile=" in masked
     assert "example+notify" not in masked and "8397" not in masked
@@ -139,3 +139,24 @@ def test_notice_changes_only_person_guesses_and_never_whole_secrets():
     assert freetext.Cleaner(KEY, freetext.PatternDetector()).clean_value({"api_key": text}) == {
         "api_key": KEY.token("SECRET", text)
     }
+
+
+@pytest.mark.parametrize("text", [
+    "https://name@example.org/dashboard", "mailto:demo@example.org", "owner=name@example.org",
+    "https://portal.example.org", "name@example.org/path",
+])
+def test_url_with_a_mailbox_or_path_keeps_url_shape(text):
+    assert phitext.spans_in(text, [phitext.Span(0, len(text), "URL")]) == [
+        phitext.Span(0, len(text), "URL")
+    ]
+
+
+def test_missing_contact_only_restores_exact_key_and_separator():
+    text = f"Retry | owner=none; mobile={PHONE}"
+    key, semi, phone = text.index("owner"), text.index(";"), text.index("+")
+    spans = [phitext.Span(key, key + 5, "SECRET"), phitext.Span(semi, semi + 1, "SECRET"),
+             phitext.Span(phone, len(text), "PHONE")]
+    assert preserve_labels(text, spans) == spans[-1:]
+    spans[0] = phitext.Span(key, semi, "SECRET")
+    assert preserve_labels(text, spans) == [spans[0], spans[-1]]
+    assert preserve_labels(text, spans[:-1]) == spans[:-1]

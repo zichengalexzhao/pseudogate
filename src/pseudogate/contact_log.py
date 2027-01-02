@@ -16,7 +16,7 @@ _LABELS = {
 
 
 def preserve_labels(text, spans):
-    """Change only a span's start. Never remove coverage of a field value."""
+    """Preserve fixed labels and delimiters. Never remove coverage of a field value."""
     if " | " not in text or len(text) > 4096 or "\n" in text or "\r" in text:
         return spans
     prefix, _, suffix = text.rpartition(" | ")
@@ -28,7 +28,7 @@ def preserve_labels(text, spans):
     for part in parts:
         key, _, value = part.partition("=")
         pattern = _LABELS.get(key)
-        if not pattern or key in fields or not pattern.fullmatch(value):
+        if not pattern or key in fields or (value != "none" and not pattern.fullmatch(value)):
             return spans
         fields[key] = offset, offset + len(key) + 1, offset + len(part)
         offset += len(part) + 2
@@ -38,7 +38,12 @@ def preserve_labels(text, spans):
     # field boundary or leaves even a single value character out is ineligible.
     positions = {span.end: i for i, span in enumerate(spans)}
     updated = list(spans)
+    syntax = set()
     for start, value, end in fields.values():
+        if text[value:end] == "none":
+            # Leave any detector coverage of the marker itself unchanged.
+            syntax.update(((start, value - 1), (end, end + 1)))
+            continue
         if end not in positions:
             return spans
         index = positions[end]
@@ -46,7 +51,17 @@ def preserve_labels(text, spans):
         if not start <= span.start <= value or span.kind not in {"EMAIL", "PHONE", "URL", "SECRET"}:
             return spans
         updated[index] = replace(span, start=value)
-    return type(spans)(updated)
+    if len(syntax) == 2 * len(fields):
+        return spans
+    return type(spans)(s for s in updated if (s.start, s.end) not in syntax)
+
+
+def email_kinds(text, spans):
+    """A URL hit can cover an entire mailbox. Keep the mask and correct its shape."""
+    return [
+        replace(s, kind="EMAIL") if s.kind == "URL" and _EMAIL.fullmatch(text, s.start, s.end) else s
+        for s in spans
+    ]
 
 
 # English NER can read an isolated foreign status or a contact heading as a
