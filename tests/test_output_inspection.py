@@ -191,3 +191,24 @@ def test_terminal_paired_controls(tmp_path, engine, block, monkeypatch):
         else:
             assert first["inspection"] == "possible-match" and first["rows"] == [[flagged]]
         assert second["inspection"] == "no-match" and second["rows"] == [[safe]]
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_only_generated_secret_replacements_avoid_credential_warnings(native):
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    source = {"api_key": "synthetic-example", "detail": 'quoted "value"'}
+    protected = cleaner.clean_value(json.dumps(source), json_keys=native)
+    token = json.loads(protected)["api_key"]
+    assert token == cleaner.key.token("SECRET", source["api_key"])
+    assert inspect(protected) == "no-match"
+    assert inspect(str(protected)) == "possible-match"
+    assert inspect({"api_key": token}) == "possible-match"
+    nested = cleaner.clean_value(json.dumps([json.dumps(source)]), json_keys=native)
+    assert inspect(nested) == "no-match"
+    assert inspect([nested, {"password": token}]) == "possible-match"
+    assert inspect(cleaner.clean_value(source)) == "no-match"
+    assert inspect(cleaner.clean_value(json.dumps({**source, "note": "api_key=" + token}),
+                                       json_keys=native)) == "possible-match"

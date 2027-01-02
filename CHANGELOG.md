@@ -5,6 +5,9 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+- Recognize newly issued whole-secret replacements during output inspection,
+  including those in nested JSON. Untracked token-shaped input stays subject to inspection.
+
 - Keep recognized contact labels and French and German status phrases readable
   in supported standard-mode notices while masking the contact values.
 

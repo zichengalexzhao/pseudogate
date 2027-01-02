@@ -25,6 +25,7 @@ from .contact_log import notice_spans, preserve_labels
 from .backends import Result
 from .detect import SECRET_FIELDS, kind_for_name
 from .extras import NLP_MODEL, MissingExtra
+from .fakes import StandInText, join_stand_in_text, stand_in_json
 from .tokens import TOKEN_IN_TEXT, TOKEN_PATTERN, TokenKey
 
 # Presidio entity name -> token kind: what suggest and value detection look for.
@@ -572,11 +573,19 @@ def _load_native_json(text: str, *, reject_duplicates: bool = False):
 def _dump_native_json(value) -> str:
     if isinstance(value, _JsonNumber):
         return value.literal
-    if isinstance(value, dict):
-        return "{" + ", ".join(f"{_dump_native_json(k)}: {_dump_native_json(v)}" for k, v in value.items()) + "}"
-    if isinstance(value, list):
-        return "[" + ", ".join(map(_dump_native_json, value)) + "]"
-    return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, dict)):
+        mapping = isinstance(value, dict)
+        parts = ["{" if mapping else "["]
+        for index, item in enumerate(value):
+            if index:
+                parts.append(", ")
+            if mapping:
+                parts.extend((_dump_native_json(item), ": "))
+                item = value[item]
+            parts.append(_dump_native_json(item))
+        parts.append("}" if mapping else "]")
+        return join_stand_in_text(parts)
+    return stand_in_json(value)
 
 
 JSON_WITHHELD = json.dumps("[withheld: could not clean the native JSON document]")
@@ -839,7 +848,11 @@ class Cleaner:
 
         def replace(text: str, secret: bool) -> str:
             if secret:
-                return self.key.token("SECRET", text) if mark is None else mark
+                if mark is not None:
+                    return mark
+                # Only this newly issued replacement is trusted by output inspection.
+                token = self.key.token("SECRET", text)
+                return StandInText(token, [(0, len(token), token)])
             return self._replace(text, found[text], names, mark)
 
         def named_value(value, kind: str, walk_value):
@@ -867,7 +880,7 @@ class Cleaner:
 
         if not json_keys and not content_policy:
             walk(value, collect)
-            return walk(value, replace)
+            return walk(value, replace, dump=stand_in_json)
         try:
             collector = _Walk(collect, None, content_policy, None, True, preserve_json=content_policy)
             replacement = _Walk(replace, keyed, content_policy, None, True, preserve_json=content_policy)
