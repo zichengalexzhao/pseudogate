@@ -5,6 +5,8 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+- Add a 60-second demo to the README and label features coming in 0.9.0.
+
 - In PHI text, protect ambiguous residence names and keep four missing-name
   markers from turning into invented contacts under the name field rule.
 - Inspect outgoing query and sample results independently of the text cleaner.
