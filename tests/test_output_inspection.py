@@ -4,7 +4,7 @@ import json
 
 import duckdb
 import pytest
-from conftest import TEST_KEY
+from conftest import TEST_KEY, expected_token
 
 from pseudogate import agent_cli, inspection
 from pseudogate.audit import Entry
@@ -202,7 +202,7 @@ def test_only_generated_secret_replacements_avoid_credential_warnings(native):
     source = {"api_key": "synthetic-example", "detail": 'quoted "value"'}
     protected = cleaner.clean_value(json.dumps(source), json_keys=native)
     token = json.loads(protected)["api_key"]
-    assert token == cleaner.key.token("SECRET", source["api_key"])
+    assert token == expected_token("SECRET", "synthetic-example")
     assert inspect(protected) == "no-match"
     assert inspect(str(protected)) == "possible-match"
     assert inspect({"api_key": token}) == "possible-match"

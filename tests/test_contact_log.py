@@ -3,7 +3,7 @@
 import random
 
 import pytest
-from conftest import TEST_KEY
+from conftest import TEST_KEY, expected_token
 
 from pseudogate import freetext, phitext
 from pseudogate.contact_log import preserve_labels
@@ -137,7 +137,7 @@ def test_notice_changes_only_person_guesses_and_never_whole_secrets():
     spans = [freetext.Span(0, 7, kind) for kind in ("SECRET", "URL", "PERSON")]
     assert notice_spans(text, spans) == spans[:2]
     assert freetext.Cleaner(KEY, freetext.PatternDetector()).clean_value({"api_key": text}) == {
-        "api_key": KEY.token("SECRET", text)
+        "api_key": expected_token("SECRET", text)
     }
 
 
