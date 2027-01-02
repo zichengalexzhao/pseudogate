@@ -197,3 +197,16 @@ def test_status_must_be_a_complete_clause_and_leave_personal_prose_protected():
     assert notice_spans(text, spans) == spans[-1:]
     secret = freetext.Span(0, len(text), "SECRET")
     assert notice_spans(text, [secret]) == [secret]
+
+
+def test_channel_versions_are_whole_opaque_identities():
+    cleaner = phitext.Cleaner(Fakes(KEY, random.Random(21)))
+    versions = [f"{42:032}.0.{suffix}" for suffix in ("123", "124", "123")]
+    output = []
+    for value in versions:
+        spans = phitext.spans_in(value, [])
+        assert spans == [phitext.Span(0, len(value), "ID")]
+        output.append(cleaner._replace(value, spans))
+    assert output[0] == output[2] != output[1]
+    assert all("." not in v for v in output)
+    assert phitext.spans_in("1.2.3", []) == []

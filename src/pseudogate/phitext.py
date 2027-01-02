@@ -452,6 +452,11 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     A keyed token already in the text is cut out of every span, so the swap still finds it and a
     value written right beside it is still replaced.
     """
+    # LangGraph channel versions are single opaque identifiers. Splitting
+    # them at dots can retain short numeric components or collapse aliases
+    # for versions that share a counter. Only handle complete scalar values.
+    if re.fullmatch(r"[0-9]{32}\.[0-9]+(?:\.[0-9]+)?", text):
+        return [Span(0, len(text), "ID")]
     if _is_short_code(text):
         return []
     # The finder's spans come first, so where a field's span is the same span the model named,
