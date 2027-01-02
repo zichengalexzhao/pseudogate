@@ -5,6 +5,9 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+- Keep recognized contact labels and French and German status phrases readable
+  in supported standard-mode notices while masking the contact values.
+
 - In PHI text, protect ambiguous residence names and keep four missing-name
   markers from turning into invented contacts under the name field rule.
 - Inspect outgoing query and sample results independently of the text cleaner.

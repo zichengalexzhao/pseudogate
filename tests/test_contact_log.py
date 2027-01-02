@@ -85,3 +85,57 @@ def test_secret_field_hides_the_whole_assignment_even_when_the_value_looks_like_
     assert json.loads(normal)["api_key"] == KEY.token("SECRET", text)
     protected = phitext.Cleaner(Fakes(KEY, random.Random(39))).clean_text(encoded)
     assert all(fragment not in protected for fragment in ("Report", "owner=", "mobile=", "notify", "8397"))
+
+
+@pytest.mark.parametrize("template", [
+    "Bestellung versandt. Kontakt <{}>. Telefon {}.",
+    "Livraison annulée / {1} / {0}",
+    "Ticket — Correo: {} | Teléfono: {}",
+    "E-mail {}. Mobile {}. Done.",
+])
+@pytest.mark.parametrize("empty", [True, False])
+def test_contact_notice_preserves_operational_slots_only(template, empty):
+    from pseudogate.contact_log import notice_spans
+
+    text = template.format("none", "none") if empty else template.format(EMAIL, PHONE)
+    values = [] if empty else [
+        freetext.Span(text.index(v), text.index(v) + len(v), kind)
+        for v, kind in [(EMAIL, "EMAIL"), (PHONE, "PHONE")]
+    ]
+    labels = [
+        freetext.Span(text.index(v), text.index(v) + len(v), "PERSON")
+        for v in ("Bestellung", "Livraison annulée", "Telefon", "— Correo", "Mobile", "E-mail") if v in text
+    ]
+    assert labels
+    assert notice_spans(text, values + labels) == values
+    if not empty:
+        assert notice_spans(text, values[:1] + labels) == values[:1] + labels
+
+
+@pytest.mark.parametrize("text, value", [
+    ("Alex Example / none / none", "Alex Example"),
+    ("Réservation Alex / none / none", "Réservation Alex"),
+    ("Anfrage bestätigt. Kontakt <user>. Telefon none.", "Anfrage"),
+    ("Email none. Phone none. Alex Example", "Alex Example"),
+    ("Alex Example — Email none | Phone none", "Alex Example"),
+    ("Email none. Phone none.", "Email none"),
+    ("Email none. Phone none.", "none"),
+    ("Contact: Zahlung bestätigt", "Zahlung"),
+])
+def test_notice_rule_preserves_unrelated_or_ambiguous_masks(text, value):
+    from pseudogate.contact_log import notice_spans
+
+    start = text.index(value)
+    spans = [freetext.Span(start, start + len(value), "PERSON")]
+    assert notice_spans(text, spans) == spans
+
+
+def test_notice_changes_only_person_guesses_and_never_whole_secrets():
+    from pseudogate.contact_log import notice_spans
+
+    text = "Facture validée / none / none"
+    spans = [freetext.Span(0, 7, kind) for kind in ("SECRET", "URL", "PERSON")]
+    assert notice_spans(text, spans) == spans[:2]
+    assert freetext.Cleaner(KEY, freetext.PatternDetector()).clean_value({"api_key": text}) == {
+        "api_key": KEY.token("SECRET", text)
+    }

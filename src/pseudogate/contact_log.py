@@ -47,3 +47,47 @@ def preserve_labels(text, spans):
             return spans
         updated[index] = replace(span, start=value)
     return type(spans)(updated)
+
+
+# English NER can read an isolated foreign status or a contact heading as a
+# person. Recognize a bounded notice grammar, never these words in free prose.
+_STATUS = (
+    r"(?:(?:Zahlung|Bestellung|Anfrage|Lieferung|Buchung|Rechnung) "
+    r"(?:bestätigt|erhalten|abgelehnt|storniert|versandt|erfasst|geprüft)|"
+    r"(?:Réponse|Commande|Demande|Livraison|Réservation|Facture) "
+    r"(?:reçue|confirmée|refusée|annulée|expédiée|enregistrée|validée))"
+)
+_MAIL = rf"(?P<mail>none|{_EMAIL.pattern})"
+_TEL = rf"(?P<tel>none|{_PHONE.pattern})"
+_GAP = r"(?:[.:;,]| [|/—-])? +"
+_NOTICES = (
+    re.compile(
+        rf"(?:(?P<status>{_STATUS}){_GAP}|[^\r\n]{{1,128}}? [—|-] )?"
+        rf"(?P<key>Email|E-mail|Kontakt|Correo|destino|Destinatario|Courriel):? "
+        rf"(?P<bracket><)?{_MAIL}(?(bracket)>){_GAP}"
+        rf"(?P<phone_key>Callback|Phone|Mobile|Telefon|Teléfono|teléfono|Téléphone):? {_TEL}"
+        r"(?:\.|\. [^\r\n]{1,128})?"
+    ),
+    re.compile(rf"(?P<status>{_STATUS}) / {_TEL} / {_MAIL}"),
+)
+
+
+def notice_spans(text, spans):
+    """Discard only isolated PERSON guesses inside fixed operational slots."""
+    if len(text) > 512 or not any(s.kind == "PERSON" for s in spans):
+        return spans
+    for pattern in _NOTICES:
+        match = pattern.fullmatch(text)
+        if not match:
+            continue
+        covered = {(s.start, s.end, s.kind) for s in spans}
+        for field, kind in (("mail", "EMAIL"), ("tel", "PHONE")):
+            if match[field] != "none" and (*match.span(field), kind) not in covered:
+                return spans
+        slots = [match.span(k) for k, v in match.groupdict().items() if v and k not in ("mail", "tel", "bracket")]
+        if "key" in match.groupdict() and text[:match.start("key")].endswith("— "):
+            slots.append((match.start("key") - 2, match.end("key")))
+        return [s for s in spans if s.kind != "PERSON" or not any(
+            start <= s.start < s.end <= end for start, end in slots
+        )]
+    return spans
