@@ -160,3 +160,40 @@ def test_missing_contact_only_restores_exact_key_and_separator():
     spans[0] = phitext.Span(key, semi, "SECRET")
     assert preserve_labels(text, spans) == [spans[0], spans[-1]]
     assert preserve_labels(text, spans[:-1]) == spans[:-1]
+
+
+def test_bracketed_phone_retains_value_boundary_only_on_complete_match():
+    text = f"[{PHONE}]"
+    spans = [freetext.Span(0, len(text) - 1, "PHONE")]
+    assert preserve_labels(text, spans) == [freetext.Span(1, len(text) - 1, "PHONE")]
+    assert preserve_labels(text[:-1], spans) == spans
+    secret = [freetext.Span(0, len(text) - 1, "SECRET")]
+    assert preserve_labels(text, secret) == secret
+
+
+@pytest.mark.parametrize("template", [
+    "Patient: Bel {p}. Email: {e}.",
+    "Contact Marlowe Bel {p}. Email: {e}.",
+    "Bel {p}. Email: {e}. Extra: {p}.",
+    "Bel {p}. Email: unknown.",
+])
+def test_ambiguous_cue_does_not_drop_a_person_mask(template):
+    from pseudogate.contact_log import notice_spans
+
+    text = template.format(e=EMAIL, p=PHONE)
+    start = text.index("Bel")
+    spans = [freetext.Span(start, start + 3, "PERSON")]
+    spans.extend(freetext.Span(text.index(v), text.index(v) + len(v), kind)
+                 for v, kind in ((EMAIL, "EMAIL"), (PHONE, "PHONE")) if v in text)
+    assert notice_spans(text, spans) == spans
+
+
+def test_status_must_be_a_complete_clause_and_leave_personal_prose_protected():
+    from pseudogate.contact_log import notice_spans
+
+    text = "Betaling ontvangen! Bel none of schrijf naar none. Patient: Alex Example."
+    spans = [freetext.Span(text.index(v), text.index(v) + len(v), "PERSON")
+             for v in ("Betaling", "Bel", "schrijf naar", "Alex Example")]
+    assert notice_spans(text, spans) == spans[-1:]
+    secret = freetext.Span(0, len(text), "SECRET")
+    assert notice_spans(text, [secret]) == [secret]

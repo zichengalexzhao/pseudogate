@@ -17,6 +17,15 @@ _LABELS = {
 
 def preserve_labels(text, spans):
     """Preserve fixed labels and delimiters. Never remove coverage of a field value."""
+    # Some phone detectors consume the opening bracket of a list cell.
+    # Keep the exact phone span so the same value keeps its identity.
+    if "[" in text:
+        spans = type(spans)(
+            replace(s, start=s.start + 1)
+            if s.kind == "PHONE" and text[s.start:s.start + 1] == "[" and text[s.end:s.end + 1] == "]"
+            and _PHONE.fullmatch(text, s.start + 1, s.end) else s
+            for s in spans
+        )
     if " | " not in text or len(text) > 4096 or "\n" in text or "\r" in text:
         return spans
     prefix, _, suffix = text.rpartition(" | ")
@@ -39,11 +48,14 @@ def preserve_labels(text, spans):
     positions = {span.end: i for i, span in enumerate(spans)}
     updated = list(spans)
     syntax = set()
+    present = False
     for start, value, end in fields.values():
+        syntax.add((end, end + 1))
         if text[value:end] == "none":
             # Leave any detector coverage of the marker itself unchanged.
-            syntax.update(((start, value - 1), (end, end + 1)))
+            syntax.update(((start, value - 1), (start, value)))
             continue
+        present = True
         if end not in positions:
             return spans
         index = positions[end]
@@ -51,7 +63,7 @@ def preserve_labels(text, spans):
         if not start <= span.start <= value or span.kind not in {"EMAIL", "PHONE", "URL", "SECRET"}:
             return spans
         updated[index] = replace(span, start=value)
-    if len(syntax) == 2 * len(fields):
+    if not present:
         return spans
     return type(spans)(s for s in updated if (s.start, s.end) not in syntax)
 
@@ -91,18 +103,77 @@ def notice_spans(text, spans):
     """Discard only isolated PERSON guesses inside fixed operational slots."""
     if len(text) > 512 or not any(s.kind == "PERSON" for s in spans):
         return spans
+    covered = {(s.start, s.end, s.kind) for s in spans}
     for pattern in _NOTICES:
         match = pattern.fullmatch(text)
         if not match:
             continue
-        covered = {(s.start, s.end, s.kind) for s in spans}
         for field, kind in (("mail", "EMAIL"), ("tel", "PHONE")):
             if match[field] != "none" and (*match.span(field), kind) not in covered:
                 return spans
         slots = [match.span(k) for k, v in match.groupdict().items() if v and k not in ("mail", "tel", "bracket")]
         if "key" in match.groupdict() and text[:match.start("key")].endswith("— "):
             slots.append((match.start("key") - 2, match.end("key")))
-        return [s for s in spans if s.kind != "PERSON" or not any(
-            start <= s.start < s.end <= end for start, end in slots
-        )]
-    return spans
+        break
+    else:
+        slots = _sentence_slots(text, covered)
+    return [s for s in spans if s.kind != "PERSON" or not any(
+        start <= s.start < s.end <= end for start, end in slots
+    )]
+
+
+
+# Sentence-initial status constructions. A word in this vocabulary on its
+# own is never sufficient. Keep status recognition separate from contact cues.
+_CLAUSE = re.compile(
+    r"(?:^|[.!?] )¿?(?:"
+    r"(?:Entrega|Reserva|Factura|Solicitud|Respuesta) (?:pendiente|aceptada|confirmada|enviada|cancelada)|"
+    r"(?:Pagamento|Ordine|Rimborso|Invio) (?:eseguito|confermato|inviato|annullato|ricevuto)|"
+    r"(?:Fila|Entrega|Resposta|Reserva|Solicitação) (?:encerrada|aberta|pendente|concluída|enviada)|"
+    r"(?:Taak|Betaling|Bestelling|Aanvraag) (?:voltooid|verwerkt|ontvangen|geannuleerd)|"
+    r"(?:(?:Demande|Commande|Livraison|Réservation) en |En )(?:attente|cours|préparation)"
+    r")(?=[.!?;:]| [—:])"
+)
+_MAIL_CUE = re.compile(
+    r"(?<!\w)(?:E-?mail|Correo|Courriel|E-Mail|contatto|contato|endereço|indirizzo|"
+    r"schrijf naar|stuur naar|Écrire à|Nachricht an|E-Mail an):? $"
+)
+_PHONE_CUE = re.compile(
+    r"(?<!\w)(?:Rückruf unter|Anrufen unter|contactar al|llamar al|Bel|Bellen naar|"
+    r"rappel au|appeler au|composer le|Téléphone|Telefone|Telefon|tel\.|mobile):? $"
+)
+_CONTACT = re.compile(rf"(?<![\w@+=])(?:{_EMAIL.pattern}|{_PHONE.pattern}|none)(?![\w@+]|\.\w)")
+
+
+def _sentence_slots(text, covered):
+    """Require two complete contact slots, including at least one explicit cue."""
+    matches = [
+        m for m in _CONTACT.finditer(text)
+        if m[0] != "none" or not text[:m.start()].endswith(("Name: ", "Patient: "))
+    ]
+    if len(matches) != 2:
+        return []
+    slots = []
+    kinds = []
+    for match in matches:
+        value = match[0]
+        kind = None if value == "none" else "EMAIL" if "@" in value else "PHONE"
+        if kind and (*match.span(), kind) not in covered:
+            return []
+        prefix = text[:match.start()]
+        for cue, expected in ((_MAIL_CUE, "EMAIL"), (_PHONE_CUE, "PHONE")):
+            label = cue.search(prefix)
+            if label:
+                # A cue after an arbitrary name or prose is ambiguous.
+                before = prefix[:label.start()].rstrip()
+                if before and not before.endswith((".", "!", "?", ";", "|", "(", "•", "—", " of", " ou")):
+                    return []
+                if kind and kind != expected:
+                    return []
+                kind = expected
+                slots.append((label.start(), label.end() - 1))
+                break
+        kinds.append(kind)
+    if not slots or kinds[0] == kinds[1]:
+        return []
+    return slots + [m.span() for m in _CLAUSE.finditer(text)]
