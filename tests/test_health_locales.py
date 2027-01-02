@@ -1,0 +1,45 @@
+from bench.phi.health_locales import cases, screen, evaluate, passed
+from bench.phi.record_numbers import year_prefixes
+from bench.phi.run import Case, Dataset
+from pseudogate.notice_fields import patient_fields
+from pseudogate.phitext import Span
+
+
+def test_prefix_gate_is_separate_from_an_unrelated_year():
+    table = "nemotron_records"
+    value = "1995-04-07-88"
+    case = Case("a", (("H", value),), [(table, 0)], {(table, 0, 0): ((6, 19),)})
+    data = Dataset("nemotron", {table: [(0, "MRN = " + value)]}, {}, [case], {})
+    for result, hits in (("MRN = 1995", 1), ("MRN = alias Seen 1995", 0)):
+        assert year_prefixes(data, {table: {0: (0, result)}}) == (1, hits)
+
+
+def test_name_screen_separates_literal_and_normalized():
+    hits = screen("Α\u0301ρ\u200fης", {"Άρης Καστρινός"})
+    assert not hits["component"] and hits["normalized_component"] and not hits["normalized_full"]
+
+
+def test_negative_controls_for_name_contact_order_and_continuity():
+    sources = cases()
+    aliases = {}
+    rows = []
+    for i, (_, t, v) in enumerate(sources):
+        protected = {}
+        for key, raw in v.items():
+            kind = dict(e="EMAIL", n="PERSON", p="PHONE")[key]
+            protected[key] = (
+                "none" if raw == "none" else aliases.setdefault(raw, f"{kind}_{len(aliases):016x}")
+            )
+        rows.append([i, t.format(**protected), t.format(e="none", n="none", p="none")])
+    assert passed(evaluate(sources, False, {"rows": rows}), False)
+    _, t, v = sources[0]
+    for changed in (t.format(**v), "", rows[1][1], rows[0][1].replace("PHONE_", "EMAIL_")):
+        assert not passed(evaluate(sources, False, {"rows": [[0, changed, rows[0][2]], *rows[1:]]}), False)
+
+
+def test_field_rules_preserve_stronger_protection_and_unrelated_names():
+    text = "Пациент — Мирон Львов | Email: alias"
+    spans = [Span(0, len(text), k) for k in ("SECRET", "REMOVE", "PERSON")]
+    assert patient_fields(text, spans, Span) == spans + [Span(10, 21, "PERSON")]
+    plain = "Για πληροφορίες: Έλενα"
+    assert patient_fields(plain, spans, Span) == spans

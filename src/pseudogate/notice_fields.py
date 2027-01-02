@@ -47,6 +47,7 @@ _END = re.compile(r"(?: \(solo (?:mañanas|tardes)\))?[.。]?")
 
 def notification(text, spans, span_type, *, phi=False):
     """Replace model name guesses only if all fields have independent protection."""
+    spans = patient_fields(text, spans, span_type)
     if len(text) > 512 or not (status := _STATUS.match(text)):
         return spans
     pos = status.end()
@@ -92,3 +93,48 @@ def notification(text, spans, span_type, *, phi=False):
 
     retained = [span for span in spans if span.kind not in guesses and not fixed_id(span)]
     return retained + [span for span in fields.values() if span]
+
+
+# Field labels also occur in fragments, outside a complete notification.
+# Keep combining marks and format characters inside the value. Stop at a
+# field delimiter, not an ASCII word boundary in the middle of a name.
+_PATIENT_FIELDS = (
+    re.compile(
+        r"(?i)(?:रोगी|मरीज|नाम|ชื่อผู้ป่วย|ชื่อคนไข้|пациент(?:ка)?|ФИО|"
+        r"שם המטופל(?:ת)?|שם החולה|اسم المريض(?:ة)?|όνομα ασθενή)"
+        r"[ \t]*[:：=—–-][ \t]*(?P<value>[^|•;؛\r\n]+)"
+    ),
+    re.compile(r"(?:موعد|حجز) (?P<value>[^،.;؛|\r\n]{1,256}?)(?= (?:إلى|ليوم|بتاريخ|في) )"),
+    re.compile(r"^(?P<value>[^,\r\n]+), +(?=(?:η|το|ο) +(?:συνταγή|ραντεβού|εξέταση|έλεγχος)\b)", re.I),
+)
+
+# Only name-model guesses wholly within fixed clinical syntax can be discarded.
+# No dates, removals, secret spans, variable text or free-standing words.
+_CLINICAL_SYNTAX = re.compile(
+    r"(?<!\w)(?:ईमेल(?=:)|(?:η συνταγή|το ραντεβού) σας (?:ανανεώθηκε|εγκρίθηκε|ακυρώθηκε)"
+    r"(?: για)?|Για (?:διευκρινίσεις|πληροφορίες):|"
+    r"Заявка на (?:повторный|первичный) приём|(?:принята|одобрена), но дата ещё не назначена|"
+    r"תוצאות (?:הבדיקה|הבדיקות) נשלחו אל)(?!\w)"
+)
+
+
+def patient_fields(text, spans, span_type):
+    fields = []
+    for pattern in _PATIENT_FIELDS:
+        for match in pattern.finditer(text):
+            value = match["value"].rstrip()
+            if value:
+                start = match.start("value")
+                fields.append((start, start + len(value), value == "none"))
+    if not fields:
+        return spans
+    result = list(spans)
+    if len(text) <= 1024:
+        syntax = [m.span() for m in _CLINICAL_SYNTAX.finditer(text)]
+        result = [
+            span for span in spans
+            if span.kind not in {"PERSON", "FIRST_NAME", "LAST_NAME"}
+            or not any(a <= span.start and span.end <= b for a, b in syntax)
+        ]
+    result.extend(span_type(a, b, "PERSON") for a, b, missing in fields if not missing)
+    return result

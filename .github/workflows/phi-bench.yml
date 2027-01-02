@@ -49,6 +49,8 @@ jobs:
         run: uv run --extra phi python -m bench.phi.trace_mixed
       - name: Check contact identity, type, field order and missing markers
         run: uv run --extra phi python -m bench.phi.notice_integrity
+      - name: Check patient fields in six additional scripts
+        run: uv run --extra phi python -m bench.phi.health_locales
       - name: Check multilingual contact notices and missing-value controls
         run: uv run --extra phi python -m bench.phi.notices
       - name: Verify contact keys and whole-field restrictions

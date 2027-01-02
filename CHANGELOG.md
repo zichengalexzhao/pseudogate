@@ -5,6 +5,10 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
+- Protect date-like medical record numbers in PHI text and recognize additional
+  patient name fields in Arabic, Hindi, Greek, Thai, Russian and Hebrew.
+  Coverage depends on the field and phrasing.
+
 - Add a 60-second demo to the README and label features coming in 0.9.0.
 
 - In PHI text, protect ambiguous residence names and keep four missing-name
