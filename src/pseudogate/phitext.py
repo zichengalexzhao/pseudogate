@@ -24,12 +24,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 
-from .contact_log import preserve_labels
+from .contact_log import email_kinds, phi_contact_labels, preserve_labels
 from . import trace_labels
 from .backends import Result
 from .detect import name_words
 from .fakes import SHAPES, Fakes, join_stand_in_text, names, stand_in_json
 from .freetext import MAX_CELL_CHARS, WALK_ON, WEB_LINK, WITHHELD, outside_tokens, walk
+from .notice_fields import notification
 from .phi import (
     AGE,
     BIRTH_YEAR,
@@ -452,6 +453,12 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     A keyed token already in the text is cut out of every span, so the swap still finds it and a
     value written right beside it is still replaced.
     """
+    # LangGraph channel versions are single opaque identifiers. Splitting
+    # them at dots can retain short numeric components or collapse aliases
+    # for versions that share a counter. Only handle complete scalar values.
+    if re.fullmatch(r"[0-9]{32}\.[0-9]+(?:\.[0-9]+)?", text):
+        kind = "REMOVE" if any(s.kind == "REMOVE" for s in found) else "VERSION"
+        return [Span(0, len(text), kind)]
     if _is_short_code(text):
         return []
     # The finder's spans come first, so where a field's span is the same span the model named,
@@ -465,7 +472,9 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     # never a span overlapping the node name or any other path component.
     if text.startswith("~__pregel_pull, "):
         spans = [s for s in spans if (s.start, s.end) != (3, 9)]
-    return preserve_labels(text, _join_names(text, _merge(outside_tokens(spans, text))))
+    spans = notification(text, spans, Span, phi=True)
+    protected = preserve_labels(text, _join_names(text, _merge(outside_tokens(spans, text))))
+    return phi_contact_labels(text, email_kinds(text, protected))
 
 
 def _is_pickle(data: bytes) -> bool:

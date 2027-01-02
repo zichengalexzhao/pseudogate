@@ -426,3 +426,60 @@ multiplicity, order, errors, protected argument shapes, two patient
 identities, distinct phone suffixes and mixed-sensitive tool names.
 The booking test still uses an explicit owner list. These are synthetic
 functional checks. The earlier Luna diagnosis used the earlier fixture.
+
+### Multilingual notices and protected contact slots
+
+With the PHI extra installed, run these synthetic terminal checks.
+
+```sh
+uv run --extra phi python -m bench.phi.notices
+uv run --extra phi python -m bench.phi.notice_integrity
+uv run --extra phi python -m bench.phi.contact_log
+```
+
+The original six templates vary contacts 25 times each. Their safe controls
+repeat six strings. Standard mode previously lost 50 of 150 status phrases
+and 24 of 250 designated labels in contact rows. It lost 25 phrases and 75
+labels in controls. Both modes now preserve those phrases and labels. This
+literal check includes a separate three-row supplement.
+
+The integrity check requires the entire message, field order, expected alias
+types, repeated and distinct identities within a session and exact missing
+markers. It also screens for source name words, mailboxes, local parts, phone
+numbers and seven-digit suffixes. A structurally failed row fails the gate
+even when its alias continuity cannot be assessed. The inputs use English,
+French, German, Spanish, Italian, Portuguese, Dutch, Chinese and Japanese
+text with synthetic contacts. The name cases use Latin letters. Additional
+unit tests cover names in East Asian scripts.
+
+The independent five-template review set exposed a Japanese name in standard
+mode on five of six rows, including repeated inputs. Two retained the full
+name and three retained the given name. The sixth lost the whole notice.
+Inspection returned `no-match`. The new tests check the actual output.
+After fixes, those 30 rows pass in both modes and are now regression inputs.
+Another five combinations with two different names, crossed contacts and
+absences passed on first use in both modes (40 rows each). The full integrity
+gate includes 266 bodies and 266 controls per mode. Repeated combinations do
+not establish language-wide recall. Unknown formats still depend on the
+configured text finder. These tests measure returned data, not agent accuracy.
+
+### Checkpoint version and mailbox changes
+
+Across the same two PHI samples the complete operational measure remains
+zero lost in each family. The original loss measure rose to 194,904/419,811
+and 49,983/106,565. Of the increases of 2,110 and 224, checkpoint versions
+account for 1,650 and 429. The remaining net changes are +460 and −205.
+After removing tracked stand-ins, other tables matched the prior replies.
+The cleaner now masks each complete 32-digit counter with its dotted suffix
+as a single identifier. This also applies to matching scalar text outside
+checkpoint tables. The opaque alias preserves equality, not numerical order.
+
+The samples had zero exact planted trace matches and 1,941 and 454 possible
+fragment matches respectively. Intermediate revisions produced exact
+five-digit matches inside generated aliases. They remain in the comparison
+history. Checks at matching output paths found 648 and 138 newly matching
+four-character pieces on traces and 30 and 10 on health records. None of
+these new matches remained after excluding tracked stand-ins. The health
+exact counts stayed at 44 and 7. This does not resolve earlier overlaps,
+binary content or general disclosure risk. The broader loss metric still
+exceeds 5% and includes deliberately masked links.

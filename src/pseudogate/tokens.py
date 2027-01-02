@@ -11,6 +11,7 @@ text it sends, where the server's process list, statement history and query logs
 from __future__ import annotations
 
 import hashlib
+import hmac
 import re
 
 from sqlglot import exp
@@ -70,7 +71,7 @@ MYSQL_BYTE_TYPES = frozenset({
 
 
 class TokenKey:
-    """The server-side secret, kept as the two HMAC pads the database needs."""
+    """The server-side secret and the two HMAC pads the database needs."""
 
     def __init__(self, secret: bytes):
         if len(secret) < 16:
@@ -79,7 +80,7 @@ class TokenKey:
         block_key = block_key.ljust(_BLOCK, b"\0")
         self.ipad = bytes(b ^ 0x36 for b in block_key)
         self.opad = bytes(b ^ 0x5C for b in block_key)
-        self._secret_forms = (secret, self.ipad, self.opad)
+        self._secret = secret
 
     def params(self) -> list[bytes]:
         return [self.ipad, self.opad]
@@ -87,13 +88,12 @@ class TokenKey:
     def token(self, kind: str, value: str) -> str:
         """The token the database computes for ``value``, computed here for text found in free text."""
         message = value.encode("utf-8")
-        inner = hashlib.sha256(self.ipad + message).digest()
-        digest = hashlib.sha256(self.opad + inner).hexdigest()
+        digest = hmac.digest(self._secret, message, "sha256").hex()
         return f"{check_kind(kind)}_{digest[:TOKEN_HEX_DIGITS]}"
 
     def appears_in(self, text: str) -> bool:
         """True when the key or a pad shows up in text as text, hex or Python bytes."""
-        for raw in self._secret_forms:
+        for raw in (self._secret, self.ipad, self.opad):
             for form in (raw.hex(), raw.hex().upper(), repr(raw)):
                 if form in text:
                     return True

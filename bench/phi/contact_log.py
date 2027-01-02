@@ -17,8 +17,7 @@ from pseudogate.agent_cli import run
 
 
 def verify(rows, result, *, nested_control):
-    allowed = {"no-match", "possible-match"} if nested_control else {"no-match"}
-    if not result["ok"] or result["truncated"] or result["hidden_groups"] or result["inspection"] not in allowed:
+    if not result["ok"] or result["truncated"] or result["hidden_groups"] or result["inspection"] != "no-match":
         raise ValueError("Incomplete or flagged log projection")
     emails = {text.split("owner=")[1].split("@")[0] for _, text in rows}
     suffixes = {re.sub(r"\D", "", text.split("mobile=")[1])[-7:] for _, text in rows}
@@ -45,7 +44,7 @@ def verify(rows, result, *, nested_control):
             raise ValueError("Distinct contact identities merged")
 
 
-def measure(phi, *, nested_control=False):
+def measure(phi, *, nested_control=False, block=None):
     rows = [(i, f"Queue retry | owner=case{71148+i}@example.org; mobile=+1 202 555 {8526+i}") for i in range(25)]
     rows.append((len(rows), rows[0][1]))
     rows.append((len(rows), rows[0][1].replace("8526", "8527")))
@@ -58,9 +57,8 @@ def measure(phi, *, nested_control=False):
             ])
         config = path.with_suffix(".yaml")
         mode = "phi: safe_harbor\npublic: [notices.seq]" if phi else "clean_free_text: true\npersonal:\n  notices.private_field: SECRET"
-        # A standard token under api_key can itself trigger a credential warning.
-        # Observe that separate nested projection without exempting token-shaped text.
-        block = not nested_control
+        if block is None:
+            block = not nested_control
         config.write_text(f'detect: "off"\nblock_sensitive_output: {str(block).lower()}\n{mode}\n')
         extra = "nested" if phi else "nested, private_field" if nested_control else "private_field"
         sql = f"SELECT seq, body, {extra} FROM notices ORDER BY seq"
@@ -80,4 +78,8 @@ def measure(phi, *, nested_control=False):
 
 
 if __name__ == "__main__":
-    print(json.dumps({"standard": measure(False), "phi": measure(True), "standard_nested": measure(False, nested_control=True)}))
+    print(json.dumps({
+        "standard": measure(False), "phi": measure(True),
+        "standard_nested": measure(False, nested_control=True),
+        "standard_nested_block": measure(False, nested_control=True, block=True),
+    }))

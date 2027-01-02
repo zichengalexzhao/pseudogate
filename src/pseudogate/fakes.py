@@ -164,6 +164,9 @@ SHAPES: dict[str, Callable[[random.Random, int], str]] = {
     "UDI": _udi,
     "URL": _url,
     "IP": _ip,
+    # Version aliases are opaque. Avoid long digit runs that can be
+    # mistaken for a postal code or a contact fragment.
+    "VERSION": lambda rng, wide: _letters(rng, 12 + wide),
     "ID": lambda rng, wide: _letters(rng, 1) + _digits(rng, 8 + wide),
     "ADDRESS": _street,
     "KEY": _number(7),

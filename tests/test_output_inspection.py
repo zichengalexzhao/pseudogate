@@ -4,7 +4,7 @@ import json
 
 import duckdb
 import pytest
-from conftest import TEST_KEY
+from conftest import TEST_KEY, expected_token
 
 from pseudogate import agent_cli, inspection
 from pseudogate.audit import Entry
@@ -191,3 +191,50 @@ def test_terminal_paired_controls(tmp_path, engine, block, monkeypatch):
         else:
             assert first["inspection"] == "possible-match" and first["rows"] == [[flagged]]
         assert second["inspection"] == "no-match" and second["rows"] == [[safe]]
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_only_generated_secret_replacements_avoid_credential_warnings(native):
+    from pseudogate.freetext import Cleaner, PatternDetector
+    from pseudogate.tokens import TokenKey
+
+    cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
+    source = {"api_key": "synthetic-example", "detail": 'quoted "value"'}
+    protected = cleaner.clean_value(json.dumps(source), json_keys=native)
+    # Construct the untracked fixture independently of the protected reply.
+    # Equal bytes alone must never establish provenance.
+    token = expected_token("SECRET", "synthetic-example")
+    assert json.loads(protected)["api_key"] == token
+    assert inspect(protected) == "no-match"
+    assert inspect(str(protected)) == "possible-match"
+    assert inspect({"api_key": token}) == "possible-match"
+    nested = cleaner.clean_value(json.dumps([json.dumps(source)]), json_keys=native)
+    assert inspect(nested) == "no-match"
+    assert inspect([nested, {"password": token}]) == "possible-match"
+    assert inspect(cleaner.clean_value(source)) == "no-match"
+    assert inspect(cleaner.clean_value(json.dumps({**source, "note": "api_key=" + token}),
+                                       json_keys=native)) == "possible-match"
+
+
+def test_generated_secret_does_not_hide_untracked_assignment_on_same_row(tmp_path, monkeypatch):
+    from pseudogate.freetext import PatternDetector
+
+    monkeypatch.setattr("pseudogate.cli.Detector", PatternDetector)
+    path = tmp_path / "secrets.duckdb"
+    raw = "api_key=SECRET_0123456789abcdef"
+    with duckdb.connect(str(path)) as con:
+        con.execute("create table logs (body varchar, detail varchar)")
+        con.execute("insert into logs values (?, ?)", [json.dumps({"api_key": "synthetic-example"}), raw])
+    monkeypatch.setenv("PSEUDOGATE_TOKEN_KEY", TEST_KEY)
+    config = tmp_path / "config.yaml"
+    config.write_text('detect: "off"\nclean_free_text: true\nblock_sensitive_output: true\n')
+    gateway = build_gateway(parse_args(["--duckdb", str(path), "--config", str(config)]))
+    try:
+        clean = agent_cli.request(gateway, {"op": "query", "sql": "select body from logs"})
+        assert clean["inspection"] == "no-match"
+        assert json.loads(clean["rows"][0][0])["api_key"].startswith("SECRET_")
+        mixed = agent_cli.request(gateway, {"op": "query", "sql": "select body, detail from logs"})
+        assert not mixed["ok"] and "output-inspection" in json.dumps(mixed)
+        assert "rows" not in mixed and raw not in json.dumps(mixed)
+    finally:
+        gateway.backend.close()
