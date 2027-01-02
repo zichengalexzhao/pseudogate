@@ -30,6 +30,15 @@ CONFIRM = {
 }
 
 
+def followup():
+    raw = Path(__file__).with_name("health_followup.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != "6e63b594335578208960501c1e795f7e923251fa61779efd4679637c81285324":
+        raise ValueError("Follow-up input changed")
+    data = json.loads(raw)
+    sources = [row for locale, t, a, b, _ in data for row in inputs({locale: t}, [a, b, "none"])]
+    return sources, {locale: {"status": phrase} for locale, _, _, _, phrase in data}
+
+
 def confirmation():
     raw = Path(__file__).with_name("health_confirmation.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != "8885989726ec54422f45a07b7e919fc68b2adf3169d8fb9872d0a57ebcc04c45":
@@ -129,7 +138,7 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Enable assertions")
     success = True
-    for sources, facts in ((cases(), FACTS), (confirmation(), CONFIRM)):
+    for sources, facts in ((cases(), FACTS), (confirmation(), CONFIRM), followup()):
         rows = [
             (i, t.format(**v), t.format(n="none", e="none", p="none")) for i, (_, t, v) in enumerate(sources)
         ]
@@ -139,7 +148,7 @@ if __name__ == "__main__":
             print(
                 json.dumps(
                     dict(
-                        confirmation=facts is CONFIRM,
+                        sample="A" if facts is FACTS else "B" if facts is CONFIRM else "C",
                         phi=mode,
                         inspection=result["inspection"],
                         results=metrics,

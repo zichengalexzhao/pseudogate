@@ -483,3 +483,80 @@ these new matches remained after excluding tracked stand-ins. The health
 exact counts stayed at 44 and 7. This does not resolve earlier overlaps,
 binary content or general disclosure risk. The broader loss metric still
 exceeds 5% and includes deliberately masked links.
+
+### Medical record numbers and patient notifications
+
+The exact-label measure missed six partial medical record numbers. A date
+rule kept four digits from longer hyphenated codes. The supplemental PHI
+check compares the first four digits plus up to six preceding characters
+in each source record with its reply. Before correction, 5/38 year-like
+record labels matched on the pinned set and 1/8 on the second draw. The
+corrected runs had zero such matches. Changed surrounding text can hide
+a partial match. For the five pinned codes shaped like an ISO date with
+extra digit groups, CI separately checks the prefix anywhere in the
+returned record and verifies both denominators. The analogous one-record
+check on the second draw was local. Unrelated years can also match.
+
+The original exact health counts remain 44/6,143 and 7/1,264. The pinned
+44 include seven years, seven titles, 23 date headings or placeholders,
+three relative time expressions, a literal field placeholder, “Do” inside
+“Dosage” and two facility areas labeled as cities. The label counts stay
+in the score even when the match is incidental or a permitted year.
+This review does not clear all possible fragments.
+
+Run `uv run --extra phi python -m bench.phi.health_locales` for three
+frozen sets through the DuckDB agent session. Each set has six templates,
+two names per template, crossed and repeated contacts and eight rows per
+locale. Seven contain names. The eight safe controls repeat one string.
+Set A first ran on a1169ac and set B on de01a32 after fixes to A.
+
+First-pass cells give **full names / any name component / exact body
+structure / exact safe controls**. The first two counts are out of seven,
+the others out of eight. A two-word raw name can satisfy the PHI alias
+shape. The disclosure check runs separately across bodies and controls,
+including normalized text with combining marks and formatting removed.
+
+| Locale | A standard | A PHI | B standard | B PHI |
+| --- | --- | --- | --- | --- |
+| Arabic | 7/7/1/8 | 3/3/0/0 | 7/7/0/0 | 7/7/8/8 |
+| Hindi | 7/7/1/8 | 0/0/0/8 | 7/7/1/8 | 0/7/0/8 |
+| Greek | 3/3/0/0 | 0/0/8/8 | 0/0/0/0 | 0/0/8/8 |
+| Thai | 7/7/1/8 | 4/7/1/8 | 7/7/1/8 | 3/7/1/8 |
+| Russian | 7/7/0/0 | 0/0/8/8 | 0/0/0/0 | 0/0/0/0 |
+| Hebrew | 7/7/0/0 | 4/7/8/8 | 0/0/0/0 | 0/0/0/0 |
+
+All first-pass queries returned every row with no inspection match,
+including rows containing raw names. No designated contact fragments
+matched. Standard lost Greek and Hebrew status phrases in A, and the
+Arabic clock and Greek and Hebrew instructions in B. PHI lost the Arabic
+weekday in A and the Hebrew cancellation status in seven B bodies.
+Aliases cannot be assessed on structurally failed messages unless the
+only difference is the specifically measured weekday removal.
+
+A and B are now regression cases. Standard preserved 48/48 bodies and
+controls on each. PHI preserved 40/48 bodies and controls on A and 48/48
+on B. The PHI finder still removes Thursday in all eight Arabic A rows
+and controls. The gate checks that exact loss separately and verifies
+the remaining structure and aliases. It also accepts full preservation.
+Neither set had a tested name or contact match after correction. These
+are small, repeated examples of supported phrasing. New wording, unlabeled
+names, unrelated sentences after a field and ambiguous delimiters remain
+risks. A clean inspection result cannot establish complete protection.
+
+Set C used six more independently supplied templates on 6d7e45a. It
+reused one Hebrew name from a supplemental probe. Both modes had zero
+tested name and contact hits and no rows withheld on their first pass.
+Standard preserved 34/48 bodies and 40/48 controls. Arabic lost two
+mail labels, Greek lost the rescheduling phrase in eight bodies and all
+eight controls, and Russian lost four referral headings. PHI preserved
+40/48 bodies and controls, changing a Thai phone label throughout.
+Continuity was unassessed for the 14 and eight failed bodies. After
+correcting label boundaries and status handling, both modes preserved
+48/48 bodies and controls. Set C is now a regression case too.
+
+A separate local probe with six other supported field layouts initially
+preserved 40/48 standard bodies and controls and 46/48 PHI bodies with
+48/48 controls. After correction all 48 matched in each arm. In both
+modes the Hebrew component screen still flagged eight bodies and eight
+controls. The same two letters start the literal phone label, including
+in controls with no patient. The probe is outside the CI totals.
