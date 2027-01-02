@@ -560,3 +560,28 @@ preserved 40/48 standard bodies and controls and 46/48 PHI bodies with
 modes the Hebrew component screen still flagged eight bodies and eight
 controls. The same two letters start the literal phone label, including
 in controls with no patient. The probe is outside the CI totals.
+
+### Trace comparison after the record-number change
+
+An intermediate run failed the unchanged exact-label gate. A generated
+study code contained a five-digit ZIP from the same note twice. Neither
+match remained after excluding tracked replacements. For new ID, license,
+record, plan and account aliases, the cleaner now retries up to eight
+initial draws against up to 128 recognized ZIPs in the same text. It
+does not replace a cached alias or guarantee collision-free output.
+
+On 6d7e45a the live PHI queries returned zero exact trace matches out
+of 6,002 and 1,491 labels. Compared with the previous 0.9 results, the
+original loss metric changed from 194,904 to 194,472 of 419,811 and
+49,983 to 50,103 of 106,565. The expanded operational gate retained
+all 129,454 and 32,988 characters across all four families. The separate
+diagnostic probe lost 81/20,338 and 21/4,971. Binary payloads remain
+outside these utility measures. The historical measure includes the
+effects of aligning different generated stand-ins with the source.
+
+The live run had 1,939 and 466 possible trace fragment matches and
+1,539 and 283 health matches. By output path, 665 and 135 newly matching
+trace pieces and 28 and two health pieces all disappeared when tracked
+stand-ins were excluded. The earlier fragment cases remain unadjudicated.
+Replaying the original model spans on bf1c033 reproduced both live sets
+byte for byte, including copies with tracked stand-ins removed.
