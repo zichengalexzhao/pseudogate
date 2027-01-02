@@ -27,7 +27,7 @@ cloud account or database credentials needed.
 
 ```sh
 printf '%s\n' 'SELECT full_name, email, city FROM customers ORDER BY id LIMIT 1' |
-  uvx --python 3.12 --from 'pseudogate==0.9.0' pseudogate agent query --demo
+  uvx --python 3.12 --from 'pseudogate>=0.8.0,<0.10' pseudogate agent query --demo
 ```
 
 Look for `"ok":true` and a row like this in the JSON response.
@@ -39,6 +39,10 @@ Look for `"ok":true` and a row like this in the JSON response.
 The name and email became tokens. The city stayed readable. The demo uses a
 temporary key by default, so your tokens may differ. To try the same shop from
 an agent, follow the [MCP setup](#for-ai-agents).
+
+The demo works with 0.8.0 and 0.9.0. This guide describes 0.9.0, including
+protection reports and independent output inspection. If your installation
+uses 0.8.0, see the [0.8.0 guide](https://github.com/zichengalexzhao/pseudogate/tree/v0.8.0#readme).
 
 **What changes for the agent?** Ask *Which customers ordered most?* A direct database query returns the following rows.
 

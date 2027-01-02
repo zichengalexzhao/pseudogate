@@ -642,6 +642,6 @@ field. This is a screen for possible disclosure, not a recall estimate.
 | Designated operational characters lost | 0/129,454 | 0/32,988 |
 
 The additional 21 and seven removed characters in the historical trace
-measure are “Medical” in the affected notes. The designated operational
-measure covers note metadata only. Shorter fragments, unlabelled data,
+measure are “Medical” in the affected notes. For clinical notes, the designated
+operational measure covers metadata only. Shorter fragments, unlabelled data,
 binary contents and new templates need separate evaluation.
