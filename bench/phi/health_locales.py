@@ -20,6 +20,23 @@ FACTS = {
 }
 
 
+CONFIRM = {
+    "ar": {"day": "الأحد", "clock": "١٠:٣٠", "status": "موعد المتابعة"},
+    "hi": {"status": "पुनः जाँच ज़रूरी"},
+    "el": {"negation": "Δεν απαιτείται νηστεία"},
+    "th": {"negation": "ยังไม่ได้ยืนยันนัดหมาย"},
+    "ru": {"negation": "ещё не готов"},
+    "he": {"status": "התור בוטל", "negation": "אין להגיע"},
+}
+
+
+def confirmation():
+    raw = Path(__file__).with_name("health_confirmation.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != "8885989726ec54422f45a07b7e919fc68b2adf3169d8fb9872d0a57ebcc04c45":
+        raise ValueError("Confirmation input changed")
+    return [row for locale, t, a, b in json.loads(raw) for row in inputs({locale: t}, [a, b, "none"])]
+
+
 def cases():
     raw = Path(__file__).with_suffix(".json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != DIGEST:
@@ -49,7 +66,7 @@ def screen(text, names):
     )
 
 
-def evaluate(sources, phi, reply):
+def evaluate(sources, phi, reply, facts=FACTS):
     names = {v["n"] for _, _, v in sources} - {"none"}
     aliases, reverse = {}, {}
     report = {}
@@ -63,11 +80,11 @@ def evaluate(sources, phi, reply):
         for field, text in (("body", body), ("control", control)):
             for label, hit in screen(text, names).items():
                 counts[field + "_" + label] += hit
-            for key, fact in FACTS[locale].items():
+            for key, fact in facts[locale].items():
                 counts[field + "_lost_" + key] += fact not in text
         expected = template.format(n="none", e="none", p="none")
         counts["controls"] += control == expected
-        day = FACTS["ar"]["day"] if phi and locale == "ar" else None
+        day = FACTS["ar"]["day"] if facts is FACTS and phi and locale == "ar" else None
         if day and control != expected and control == expected.replace(day, ""):
             counts["control_day_only"] += 1
         pattern = re.escape(template)
@@ -111,13 +128,25 @@ def passed(report, phi):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Enable assertions")
-    sources = cases()
-    rows = [(i, t.format(**v), t.format(n="none", e="none", p="none")) for i, (_, t, v) in enumerate(sources)]
     success = True
-    for mode in (False, True):
-        result = project(rows, mode)
-        metrics = evaluate(sources, mode, result)
-        print(json.dumps(dict(phi=mode, inspection=result["inspection"], results=metrics)), flush=True)
-        success &= result["inspection"] == "no-match" and passed(metrics, mode)
+    for sources, facts in ((cases(), FACTS), (confirmation(), CONFIRM)):
+        rows = [
+            (i, t.format(**v), t.format(n="none", e="none", p="none")) for i, (_, t, v) in enumerate(sources)
+        ]
+        for mode in (False, True):
+            result = project(rows, mode)
+            metrics = evaluate(sources, mode, result, facts)
+            print(
+                json.dumps(
+                    dict(
+                        confirmation=facts is CONFIRM,
+                        phi=mode,
+                        inspection=result["inspection"],
+                        results=metrics,
+                    )
+                ),
+                flush=True,
+            )
+            success &= result["inspection"] == "no-match" and passed(metrics, mode)
     if not success:
         raise SystemExit("Review healthcare notification failures")

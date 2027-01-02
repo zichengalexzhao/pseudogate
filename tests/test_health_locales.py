@@ -43,3 +43,25 @@ def test_field_rules_preserve_stronger_protection_and_unrelated_names():
     assert patient_fields(text, spans, Span) == spans + [Span(10, 21, "PERSON")]
     plain = "Για πληροφορίες: Έλενα"
     assert patient_fields(plain, spans, Span) == spans
+
+
+def test_multiple_sentences_keep_contacts_and_restrictions():
+    text = "Пациент: Елена Жукова. Телефон: +1 202 555 8320"
+    spans = [Span(text.index("+"), len(text), "PHONE")]
+    assert patient_fields(text, spans, Span) == spans + [Span(9, 21, "PERSON")]
+    text = "שם המטופל: אורי כהן | טלפון: 123"
+    start = text.index("טלפון")
+    for kind in ("SECRET", "REMOVE", "DATE", "URL", "PHONE", "MRN"):
+        protected = Span(start, start + 5, kind)
+        assert protected in patient_fields(text, [protected], Span, phi=True)
+    overlap = Span(start, len(text), "ID")
+    assert overlap in patient_fields(text, [overlap], Span, phi=True)
+
+
+def test_appointment_clock_is_never_restored_from_phi_or_a_secret():
+    text = "، الساعة ١١:٤٥. البريد: none، اسم المراجع: none."
+    for kind in ("PERSON", "ID", "REMOVE", "SECRET"):
+        hit = Span(text.index("١"), text.index("١") + 5, kind)
+        assert hit in patient_fields(text, [hit], Span, phi=True)
+        if kind != "PERSON":
+            assert hit in patient_fields(text, [hit], Span)
