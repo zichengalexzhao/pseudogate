@@ -47,6 +47,7 @@ _END = re.compile(r"(?: \(solo (?:mañanas|tardes)\))?[.。]?")
 
 def notification(text, spans, span_type, *, phi=False):
     """Replace model name guesses only if all fields have independent protection."""
+    spans = patient_fields(text, spans, span_type, phi=phi)
     if len(text) > 512 or not (status := _STATUS.match(text)):
         return spans
     pos = status.end()
@@ -92,3 +93,78 @@ def notification(text, spans, span_type, *, phi=False):
 
     retained = [span for span in spans if span.kind not in guesses and not fixed_id(span)]
     return retained + [span for span in fields.values() if span]
+
+
+# Field labels also occur in fragments, outside a complete notification.
+# Keep combining marks and format characters inside the value. Stop at a
+# field delimiter, not an ASCII word boundary in the middle of a name.
+_PATIENT_FIELDS = (
+    re.compile(
+        r"(?i)(?:रोगी|मरीज|नाम|ชื่อผู้ป่วย|ชื่อคนไข้|ผู้ป่วย|пациент(?:ка)?|ФИО|"
+        r"שם המטופל(?:ת)?|שם החולה|اسم المريض(?:ة)?|اسم المراجع|ασθενής|όνομα ασθενή)"
+        r"[ \t]*[:：=—–-][ \t]*(?P<value>[^|•;؛\r\n]+)"
+    ),
+    re.compile(r"(?:موعد|حجز) (?P<value>[^،.;؛|\r\n]{1,256}?)(?= (?:إلى|ليوم|بتاريخ|في) )"),
+    re.compile(r"^(?P<value>[^।|\r\n]{1,256}?) के लिए (?=पुनः|जाँच|जांच|रिपोर्ट|अपॉइंटमेंट)"),
+    re.compile(r"^(?P<value>[^,\r\n]+), +(?=(?:η|το|ο) +(?:συνταγή|ραντεβού|εξέταση|έλεγχος)\b)", re.I),
+)
+
+# Some models tag labels as names or opaque IDs. Preserve only their
+# fixed syntax. Never drop removal, date, URL or secret spans.
+_CLINICAL_SYNTAX = re.compile(
+    r"(?<!\w)(?:ईमेल(?=[: ])|Τηλέφωνο:|(?:Δεν )?απαιτείται νηστεία|"
+    r"(?:البريد الإلكتروني|الهاتف|โทรศัพท์|อีเมล):|"
+    r"(?:μεταφέρθηκε|αναβλήθηκε) για (?:αύριο|σήμερα)|"
+    r"(?:मरीज|रोगी|फ़ोन|Телефон|Почта):|Запись (?:отменена|подтверждена|перенесена)|"
+    r"Уведомление по (?:телефону|почте)|или по (?:телефону|почте)|"
+    r"אין להגיע ל(?:מרפאה|בדיקה)|שם המטופל(?:ת)?:|דוא״ל:|טלפון:|התור (?:בוטל|נדחה)|"
+    r"اسم المراجع:|(?:η συνταγή|το ραντεβού) σας (?:ανανεώθηκε|εγκρίθηκε|ακυρώθηκε)"
+    r"(?: για)?|Για (?:διευκρινίσεις|πληροφορίες):|"
+    r"Заявка на (?:повторный|первичный) приём|(?:принята|одобрена), но дата ещё не назначена|"
+    r"תוצאות (?:הבדיקה|הבדיקות) נשלחו אל)(?!\w)"
+)
+
+
+# A clock adjacent to a label, only in standard mode. PHI date and
+# time decisions must stay with the finder.
+_CLOCK_LABEL = re.compile(r"، الساعة (?:[٠١][٠-٩]|٢[٠-٣]):[٠-٥][٠-٩]\. البريد:")
+_FOLLOWING_LABEL = re.compile(
+    r" (?:\||•) (?:Почта|Телефон|Email|ईमेल|फ़ोन|Τηλέφωνο|الهاتف|البريد الإلكتروني|โทรศัพท์|อีเมล|טלפון|דוא״ל)(?=:)"
+    r"|\r?\n(?:Направление|Заключение)(?= (?:ещё не )?выдано\b)"
+)
+_NEXT_FIELD = re.compile(r"\.(?=$|[ \t]+(?:Уведомление|Телефон|Почта|Адрес)\b)")
+
+
+def patient_fields(text, spans, span_type, *, phi=False):
+    fields = []
+    for pattern in _PATIENT_FIELDS:
+        for match in pattern.finditer(text):
+            value = _NEXT_FIELD.split(match["value"].rstrip(), maxsplit=1)[0].rstrip()
+            if value:
+                start = match.start("value")
+                fields.append((start, start + len(value), value == "none"))
+    if not fields:
+        return spans
+    result = list(spans)
+    if len(text) <= 1024:
+        syntax = [m.span() for m in _CLINICAL_SYNTAX.finditer(text)]
+        syntax.extend(m.span() for m in re.finditer(r"، اسم (?:المراجع|المريض|المريضة):", text))
+        guesses = {"PERSON", "FIRST_NAME", "LAST_NAME"}
+        if phi:
+            guesses.add("ID")
+        else:
+            syntax.extend(m.span() for m in _CLOCK_LABEL.finditer(text))
+        # A name guess can straddle a separator and absorb the next
+        # label. Trim only the exact separator and label. The full name
+        # span is supplied independently, including both sides of a space.
+        for a, b, missing in fields:
+            label = _FOLLOWING_LABEL.match(text, b)
+            if label and not missing:
+                syntax.append((a, label.end()))
+        result = [
+            span for span in spans
+            if span.kind not in guesses
+            or not any(a <= span.start and span.end <= b for a, b in syntax)
+        ]
+    result.extend(span_type(a, b, "PERSON") for a, b, missing in fields if not missing)
+    return result

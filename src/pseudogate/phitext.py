@@ -28,7 +28,7 @@ from .contact_log import email_kinds, phi_contact_labels, preserve_labels
 from . import trace_labels
 from .backends import Result
 from .detect import name_words
-from .fakes import SHAPES, Fakes, join_stand_in_text, names, stand_in_json
+from .fakes import POSTAL_COLLISION_KINDS, SHAPES, Fakes, join_stand_in_text, names, stand_in_json
 from .freetext import MAX_CELL_CHARS, WALK_ON, WEB_LINK, WITHHELD, outside_tokens, walk
 from .notice_fields import notification
 from .phi import (
@@ -126,10 +126,10 @@ _PATTERN_KIND = {
     "US_MBI": "PLAN",
     "CRYPTO": "SECRET",
 }
-# Where spans overlap, the joined span takes the kind listed first: a removal or a date's year
+# A record number may start with an apparent date. Removal, URL or MRN protection
 # wins, a code span loses to a specific kind the model or a pattern named, and an age, then a year alone, rank last: an age of 89 or under is kept as it is and would
 # keep the rest with it.
-_PRIORITY = {"REMOVE": 0, "URL": 1, "DATE": 2, "ZIP": 3, "ID": 8, "AGE": 9, "YEAR": 10}
+_PRIORITY = {"REMOVE": 0, "URL": 1, "MRN": 2, "DATE": 3, "ZIP": 4, "ID": 8, "AGE": 9, "YEAR": 10}
 _RULE_KINDS = frozenset({"DATE", "AGE", "ZIP", "REMOVE", "YEAR"})
 # A year the finder already marked keeps that mark. This span only groups a year the finder left,
 # so a recent year the finder replaced is not put back as a year.
@@ -150,6 +150,14 @@ _MONTH = (
     r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?"
     r"|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
 )
+# The model can split a record number into multiple dates. Cover the entire
+# identifier even with no model hits. ISO timestamps have a clock before
+# any timezone offset, and a plain YYYY-MM-DD needs an explicit record cue.
+_RECORD_NUMBER = re.compile(
+    r"(?i)\b(?:mrn|medical[ \t]+record[ \t]+(?:number|no\.?))[ \t]*(?:[:=#]|is\b)?[ \t]*"
+    r"(?P<number>(?:19|20)\d{2}(?:-\d+)*)\b"
+)
+_EXTENDED_NUMBER = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}(?:-\d+)+\b")
 _DATES = (
     re.compile(r"\b(?:19|20)\d\d-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b"),
     re.compile(rf"\b{_MONTH}\.?\s+\d{{1,2}},?\s+(?:19|20)\d\d\b"),
@@ -332,7 +340,7 @@ def _large_areas() -> frozenset[str]:
 
 
 def _priority(kind: str) -> int:
-    return _PRIORITY.get(kind, 4)
+    return _PRIORITY.get(kind, 5)
 
 
 def _merge(spans: list[Span]) -> list[Span]:
@@ -464,6 +472,8 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     # The finder's spans come first, so where a field's span is the same span the model named,
     # the model's kind stays: a company under Provider Name keeps the company stand-in.
     spans = list(found) + field_spans(text, found) + code_spans(text) + date_spans(text) + year_spans(text) + age_spans(text)
+    spans.extend(Span(*m.span("number"), "MRN") for m in _RECORD_NUMBER.finditer(text))
+    spans.extend(Span(*m.span(), "MRN") for m in _EXTENDED_NUMBER.finditer(text))
     spans.extend(residence_spans(text))
     # A model may identify only a host or a piece of a URL path.
     spans.extend(Span(*m.span(), "URL") for m in WEB_LINK.finditer(text))
@@ -767,12 +777,18 @@ class Cleaner:
         out, last = [], 0
         # Avoid redrawing a name seen elsewhere in this note. Bound work on long cells.
         avoid = set()
+        postal = set()
         for s in spans:
+            if s.kind == "ZIP" and len(postal) < 128:
+                code = text[s.start:s.end][:5]
+                if len(code) == 5 and code.isdecimal():
+                    postal.add(code)
             if s.kind in ("PERSON", "FIRST_NAME", "LAST_NAME") and len(avoid) < 128:
                 avoid.update(text[s.start:s.end][:256].casefold().split())
         for span in spans:
             out.append(text[last : span.start])
-            out.append(self._replacement(text[span.start : span.end], span.kind, mark, avoid))
+            exclude = postal if span.kind in POSTAL_COLLISION_KINDS else avoid
+            out.append(self._replacement(text[span.start : span.end], span.kind, mark, exclude))
             last = span.end
         out.append(text[last:])
         return join_stand_in_text(out) if mark is _TRACKED else "".join(out)

@@ -1,0 +1,8 @@
+[
+  {"locale":"ar","names":["ليان الندى","سليم السرو"],"template":"تم تأجيل موعد {n} إلى يوم الخميس. للتأكيد، اتصل على {p} أو أرسل رسالة إلى {e}.","meaning":"Appointment postponed to Thursday. Confirmation requested by phone or email."},
+  {"locale":"hi","names":["अनया मेहरा","विवान जोशी"],"template":"रिपोर्ट अभी तैयार नहीं है। ईमेल: {e} | रोगी: {n} | फ़ोन: {p}","meaning":"Report is NOT ready yet. Preserve the negation and the correct email, patient and phone labels."},
+  {"locale":"el","names":["Νεφέλη Αστερίου","Άρης Καστρινός"],"template":"{n}, η συνταγή σας ανανεώθηκε για 30 ημέρες. Για διευκρινίσεις: {p} ή {e}.","meaning":"Prescription renewed for 30 days. Phone or email for questions."},
+  {"locale":"th","names":["มะลิ แสงดาว","ธันวา ใจดี"],"template":"ยืนยันนัดตรวจแล้ว เวลา 09:30 น.\nโทร {p} หรือส่งอีเมลถึง {e}\nชื่อผู้ป่วย: {n}","meaning":"Checkup confirmed for 09:30. Preserve the time, contact options and patient label on the last line."},
+  {"locale":"ru","names":["Алёна Светлова","Илья Берестов"],"template":"Заявка на повторный приём № 3 принята, но дата ещё не назначена.\n{e} • {p} • Пациент — {n}","meaning":"Follow-up request number 3 accepted. Date has NOT been assigned. Do not equate acceptance with scheduling."},
+  {"locale":"he","names":["יעל שקד","עידו ארז"],"template":"תוצאות הבדיקה נשלחו אל {e}. אם ההודעה לא התקבלה, יש להתקשר למספר {p}. שם המטופל: {n}","meaning":"Results sent by email. Call only if the message was not received. Patient name at the end."}
+]

@@ -20,6 +20,7 @@ from pseudogate.backends import Result
 
 from . import attribution, nemotron, traces
 from .kinds import KINDS
+from .record_numbers import check_reviewed_matches, year_prefixes
 from .score import Tally, _json_container
 
 SETS = ("nemotron", "traces")
@@ -334,6 +335,12 @@ def _run_systems(gateway, datasets, systems, cleaners) -> dict[str, dict[str, di
                 for table in dataset.tables:
                     result = gateway._run(f"SELECT * FROM {table} ORDER BY bench_row", "run_query", "phi-bench")
                     replies[table] = {row[0]: row for row in result.rows}
+                if system == "phi" and dataset.name == "nemotron":
+                    check_reviewed_matches(dataset, replies)
+                    checked, hits = year_prefixes(dataset, replies)
+                    logger.info("Record number prefix matches: %d of %d", hits, checked)
+                    if hits:
+                        raise ValueError("Review possible partial record number disclosure")
                 tally = score(dataset, replies)
                 tally.seconds = timed.seconds if timed else 0.0
                 results.setdefault(system, {})[dataset.name] = tally.result()

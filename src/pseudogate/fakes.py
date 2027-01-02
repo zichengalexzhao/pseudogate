@@ -37,6 +37,7 @@ DATA = Path(__file__).parent / "data"
 LOOSE_TOKEN = re.compile(r"[A-Z][A-Z0-9_]{0,31}_[0-9a-fA-F]{%d}" % TOKEN_HEX_DIGITS)
 # Fresh draws tried before a shape is widened (a longer number, a second name part).
 DRAWS_PER_WIDTH = 8
+POSTAL_COLLISION_KINDS = frozenset({"LICENSE", "ID", "MRN", "PLAN", "ACCOUNT"})
 
 
 @lru_cache(maxsize=None)
@@ -366,6 +367,10 @@ class Fakes:
         # A different full name can repeat a real first or last name. Redraw
         # when the source is known, without retaining the original name.
         words = (avoid or source[:256].casefold().split()) if kind in ("PERSON", "FIRST_NAME", "LAST_NAME") else ()
+        # A new numeric code can accidentally embed a ZIP in the same
+        # note. As with names, retry a bounded number of initial draws.
+        if kind in POSTAL_COLLISION_KINDS:
+            words = avoid
         shape = SHAPES.get(kind, DEFAULT_SHAPE)
         attempt = 0
         while True:

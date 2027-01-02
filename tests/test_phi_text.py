@@ -1601,3 +1601,32 @@ def test_absent_contact_is_not_a_fabricated_person(status):
 def test_repeated_uppercase_residence_cues_are_a_single_span():
     text = "LIVES IN " * 5000 + "SANTA FE."
     assert phitext.residence_spans(text) == [Span(9, len(text) - 1, "REMOVE")]
+
+
+@pytest.mark.parametrize("prefix,value", [
+    ("MRN: ", "2024-01-02"),
+    ("medical record number is ", "1997-09-09"),
+    ("", "1988-44-71-02"),
+    ("", "2024-01-01-73"),
+])
+def test_record_number_is_not_a_year(prefix, value):
+    text = prefix + value
+    start = len(prefix)
+    for found in ([], [Span(start, start + 10, "DATE")]):
+        assert phitext.spans_in(text, found) == [Span(start, len(text), "MRN")]
+    assert phitext.spans_in(text, [Span(start, len(text), "REMOVE")]) == [
+        Span(start, len(text), "REMOVE")
+    ]
+
+
+def test_record_rule_preserves_real_dates_and_clock_offsets():
+    assert cleaner().clean_text("Seen 2024-02-01T06:05:00-08:00 to 2025-03-04") == "Seen 2024 to 2025"
+
+
+@pytest.mark.parametrize("kind", ["LICENSE", "ID", "MRN", "PLAN", "ACCOUNT"])
+def test_new_code_avoids_postal_collision_even_when_postal_comes_last(monkeypatch, kind):
+    picks = iter(["A9234569", "A8794561"])
+    monkeypatch.setitem(phitext.SHAPES, kind, lambda rng, wide: next(picks))
+    made = cleaner(Marks(ItemAlpha=kind, **{"23456": "ZIP"}))
+    assert made.clean_text("ItemAlpha near 23456").startswith("A8794561 near ")
+    assert made.clean_text("ItemAlpha") == "A8794561"
