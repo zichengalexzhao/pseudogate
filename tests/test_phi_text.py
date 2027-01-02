@@ -1630,3 +1630,32 @@ def test_new_code_avoids_postal_collision_even_when_postal_comes_last(monkeypatc
     made = cleaner(Marks(ItemAlpha=kind, **{"23456": "ZIP"}))
     assert made.clean_text("ItemAlpha near 23456").startswith("A8794561 near ")
     assert made.clean_text("ItemAlpha") == "A8794561"
+
+
+@pytest.mark.parametrize("suffix", [" Health", " Medical Group"])
+def test_company_suffix_is_protected_as_part_of_the_same_name(suffix):
+    made = cleaner(Marks(Northhaven="COMPANY"))
+    name = "Northhaven" + suffix
+    expected = made.fakes.for_value("COMPANY", name)
+    assert made.clean_text(f"**{name} Provider Report**") == f"**{expected} Provider Report**"
+    assert made.clean_text(name) == expected
+    assert phitext.spans_in(name, [Span(0, 10, "COMPANY"), Span(10, len(name), "REMOVE")]) == [
+        Span(0, len(name), "REMOVE")
+    ]
+
+
+@pytest.mark.parametrize("title", ["Health Insurance Plan", "Healthcare Provider Report", "Health History"])
+def test_company_suffix_does_not_consume_document_titles(title):
+    made = cleaner(Marks(Northhaven="COMPANY"))
+    assert made.clean_text(f"Northhaven {title}").endswith(" " + title)
+    assert made.clean_text(title) == title
+
+
+def test_company_suffix_in_prose_and_ambiguous_heading():
+    made = cleaner(Marks(Westbridge="COMPANY"))
+    alias = made.fakes.for_value("COMPANY", "Westbridge Medical Group")
+    assert made.clean_text("Referred to Westbridge Medical Group, follow up soon.") == (
+        f"Referred to {alias}, follow up soon."
+    )
+    assert made.clean_text("Westbridge Health Plan Report").endswith(" Health Plan Report")
+    assert made.clean_text("Westbridge Health Records").endswith(" Health Records")

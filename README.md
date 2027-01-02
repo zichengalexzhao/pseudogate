@@ -27,7 +27,7 @@ cloud account or database credentials needed.
 
 ```sh
 printf '%s\n' 'SELECT full_name, email, city FROM customers ORDER BY id LIMIT 1' |
-  uvx --python 3.12 --from 'pseudogate==0.8.0' pseudogate agent query --demo
+  uvx --python 3.12 --from 'pseudogate>=0.8.0,<0.10' pseudogate agent query --demo
 ```
 
 Look for `"ok":true` and a row like this in the JSON response.
@@ -40,8 +40,9 @@ The name and email became tokens. The city stayed readable. The demo uses a
 temporary key by default, so your tokens may differ. To try the same shop from
 an agent, follow the [MCP setup](#for-ai-agents).
 
-**Using the published package?** See the [0.8.0 documentation](https://github.com/zichengalexzhao/pseudogate/tree/v0.8.0#readme).
-Items marked **0.9.0 preview** require the development build.
+The demo works with 0.8.0 and 0.9.0. This guide describes 0.9.0, including
+protection reports and independent output inspection. If your installation
+uses 0.8.0, see the [0.8.0 guide](https://github.com/zichengalexzhao/pseudogate/tree/v0.8.0#readme).
 
 **What changes for the agent?** Ask *Which customers ordered most?* A direct database query returns the following rows.
 
@@ -123,13 +124,13 @@ Every way to connect, each with an install form and the one setting that names t
 printf '%s\n' '{"op":"query","sql":"SELECT count(*) FROM customers"}' | pseudogate agent session --demo
 ```
 
-The first line contains the authorized catalog. In 0.8.0, run
+The first line contains the authorized catalog. Run
 `pseudogate agent catalog --demo` to see the columns and how each is served.
 
 <details>
-<summary><strong>0.9.0 preview</strong> — Protection reports and output inspection</summary>
+<summary>Protection reports and output inspection</summary>
 
-The development build adds a compact `protection` summary to the catalog. For counts and limitations use
+The catalog includes a compact `protection` summary. For counts and limitations use
 `pseudogate agent protection`, send `{"op":"protection"}` in a session, or call
 `schema(protection=true)` in MCP. The same version and permission scope apply.
 The report counts only visible metadata. A metadata-only column cannot be
@@ -645,7 +646,7 @@ read again at each start, and for a table a catalog reload finds new or changed,
 saved. `value_hints: false` in the config file turns
 them off, and `serve-pg`, which has no `schema` tool, does not read them.
 
-**0.9.0 preview** — What the client loads before the first call, measured on a Postgres server with a token key
+What the client loads before the first call, measured on a Postgres server with a token key
 set (a token is counted as 4 characters):
 
 - 4 tools, all read-only.
@@ -1656,12 +1657,12 @@ the model misses it, as it can miss a surname that is also a common word. `Test 
 as `Dr.`, stays. A table's header row, a value in brackets such as `[Provider Name]` and a value
 holding a digit are left to the model and the other rules.
 
-**0.9.0 preview** — The name field rule leaves four
+The name field rule leaves four
 whole-field missing-value markers alone, ignoring case. They are `Not Provided`,
 `Not Listed`, `Not Available` and `Not Recorded`. Independent model findings
 still apply. Other phrases may come back as made-up names.
 
-**0.9.0 preview** — In PHI text, a capitalized place after “resides in” or “lives in” can be both
+In PHI text, a capitalized place after “resides in” or “lives in” can be both
 a city and a state. The cleaner removes the unqualified place, including
 compound names. This can hide a state or other capitalized phrase. Explicit
 state fields still use the existing rules. Lowercase place names, other
@@ -1687,31 +1688,31 @@ not named like a measure whose values differ in nearly every row, such as a reco
 code or a row number, and number columns of its name, which come back as made-up stand-ins.
 It is not a promise that none is missed.
 
-**0.9.0 preview** — PHI mode recognizes common tool labels by default. In structured JSON
+PHI mode recognizes common tool labels by default. In structured JSON
 calls it keeps a limited vocabulary of actions and resources such as
 `list_invoices` or `getWeather`. Other labels get stand-ins. Tool arguments,
 nested user data, error messages and ordinary name fields retain their
 own protections. Displayed tool labels are stored data, never instructions.
 
-In the preview, a plain read including both `type` and `name` from an observations table
+A plain read including both `type` and `name` from an observations table
 with `trace_id`, `input` and `output` can show recognized event types
 and canonical operation names. Both fields need supported scalar text
 types. Other types, dynamic SQLite columns, aliases, joins and complex
 projections fall back to normal PHI rules. Event types and canonical
 names must match exactly even with a case-insensitive database collation. Explicit personal column rules take priority.
 
-**0.9.0 preview** — Use `phi_tool_names: []` to disable default tool labels, or specify only
+Use `phi_tool_names: []` to disable default tool labels, or specify only
 the JSON labels safe for all users, for example
 `phi_tool_names: [check_slot, book_visit]`. A list replaces the default
 and disables the standalone exception. Strict mode disables automatic labels.
 
-**0.9.0 preview** — Recognized trace keys and fixed call status words stay readable.
+Recognized trace keys and fixed call status words stay readable.
 A JSON address with exactly street, city and zip keeps those keys with null
 values. An image_url object with only a url key keeps that key around the
 existing stand-in. Workflow node names still go through text cleaning. Other keys,
 free text and error details can still change.
 
-**0.9.0 preview** — Standard and PHI text cleaning can preserve labels in a single-line log
+Standard and PHI text cleaning can preserve labels in a single-line log
 ending with a contact group, such as
 `Dispatch | email=…; phone=…`. This applies only to recognized keys with
 email and phone values in separate, fully masked fields. The log prefix
@@ -1720,10 +1721,16 @@ assignments continue through the existing masking rules. This is a format
 heuristic. An email local part can itself contain `=`. Mark a whole column
 as sensitive when its keys must also stay hidden.
 
+PHI text cleaning can join recognized organization suffixes to a detected
+company name. Standard and PHI cleaning also recognize selected patient
+labels in Arabic, Hindi, Greek, Thai, Russian and Hebrew. New wording can
+still expose names, and a clean inspection result does not rule that out.
+Use explicit column protections for identifiers that must stay private.
+
 Cleaned text protects HTTP and HTTPS links including their paths. PHI mode
 also removes a clock time following a date, including the next table cell.
 
-**0.9.0 preview** — The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
+The [PHI bench](https://github.com/zichengalexzhao/pseudogate/blob/main/bench/README.md) measures this on 1,000 public synthetic US health records from
 Nemotron-PII and on 200 made-up agent traces. PHI mode had 44 of 6,143 exact label matches on the
 health records (0.7%) and 0 of 6,002 on the traces. The health matches include
 seven standalone years, two facility areas labeled as cities and 35 other
