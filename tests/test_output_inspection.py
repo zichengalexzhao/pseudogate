@@ -201,8 +201,10 @@ def test_only_generated_secret_replacements_avoid_credential_warnings(native):
     cleaner = Cleaner(TokenKey(TEST_KEY.encode()), PatternDetector())
     source = {"api_key": "synthetic-example", "detail": 'quoted "value"'}
     protected = cleaner.clean_value(json.dumps(source), json_keys=native)
-    token = json.loads(protected)["api_key"]
-    assert token == expected_token("SECRET", "synthetic-example")
+    # Construct the untracked fixture independently of the protected reply.
+    # Equal bytes alone must never establish provenance.
+    token = expected_token("SECRET", "synthetic-example")
+    assert json.loads(protected)["api_key"] == token
     assert inspect(protected) == "no-match"
     assert inspect(str(protected)) == "possible-match"
     assert inspect({"api_key": token}) == "possible-match"
