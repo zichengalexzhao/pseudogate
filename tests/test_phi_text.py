@@ -1621,3 +1621,12 @@ def test_record_number_is_not_a_year(prefix, value):
 
 def test_record_rule_preserves_real_dates_and_clock_offsets():
     assert cleaner().clean_text("Seen 2024-02-01T06:05:00-08:00 to 2025-03-04") == "Seen 2024 to 2025"
+
+
+@pytest.mark.parametrize("kind", ["LICENSE", "ID", "MRN", "PLAN", "ACCOUNT"])
+def test_new_code_avoids_postal_collision_even_when_postal_comes_last(monkeypatch, kind):
+    picks = iter(["A9234569", "A8794561"])
+    monkeypatch.setitem(phitext.SHAPES, kind, lambda rng, wide: next(picks))
+    made = cleaner(Marks(ItemAlpha=kind, **{"23456": "ZIP"}))
+    assert made.clean_text("ItemAlpha near 23456").startswith("A8794561 near ")
+    assert made.clean_text("ItemAlpha") == "A8794561"

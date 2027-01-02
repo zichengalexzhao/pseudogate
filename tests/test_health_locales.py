@@ -65,3 +65,26 @@ def test_appointment_clock_is_never_restored_from_phi_or_a_secret():
         assert hit in patient_fields(text, [hit], Span, phi=True)
         if kind != "PERSON":
             assert hit in patient_fields(text, [hit], Span)
+
+
+def test_clock_boundaries_and_crossing_guesses():
+    for clock, valid in [("٠٠:٠٠", True), ("٢٣:٥٩", True), ("٢٤:٠٠", False), ("٢٣:٦٠", False)]:
+        bare = f"، الساعة {clock}. البريد: none"
+        text = bare + "، اسم المراجع: none."
+        start = text.index(clock)
+        guess = Span(start, start + len(clock), "PERSON")
+        assert patient_fields(bare, [guess], Span) == [guess]
+        assert (guess not in patient_fields(text, [guess], Span)) == valid
+        crossing = Span(start, len(bare), "PERSON")
+        assert crossing in patient_fields(text, [crossing], Span)
+
+
+def test_straddling_guess_can_lose_only_fixed_separator_and_next_label():
+    text = "ФИО: Леонид Сухов | Почта: адрес"
+    end = text.index(" |")
+    name = Span(5, end, "PERSON")
+    crossing = Span(5, text.index(": адрес"), "PERSON")
+    assert patient_fields(text, [crossing], Span) == [name]
+    for kind in ("PERSON", "SECRET", "REMOVE", "URL"):
+        longer = Span(5, len(text), kind)
+        assert longer in patient_fields(text, [longer], Span)

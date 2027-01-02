@@ -28,7 +28,7 @@ from .contact_log import email_kinds, phi_contact_labels, preserve_labels
 from . import trace_labels
 from .backends import Result
 from .detect import name_words
-from .fakes import SHAPES, Fakes, join_stand_in_text, names, stand_in_json
+from .fakes import POSTAL_COLLISION_KINDS, SHAPES, Fakes, join_stand_in_text, names, stand_in_json
 from .freetext import MAX_CELL_CHARS, WALK_ON, WEB_LINK, WITHHELD, outside_tokens, walk
 from .notice_fields import notification
 from .phi import (
@@ -155,7 +155,7 @@ _MONTH = (
 # any timezone offset, and a plain YYYY-MM-DD needs an explicit record cue.
 _RECORD_NUMBER = re.compile(
     r"(?i)\b(?:mrn|medical[ \t]+record[ \t]+(?:number|no\.?))[ \t]*(?:[:=#]|is\b)?[ \t]*"
-    r"(?P<number>\d+(?:-\d+)*)\b"
+    r"(?P<number>(?:19|20)\d{2}(?:-\d+)*)\b"
 )
 _EXTENDED_NUMBER = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}(?:-\d+)+\b")
 _DATES = (
@@ -777,12 +777,18 @@ class Cleaner:
         out, last = [], 0
         # Avoid redrawing a name seen elsewhere in this note. Bound work on long cells.
         avoid = set()
+        postal = set()
         for s in spans:
+            if s.kind == "ZIP" and len(postal) < 128:
+                code = text[s.start:s.end][:5]
+                if len(code) == 5 and code.isdecimal():
+                    postal.add(code)
             if s.kind in ("PERSON", "FIRST_NAME", "LAST_NAME") and len(avoid) < 128:
                 avoid.update(text[s.start:s.end][:256].casefold().split())
         for span in spans:
             out.append(text[last : span.start])
-            out.append(self._replacement(text[span.start : span.end], span.kind, mark, avoid))
+            exclude = postal if span.kind in POSTAL_COLLISION_KINDS else avoid
+            out.append(self._replacement(text[span.start : span.end], span.kind, mark, exclude))
             last = span.end
         out.append(text[last:])
         return join_stand_in_text(out) if mark is _TRACKED else "".join(out)

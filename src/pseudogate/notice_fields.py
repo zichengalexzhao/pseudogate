@@ -113,6 +113,7 @@ _PATIENT_FIELDS = (
 # fixed syntax. Never drop removal, date, URL or secret spans.
 _CLINICAL_SYNTAX = re.compile(
     r"(?<!\w)(?:ईमेल(?=[: ])|Τηλέφωνο:|(?:Δεν )?απαιτείται νηστεία|"
+    r"(?:मरीज|रोगी|फ़ोन|Телефон|Почта):|Запись (?:отменена|подтверждена|перенесена)|"
     r"Уведомление по (?:телефону|почте)|или по (?:телефону|почте)|"
     r"אין להגיע ל(?:מרפאה|בדיקה)|שם המטופל(?:ת)?:|דוא״ל:|טלפון:|התור (?:בוטל|נדחה)|"
     r"اسم المراجع:|(?:η συνταγή|το ραντεβού) σας (?:ανανεώθηκε|εγκρίθηκε|ακυρώθηκε)"
@@ -125,6 +126,7 @@ _CLINICAL_SYNTAX = re.compile(
 # A clock adjacent to a label, only in standard mode. PHI date and
 # time decisions must stay with the finder.
 _CLOCK_LABEL = re.compile(r"، الساعة (?:[٠١][٠-٩]|٢[٠-٣]):[٠-٥][٠-٩]\. البريد:")
+_FOLLOWING_LABEL = re.compile(r" (?:\||•) (?:Почта|Телефон|Email|ईमेल|फ़ोन)(?=:)")
 _NEXT_FIELD = re.compile(r"\.(?=$|[ \t]+(?:Уведомление|Телефон|Почта|Адрес)\b)")
 
 
@@ -147,6 +149,13 @@ def patient_fields(text, spans, span_type, *, phi=False):
             guesses.add("ID")
         else:
             syntax.extend(m.span() for m in _CLOCK_LABEL.finditer(text))
+        # A name guess can straddle a separator and absorb the next
+        # label. Trim only the exact separator and label. The full name
+        # span is supplied independently, including both sides of a space.
+        for a, b, missing in fields:
+            label = _FOLLOWING_LABEL.match(text, b)
+            if label and not missing:
+                syntax.append((a, label.end()))
         result = [
             span for span in spans
             if span.kind not in guesses
