@@ -256,6 +256,23 @@ def age_spans(text: str) -> list[Span]:
     return [Span(m.start(), m.end(), "AGE") for m in _AGE.finditer(text)]
 
 
+# A clinical organization can end in a generic noun that the model
+# omits. Keep the suffix in the same alias, without absorbing an adjacent
+# document title such as "Health Insurance Plan" or "Healthcare Provider".
+_COMPANY_END = re.compile(
+    r"[ \t]+(?:Health(?![ \t]+(?:Insurance|History|Record|Plan|Care)\b)|Medical Group)\b"
+    r"(?=$|[.,:;*|\r\n]|[ \t]+(?:Provider|Report|Agreement|Clinic)\b)"
+)
+
+
+def company_spans(text: str, found: list[Span]) -> list[Span]:
+    spans = []
+    for span in found:
+        if span.kind == "COMPANY" and (suffix := _COMPANY_END.match(text, span.end)):
+            spans.append(Span(span.start, suffix.end(), "COMPANY"))
+    return spans
+
+
 def field_spans(text: str, finder: list[Span] = ()) -> list[Span]:
     """The name a field holds, on a line or a two-cell table row whose label names a person's or
     an employer's name as a column's name would, such as "Patient Name: Ada Price". The span takes
@@ -474,6 +491,7 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     spans = list(found) + field_spans(text, found) + code_spans(text) + date_spans(text) + year_spans(text) + age_spans(text)
     spans.extend(Span(*m.span("number"), "MRN") for m in _RECORD_NUMBER.finditer(text))
     spans.extend(Span(*m.span(), "MRN") for m in _EXTENDED_NUMBER.finditer(text))
+    spans.extend(company_spans(text, found))
     spans.extend(residence_spans(text))
     # A model may identify only a host or a piece of a URL path.
     spans.extend(Span(*m.span(), "URL") for m in WEB_LINK.finditer(text))
