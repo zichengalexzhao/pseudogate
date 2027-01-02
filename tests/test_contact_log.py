@@ -266,3 +266,26 @@ def test_recognized_notice_protects_every_slot_even_with_a_whole_message_guess(t
     for extra in [" Unexpected", " | unknown: Alex", " | Email: " + EMAIL]:
         assert notification(body + extra, [wide], freetext.Span) == [wide]
     assert notification(body.replace(EMAIL, "unrecognized"), [wide], freetext.Span) == [wide]
+
+
+def test_phi_notification_respects_stronger_masks_and_exact_absent_boundaries():
+    from pseudogate.notice_fields import notification
+
+    text = "申請を確認しました。氏名：none／電話：none／メール：none。"
+    left = text.index("none")
+    identifier = phitext.Span(left, left + 4, "ID")
+    assert not notification(text, [identifier], phitext.Span, phi=True)
+    for kind in ("SECRET", "REMOVE", "ADDRESS"):
+        mask = phitext.Span(left, left + 4, kind)
+        assert notification(text, [mask], phitext.Span, phi=True) == [mask]
+    assert notification(text + "extra", [identifier], phitext.Span, phi=True) == [identifier]
+    wide = phitext.Span(0, left + 4, "ID")
+    assert notification(text, [wide], phitext.Span, phi=True) == [wide]
+
+
+def test_phi_contact_id_fallback_never_restores_digits_or_variable_names():
+    from pseudogate.notice_fields import notification
+
+    text = "Antwort angefordert (Versuch 2) – unter none, E-Mail an none"
+    spans = [phitext.Span(text.index(v), text.index(v) + len(v), "ID") for v in ("angefordert", "2")]
+    assert notification(text, spans, phitext.Span, phi=True) == spans[1:]
