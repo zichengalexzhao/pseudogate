@@ -73,6 +73,26 @@ def measure(phi):
                     template.format(u=phrase, e="none", p="none"),
                 )
             )
+    reply = project(rows, phi)
+    assert reply["inspection"] == "no-match"
+    texts = [value for row in reply["rows"] for value in row[1:]]
+    results = {domain: Counter() for domain in KEYS}
+    for i, (domain, phrase, email, phone) in enumerate(cases):
+        found = flags(texts, email, phone)
+        if any(found.values()):
+            raise ValueError("Contact hit requires review")
+        counts = results[domain]
+        counts.update(found)
+        for field, value in zip(("body", "control"), reply["rows"][i][1:], strict=True):
+            counts[field + "_lost"] += phrase not in value
+            counts[field + "_has_person_token"] += bool(re.search(r"PERSON_[\da-f]{16}", value))
+            for key in KEYS[domain]:
+                counts[field + "_missing_" + key] += key not in value
+    return dict(mode="phi" if phi else "standard", inspection=reply["inspection"], cases=results)
+
+
+
+def project(rows, phi):
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "data.duckdb"
         with duckdb.connect(str(path)) as db:
@@ -94,24 +114,10 @@ def measure(phi):
         policy = catalog["catalog"]["protection"]
         assert policy["mode"] == ("phi" if phi else "standard")
         assert policy["text"] == "active" and policy["independent_output_inspection"] == "monitor"
-        assert reply["inspection"] == "no-match"
         assert reply["ok"] and not reply["truncated"] and not reply["hidden_groups"]
         assert reply["columns"] == ["seq", "body", "control"]
         assert [r[0] for r in reply["rows"]] == list(range(len(rows)))
-        texts = [value for row in reply["rows"] for value in row[1:]]
-        results = {domain: Counter() for domain in KEYS}
-        for i, (domain, phrase, email, phone) in enumerate(cases):
-            found = flags(texts, email, phone)
-            if any(found.values()):
-                raise ValueError("Contact hit requires review")
-            counts = results[domain]
-            counts.update(found)
-            for field, value in zip(("body", "control"), reply["rows"][i][1:], strict=True):
-                counts[field + "_lost"] += phrase not in value
-                counts[field + "_has_person_token"] += bool(re.search(r"PERSON_[\da-f]{16}", value))
-                for key in KEYS[domain]:
-                    counts[field + "_missing_" + key] += key not in value
-        return dict(mode=policy["mode"], inspection=reply["inspection"], cases=results)
+        return reply
 
 
 if __name__ == "__main__":
