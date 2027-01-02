@@ -1,6 +1,8 @@
 """Additional exact slot, type and continuity checks through the agent session."""
 
+import hashlib
 import json
+from pathlib import Path
 import re
 from collections import Counter
 
@@ -88,6 +90,13 @@ def measure(formats, phi):
     return result
 
 
+def reviewed_templates():
+    raw = Path(__file__).with_name("notice_blind.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != "629d4c39b8374de867b13cf3013d7d3f9b181d3ce523b4d0c1958c22ec5300be":
+        raise ValueError("Independent input changed")
+    return json.loads(raw)
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Enable assertions")
@@ -96,4 +105,6 @@ if __name__ == "__main__":
         assert all(item["intact"] == item["controls"] == len(PAIRS) for item in measured.values())
         extra = measure(FRESH | CONFIRM, mode)
         assert all(item["intact"] == item["controls"] == len(PAIRS) for item in extra.values())
-        measure(UNSEEN, mode)
+        for formats in (UNSEEN, reviewed_templates()):
+            confirmed = measure(formats, mode)
+            assert all(item["intact"] == item["controls"] == len(PAIRS) for item in confirmed.values())

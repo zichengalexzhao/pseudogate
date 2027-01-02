@@ -10,6 +10,7 @@ on:
       - src/pseudogate/config.py
       - src/pseudogate/inspection.py
       - src/pseudogate/contact_log.py
+      - src/pseudogate/notice_fields.py
       - src/pseudogate/freetext.py
       - src/pseudogate/phitext.py
       - src/pseudogate/trace_labels.py

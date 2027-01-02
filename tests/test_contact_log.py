@@ -234,7 +234,7 @@ def test_channel_identifier_respects_removal_and_leaves_ordinary_dotted_values_a
         phitext.Span(0, len(scalar), "REMOVE")
     ]
     assert phitext.spans_in("24.0.456", []) == []
-    assert phitext.spans_in("Release " + scalar, []) != [phitext.Span(0, len(scalar), "ID")]
+    assert all(s.kind != "VERSION" for s in phitext.spans_in("Release " + scalar, []))
 
 
 @pytest.mark.parametrize("label", ["担当者", "氏名", "患者名", "姓名", "联系人", "성명", "담당자"])
@@ -244,3 +244,25 @@ def test_name_heading_protects_complete_values_without_english_name_detection(la
     before = f"受付済。{label}：{value}。"
     assert cleaner.clean_text(before) == f"受付済。{label}：{KEY.token('PERSON', value)}。"
     assert cleaner.clean_text(f"{label}：none。") == f"{label}：none。"
+
+
+@pytest.mark.parametrize("template", [
+    "Entretien prévu. Pour informer {n}, composer le {p} ou écrire à {e}.",
+    "配送を確認しました。氏名：{n}／電話：{p}／メール：{e}。",
+    "Atendimento confirmado | nome: {n} | telefone: {p} | Email: {e}",
+])
+def test_recognized_notice_protects_every_slot_even_with_a_whole_message_guess(template):
+    from pseudogate.notice_fields import notification
+
+    name = "Harper Example"
+    body = template.format(e=EMAIL, p=PHONE, n=name)
+    wide = freetext.Span(0, len(body), "PERSON")
+    secret = freetext.Span(0, len(body), "SECRET")
+    spans = notification(body, [wide, secret], freetext.Span)
+    assert secret in spans
+    assert {(s.kind, body[s.start:s.end]) for s in spans if s is not secret} == {
+        ("EMAIL", EMAIL), ("PHONE", PHONE), ("PERSON", name)
+    }
+    for extra in [" Unexpected", " | unknown: Alex", " | Email: " + EMAIL]:
+        assert notification(body + extra, [wide], freetext.Span) == [wide]
+    assert notification(body.replace(EMAIL, "unrecognized"), [wide], freetext.Span) == [wide]

@@ -25,6 +25,7 @@ from .contact_log import notice_spans, preserve_labels
 from .backends import Result
 from .detect import SECRET_FIELDS, kind_for_name
 from .extras import NLP_MODEL, MissingExtra
+from .notice_fields import notification
 from .fakes import StandInText, join_stand_in_text, stand_in_json
 from .tokens import TOKEN_IN_TEXT, TOKEN_PATTERN, TokenKey
 
@@ -969,7 +970,7 @@ class Cleaner:
                 (span for span in found if span.kind not in {"SECRET", "URL"}), text, [cue for cue, _ in contextual]
             )
             found.extend(span for _, span in contextual)
-        return preserve_labels(text, _merge(notice_spans(text, found), text))
+        return preserve_labels(text, _merge(notification(text, notice_spans(text, found), Span), text))
 
     def _replace(self, text: str, spans: tuple[Span, ...], names: _Names, mark: str | None = None) -> str:
         taken = [(s.start, s.end) for s in spans]
