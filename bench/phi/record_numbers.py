@@ -28,3 +28,32 @@ def year_prefixes(dataset, replies):
         if (checked, extended) != (38, 5) or extended_hits:
             raise ValueError("Review pinned record prefix coverage or whole-record matches")
     return checked, hits
+
+
+def check_reviewed_matches(dataset, replies):
+    """Gate the pinned sample by source row, annotation bounds, kind and reply count."""
+    from .score import leaks
+
+    if dataset.about.get("seed") != 20261221 or dataset.about.get("records") != 1000:
+        return
+    table = "nemotron_records"
+    matches = []
+    for case in dataset.cases:
+        for _, row in case.rows:
+            output = replies[table][row][1]
+            for (kind, value), (start, end) in zip(
+                case.identifiers, case.spans[(table, row, 0)], strict=True
+            ):
+                if leaks(value, [output]):
+                    matches.append((row, start, end, kind, output.count(value)))
+    verify_matches(matches)
+
+
+def verify_matches(matches):
+    from pathlib import Path
+    import json
+
+    ledger = json.loads(Path(__file__).with_name("health_matches.json").read_text(encoding="utf-8"))
+    expected = [tuple(item) for group in ledger.values() for item in group]
+    if sorted(matches) != sorted(expected):
+        raise ValueError("Pinned health matches changed. Review source spans and returned context.")

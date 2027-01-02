@@ -497,12 +497,27 @@ extra digit groups, CI separately checks the prefix anywhere in the
 returned record and verifies both denominators. The analogous one-record
 check on the second draw was local. Unrelated years can also match.
 
-The original exact health counts remain 44/6,143 and 7/1,264. The pinned
+The original exact health counts remain 44/6,143 across 30 records and
+7/1,264 across six records on the second sample. The pinned
 44 include seven years, seven titles, 23 date headings or placeholders,
 three relative time expressions, a literal field placeholder, “Do” inside
 “Dosage” and two facility areas labeled as cities. The label counts stay
 in the score even when the match is incidental or a permitted year.
+Seven event years and three relative expressions retain real time
+information. For example, “Today” can identify a date when paired with a
+known encounter timestamp. Owners should review whether their policy
+allows this context. The second sample had three headings, two missing
+markers, “93” in “1937 or earlier” and “90” in “90 or older”.
 This review does not clear all possible fragments.
+
+For the pinned dataset, `health_matches.json` groups the 44 reviewed
+labels by interpretation. Each tuple records the zero-based row, source
+start and exclusive end, kind and literal occurrences in the reply.
+The supplemental check flags new, shifted or missing source matches
+and changed literal counts even when the aggregate improves. It cannot
+detect a move within the same reply at the same count. Review changed
+matches in context before updating the ledger. The original exact
+and utility ceilings remain separate.
 
 Run `uv run --extra phi python -m bench.phi.health_locales` for three
 frozen sets through the DuckDB agent session. Each set has six templates,
@@ -580,7 +595,8 @@ outside these utility measures. The historical measure includes the
 effects of aligning different generated stand-ins with the source.
 
 The live run had 1,939 and 466 possible trace fragment matches and
-1,539 and 283 health matches. By output path, 665 and 135 newly matching
+1,539 and 283 possible health fragment matches. By output path, 665 and
+135 newly matching four-character
 trace pieces and 28 and two health pieces all disappeared when tracked
 stand-ins were excluded. The earlier fragment cases remain unadjudicated.
 Replaying the original model spans on bf1c033 reproduced both live sets

@@ -88,3 +88,19 @@ def test_straddling_guess_can_lose_only_fixed_separator_and_next_label():
     for kind in ("PERSON", "SECRET", "REMOVE", "URL"):
         longer = Span(5, len(text), kind)
         assert longer in patient_fields(text, [longer], Span)
+
+
+def test_reviewed_matches_flag_moved_dropped_or_repeated_labels():
+    import json
+    from pathlib import Path
+    import pytest
+    from bench.phi.record_numbers import verify_matches
+
+    ledger = json.loads((Path(__file__).parents[1] / "bench/phi/health_matches.json").read_text())
+    entries = [tuple(item) for group in ledger.values() for item in group]
+    assert len(entries) == 44 and len({item[0] for item in entries}) == 30
+    verify_matches(entries)
+    row, start, end, kind, count = entries[0]
+    for altered in ([], [(row + 1, start, end, kind, count)], [(row, start, end, kind, count + 1)]):
+        with pytest.raises(ValueError, match="Pinned health matches"):
+            verify_matches(entries[1:] + altered)
