@@ -2886,7 +2886,7 @@ It is not legal advice.
 
 ## Development
 
-After a release, move the plugin to it: edit the pin in `plugins/pseudogate/pyproject.toml`, run `uv lock` in that folder, and set the same version in `plugins/pseudogate/.claude-plugin/plugin.json`, `plugins/pseudogate/.codex-plugin/plugin.json`, `gemini-extension.json` and `.claude-plugin/marketplace.json`. `tests/test_plugin.py` fails when they disagree.
+After a release, move the plugin to it: edit the pin in `plugins/pseudogate/pyproject.toml`, run `uv lock` in that folder, and set the same version in `plugins/pseudogate/.claude-plugin/plugin.json`, `plugins/pseudogate/.codex-plugin/plugin.json`, `gemini-extension.json` both entries in `.claude-plugin/marketplace.json` and `plugins/pseudogate-skills/.claude-plugin/plugin.json`. Update both setup commands in `skills/pseudogate-setup/SKILL.md` and copy the skill to both plugins. `tests/test_plugin.py` fails when they disagree.
 
 ```sh
 uv sync
