@@ -5,21 +5,18 @@ All notable changes to pseudogate are listed here. The format follows
 
 ## [Unreleased]
 
-- Keep email-shaped PHI stand-ins for complete mailbox matches and preserve
-  contact assignment syntax when the paired field is missing.
-
-- Recognize newly issued whole-secret replacements during output inspection,
-  including those in nested JSON. Untracked token-shaped input stays subject to inspection.
-
-- Keep recognized contact labels and French and German status phrases readable
-  in supported standard-mode notices while masking the contact values.
-
 - In PHI text, protect ambiguous residence names and keep four missing-name
   markers from turning into invented contacts under the name field rule.
 - Inspect outgoing query and sample results independently of the text cleaner.
   Warn by default and allow owners to withhold flagged or incomplete results
   with `block_sensitive_output: true`.
 
+- Preserve recognized multilingual notification fields and mask names after
+  supported Japanese, Chinese and Korean labels in standard text cleaning.
+- Preserve mailbox types in PHI text and mask complete dotted checkpoint
+  versions as stable opaque values. Recognize missing contact markers.
+- Track generated secret replacements through nested JSON during inspection.
+  Untracked token-shaped strings still undergo inspection.
 - Added a protection summary to the authorized catalog and scoped details via
   `schema(protection=true)` and `pseudogate agent protection`.
 - Retain fixed contact keys in delimited log messages when both the email

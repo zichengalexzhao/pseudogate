@@ -41,11 +41,18 @@ MULTI = {
     "free": "Patient: {n}. Dispatch pending. Phone {p}. Email {e}.",
 }
 NAMES = ("Isobel Calder", "Dorian Pritchard", "none")
+ADDITIONAL = {
+    "change": "変更を完了しました。電話番号：{p}／連絡先：{e}／氏名：{n}。",
+    "order": "Pedido confirmado | nome: {n} | telefone: {p} | e-mail: {e}",
+    "meeting": "Entretien confirmé. Pour informer {n}, écrire à {e} ou composer le {p}.",
+    "receipt": "Patient: {n}. Receipt pending. Email {e}. Callback {p}.",
+    "case": "Ticket open. Call {p}. Email: {e}. Patient: {n}.",
+}
 CROSSED = [(0, 0, 0), (1, 1, 1), (1, 0, 0), (0, 1, 1), (0, 0, 0), (2, 1, 0), (0, None, 1), (1, 0, None)]
 
 
-def inputs(formats, crossed=False):
-    combinations = CROSSED if crossed else [(None, a, b) for a, b in PAIRS]
+def inputs(formats, names=None):
+    combinations = CROSSED if names else [(None, a, b) for a, b in PAIRS]
     for key, template in formats.items():
         for person, a, b in combinations:
             yield (
@@ -54,20 +61,20 @@ def inputs(formats, crossed=False):
                 dict(
                     e=CONTACTS[a][0] if a is not None else "none",
                     p=CONTACTS[b][1] if b is not None else "none",
-                    n=NAME if person is None else NAMES[person],
+                    n=NAME if person is None else names[person],
                 ),
             )
 
 
-def score(formats, phi, reply, crossed=False):
-    sources = list(inputs(formats, crossed))
+def score(formats, phi, reply, names=None):
+    sources = list(inputs(formats, names))
     aliases = {}
     report = {key: Counter() for key in formats}
     for (key, template, values), (_, body, control) in zip(sources, reply["rows"], strict=True):
         counts = report[key]
         for text in (body, control):
             if any(
-                word.lower() in text.casefold() for word in (" ".join(NAMES[:2]) if crossed else NAME).split()
+                word.lower() in text.casefold() for word in (" ".join(names[:2]) if names else NAME).split()
             ) or any(any(flags([text], *pair).values()) for pair in CONTACTS):
                 raise ValueError(f"Source fragment in {key}")
         counts["controls"] += control == template.format(e="none", p="none", n="none")
@@ -88,14 +95,14 @@ def score(formats, phi, reply, crossed=False):
     return report
 
 
-def measure(formats, phi, crossed=False):
+def measure(formats, phi, names=None):
     rows = [
         (i, t.format(**v), t.format(e="none", p="none", n="none"))
-        for i, (_, t, v) in enumerate(inputs(formats, crossed))
+        for i, (_, t, v) in enumerate(inputs(formats, names))
     ]
     reply = project(rows, phi)
     assert reply["inspection"] == "no-match"
-    result = score(formats, phi, reply, crossed)
+    result = score(formats, phi, reply, names)
     print(
         json.dumps(dict(phi=phi, rows=len(rows), inspection=reply["inspection"], results=result)), flush=True
     )
@@ -120,5 +127,7 @@ if __name__ == "__main__":
         for formats in (UNSEEN, reviewed_templates()):
             confirmed = measure(formats, mode)
             assert all(item["intact"] == item["controls"] == len(PAIRS) for item in confirmed.values())
-        multiple = measure(MULTI, mode, crossed=True)
+        multiple = measure(MULTI, mode, names=NAMES)
         assert all(item["intact"] == item["controls"] == len(CROSSED) for item in multiple.values())
+        final = measure(ADDITIONAL, mode, names=("Leona Winslow", "Julian Westbrook", "none"))
+        assert all(item["intact"] == item["controls"] == len(CROSSED) for item in final.values())
