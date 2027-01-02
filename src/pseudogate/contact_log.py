@@ -128,6 +128,7 @@ def notice_spans(text, spans):
 _CLAUSE = re.compile(
     r"(?:^|[.!?] )¿?(?:"
     r"(?:Entrega|Reserva|Factura|Solicitud|Respuesta) (?:pendiente|aceptada|confirmada|enviada|cancelada)|"
+    r"(?:Reembolso|Pedido|Pago|Envío) (?:pendiente|autorizado|rechazado|aceptado|confirmado|cancelado)|"
     r"(?:Pagamento|Ordine|Rimborso|Invio) (?:eseguito|confermato|inviato|annullato|ricevuto)|"
     r"(?:Fila|Entrega|Resposta|Reserva|Solicitação) (?:encerrada|aberta|pendente|concluída|enviada)|"
     r"(?:Taak|Betaling|Bestelling|Aanvraag) (?:voltooid|verwerkt|ontvangen|geannuleerd)|"
@@ -140,12 +141,12 @@ _MAIL_CUE = re.compile(
 )
 _PHONE_CUE = re.compile(
     r"(?<!\w)(?:Rückruf unter|Anrufen unter|contactar al|llamar al|Bel|Bellen naar|"
-    r"rappel au|appeler au|composer le|Téléphone|Telefone|Telefon|tel\.|mobile):? $"
+    r"rappel au|appeler au|composer le|Téléphone|Telefone|Telefon|Rufnummer|Telefonnummer|Llamar|tel\.|mobile):? $"
 )
 _CONTACT = re.compile(rf"(?<![\w@+=])(?:{_EMAIL.pattern}|{_PHONE.pattern}|none)(?![\w@+]|\.\w)")
 
 
-def _sentence_slots(text, covered):
+def _sentence_slots(text, covered, *, labels_only=False):
     """Require two complete contact slots, including at least one explicit cue."""
     matches = [
         m for m in _CONTACT.finditer(text)
@@ -166,14 +167,28 @@ def _sentence_slots(text, covered):
             if label:
                 # A cue after an arbitrary name or prose is ambiguous.
                 before = prefix[:label.start()].rstrip()
-                if before and not before.endswith((".", "!", "?", ";", "|", "(", "•", "—", " of", " ou")):
+                if before and not before.endswith((".", "!", "?", ";", "|", "/", "(", "•", "—", " of", " ou")):
                     return []
                 if kind and kind != expected:
                     return []
                 kind = expected
-                slots.append((label.start(), label.end() - 1))
+                slots.append((label.start(), label.end() - (2 if label[0].endswith(": ") else 1)))
                 break
         kinds.append(kind)
     if not slots or kinds[0] == kinds[1]:
         return []
-    return slots + [m.span() for m in _CLAUSE.finditer(text)]
+    clauses = [m.span() for m in _CLAUSE.finditer(text)]
+    if any(text[a:b] == "Bel" for a, b in slots) and (len(slots) != 2 or not clauses):
+        return []
+    if labels_only:
+        return slots if len(slots) == 2 else []
+    return slots + clauses
+
+
+def phi_contact_labels(text, spans):
+    """Only exact name predictions on two validated contact headings are eligible."""
+    names = {"FIRST_NAME", "LAST_NAME", "PERSON"}
+    if len(text) > 512 or not any(s.kind in names for s in spans):
+        return spans
+    slots = _sentence_slots(text, {(s.start, s.end, s.kind) for s in spans}, labels_only=True)
+    return [s for s in spans if s.kind not in names or (s.start, s.end) not in slots]

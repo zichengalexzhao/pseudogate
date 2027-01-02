@@ -100,8 +100,10 @@ Every way to connect, each with an install form and the one setting that names t
 printf '%s\n' '{"op":"query","sql":"SELECT count(*) FROM customers"}' | pseudogate agent session --demo
 ```
 
-The first line contains the authorized catalog and a compact `protection`
-summary. Use it before requesting more detail. For counts and limitations use
+The first line contains the authorized catalog. **In the 0.9 development
+build**, it also includes a compact `protection` summary. The report commands
+and output inspection settings below are unavailable in 0.8.0.
+Use the summary before requesting more detail. For counts and limitations use
 `pseudogate agent protection`, send `{"op":"protection"}` in a session, or call
 `schema(protection=true)` in MCP. The same version and permission scope apply.
 The report counts only visible metadata. A metadata-only column cannot be

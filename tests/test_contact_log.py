@@ -210,3 +210,28 @@ def test_channel_versions_are_whole_opaque_identities():
     assert output[0] == output[2] != output[1]
     assert all("." not in v for v in output)
     assert phitext.spans_in("1.2.3", []) == []
+
+
+@pytest.mark.parametrize("kind", ["PERSON", "LAST_NAME", "FIRST_NAME", "SECRET", "REMOVE", "ID"])
+def test_phi_requires_two_contact_headings_and_exact_name_boundaries(kind):
+    from pseudogate.contact_log import phi_contact_labels
+
+    text = f"Telefon: {PHONE} ; Courriel: {EMAIL}."
+    start = text.index("Courriel")
+    field = phitext.Span(start, start + len("Courriel"), kind)
+    values = [phitext.Span(text.index(v), text.index(v) + len(v), k)
+              for v, k in ((PHONE, "PHONE"), (EMAIL, "EMAIL"))]
+    expected = values if kind in {"PERSON", "LAST_NAME", "FIRST_NAME"} else [field, *values]
+    assert phi_contact_labels(text, [field, *values]) == expected
+    assert phi_contact_labels(text, [field]) == [field]
+    partial = phitext.Span(start, start + 3, kind)
+    assert phi_contact_labels(text, [partial, *values]) == [partial, *values]
+
+
+def test_channel_identifier_respects_removal_and_leaves_ordinary_dotted_values_alone():
+    scalar = "1" * 32 + ".0.456"
+    assert phitext.spans_in(scalar, [phitext.Span(0, 10, "REMOVE")]) == [
+        phitext.Span(0, len(scalar), "REMOVE")
+    ]
+    assert phitext.spans_in("24.0.456", []) == []
+    assert phitext.spans_in("Release " + scalar, []) != [phitext.Span(0, len(scalar), "ID")]

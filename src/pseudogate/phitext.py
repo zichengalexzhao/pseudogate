@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 
-from .contact_log import email_kinds, preserve_labels
+from .contact_log import email_kinds, phi_contact_labels, preserve_labels
 from . import trace_labels
 from .backends import Result
 from .detect import name_words
@@ -456,7 +456,8 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     # them at dots can retain short numeric components or collapse aliases
     # for versions that share a counter. Only handle complete scalar values.
     if re.fullmatch(r"[0-9]{32}\.[0-9]+(?:\.[0-9]+)?", text):
-        return [Span(0, len(text), "ID")]
+        kind = "REMOVE" if any(s.kind == "REMOVE" for s in found) else "ID"
+        return [Span(0, len(text), kind)]
     if _is_short_code(text):
         return []
     # The finder's spans come first, so where a field's span is the same span the model named,
@@ -471,7 +472,7 @@ def spans_in(text: str, found: list[Span]) -> list[Span]:
     if text.startswith("~__pregel_pull, "):
         spans = [s for s in spans if (s.start, s.end) != (3, 9)]
     protected = preserve_labels(text, _join_names(text, _merge(outside_tokens(spans, text))))
-    return email_kinds(text, protected)
+    return phi_contact_labels(text, email_kinds(text, protected))
 
 
 def _is_pickle(data: bytes) -> bool:
